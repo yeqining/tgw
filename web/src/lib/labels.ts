@@ -1,0 +1,151 @@
+// 界面上各种枚举值的中文名称。术语与规格一致：
+// token group 叫「模型」，上游叫「上游」，签发给 agent 的凭据叫「对外 Key」。
+
+import type { CallOutcome, EffectiveState, EventType, Protocol, WindowKind } from '../api/types';
+
+export const PROTOCOL_LABEL: Record<Protocol, string> = {
+  openai: 'OpenAI Chat Completions',
+  anthropic: 'Anthropic Messages',
+};
+
+export const PROTOCOL_SHORT: Record<Protocol, string> = { openai: 'OpenAI', anthropic: 'Anthropic' };
+
+export const STATE_LABEL: Record<EffectiveState, string> = {
+  serving: '在架',
+  ejected: '下架',
+  pinned_off: '人工下架',
+};
+
+export const REASON_LABEL: Record<string, string> = {
+  failure: '上游故障',
+  quota_exhausted: '配额耗尽',
+  threshold: '阈值达到上限',
+  credential_invalid: '凭据失效',
+  model_not_found: '模型不存在',
+};
+
+export const KEY_STATUS_LABEL: Record<string, string> = { active: '启用', disabled: '停用', revoked: '已吊销' };
+
+export const OUTCOME_LABEL: Record<CallOutcome, string> = {
+  success: '成功',
+  failed: '失败',
+  unavailable: '无可用上游',
+  rejected_auth: '鉴权失败',
+  rejected_model: '无权访问或模型不存在',
+  rejected_threshold: '阈值拒绝',
+  rejected_bad_request: '请求不合法',
+  caller_error: '被上游拒绝',
+  cancelled: '调用方取消',
+  midstream_failure: '流中途失败',
+};
+
+/** 调用结果对应的颜色（给 Tag 用）。 */
+export const OUTCOME_COLOR: Record<string, string> = {
+  success: 'green',
+  failed: 'red',
+  unavailable: 'red',
+  rejected_auth: 'orange',
+  rejected_model: 'orange',
+  rejected_threshold: 'gold',
+  rejected_bad_request: 'orange',
+  caller_error: 'orange',
+  cancelled: 'default',
+  midstream_failure: 'red',
+};
+
+/** 一次尝试的结果。 */
+export const ATTEMPT_LABEL: Record<string, string> = {
+  success: '成功',
+  failure: '失败',
+  caller_error: '调用方请求错误',
+  rate_limited: '瞬时限流',
+  quota_exhausted: '配额耗尽',
+  credential_invalid: '凭据失效',
+  model_not_found: '模型不存在',
+  cancelled: '调用方取消',
+  midstream_failure: '流中途失败',
+};
+
+/** 尝试结果对应的颜色（给 Tag 用）。 */
+export const ATTEMPT_COLOR: Record<string, string> = {
+  success: 'green',
+  failure: 'red',
+  caller_error: 'orange',
+  rate_limited: 'gold',
+  quota_exhausted: 'gold',
+  credential_invalid: 'red',
+  model_not_found: 'red',
+  cancelled: 'default',
+  midstream_failure: 'red',
+};
+
+export const WINDOW_KIND_LABEL: Record<WindowKind, string> = {
+  fixed: '首次调用起算',
+  sliding: '滑动窗口',
+  calendar: '日历对齐',
+};
+
+export const WINDOW_KIND_HINT: Record<WindowKind, string> = {
+  fixed: '窗口从窗口内的第一次调用开始计时，到期后已用量清零，下一次调用开启新窗口。',
+  sliding: '任意时刻，往前推一个窗口长度之内的调用次数不能超过上限；更早的调用不再占用额度。',
+  calendar: '窗口按自然时间边界对齐（例如每天 0 点、每个整点）。窗口长度必须能整除 24 小时。',
+};
+
+export const OWNER_LABEL: Record<string, string> = { upstream: '上游', issued_key: '对外 Key' };
+
+export const EVENT_TYPE_LABEL: Record<EventType, string> = {
+  upstream_ejected: '上游下架',
+  upstream_relisted: '上游上架',
+  upstream_pinned_off: '人工下架',
+  upstream_pinned_on: '人工上架',
+  threshold_enforced: '阈值达到上限',
+  threshold_recovered: '阈值恢复',
+  threshold_would_enforce: '阈值本应拒绝',
+  config_changed: '配置变更',
+  probe_finished: '探测完成',
+};
+
+/** 事件类型的颜色。 */
+export const EVENT_TYPE_COLOR: Record<string, string> = {
+  upstream_ejected: 'red',
+  upstream_relisted: 'green',
+  upstream_pinned_off: 'default',
+  upstream_pinned_on: 'green',
+  threshold_enforced: 'gold',
+  threshold_recovered: 'green',
+  threshold_would_enforce: 'blue',
+  config_changed: 'blue',
+  probe_finished: 'default',
+};
+
+/** 事件涉及的对象类型（与后端写入 events.object_type 的取值一致）。 */
+export const OBJECT_TYPE_LABEL: Record<string, string> = {
+  upstream: '上游',
+  group: '模型',
+  key: '对外 Key',
+  issued_key: '对外 Key',
+  threshold: '阈值',
+  settings: '设置',
+};
+
+/** 配置变更事件的原因字段是动作名。 */
+export const ACTION_LABEL: Record<string, string> = {
+  created: '创建',
+  updated: '修改',
+  deleted: '删除',
+  enabled: '启用',
+  disabled: '停用',
+  revoked: '吊销',
+};
+
+export const SOURCE_LABEL: Record<string, string> = { auto: '自动', user: '人工' };
+
+/** 全部调用结果，供筛选下拉用。 */
+export const OUTCOME_OPTIONS = Object.entries(OUTCOME_LABEL).map(([value, label]) => ({ value, label }));
+
+export const EVENT_TYPE_OPTIONS = Object.entries(EVENT_TYPE_LABEL).map(([value, label]) => ({ value, label }));
+
+/** 把事件的原因字段翻译成中文：动作名、下架原因、探测结果的归类，或原样返回。 */
+export function reasonLabel(reason: string): string {
+  return ACTION_LABEL[reason] ?? REASON_LABEL[reason] ?? ATTEMPT_LABEL[reason] ?? reason;
+}

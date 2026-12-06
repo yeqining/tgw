@@ -1,0 +1,118 @@
+import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { api } from '../../api';
+import { settings } from '../../test/fixtures';
+import { renderWith } from '../../test/render';
+import Settings from '../Settings';
+
+// antd 会在两个汉字的按钮文字中间插一个空格（「恢复」显示成「恢 复」），所以按钮名用正则匹配。
+const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+
+const RISK = /不是本机回环地址/;
+const RESTARTED = '已保存。监听地址或端口要在重启 TGW 后才生效，其余设置已立即生效';
+
+describe('设置页', () => {
+  beforeEach(() => {
+    vi.spyOn(api, 'getSettings').mockResolvedValue(settings());
+    vi.spyOn(api, 'putSettings').mockResolvedValue(settings());
+  });
+
+  it('显示当前进程实际监听的地址与端口（规格 FR-057）', async () => {
+    vi.spyOn(api, 'getSettings').mockResolvedValue(settings({ effective: { address: '127.0.0.1', port: 9000 } }));
+
+    renderWith('/settings', <Settings />);
+
+    expect(await screen.findByLabelText('监听地址')).toHaveValue('127.0.0.1');
+    expect(screen.getByText(/当前进程实际监听：/)).toHaveTextContent('127.0.0.1:9000');
+    expect(screen.queryByText(RISK)).not.toBeInTheDocument();
+  });
+
+  it('监听地址由启动参数指定时说明情况，并且不能在设置页修改', async () => {
+    vi.spyOn(api, 'getSettings').mockResolvedValue(
+      settings({ listenOverridden: true, effective: { address: '127.0.0.1', port: 9000 } }),
+    );
+
+    renderWith('/settings', <Settings />);
+
+    expect(await screen.findByText('监听地址由启动参数指定：127.0.0.1:9000')).toBeInTheDocument();
+    expect(screen.getByText(/启动 TGW 时设置了环境变量 TGW_LISTEN/)).toBeInTheDocument();
+    expect(screen.getByLabelText('监听地址')).toBeDisabled();
+    expect(screen.getByLabelText('端口')).toBeDisabled();
+    // 启动参数优先，不存在「等待重启生效」。
+    expect(screen.queryByText(/等待重启/)).not.toBeInTheDocument();
+  });
+
+  it('监听地址改成非回环地址时提示风险', async () => {
+    renderWith('/settings', <Settings />);
+
+    const address = await screen.findByLabelText('监听地址');
+    expect(screen.queryByText(RISK)).not.toBeInTheDocument();
+
+    fireEvent.change(address, { target: { value: '0.0.0.0' } });
+
+    expect(await screen.findByText('监听地址 0.0.0.0 不是本机回环地址')).toBeInTheDocument();
+    expect(screen.getByText(/任何能打开看板的程序都可以查看上游配置/)).toBeInTheDocument();
+  });
+
+  it('保存时把界面上的秒换算成毫秒，时区与保留期原样提交', async () => {
+    renderWith('/settings', <Settings />);
+
+    const cooldown = await screen.findByLabelText('冷却起步时长（秒）');
+    // 45000 毫秒在界面上显示成 45 秒。
+    expect(cooldown).toHaveValue('45');
+    fireEvent.change(cooldown, { target: { value: '90' } });
+    fireEvent.change(screen.getByLabelText('巡检间隔（秒）'), { target: { value: '120' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+
+    await waitFor(() =>
+      expect(api.putSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          listen: { address: '127.0.0.1', port: 8787 },
+          health: expect.objectContaining({ cooldownBaseMs: 90_000, cooldownMaxMs: 600_000, failureThreshold: 3 }),
+          probe: { enabled: false, intervalMs: 120_000 },
+          timezone: 'Asia/Shanghai',
+          logRetentionDays: 30,
+        }),
+      ),
+    );
+    expect(await screen.findByText('已保存，立即对新发起的调用生效')).toBeInTheDocument();
+  });
+
+  it('监听地址或端口改动后明确反馈需要重启才生效（规格 FR-048）', async () => {
+    vi.spyOn(api, 'putSettings').mockResolvedValue(
+      settings({ listen: { address: '0.0.0.0', port: 8787 }, restartRequired: true }),
+    );
+
+    renderWith('/settings', <Settings />);
+
+    fireEvent.change(await screen.findByLabelText('监听地址'), { target: { value: '0.0.0.0' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+
+    expect(await screen.findByText(RESTARTED)).toBeInTheDocument();
+    // 表单按服务端返回的值重新显示，并持续提示等待重启。
+    expect(await screen.findByText('监听地址或端口已修改，等待重启')).toBeInTheDocument();
+  });
+
+  it('冷却上限小于起步时长时不提交', async () => {
+    renderWith('/settings', <Settings />);
+
+    fireEvent.change(await screen.findByLabelText('冷却上限（秒）'), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+
+    // 两个字段互相矛盾，各自都标出原因。整张表单的校验在 jsdom 里比较慢，先让它跑完。
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(screen.getAllByText('冷却上限不能小于冷却起步时长')).toHaveLength(2);
+    expect(api.putSettings).not.toHaveBeenCalled();
+  });
+
+  it('全部恢复默认值只改表单，保存后才生效', async () => {
+    renderWith('/settings', <Settings />);
+
+    expect(await screen.findByLabelText('冷却起步时长（秒）')).toHaveValue('45');
+    fireEvent.click(screen.getByRole('button', { name: '全部恢复默认值' }));
+    fireEvent.click(await screen.findByRole('button', { name: named('恢复') }));
+
+    await waitFor(() => expect(screen.getByLabelText('冷却起步时长（秒）')).toHaveValue('30'));
+    expect(api.putSettings).not.toHaveBeenCalled();
+  });
+});

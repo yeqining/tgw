@@ -32,8 +32,9 @@ tgw.exe
 !web/dist/
 web/dist/*
 !web/dist/.keep
-web/test-results/
-web/playwright-report/
+# 测试输出（Playwright 的截图、跟踪与报告；任意层级）
+test-results/
+playwright-report/
 # 端到端测试用的临时数据目录
 web/.e2e-data/
 

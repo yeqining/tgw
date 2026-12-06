@@ -1,0 +1,7 @@
+# 构建产物、依赖与测试输出不格式化
+dist/
+node_modules/
+test-results/
+playwright-report/
+.e2e-data/
+package-lock.json

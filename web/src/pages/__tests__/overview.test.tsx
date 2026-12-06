@@ -1,0 +1,94 @@
+import { screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { api } from '../../api';
+import { overview, upstream } from '../../test/fixtures';
+import { renderWith } from '../../test/render';
+import Overview from '../Overview';
+
+const GUIDE = '开始使用：接入 agent 之前要完成的步骤';
+
+describe('总览页', () => {
+  beforeEach(() => {
+    vi.spyOn(api, 'series').mockResolvedValue([]);
+  });
+
+  it('没有任何配置时显示接入 agent 之前要完成的步骤', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview());
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+
+    renderWith('/', <Overview />);
+
+    expect(await screen.findByText(GUIDE)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '新增上游' })).toHaveAttribute('href', '/upstreams');
+    expect(screen.getByRole('link', { name: '创建模型并加入成员' })).toHaveAttribute('href', '/groups');
+    expect(screen.getByRole('link', { name: '把 agent 指向网关' })).toHaveAttribute('href', '/keys');
+  });
+
+  it('已有配置时不再显示引导，改为展示总体指标与各模型的调用情况', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(
+      overview({
+        totals: {
+          requests: 12,
+          success: 10,
+          failed: 2,
+          unavailable: 0,
+          rejectedAuth: 3,
+          rejectedThreshold: 1,
+          cancelled: 0,
+          switched: 2,
+          inputTokens: 1234,
+          outputTokens: 567,
+        },
+        upstreams: { serving: 2, ejected: 1, pinnedOff: 0, needsManual: 0 },
+        models: [
+          {
+            groupId: 7,
+            modelName: 'coding-standard',
+            requests: 12,
+            success: 10,
+            failed: 2,
+            switched: 2,
+            inputTokens: 1234,
+            outputTokens: 567,
+          },
+        ],
+      }),
+    );
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([upstream()]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+
+    renderWith('/', <Overview />);
+
+    expect(await screen.findByRole('link', { name: 'coding-standard' })).toHaveAttribute('href', '/groups/7');
+    expect(screen.queryByText(GUIDE)).not.toBeInTheDocument();
+    // 成功率 = 10 / (10 + 2)。
+    expect(screen.getAllByText('83.3%').length).toBeGreaterThan(0);
+    // token 用量在卡片与表格里都有：1234 → 1.2K，567 → 567。
+    expect(screen.getAllByText('1.2K / 567').length).toBeGreaterThan(0);
+    expect(screen.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
+  });
+
+  it('需要人工处理的上游有醒目提示', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview({ needsManual: [{ id: 1, name: '智谱主号' }] }));
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([upstream()]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+
+    renderWith('/', <Overview />);
+
+    expect(await screen.findByText('有上游需要人工处理')).toBeInTheDocument();
+    expect(screen.getByText('智谱主号')).toBeInTheDocument();
+    expect(screen.getByText(/不会自动恢复/)).toBeInTheDocument();
+  });
+
+  it('读取失败时说明原因，而不是显示成「没有数据」', async () => {
+    vi.spyOn(api, 'overview').mockRejectedValue(new Error('无法连接网关，请确认 TGW 正在运行'));
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([upstream()]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+
+    renderWith('/', <Overview />);
+
+    expect(await screen.findByText('无法读取总览')).toBeInTheDocument();
+    expect(screen.getByText('无法连接网关，请确认 TGW 正在运行')).toBeInTheDocument();
+  });
+});

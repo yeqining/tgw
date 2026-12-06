@@ -1,0 +1,464 @@
+// 看板接口的类型定义，与 specs/001-token-gateway/contracts/dashboard-api.md 一一对应。
+// 字段含义见 specs/001-token-gateway/data-model.md；时间一律是 Unix 毫秒。
+
+export type Protocol = 'openai' | 'anthropic';
+
+/** 上游对外可见的服务状态。 */
+export type EffectiveState = 'serving' | 'ejected' | 'pinned_off';
+
+/** 上游被自动下架的原因。 */
+export type EjectReason = 'failure' | 'quota_exhausted' | 'threshold' | 'credential_invalid' | 'model_not_found';
+
+export type KeyStatus = 'active' | 'disabled' | 'revoked';
+export type OwnerType = 'upstream' | 'issued_key';
+export type WindowKind = 'fixed' | 'sliding' | 'calendar';
+export type ThresholdMode = 'enforce' | 'observe';
+
+export type CallOutcome =
+  | 'success'
+  | 'failed'
+  | 'unavailable'
+  | 'rejected_auth'
+  | 'rejected_model'
+  | 'rejected_threshold'
+  | 'rejected_bad_request'
+  | 'caller_error'
+  | 'cancelled'
+  | 'midstream_failure';
+
+export type EventType =
+  | 'upstream_ejected'
+  | 'upstream_relisted'
+  | 'upstream_pinned_off'
+  | 'upstream_pinned_on'
+  | 'threshold_enforced'
+  | 'threshold_recovered'
+  | 'threshold_would_enforce'
+  | 'config_changed'
+  | 'probe_finished';
+
+/** GET /api/stream 推送的事件名（契约第 11 节）。 */
+export type StreamEventName = 'runtime.changed' | 'calls.changed' | 'thresholds.changed' | 'config.changed' | 'ping';
+
+// ---------------------------------------------------------------------------
+// 会话与统计
+// ---------------------------------------------------------------------------
+
+export interface Session {
+  token: string;
+  version: string;
+  listenAddress: string;
+  listenPort: number;
+  isLoopback: boolean;
+  restartRequired: boolean;
+  /** 监听地址来自启动参数（环境变量 TGW_LISTEN），而不是设置页。 */
+  listenOverridden?: boolean;
+}
+
+export interface TimeRange {
+  from: number;
+  to: number;
+}
+
+export interface OverviewTotals {
+  requests: number;
+  success: number;
+  failed: number;
+  unavailable: number;
+  rejectedAuth: number;
+  rejectedThreshold: number;
+  cancelled: number;
+  switched: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface StateCounts {
+  serving: number;
+  ejected: number;
+  pinnedOff: number;
+  needsManual: number;
+}
+
+export interface ModelStats {
+  groupId: number;
+  modelName: string;
+  requests: number;
+  success: number;
+  failed: number;
+  switched: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface ObjectRef {
+  id: number;
+  name: string;
+}
+
+export interface Overview {
+  range: TimeRange;
+  totals: OverviewTotals;
+  upstreams: StateCounts;
+  models: ModelStats[];
+  /** 需要人工处理（凭据无效、模型不存在）的上游。 */
+  needsManual: ObjectRef[];
+}
+
+export interface SeriesPoint {
+  bucketStart: number;
+  requests: number;
+  success: number;
+  failed: number;
+  switched: number;
+}
+
+export interface SeriesQuery extends TimeRange {
+  bucket: 'hour' | 'day';
+  groupId?: number;
+}
+
+// ---------------------------------------------------------------------------
+// 上游
+// ---------------------------------------------------------------------------
+
+export interface QuotaRule {
+  id: number;
+  name: string;
+  matchStatus: number | null;
+  matchBodyKeyword: string;
+  cooldownMs: number | null;
+  enabled: boolean;
+}
+
+export interface UpstreamRuntime {
+  effectiveState: EffectiveState;
+  reason: string;
+  since: number | null;
+  recoverAt: number | null;
+  backoffUntil: number | null;
+  consecutiveFailures: number;
+  consecutiveEjections: number;
+  inRecovery: boolean;
+  needsManual: boolean;
+  lastProbeAt: number | null;
+  lastProbeOk: boolean | null;
+  lastErrorHint: string;
+}
+
+export interface GroupRef {
+  id: number;
+  modelName: string;
+}
+
+export interface ThresholdUsage {
+  used: number;
+  remaining: number;
+  windowStart: number | null;
+  windowEnd: number | null;
+  resetAt: number | null;
+  enforcedSince: number | null;
+  lastTriggeredAt: number | null;
+}
+
+export interface Threshold {
+  id: number;
+  ownerType: OwnerType;
+  ownerId: number;
+  ownerName: string;
+  name: string;
+  unit: 'requests';
+  windowKind: WindowKind;
+  windowSizeMs: number;
+  timezone: string | null;
+  limitCount: number;
+  mode: ThresholdMode;
+  usage: ThresholdUsage;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Upstream {
+  id: number;
+  name: string;
+  baseUrl: string;
+  protocol: Protocol;
+  /** 掩码片段，只保留末 4 位。 */
+  credentialHint: string;
+  isSubscription: boolean;
+  models: string[];
+  connectTimeoutMs: number | null;
+  responseTimeoutMs: number | null;
+  note: string;
+  quotaRules: QuotaRule[];
+  runtime: UpstreamRuntime;
+  groups: GroupRef[];
+  thresholds: Threshold[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface QuotaRuleInput {
+  name: string;
+  matchStatus: number | null;
+  matchBodyKeyword: string;
+  cooldownMs: number | null;
+  enabled: boolean;
+}
+
+/** 新增或修改上游的请求体。credential 为空时表示不修改凭据。 */
+export interface UpstreamInput {
+  name: string;
+  baseUrl: string;
+  protocol: Protocol;
+  credential?: string;
+  isSubscription?: boolean;
+  models: string[];
+  connectTimeoutMs?: number | null;
+  responseTimeoutMs?: number | null;
+  note?: string;
+  quotaRules?: QuotaRuleInput[];
+}
+
+export interface ImpactKey {
+  id: number;
+  name: string;
+  keyHint: string;
+}
+
+/** 删除上游或模型前查询到的受影响对象。 */
+export interface DeleteImpact {
+  groups: GroupRef[];
+  keys: ImpactKey[];
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  status: number;
+  durationMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  errorHint: string;
+}
+
+// ---------------------------------------------------------------------------
+// 模型（token group）
+// ---------------------------------------------------------------------------
+
+export interface GroupMember {
+  upstreamId: number;
+  upstreamName: string;
+  upstreamModel: string;
+  weight: number;
+  effectiveState: EffectiveState;
+  reason: string;
+}
+
+export interface GroupStats {
+  requests: number;
+  success: number;
+  failed: number;
+  switched: number;
+  avgDurationMs: number;
+  p95DurationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface TokenGroup {
+  id: number;
+  modelName: string;
+  note: string;
+  members: GroupMember[];
+  keyCount: number;
+  createdAt: number;
+  updatedAt: number;
+  /** 只有详情接口带统计（最近 24 小时）。 */
+  stats?: GroupStats;
+}
+
+export interface GroupMemberInput {
+  upstreamId: number;
+  upstreamModel: string;
+  weight: number;
+}
+
+export interface GroupInput {
+  modelName: string;
+  note?: string;
+  members: GroupMemberInput[];
+}
+
+// ---------------------------------------------------------------------------
+// 对外 Key
+// ---------------------------------------------------------------------------
+
+export interface KeyEndpoints {
+  openai: { baseUrl: string };
+  anthropic: { baseUrl: string };
+}
+
+export interface IssuedKey {
+  id: number;
+  name: string;
+  keyHint: string;
+  status: KeyStatus;
+  expiresAt: number | null;
+  groups: GroupRef[];
+  thresholds: Threshold[];
+  lastUsedAt: number | null;
+  createdAt: number;
+  endpoints: KeyEndpoints;
+}
+
+/** 创建响应额外带一次性的明文 key（规格 FR-055）。 */
+export interface CreatedKey extends IssuedKey {
+  key: string;
+}
+
+export interface KeyInput {
+  name?: string;
+  expiresAt?: number | null;
+  groupIds?: number[];
+}
+
+// ---------------------------------------------------------------------------
+// 阈值
+// ---------------------------------------------------------------------------
+
+export interface ThresholdInput {
+  ownerType?: OwnerType;
+  ownerId?: number;
+  name?: string;
+  windowKind?: WindowKind;
+  windowSizeMs?: number;
+  timezone?: string | null;
+  limitCount?: number;
+  mode?: ThresholdMode;
+}
+
+// ---------------------------------------------------------------------------
+// 调用记录与事件
+// ---------------------------------------------------------------------------
+
+export interface Attempt {
+  seq: number;
+  upstreamId: number;
+  upstreamName: string;
+  startedAt: number;
+  finishedAt: number;
+  firstByteMs: number | null;
+  outcome: string;
+  httpStatus: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+export interface Charge {
+  thresholdId: number;
+  thresholdName: string;
+  chargedAt: number;
+  refundedAt: number | null;
+}
+
+export interface Call {
+  requestId: string;
+  startedAt: number;
+  finishedAt: number;
+  keyId: number | null;
+  keyName: string;
+  modelName: string;
+  inboundProtocol: Protocol;
+  converted: boolean;
+  switched: boolean;
+  outcome: CallOutcome;
+  httpStatus: number;
+  errorCode: string;
+  errorHint: string;
+  attemptCount: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  isProbe: boolean;
+  attempts?: Attempt[];
+  charges?: Charge[];
+}
+
+export interface CallListQuery extends Partial<TimeRange> {
+  keyId?: number;
+  groupId?: number;
+  upstreamId?: number;
+  outcome?: CallOutcome;
+  switched?: boolean;
+  probe?: boolean;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface Page<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface EventItem {
+  id: number;
+  at: number;
+  type: EventType;
+  objectType: string;
+  objectId: number;
+  objectName: string;
+  reason: string;
+  source: 'auto' | 'user';
+  /** JSON 文本，已脱敏。 */
+  detail: string;
+}
+
+export interface EventListQuery extends Partial<TimeRange> {
+  type?: EventType;
+  objectType?: string;
+  objectId?: number;
+  page?: number;
+  pageSize?: number;
+}
+
+// ---------------------------------------------------------------------------
+// 设置
+// ---------------------------------------------------------------------------
+
+export interface HealthSettings {
+  failureThreshold: number;
+  cooldownBaseMs: number;
+  cooldownMaxMs: number;
+  cooldownJitterMs: number;
+  backoffDefaultMs: number;
+  backoffStreakToEject: number;
+  maxAttemptsPerCall: number;
+  timeBudgetMs: number;
+  connectTimeoutMs: number;
+  streamFirstByteTimeoutMs: number;
+  streamIdleTimeoutMs: number;
+  nonStreamTotalTimeoutMs: number;
+  recoverySuccessesRequired: number;
+  recoverySharePercent: number;
+}
+
+export interface Settings {
+  listen: { address: string; port: number };
+  health: HealthSettings;
+  probe: { enabled: boolean; intervalMs: number };
+  timezone: string;
+  logRetentionDays: number;
+}
+
+/** GET /api/settings 的响应。 */
+export interface SettingsView extends Settings {
+  restartRequired: boolean;
+  /** 当前进程实际生效的监听地址与端口。 */
+  effective: { address: string; port: number };
+  /** 为真表示监听地址来自启动参数（环境变量 TGW_LISTEN），设置页里的地址本次运行不生效。 */
+  listenOverridden: boolean;
+}
+
+/** PUT /api/settings 的请求体：只提交要替换的设置组。 */
+export type SettingsInput = Partial<Settings>;
