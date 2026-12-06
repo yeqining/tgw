@@ -1,0 +1,48 @@
+{
+  "model": "upstream-gpt",
+  "input": {
+    "model": "coding-test",
+    "max_tokens": 256,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "What is in this image?"
+          },
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgo="
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "want": {
+    "max_tokens": 256,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "What is in this image?",
+            "type": "text"
+          },
+          {
+            "image_url": {
+              "url": "data:image/png;base64,iVBORw0KGgo="
+            },
+            "type": "image_url"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "upstream-gpt",
+    "stream": false
+  }
+}

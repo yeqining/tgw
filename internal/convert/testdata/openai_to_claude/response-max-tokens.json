@@ -1,0 +1,58 @@
+{
+  "model": "upstream-claude",
+  "request": {
+    "model": "coding-test",
+    "max_tokens": 64,
+    "stream": false,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Say hi."
+      }
+    ]
+  },
+  "input": {
+    "id": "msg_02",
+    "type": "message",
+    "role": "assistant",
+    "model": "upstream-claude",
+    "content": [
+      {
+        "type": "text",
+        "text": "Truncated out"
+      }
+    ],
+    "stop_reason": "max_tokens",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 12,
+      "output_tokens": 64
+    }
+  },
+  "want": {
+    "choices": [
+      {
+        "finish_reason": "length",
+        "index": 0,
+        "message": {
+          "content": "Truncated out",
+          "role": "assistant"
+        }
+      }
+    ],
+    "created": 0,
+    "id": "msg_02",
+    "model": "upstream-claude",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 64,
+      "prompt_tokens": 12,
+      "prompt_tokens_details": {
+        "cache_write_tokens": 0,
+        "cached_creation_tokens": 0,
+        "cached_tokens": 0
+      },
+      "total_tokens": 76
+    }
+  }
+}

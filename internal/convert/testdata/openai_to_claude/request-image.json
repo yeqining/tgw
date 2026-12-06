@@ -1,0 +1,51 @@
+{
+  "model": "upstream-claude",
+  "input": {
+    "model": "coding-test",
+    "max_tokens": 256,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "What is in this image?"
+          },
+          {
+            "type": "image_url",
+            "image_url": {
+              "url": "data:image/png;base64,iVBORw0KGgo="
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "want": {
+    "max_tokens": 256,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "What is in this image?",
+            "type": "text"
+          },
+          {
+            "source": {
+              "data": "iVBORw0KGgo=",
+              "media_type": "image/png",
+              "type": "base64"
+            },
+            "type": "image"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "metadata": {
+      "user_id": "da166964b986b191fd3773cdaa23bec079c89ff5107292aac58d5e788afa0135"
+    },
+    "model": "upstream-claude",
+    "stream": false
+  }
+}

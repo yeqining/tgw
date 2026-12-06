@@ -1,0 +1,76 @@
+{
+  "model": "upstream-claude",
+  "request": {
+    "model": "coding-test",
+    "max_tokens": 64,
+    "stream": false,
+    "messages": [
+      {
+        "role": "user",
+        "content": "Say hi."
+      }
+    ]
+  },
+  "input": {
+    "id": "msg_03",
+    "type": "message",
+    "role": "assistant",
+    "model": "upstream-claude",
+    "content": [
+      {
+        "type": "text",
+        "text": "Let me check."
+      },
+      {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_weather",
+        "input": {
+          "city": "Paris"
+        }
+      }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": 20,
+      "output_tokens": 18
+    }
+  },
+  "want": {
+    "choices": [
+      {
+        "finish_reason": "tool_calls",
+        "index": 0,
+        "message": {
+          "content": "Let me check.",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\n          \"city\": \"Paris\"\n        }",
+                "name": "get_weather"
+              },
+              "id": "toolu_1",
+              "type": "function"
+            }
+          ]
+        }
+      }
+    ],
+    "created": 0,
+    "id": "msg_03",
+    "model": "upstream-claude",
+    "object": "chat.completion",
+    "usage": {
+      "completion_tokens": 18,
+      "prompt_tokens": 20,
+      "prompt_tokens_details": {
+        "cache_write_tokens": 0,
+        "cached_creation_tokens": 0,
+        "cached_tokens": 0
+      },
+      "total_tokens": 38
+    }
+  }
+}

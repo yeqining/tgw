@@ -1,0 +1,532 @@
+// Package gateway 编排一次调用的完整生命周期：
+// 鉴权 → 模型范围 → 对外 Key 的阈值 → 选路 → 上游阈值 → 转发 → 记录
+// （规格 FR-003、FR-007、FR-023、FR-024、FR-031）。
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"tgw/internal/health"
+	"tgw/internal/model"
+	"tgw/internal/protocol"
+	"tgw/internal/routing"
+	"tgw/internal/signals"
+	"tgw/internal/store"
+	"tgw/internal/threshold"
+)
+
+// maxRequestBody 是调用方请求体的上限。
+const maxRequestBody = 64 << 20
+
+// Handler 处理 /v1 下的网关端点。
+type Handler struct {
+	Snap      *model.Holder
+	Health    *health.Manager
+	Threshold *threshold.Engine
+	Store     *store.Store
+	Clock     model.Clock
+	// Client 是发往上游的 HTTP 客户端；测试里可以替换它的 Transport。
+	Client *http.Client
+	// Notify 在一条调用记录写入之后调用（可为空）：看板据此推送实时变更，刷新统计与日志。
+	Notify func()
+
+	randMu sync.Mutex
+	rnd    *rand.Rand
+
+	credMu sync.Mutex
+	creds  map[int64]credEntry
+
+	affMu    sync.Mutex
+	affinity map[string]affEntry
+}
+
+type credEntry struct {
+	value   string
+	version uint64
+}
+
+// affEntry 是会话粘滞的记录：某个会话上一次落在哪个上游，何时过期（规格 User Story 9）。
+type affEntry struct {
+	upstreamID int64
+	expires    int64
+}
+
+// affinityTTL 是会话粘滞的空闲有效期。
+const affinityTTL = int64(time.Hour / time.Millisecond)
+
+// New 创建 Handler。client 为 nil 时使用默认的上游客户端。
+func New(snap *model.Holder, h *health.Manager, th *threshold.Engine, st *store.Store, clock model.Clock, client *http.Client) *Handler {
+	if client == nil {
+		client = NewUpstreamClient(snap)
+	}
+	return &Handler{
+		Snap: snap, Health: h, Threshold: th, Store: st, Clock: clock, Client: client,
+		rnd:   rand.New(rand.NewSource(time.Now().UnixNano())),
+		creds: map[int64]credEntry{}, affinity: map[string]affEntry{},
+	}
+}
+
+func (h *Handler) now() int64 { return h.Clock.Now() }
+
+// noteCall 通知看板：调用记录（以及随之变化的阈值用量）有变化。规格 FR-049 要求统计的变化在 5 秒内可见。
+func (h *Handler) noteCall() {
+	if h.Notify != nil {
+		h.Notify()
+	}
+}
+
+// ServeHTTP 是 /v1 端点的入口。
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+		h.serve(w, r, model.ProtocolOpenAI)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
+		h.serve(w, r, model.ProtocolAnthropic)
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+		h.models(w, r)
+	case r.URL.Path == "/v1/messages/count_tokens":
+		// 首版不提供；Claude Code 把它当作可选能力。
+		protocol.WriteError(w, model.ProtocolAnthropic, protocol.ErrNotFound(), model.NewRequestID(), h.now())
+	case r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/messages":
+		p := model.ProtocolOpenAI
+		if r.URL.Path == "/v1/messages" {
+			p = model.ProtocolAnthropic
+		}
+		protocol.WriteError(w, p, protocol.ErrMethodNotAllowed(), model.NewRequestID(), h.now())
+	default:
+		protocol.WriteError(w, protocol.ModelsResponseFormat(r.Header), protocol.ErrNotFound(), model.NewRequestID(), h.now())
+	}
+}
+
+// models 处理 GET /v1/models：只返回这个 Key 可用的 token group 模型名（规格 FR-005）。
+func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	reqID := model.NewRequestID()
+	snap := h.Snap.Load()
+	call := &model.Call{RequestID: reqID, StartedAt: h.now(), FinishedAt: h.now(),
+		InboundProtocol: protocol.ModelsResponseFormat(r.Header)}
+	finish := func(status int) {
+		call.HTTPStatus = status
+		if err := h.Store.RecordCall(context.Background(), call); err != nil {
+			slog.Warn("写入调用记录失败", "err", err)
+		}
+		h.noteCall()
+	}
+	key, apiErr := authenticate(snap, r, h.now())
+	if apiErr != nil {
+		call.Outcome, call.ErrorCode = model.OutcomeRejectedAuth, apiErr.Code()
+		finish(apiErr.Status)
+		protocol.WriteError(w, call.InboundProtocol, apiErr, reqID, h.now())
+		return
+	}
+	call.KeyID, call.KeyName = &key.ID, key.Name
+	names := []string{}
+	for _, gid := range key.GroupIDs {
+		if g := snap.Groups[gid]; g != nil {
+			names = append(names, g.ModelName)
+		}
+	}
+	call.Outcome = model.OutcomeSuccess
+	finish(http.StatusOK)
+	p := protocol.ModelsResponseFormat(r.Header)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-TGW-Request-Id", reqID)
+	w.WriteHeader(http.StatusOK)
+	w.Write(protocol.EncodeModels(p, names))
+}
+
+// authenticate 按指纹查找对外 Key，并检查状态与过期时间（规格 FR-007）。
+func authenticate(snap *model.Snapshot, r *http.Request, now int64) (*model.IssuedKey, *protocol.APIError) {
+	raw := protocol.ExtractKey(r.Header)
+	if raw == "" {
+		return nil, protocol.ErrInvalidKey()
+	}
+	sum := sha256.Sum256([]byte(raw))
+	key := snap.KeyByHash[hex.EncodeToString(sum[:])]
+	if key == nil || key.Status != model.KeyActive || (key.ExpiresAt != nil && now >= *key.ExpiresAt) {
+		return nil, protocol.ErrInvalidKey()
+	}
+	return key, nil
+}
+
+// meta 是从请求体里读出的、选路需要的最少信息。
+type meta struct {
+	Model   string
+	Stream  bool
+	Session string
+}
+
+// parseMeta 读取 model、stream 与会话标识。TGW 不校验请求体的其他字段，那是上游的事。
+func parseMeta(body []byte, header http.Header) (meta, error) {
+	var m struct {
+		Model    string            `json:"model"`
+		Stream   bool              `json:"stream"`
+		User     string            `json:"user"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		return meta{}, errBadRequest("请求体不是合法的 JSON")
+	}
+	mm := meta{Model: strings.TrimSpace(m.Model), Stream: m.Stream}
+	if mm.Model == "" {
+		return mm, errBadRequest("请求体缺少 model 字段")
+	}
+	// 会话标识依次取：请求头 x-session-id、Anthropic 请求体 metadata.user_id 里 _session_ 之后的部分、user 字段。
+	mm.Session = strings.TrimSpace(header.Get("x-session-id"))
+	if mm.Session == "" {
+		if uid := m.Metadata["user_id"]; uid != "" {
+			if i := strings.LastIndex(uid, "_session_"); i >= 0 {
+				mm.Session = uid[i+len("_session_"):]
+			}
+		}
+	}
+	if mm.Session == "" {
+		mm.Session = m.User
+	}
+	return mm, nil
+}
+
+func errBadRequest(msg string) error { return &badRequestError{msg} }
+
+type badRequestError struct{ msg string }
+
+func (e *badRequestError) Error() string { return e.msg }
+
+// serve 处理一次推理调用。
+func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto model.Protocol) {
+	reqID := model.NewRequestID()
+	w.Header().Set("X-TGW-Request-Id", reqID)
+	snap := h.Snap.Load()
+	call := &model.Call{RequestID: reqID, StartedAt: h.now(), InboundProtocol: proto}
+	admitted := false
+
+	// reject 结束一次没有转发到上游的调用。已经受理（数据库里有待定记录）的用 FinishCall，
+	// 否则用 RecordCall 直接写入最终状态。
+	reject := func(outcome model.CallOutcome, apiErr *protocol.APIError) {
+		call.Outcome, call.HTTPStatus, call.ErrorCode = outcome, apiErr.Status, apiErr.Code()
+		protocol.WriteError(w, proto, apiErr, reqID, h.now())
+		call.FinishedAt = h.now()
+		var err error
+		if admitted {
+			err = h.Store.FinishCall(context.Background(), call)
+		} else {
+			err = h.Store.RecordCall(context.Background(), call)
+		}
+		if err != nil {
+			slog.Warn("写入调用记录失败", "err", err)
+		}
+		h.noteCall()
+	}
+
+	body, err := readLimited(r.Body, maxRequestBody)
+	if err != nil {
+		reject(model.OutcomeRejectedBadRequest, protocol.ErrBadRequest("无法读取请求体"))
+		return
+	}
+	m, err := parseMeta(body, r.Header)
+	if err != nil {
+		reject(model.OutcomeRejectedBadRequest, protocol.ErrBadRequest(err.Error()))
+		return
+	}
+	call.ModelName = m.Model
+
+	key, apiErr := authenticate(snap, r, h.now())
+	if apiErr != nil {
+		reject(model.OutcomeRejectedAuth, apiErr)
+		return
+	}
+	call.KeyID, call.KeyName = &key.ID, key.Name
+	group := snap.GroupByModel(m.Model)
+	if group == nil {
+		reject(model.OutcomeRejectedModel, protocol.ErrModelNotFound(m.Model))
+		return
+	}
+	if !snap.KeyAllowsGroup(key, group.ID) {
+		reject(model.OutcomeRejectedModel, protocol.ErrModelNotAllowed(m.Model))
+		return
+	}
+	call.TokenGroupID = &group.ID
+
+	// 对外 Key 的阈值：受理记录与扣减在同一个写事务里（research.md D-8）。
+	dec, err := h.admit(call, snap.ThresholdsFor(model.OwnerIssuedKey, key.ID))
+	if err != nil {
+		slog.Error("阈值检查失败", "err", err)
+		reject(model.OutcomeFailed, protocol.ErrInternal())
+		return
+	}
+	admitted = true
+	if !dec.Allowed {
+		names := make([]string, 0, len(dec.Blocked))
+		for _, b := range dec.Blocked {
+			names = append(names, b.Name)
+		}
+		reject(model.OutcomeRejectedThreshold, protocol.ErrThreshold(strings.Join(names, "、"), dec.EarliestReset()))
+		return
+	}
+	h.touchKey(key.ID)
+
+	h.run(w, r, snap, group, call, proto, m, body)
+}
+
+// admit 写入受理记录并检查对外 Key 的阈值。
+func (h *Handler) admit(call *model.Call, keyThresholds []*model.Threshold) (threshold.Decision, error) {
+	ctx := context.Background()
+	tx, err := h.Store.Begin(ctx)
+	if err != nil {
+		return threshold.Decision{Allowed: true}, err
+	}
+	defer tx.Rollback()
+	if err := store.StartCallTx(ctx, tx, call); err != nil {
+		return threshold.Decision{Allowed: true}, err
+	}
+	d, err := h.Threshold.CheckAndCharge(ctx, tx, call.RequestID, keyThresholds, h.now())
+	if err != nil {
+		return d, err
+	}
+	return d, tx.Commit()
+}
+
+// chargeUpstream 在请求即将发往某个上游前检查并扣减该上游的阈值。它只计一次，不论结果（规格 FR-031）。
+func (h *Handler) chargeUpstream(requestID string, list []*model.Threshold) (threshold.Decision, error) {
+	if len(list) == 0 {
+		return threshold.Decision{Allowed: true}, nil
+	}
+	ctx := context.Background()
+	tx, err := h.Store.Begin(ctx)
+	if err != nil {
+		return threshold.Decision{Allowed: true}, err
+	}
+	defer tx.Rollback()
+	d, err := h.Threshold.CheckAndCharge(ctx, tx, requestID, list, h.now())
+	if err != nil {
+		return d, err
+	}
+	return d, tx.Commit()
+}
+
+// run 是尝试循环：选路 → 上游阈值 → 转发；失败且调用方尚未收到任何内容时换下一个成员。
+func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapshot, group *model.TokenGroup,
+	call *model.Call, proto model.Protocol, m meta, body []byte) {
+	hdr := snap.Settings.Health
+	start := h.Clock.Mono()
+	exclude := map[int64]bool{}
+	attempts := []model.Attempt{}
+	converted := false
+
+	for {
+		cand, ok := h.pick(snap, group, proto, exclude, m.Session)
+		if !ok {
+			break
+		}
+		up := snap.Upstreams[cand.UpstreamID]
+		if up == nil {
+			exclude[cand.UpstreamID] = true
+			continue
+		}
+		dec, err := h.chargeUpstream(call.RequestID, snap.ThresholdsFor(model.OwnerUpstream, up.ID))
+		if err != nil {
+			slog.Error("上游阈值检查失败", "err", err, "upstream", up.Name)
+			break
+		}
+		if !dec.Allowed {
+			// 上游的阈值达到上限：下架到窗口重置，换下一个成员；这不消耗尝试次数。
+			reset := dec.EarliestReset()
+			if reset == nil {
+				at := h.now() + time.Hour.Milliseconds()
+				reset = &at
+			}
+			h.Health.EjectForThreshold(up.ID, *reset)
+			exclude[up.ID] = true
+			continue
+		}
+
+		at := model.Attempt{Seq: int64(len(attempts) + 1), UpstreamID: up.ID, UpstreamName: up.Name, StartedAt: h.now()}
+		out := h.forward(w, r, snap, up, cand.UpstreamModel, proto, m, body, call.RequestID)
+		at.FinishedAt = h.now()
+		at.Outcome = out.res.Kind.AttemptOutcome()
+		if out.midstream {
+			at.Outcome = model.AttemptMidstreamFailure
+		}
+		if out.httpStatus > 0 {
+			status := out.httpStatus
+			at.HTTPStatus = &status
+		}
+		at.FirstByteMS = out.firstByteMS
+		at.InputTokens, at.OutputTokens = out.usage.Input, out.usage.Output
+		attempts = append(attempts, at)
+		converted = converted || out.converted
+
+		// 把结果告诉健康状态机：成功、失败、限流、配额耗尽都会迁移状态；调用方错误与断开不改变状态。
+		h.Health.Observe(up.ID, out.res)
+
+		if out.final {
+			call.Attempts, call.Converted = attempts, converted
+			call.Switched = len(attempts) > 1
+			call.InputTokens, call.OutputTokens = out.usage.Input, out.usage.Output
+			switch {
+			case out.res.Kind == signals.KindSuccess:
+				call.Outcome, call.HTTPStatus = model.OutcomeSuccess, http.StatusOK
+				h.rememberAffinity(m.Session, up.ID)
+			case out.midstream:
+				call.Outcome, call.HTTPStatus = model.OutcomeMidstreamFailure, http.StatusOK
+				call.ErrorCode = "midstream_failure"
+			case out.res.Kind == signals.KindCallerError:
+				call.Outcome, call.HTTPStatus = model.OutcomeCallerError, out.httpStatus
+				call.ErrorCode = "caller_error"
+			default:
+				call.Outcome, call.HTTPStatus = model.OutcomeCancelled, 499
+				call.ErrorCode = "cancelled"
+			}
+			call.FinishedAt = h.now()
+			if err := h.Store.FinishCall(context.Background(), call); err != nil {
+				slog.Warn("写入调用记录失败", "err", err)
+			}
+			h.noteCall()
+			return
+		}
+
+		exclude[up.ID] = true
+		if len(attempts) >= hdr.MaxAttemptsPerCall ||
+			h.Clock.Mono()-start >= time.Duration(hdr.TimeBudgetMS)*time.Millisecond {
+			break
+		}
+	}
+
+	// 走到这里说明没有成员能完成这次调用。
+	call.Attempts, call.Converted, call.Switched = attempts, converted, false
+	var apiErr *protocol.APIError
+	if len(attempts) > 0 {
+		call.Outcome = model.OutcomeFailed
+		apiErr = protocol.ErrUpstreamFailed()
+	} else {
+		call.Outcome = model.OutcomeUnavailable
+		apiErr = protocol.ErrNoUpstream(h.earliestRecovery(group))
+		// 没有任何成员能提供服务：退还对外 Key 这次的计数（规格 FR-031）。
+		if err := h.Threshold.Refund(context.Background(), call.RequestID); err != nil {
+			slog.Warn("退还阈值计数失败", "err", err)
+		}
+	}
+	call.HTTPStatus, call.ErrorCode = apiErr.Status, apiErr.Code()
+	protocol.WriteError(w, proto, apiErr, call.RequestID, h.now())
+	call.FinishedAt = h.now()
+	if err := h.Store.FinishCall(context.Background(), call); err != nil {
+		slog.Warn("写入调用记录失败", "err", err)
+	}
+	h.noteCall()
+}
+
+// pick 在组内可选的成员里选一个。
+func (h *Handler) pick(snap *model.Snapshot, group *model.TokenGroup, inbound model.Protocol,
+	exclude map[int64]bool, session string) (routing.Candidate, bool) {
+	sticky := int64(0)
+	if session != "" {
+		sticky = h.affinityFor(session)
+	}
+	cands := []routing.Candidate{}
+	for _, mem := range group.Members {
+		if exclude[mem.UpstreamID] {
+			continue
+		}
+		up := snap.Upstreams[mem.UpstreamID]
+		if up == nil {
+			continue
+		}
+		ok, share, _ := h.Health.Selectable(mem.UpstreamID)
+		if !ok {
+			continue
+		}
+		cands = append(cands, routing.Candidate{
+			UpstreamID: mem.UpstreamID, UpstreamModel: mem.UpstreamModel, Weight: mem.Weight,
+			Protocol: up.Protocol, Share: share, Affinity: sticky == mem.UpstreamID,
+		})
+	}
+	h.randMu.Lock()
+	defer h.randMu.Unlock()
+	return routing.Pick(cands, inbound, nil, h.rnd)
+}
+
+// earliestRecovery 返回组内成员中最早的预计恢复时刻（冷却结束、退避结束或阈值重置），用于 503 的可重试提示。
+func (h *Handler) earliestRecovery(group *model.TokenGroup) *int64 {
+	var best *int64
+	for _, mem := range group.Members {
+		rt := h.Health.Get(mem.UpstreamID)
+		if rt == nil {
+			continue
+		}
+		for _, at := range []*int64{rt.RecoverAt, rt.BackoffUntil} {
+			if at == nil {
+				continue
+			}
+			if best == nil || *at < *best {
+				v := *at
+				best = &v
+			}
+		}
+	}
+	return best
+}
+
+// credential 返回上游凭据的明文。解密结果按快照版本缓存，配置一变就失效。
+func (h *Handler) credential(snap *model.Snapshot, u *model.Upstream) (string, error) {
+	h.credMu.Lock()
+	e, ok := h.creds[u.ID]
+	h.credMu.Unlock()
+	if ok && e.version == snap.Version {
+		return e.value, nil
+	}
+	plain, err := h.Store.UpstreamCredential(context.Background(), u.ID)
+	if err != nil {
+		return "", err
+	}
+	h.credMu.Lock()
+	h.creds[u.ID] = credEntry{value: plain, version: snap.Version}
+	h.credMu.Unlock()
+	return plain, nil
+}
+
+func (h *Handler) touchKey(id int64) {
+	now := h.now()
+	go h.Store.TouchKey(context.Background(), id, now)
+}
+
+func (h *Handler) affinityFor(session string) int64 {
+	h.affMu.Lock()
+	defer h.affMu.Unlock()
+	e, ok := h.affinity[session]
+	if !ok || e.expires < h.now() {
+		return 0
+	}
+	return e.upstreamID
+}
+
+func (h *Handler) rememberAffinity(session string, upstreamID int64) {
+	if session == "" {
+		return
+	}
+	now := h.now()
+	h.affMu.Lock()
+	defer h.affMu.Unlock()
+	if len(h.affinity) > 10_000 {
+		for k, e := range h.affinity {
+			if e.expires < now {
+				delete(h.affinity, k)
+			}
+		}
+	}
+	h.affinity[session] = affEntry{upstreamID: upstreamID, expires: now + affinityTTL}
+}
+
+// 不再使用时清除凭据缓存，避免明文长期驻留。
+func (h *Handler) dropCredentials() {
+	h.credMu.Lock()
+	h.creds = map[int64]credEntry{}
+	h.credMu.Unlock()
+}

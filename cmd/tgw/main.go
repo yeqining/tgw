@@ -1,0 +1,227 @@
+// Command tgw 是 Token 网关 TGW 的程序入口。
+//
+// TGW 代理多家大模型上游，对外签发自己的 Key；上游不可用时无感切换，恢复后自动上架；
+// 支持挂在上游和对外 Key 上的窗口阈值；全部配置与调用情况通过本机看板查看和操作。
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	// Windows 没有系统时区数据库，把 tzdata 编进程序，否则日历对齐的阈值无法加载时区。
+	_ "time/tzdata"
+
+	"tgw/internal/admin"
+	"tgw/internal/config"
+	"tgw/internal/crypto"
+	"tgw/internal/gateway"
+	"tgw/internal/health"
+	"tgw/internal/model"
+	"tgw/internal/probe"
+	"tgw/internal/store"
+	"tgw/internal/threshold"
+	"tgw/web"
+)
+
+// Version 是程序版本。
+const Version = "0.1.0"
+
+func main() { os.Exit(run()) }
+
+func run() int {
+	dataDirFlag := flag.String("data-dir", "", "数据目录（也可用环境变量 "+config.EnvDataDir+"）")
+	showVersion := flag.Bool("version", false, "打印版本后退出")
+	flag.Parse()
+	if *showVersion {
+		fmt.Println("tgw " + Version)
+		return 0
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dataDir, err := config.ResolveDataDir(*dataDirFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	logFile := newLogger(dataDir)
+	defer logFile.Close()
+	slog.SetDefault(logFile.logger)
+	slog.Info("TGW 启动", "version", Version, "dataDir", dataDir)
+
+	// 同一个数据目录只允许一个实例，避免两个进程同时改阈值计数与健康状态。
+	release, err := acquireInstance(dataDir)
+	if err != nil {
+		slog.Error("无法启动：这个数据目录已被另一个实例使用", "err", err)
+		fmt.Fprintln(os.Stderr, "无法启动：这个数据目录已被另一个 TGW 实例使用。请先关闭那个实例。")
+		return 1
+	}
+	defer release()
+
+	masterKey, err := crypto.LoadOrCreateMasterKey(dataDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	clock := model.Real()
+	st, err := store.Open(ctx, dataDir, clock, masterKey)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer st.Close()
+
+	holder := &model.Holder{}
+	hm := health.New(clock, holder.Load, st)
+	defer hm.Close()
+	engine := threshold.New(st, clock)
+	gw := gateway.New(holder, hm, engine, st, clock, nil)
+	api := admin.New(st, holder, hm, engine, clock)
+	api.Version = Version
+
+	// 环境变量 TGW_LISTEN（host:port）覆盖设置页里的监听地址：用于自动化演练、固定端口部署或同时运行多个实例。
+	api.ListenOverride = listenOverride(os.Getenv("TGW_LISTEN"))
+
+	// 启动恢复：加载配置与运行状态，把上次运行时未完成的调用标记为失败。
+	if err := api.Reload(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "加载配置失败：", err)
+		return 1
+	}
+	runtimes, err := st.LoadRuntimes(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "加载运行状态失败：", err)
+		return 1
+	}
+	hm.Load(runtimes)
+	hm.Sync()
+	if n, err := st.FailStaleCalls(ctx, clock.Now()); err == nil && n > 0 {
+		slog.Info("已把上次运行时未完成的调用标记为失败", "count", n)
+	}
+	hm.SetNotifier(api.NotifyHealth)
+	// 调用记录与阈值用量的变化也要推送给看板（规格 FR-049）。
+	gw.Notify = api.NotifyCall
+
+	prober := &probe.Prober{Store: st, Snap: holder, Health: hm, Engine: engine, Clock: clock, Shoot: gw.ProbeUpstream,
+		Notify: api.NotifyCall}
+	api.Probe = prober.Run
+	scheduler := probe.NewScheduler(prober, holder, hm, clock)
+
+	mux := http.NewServeMux()
+	mux.Handle("/v1/", gw)
+	mux.Handle("/api/", api.Handler())
+	mux.Handle("/", web.StaticHandler())
+	api.Start(ctx)
+
+	addr, port, _ := api.Listen()
+	listen := model.ListenSettings{Address: addr, Port: port}
+	addr = net.JoinHostPort(listen.Address, strconv.Itoa(listen.Port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		slog.Error("无法启动：监听失败", "addr", addr, "err", err)
+		fmt.Fprintf(os.Stderr, "无法监听 %s：%v\n请关闭占用该地址的进程，或在看板的设置页修改监听地址与端口后重启。\n", addr, err)
+		return 1
+	}
+	api.EffectiveListen = func() (string, int) { return listen.Address, listen.Port }
+	scheduler.Reconfigure(ctx)
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+		}
+	}()
+	go retentionLoop(ctx, st, clock)
+
+	url := dashboardURL(listen.Address, listen.Port)
+	slog.Info("已就绪", "dashboard", url, "listen", addr, "loopback", model.IsLoopbackAddress(listen.Address))
+	fmt.Printf("TGW %s 已启动\n  看板：%s\n  网关：%s/v1（OpenAI Chat Completions）、%s（Anthropic Messages）\n",
+		Version, url, url, url)
+	if !model.IsLoopbackAddress(listen.Address) {
+		fmt.Println("  注意：监听地址不是回环地址，本机以外的机器可能访问到网关与看板。")
+	}
+
+	select {
+	case <-ctx.Done():
+		slog.Info("收到退出信号，正在关闭")
+	case err := <-serveErr:
+		slog.Error("HTTP 服务异常退出", "err", err)
+	}
+	scheduler.Stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	srv.Shutdown(shutdownCtx)
+	hm.Drain()
+	return 0
+}
+
+// retentionLoop 定期删除超过保留期的调用记录、事件与扣减记录。
+func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock) {
+	run := func() {
+		retentionMS, err := st.RetentionMS(ctx)
+		if err != nil {
+			return
+		}
+		n, err := st.PurgeBefore(ctx, clock.Now(), retentionMS)
+		if err != nil {
+			slog.Warn("清理过期记录失败", "err", err)
+		} else if n > 0 {
+			slog.Info("已清理超过保留期的调用记录", "count", n)
+		}
+	}
+	select {
+	case <-time.After(10 * time.Second):
+		run()
+	case <-ctx.Done():
+		return
+	}
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			run()
+		}
+	}
+}
+
+// dashboardURL 返回给使用者看的看板地址；监听在任意地址上时展示回环地址。
+func dashboardURL(addr string, port int) string {
+	if addr == "" || addr == "0.0.0.0" || addr == "::" || addr == "[::]" {
+		addr = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(addr, strconv.Itoa(port))
+}
+
+// listenOverride 解析环境变量 TGW_LISTEN（host:port，例如 127.0.0.1:9000 或 0.0.0.0:9000）。
+// 没有设置或为空时返回 nil；格式不对时程序直接退出，避免带着错误的监听地址运行。
+func listenOverride(raw string) *model.ListenSettings {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	host, portText, err := net.SplitHostPort(raw)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "环境变量 TGW_LISTEN 的格式不对（应类似 127.0.0.1:9000）：%v\n", err)
+		os.Exit(1)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		fmt.Fprintf(os.Stderr, "环境变量 TGW_LISTEN 里的端口无效：%q\n", portText)
+		os.Exit(1)
+	}
+	return &model.ListenSettings{Address: host, Port: port}
+}

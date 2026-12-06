@@ -1,0 +1,316 @@
+// Package model 定义 TGW 的领域模型：实体、枚举、校验与设置默认值。
+// 实体与 specs/001-token-gateway/data-model.md 第 2 节一一对应。
+package model
+
+// Protocol 是入站与上游使用的协议。
+type Protocol string
+
+const (
+	ProtocolOpenAI    Protocol = "openai"    // OpenAI Chat Completions
+	ProtocolAnthropic Protocol = "anthropic" // Anthropic Messages
+)
+
+// Valid 报告 p 是否是受支持的协议。
+func (p Protocol) Valid() bool {
+	return p == ProtocolOpenAI || p == ProtocolAnthropic
+}
+
+// KeyStatus 是对外 Key 的状态。
+type KeyStatus string
+
+const (
+	KeyActive   KeyStatus = "active"
+	KeyDisabled KeyStatus = "disabled"
+	KeyRevoked  KeyStatus = "revoked"
+)
+
+// OwnerType 是阈值挂靠的对象类型。
+type OwnerType string
+
+const (
+	OwnerUpstream  OwnerType = "upstream"
+	OwnerIssuedKey OwnerType = "issued_key"
+)
+
+// WindowKind 是阈值的窗口语义。
+type WindowKind string
+
+const (
+	WindowFixed    WindowKind = "fixed"    // 首次调用起算的固定窗口
+	WindowSliding  WindowKind = "sliding"  // 滑动窗口
+	WindowCalendar WindowKind = "calendar" // 日历对齐
+)
+
+// ThresholdMode 是阈值的模式。
+type ThresholdMode string
+
+const (
+	ModeEnforce ThresholdMode = "enforce" // 拦截
+	ModeObserve ThresholdMode = "observe" // 仅观察
+)
+
+// EjectReason 是上游被自动下架的原因。
+type EjectReason string
+
+const (
+	ReasonFailure      EjectReason = "failure"
+	ReasonQuota        EjectReason = "quota_exhausted"
+	ReasonThreshold    EjectReason = "threshold"
+	ReasonCredential   EjectReason = "credential_invalid"
+	ReasonModelMissing EjectReason = "model_not_found"
+)
+
+// AutoState 是与人工下架正交的自动健康状态。
+type AutoState string
+
+const (
+	AutoServing AutoState = "serving"
+	AutoEjected AutoState = "ejected"
+)
+
+// EffectiveState 是对外可见的服务状态。
+type EffectiveState string
+
+const (
+	StateServing   EffectiveState = "serving"
+	StateEjected   EffectiveState = "ejected"
+	StatePinnedOff EffectiveState = "pinned_off"
+)
+
+// CallOutcome 是一次调用的结果。
+type CallOutcome string
+
+const (
+	OutcomeSuccess            CallOutcome = "success"
+	OutcomeFailed             CallOutcome = "failed"
+	OutcomeUnavailable        CallOutcome = "unavailable"
+	OutcomeRejectedAuth       CallOutcome = "rejected_auth"
+	OutcomeRejectedModel      CallOutcome = "rejected_model"
+	OutcomeRejectedThreshold  CallOutcome = "rejected_threshold"
+	OutcomeRejectedBadRequest CallOutcome = "rejected_bad_request"
+	OutcomeCallerError        CallOutcome = "caller_error"
+	OutcomeCancelled          CallOutcome = "cancelled"
+	OutcomeMidstreamFailure   CallOutcome = "midstream_failure"
+)
+
+// AttemptOutcome 是一次尝试的结果。
+type AttemptOutcome string
+
+const (
+	AttemptSuccess          AttemptOutcome = "success"
+	AttemptFailure          AttemptOutcome = "failure"
+	AttemptCallerError      AttemptOutcome = "caller_error"
+	AttemptRateLimited      AttemptOutcome = "rate_limited"
+	AttemptQuotaExhausted   AttemptOutcome = "quota_exhausted"
+	AttemptCredentialFail   AttemptOutcome = "credential_invalid"
+	AttemptModelNotFound    AttemptOutcome = "model_not_found"
+	AttemptCancelled        AttemptOutcome = "cancelled"
+	AttemptMidstreamFailure AttemptOutcome = "midstream_failure"
+)
+
+// EventType 是事件的类型。
+type EventType string
+
+const (
+	EventUpstreamEjected    EventType = "upstream_ejected"
+	EventUpstreamRelisted   EventType = "upstream_relisted"
+	EventUpstreamPinnedOff  EventType = "upstream_pinned_off"
+	EventUpstreamPinnedOn   EventType = "upstream_pinned_on"
+	EventThresholdEnforced  EventType = "threshold_enforced"
+	EventThresholdRecovered EventType = "threshold_recovered"
+	EventThresholdWouldEnf  EventType = "threshold_would_enforce"
+	EventConfigChanged      EventType = "config_changed"
+	EventProbeFinished      EventType = "probe_finished"
+)
+
+// QuotaRule 是使用者为某个上游配置的自定义配额耗尽识别规则。
+type QuotaRule struct {
+	ID               int64  `json:"id"`
+	Name             string `json:"name"`
+	MatchStatus      *int   `json:"matchStatus"`
+	MatchBodyKeyword string `json:"matchBodyKeyword"`
+	CooldownMS       *int64 `json:"cooldownMs"`
+	Enabled          bool   `json:"enabled"`
+}
+
+// Upstream 是一家厂商的一个可调用入口。
+type Upstream struct {
+	ID                int64       `json:"id"`
+	Name              string      `json:"name"`
+	BaseURL           string      `json:"baseUrl"`
+	Protocol          Protocol    `json:"protocol"`
+	CredentialHint    string      `json:"credentialHint"`
+	IsSubscription    bool        `json:"isSubscription"`
+	Models            []string    `json:"models"`
+	ConnectTimeoutMS  *int64      `json:"connectTimeoutMs"`
+	ResponseTimeoutMS *int64      `json:"responseTimeoutMs"`
+	Note              string      `json:"note"`
+	QuotaRules        []QuotaRule `json:"quotaRules"`
+	CreatedAt         int64       `json:"createdAt"`
+	UpdatedAt         int64       `json:"updatedAt"`
+}
+
+// HasModel 报告上游是否能提供模型 name。
+func (u *Upstream) HasModel(name string) bool {
+	for _, m := range u.Models {
+		if m == name {
+			return true
+		}
+	}
+	return false
+}
+
+// GroupMember 是 token group 里的一个成员。
+type GroupMember struct {
+	UpstreamID    int64  `json:"upstreamId"`
+	UpstreamModel string `json:"upstreamModel"`
+	Weight        int64  `json:"weight"`
+}
+
+// TokenGroup 是属性相近、可以互相替代的多个上游的集合。
+type TokenGroup struct {
+	ID        int64         `json:"id"`
+	ModelName string        `json:"modelName"`
+	Note      string        `json:"note"`
+	Members   []GroupMember `json:"members"`
+	CreatedAt int64         `json:"createdAt"`
+	UpdatedAt int64         `json:"updatedAt"`
+}
+
+// IssuedKey 是签发给调用方的访问凭据。明文不落库，只保存指纹与掩码。
+type IssuedKey struct {
+	ID         int64     `json:"id"`
+	Name       string    `json:"name"`
+	KeyHash    []byte    `json:"-"`
+	KeyHint    string    `json:"keyHint"`
+	Status     KeyStatus `json:"status"`
+	ExpiresAt  *int64    `json:"expiresAt"`
+	GroupIDs   []int64   `json:"-"`
+	CreatedAt  int64     `json:"createdAt"`
+	RevokedAt  *int64    `json:"revokedAt"`
+	LastUsedAt *int64    `json:"lastUsedAt"`
+}
+
+// Threshold 是一条「某个时间窗口内最多允许多少次调用」的规则。
+type Threshold struct {
+	ID           int64         `json:"id"`
+	OwnerType    OwnerType     `json:"ownerType"`
+	OwnerID      int64         `json:"ownerId"`
+	Name         string        `json:"name"`
+	Unit         string        `json:"unit"`
+	WindowKind   WindowKind    `json:"windowKind"`
+	WindowSizeMS int64         `json:"windowSizeMs"`
+	Timezone     string        `json:"timezone"`
+	LimitCount   int64         `json:"limitCount"`
+	Mode         ThresholdMode `json:"mode"`
+	CreatedAt    int64         `json:"createdAt"`
+	UpdatedAt    int64         `json:"updatedAt"`
+}
+
+// ThresholdUsage 是一条阈值当前的用量状态。
+type ThresholdUsage struct {
+	Used            int64  `json:"used"`
+	Remaining       int64  `json:"remaining"`
+	WindowStart     *int64 `json:"windowStart"`
+	WindowEnd       *int64 `json:"windowEnd"`
+	ResetAt         *int64 `json:"resetAt"`
+	EnforcedSince   *int64 `json:"enforcedSince"`
+	LastTriggeredAt *int64 `json:"lastTriggeredAt"`
+}
+
+// ThresholdView 是阈值及其用量，用于看板接口。
+type ThresholdView struct {
+	Threshold
+	OwnerName string         `json:"ownerName"`
+	Usage     ThresholdUsage `json:"usage"`
+}
+
+// UpstreamRuntime 是上游运行状态的快照。
+type UpstreamRuntime struct {
+	UpstreamID           int64       `json:"-"`
+	PinnedOff            bool        `json:"pinnedOff"`
+	AutoState            AutoState   `json:"autoState"`
+	EjectReason          EjectReason `json:"ejectReason"`
+	EjectedAt            *int64      `json:"ejectedAt"`
+	RecoverAt            *int64      `json:"recoverAt"`
+	ConsecutiveFailures  int         `json:"consecutiveFailures"`
+	ConsecutiveEjections int         `json:"consecutiveEjections"`
+	InRecovery           bool        `json:"inRecovery"`
+	RecoverySuccesses    int         `json:"recoverySuccesses"`
+	BackoffUntil         *int64      `json:"backoffUntil"`
+	BackoffStreak        int         `json:"backoffStreak"`
+	NeedsManual          bool        `json:"needsManual"`
+	LastProbeAt          *int64      `json:"lastProbeAt"`
+	LastProbeOK          *bool       `json:"lastProbeOk"`
+	LastErrorHint        string      `json:"lastErrorHint"`
+}
+
+// Effective 返回此刻对外可见的服务状态。
+func (r *UpstreamRuntime) Effective(now int64) EffectiveState {
+	if r.PinnedOff {
+		return StatePinnedOff
+	}
+	if r.AutoState == AutoEjected {
+		return StateEjected
+	}
+	return StateServing
+}
+
+// Attempt 是一次调用里对某个上游的一次尝试。
+type Attempt struct {
+	Seq          int64          `json:"seq"`
+	UpstreamID   int64          `json:"upstreamId"`
+	UpstreamName string         `json:"upstreamName"`
+	StartedAt    int64          `json:"startedAt"`
+	FinishedAt   int64          `json:"finishedAt"`
+	FirstByteMS  *int64         `json:"firstByteMs"`
+	Outcome      AttemptOutcome `json:"outcome"`
+	HTTPStatus   *int           `json:"httpStatus"`
+	InputTokens  *int64         `json:"inputTokens"`
+	OutputTokens *int64         `json:"outputTokens"`
+}
+
+// Charge 记录一次调用对一条阈值的扣减。
+type Charge struct {
+	ThresholdID   int64  `json:"thresholdId"`
+	ThresholdName string `json:"thresholdName"`
+	ChargedAt     int64  `json:"chargedAt"`
+	RefundedAt    *int64 `json:"refundedAt"`
+}
+
+// Call 是一次调用的记录。请求与响应的正文不记录。
+type Call struct {
+	RequestID       string      `json:"requestId"`
+	StartedAt       int64       `json:"startedAt"`
+	FinishedAt      int64       `json:"finishedAt"`
+	KeyID           *int64      `json:"keyId"`
+	KeyName         string      `json:"keyName"`
+	TokenGroupID    *int64      `json:"-"`
+	ModelName       string      `json:"modelName"`
+	InboundProtocol Protocol    `json:"inboundProtocol"`
+	Converted       bool        `json:"converted"`
+	Switched        bool        `json:"switched"`
+	Outcome         CallOutcome `json:"outcome"`
+	HTTPStatus      int         `json:"httpStatus"`
+	ErrorCode       string      `json:"errorCode"`
+	ErrorHint       string      `json:"errorHint"`
+	AttemptCount    int         `json:"attemptCount"`
+	InputTokens     *int64      `json:"inputTokens"`
+	OutputTokens    *int64      `json:"outputTokens"`
+	IsProbe         bool        `json:"isProbe"`
+	Attempts        []Attempt   `json:"attempts,omitempty"`
+	Charges         []Charge    `json:"charges,omitempty"`
+}
+
+// Event 是一条状态变更记录。
+type Event struct {
+	ID         int64     `json:"id"`
+	At         int64     `json:"at"`
+	Type       EventType `json:"type"`
+	ObjectType string    `json:"objectType"`
+	ObjectID   int64     `json:"objectId"`
+	ObjectName string    `json:"objectName"`
+	Reason     string    `json:"reason"`
+	Source     string    `json:"source"`
+	Detail     string    `json:"detail"`
+}

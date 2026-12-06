@@ -1,0 +1,45 @@
+{
+  "model": "upstream-claude",
+  "input": {
+    "model": "coding-test",
+    "max_tokens": 1024,
+    "temperature": 0.2,
+    "top_p": 0.9,
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a terse assistant."
+      },
+      {
+        "role": "user",
+        "content": "Say hi."
+      }
+    ]
+  },
+  "want": {
+    "max_tokens": 1024,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "Say hi.",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "metadata": {
+      "user_id": "65d57d70d69f8ae4cdb02e8fd023fb6e3a3391cc059f304867bc859d8d46704b"
+    },
+    "model": "upstream-claude",
+    "stream": false,
+    "system": [
+      {
+        "text": "You are a terse assistant.",
+        "type": "text"
+      }
+    ],
+    "top_p": 0.9
+  }
+}

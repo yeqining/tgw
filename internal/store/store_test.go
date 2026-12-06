@@ -1,0 +1,384 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"tgw/internal/crypto"
+	"tgw/internal/model"
+)
+
+func newTestStore(t *testing.T) (*Store, *model.Fake, string) {
+	t.Helper()
+	dir := t.TempDir()
+	key, err := crypto.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := model.NewFake(time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+	s, err := Open(context.Background(), dir, clock, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, clock, dir
+}
+
+func mustUpstream(t *testing.T, s *Store, name string, models ...string) *model.Upstream {
+	t.Helper()
+	u, err := s.CreateUpstream(context.Background(), UpstreamInput{
+		Name: name, BaseURL: "http://127.0.0.1:9901/", Protocol: model.ProtocolOpenAI,
+		Credential: "secret-" + name, HasCredential: true, Models: models,
+	})
+	if err != nil {
+		t.Fatalf("创建上游 %s 失败：%v", name, err)
+	}
+	return u
+}
+
+func TestOpenMigratesAndReopens(t *testing.T) {
+	s, _, dir := newTestStore(t)
+	if _, err := s.ListUpstreams(context.Background()); err != nil {
+		t.Fatalf("迁移后无法查询：%v", err)
+	}
+	key, _ := crypto.LoadOrCreateMasterKey(dir)
+	s.Close()
+	s2, err := Open(context.Background(), dir, model.NewFake(time.Now()), key)
+	if err != nil {
+		t.Fatalf("重新打开失败：%v", err)
+	}
+	s2.Close()
+}
+
+func TestSettingsRoundTrip(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	got, err := s.GetSettings(ctx)
+	if err != nil || got.Health.FailureThreshold != 3 || got.Listen.Port != 8787 {
+		t.Fatalf("默认设置不对：%+v err=%v", got, err)
+	}
+	want := model.DefaultSettings()
+	want.Listen.Port = 9000
+	want.Health.CooldownBaseMS = 5000
+	want.Timezone = "Asia/Tokyo"
+	if err := s.SetSettings(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetSettings(ctx)
+	if got.Listen.Port != 9000 || got.Health.CooldownBaseMS != 5000 || got.Timezone != "Asia/Tokyo" ||
+		got.Health.FailureThreshold != 3 {
+		t.Errorf("保存后的设置不对：%+v", got)
+	}
+}
+
+func TestUpstreamCredentialLifecycle(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	u := mustUpstream(t, s, "A", "m1", "m2")
+	if u.CredentialHint != "…et-A" {
+		t.Errorf("凭据掩码不对：%q", u.CredentialHint)
+	}
+	plain, err := s.UpstreamCredential(ctx, u.ID)
+	if err != nil || plain != "secret-A" {
+		t.Fatalf("解密出的凭据不对：%q err=%v", plain, err)
+	}
+	if _, err := s.CreateUpstream(ctx, UpstreamInput{Name: "A", BaseURL: "http://x", Protocol: model.ProtocolOpenAI, Credential: "x", HasCredential: true}); !errors.Is(err, ErrConflict) {
+		t.Errorf("重名应当返回 ErrConflict，得到 %v", err)
+	}
+	if _, err := s.CreateUpstream(ctx, UpstreamInput{Name: "B", BaseURL: "http://x", Protocol: model.ProtocolOpenAI}); !model.IsValidation(err) {
+		t.Errorf("缺少凭据应当是校验错误，得到 %v", err)
+	}
+	if _, err := s.CreateUpstream(ctx, UpstreamInput{Name: "C", BaseURL: "ftp://x", Protocol: model.ProtocolOpenAI, Credential: "x", HasCredential: true}); !model.IsValidation(err) {
+		t.Errorf("非法地址应当是校验错误，得到 %v", err)
+	}
+	// 不带凭据的修改不改变凭据
+	in := UpstreamInput{Name: "A", BaseURL: "http://127.0.0.1:9902", Protocol: model.ProtocolAnthropic, Models: []string{"m1", "m2"}}
+	if _, err := s.UpdateUpstream(ctx, u.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	if plain, _ := s.UpstreamCredential(ctx, u.ID); plain != "secret-A" {
+		t.Errorf("未提供凭据的修改不应改变凭据：%q", plain)
+	}
+	in.Credential, in.HasCredential = "rotated", true
+	if _, err := s.UpdateUpstream(ctx, u.ID, in); err != nil {
+		t.Fatal(err)
+	}
+	if plain, _ := s.UpstreamCredential(ctx, u.ID); plain != "rotated" {
+		t.Errorf("凭据没有被替换：%q", plain)
+	}
+	if err := s.DeleteUpstream(ctx, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteUpstream(ctx, u.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("重复删除应当返回 ErrNotFound，得到 %v", err)
+	}
+}
+
+func TestModelRemovalGuarded(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	u := mustUpstream(t, s, "A", "m1", "m2")
+	if _, err := s.CreateGroup(ctx, GroupInput{ModelName: "g", Members: []model.GroupMember{{UpstreamID: u.ID, UpstreamModel: "m1", Weight: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	in := UpstreamInput{Name: "A", BaseURL: u.BaseURL, Protocol: u.Protocol, Models: []string{"m2"}}
+	if _, err := s.UpdateUpstream(ctx, u.ID, in); !model.IsValidation(err) {
+		t.Errorf("移除仍被使用的模型应当被拒绝，得到 %v", err)
+	}
+	in.Models = []string{"m1", "m2"}
+	if _, err := s.UpdateUpstream(ctx, u.ID, in); err != nil {
+		t.Errorf("保留被使用的模型时应当成功：%v", err)
+	}
+}
+
+func TestGroupValidation(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	a := mustUpstream(t, s, "A", "m1")
+	b := mustUpstream(t, s, "B", "m1")
+	cases := map[string]GroupInput{
+		"模型不在上游列表": {ModelName: "g1", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "nope", Weight: 1}}},
+		"上游重复":     {ModelName: "g2", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 1}, {UpstreamID: a.ID, UpstreamModel: "m1", Weight: 2}}},
+		"权重为零":     {ModelName: "g3", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 0}}},
+		"上游不存在":    {ModelName: "g4", Members: []model.GroupMember{{UpstreamID: 999, UpstreamModel: "m1", Weight: 1}}},
+		"模型名非法":    {ModelName: "bad name", Members: nil},
+	}
+	for name, in := range cases {
+		if _, err := s.CreateGroup(ctx, in); !model.IsValidation(err) {
+			t.Errorf("%s：应当是校验错误，得到 %v", name, err)
+		}
+	}
+	if _, err := s.CreateGroup(ctx, GroupInput{ModelName: "g", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 2}, {UpstreamID: b.ID, UpstreamModel: "m1", Weight: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateGroup(ctx, GroupInput{ModelName: "g"}); !errors.Is(err, ErrConflict) {
+		t.Errorf("模型名重复应当返回 ErrConflict，得到 %v", err)
+	}
+	g := s.SnapshotGroupByName(t, "g")
+	if len(g.Members) != 2 || g.Members[0].Weight != 2 {
+		t.Errorf("成员不对：%+v", g.Members)
+	}
+}
+
+func TestKeysLifecycle(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	u := mustUpstream(t, s, "A", "m1")
+	g, err := s.CreateGroup(ctx, GroupInput{ModelName: "g", Members: []model.GroupMember{{UpstreamID: u.ID, UpstreamModel: "m1", Weight: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := crypto.NewPlaintext()
+	k, err := s.CreateKey(ctx, KeyInput{Name: "agent-1", GroupIDs: []int64{g.ID}}, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(k.KeyHash) != string(crypto.HashKey(plain)) || k.KeyHint != crypto.Hint(plain) || k.Status != model.KeyActive {
+		t.Errorf("Key 落库内容不对：%+v", k)
+	}
+	if _, err := s.CreateKey(ctx, KeyInput{Name: "empty"}, plain); !model.IsValidation(err) {
+		t.Errorf("不绑定 token group 应当被拒绝，得到 %v", err)
+	}
+	if _, err := s.SetKeyStatus(ctx, k.ID, model.KeyDisabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetKeyStatus(ctx, k.ID, model.KeyActive); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := s.SetKeyStatus(ctx, k.ID, model.KeyRevoked)
+	if err != nil || revoked.RevokedAt == nil {
+		t.Fatalf("吊销失败：%v %+v", err, revoked)
+	}
+	if _, err := s.SetKeyStatus(ctx, k.ID, model.KeyActive); !model.IsValidation(err) {
+		t.Errorf("吊销不可逆，得到 %v", err)
+	}
+	if _, err := s.UpdateKey(ctx, k.ID, KeyInput{Name: "x", GroupIDs: []int64{g.ID}}); !model.IsValidation(err) {
+		t.Errorf("已吊销的 Key 不应能修改，得到 %v", err)
+	}
+	using, err := s.KeysUsingUpstream(ctx, u.ID)
+	if err != nil || len(using) != 1 || using[0].ID != k.ID {
+		t.Errorf("KeysUsingUpstream 不对：%v %+v", err, using)
+	}
+	using, _ = s.KeysUsingGroup(ctx, g.ID)
+	if len(using) != 1 {
+		t.Errorf("KeysUsingGroup 不对：%+v", using)
+	}
+}
+
+func TestThresholds(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	u := mustUpstream(t, s, "A", "m1")
+	base := ThresholdInput{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "5h", WindowKind: model.WindowFixed, WindowSizeMS: 5 * model.HourMS, LimitCount: 100, Mode: model.ModeEnforce}
+	th, err := s.CreateThreshold(ctx, base)
+	if err != nil || th.ID == 0 {
+		t.Fatalf("创建阈值失败：%v", err)
+	}
+	if _, err := s.CreateThreshold(ctx, base); !errors.Is(err, ErrConflict) {
+		t.Errorf("同一对象下重名应当返回 ErrConflict，得到 %v", err)
+	}
+	bad := []ThresholdInput{
+		{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "7h", WindowKind: model.WindowCalendar, WindowSizeMS: 7 * model.HourMS, Timezone: "Asia/Shanghai", LimitCount: 1, Mode: mode0()},
+		{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "25h", WindowKind: model.WindowCalendar, WindowSizeMS: 25 * model.HourMS, Timezone: "Asia/Shanghai", LimitCount: 1, Mode: mode0()},
+		{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "90s", WindowKind: model.WindowFixed, WindowSizeMS: 90_000, LimitCount: 1, Mode: mode0()},
+		{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "zero", WindowKind: model.WindowFixed, WindowSizeMS: model.MinuteMS, LimitCount: 0, Mode: mode0()},
+		{OwnerType: model.OwnerUpstream, OwnerID: 999, Name: "orphan", WindowKind: model.WindowSliding, WindowSizeMS: model.MinuteMS, LimitCount: 1, Mode: mode0()},
+	}
+	for i, in := range bad {
+		if _, err := s.CreateThreshold(ctx, in); !model.IsValidation(err) {
+			t.Errorf("用例 %d 应当是校验错误，得到 %v", i, err)
+		}
+	}
+	daily := ThresholdInput{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "daily", WindowKind: model.WindowCalendar, WindowSizeMS: 24 * model.HourMS, Timezone: "Asia/Shanghai", LimitCount: 1000, Mode: mode0()}
+	if _, err := s.CreateThreshold(ctx, daily); err != nil {
+		t.Errorf("24 小时的日历窗口应当合法：%v", err)
+	}
+	if err := model.ValidateRetentionDays(1, []*model.Threshold{th}); err != nil {
+		t.Errorf("1 天的保留期不短于 5 小时的窗口，应当通过：%v", err)
+	}
+	if err := model.ValidateRetentionDays(1, []*model.Threshold{{Name: "week", WindowSizeMS: 7 * model.DayMS}}); !model.IsValidation(err) {
+		t.Errorf("保留期短于窗口长度应当被拒绝，得到 %v", err)
+	}
+}
+
+func mode0() model.ThresholdMode { return model.ModeEnforce }
+
+func TestRuntimeAndSnapshot(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	u := mustUpstream(t, s, "A", "m1")
+	g, _ := s.CreateGroup(ctx, GroupInput{ModelName: "g", Members: []model.GroupMember{{UpstreamID: u.ID, UpstreamModel: "m1", Weight: 3}}})
+	plain := crypto.NewPlaintext()
+	k, _ := s.CreateKey(ctx, KeyInput{Name: "k", GroupIDs: []int64{g.ID}}, plain)
+	th, _ := s.CreateThreshold(ctx, ThresholdInput{OwnerType: model.OwnerIssuedKey, OwnerID: k.ID, Name: "t", WindowKind: model.WindowSliding, WindowSizeMS: model.HourMS, LimitCount: 5, Mode: mode0()})
+
+	rt := &model.UpstreamRuntime{UpstreamID: u.ID, AutoState: model.AutoEjected, EjectReason: model.ReasonFailure,
+		ConsecutiveFailures: 3, ConsecutiveEjections: 2, NeedsManual: true, LastErrorHint: "boom"}
+	at := s.Now()
+	rt.EjectedAt, rt.RecoverAt = &at, &at
+	if err := s.SaveRuntime(ctx, rt); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.LoadRuntimes(ctx)
+	if err != nil || loaded[u.ID] == nil || loaded[u.ID].ConsecutiveEjections != 2 || loaded[u.ID].EjectReason != model.ReasonFailure ||
+		loaded[u.ID].RecoverAt == nil || !loaded[u.ID].NeedsManual {
+		t.Errorf("运行状态没有正确落盘：%v %+v", err, loaded[u.ID])
+	}
+
+	snap, err := s.LoadSnapshot(ctx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Version != 7 || snap.GroupByModel("g") == nil || snap.KeyByHash[crypto.KeyHashHex(plain)] == nil ||
+		len(snap.ThresholdsFor(model.OwnerIssuedKey, k.ID)) != 1 || snap.Groups[g.ID].Members[0].Weight != 3 {
+		t.Errorf("快照索引不对：%+v", snap)
+	}
+	_ = th
+}
+
+func TestCallsAndEvents(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	u := mustUpstream(t, s, "A", "m1")
+	th, _ := s.CreateThreshold(ctx, ThresholdInput{OwnerType: model.OwnerUpstream, OwnerID: u.ID, Name: "t", WindowKind: model.WindowSliding, WindowSizeMS: model.HourMS, LimitCount: 5, Mode: mode0()})
+
+	// 受理：在事务里写入待定记录与扣减
+	call := &model.Call{RequestID: model.NewRequestID(), StartedAt: s.Now(), ModelName: "g", InboundProtocol: model.ProtocolOpenAI}
+	tx, _ := s.Begin(ctx)
+	if err := StartCallTx(ctx, tx, call); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertChargeTx(ctx, tx, call.RequestID, th.ID, s.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tx.Commit()
+	if n, _ := FailStaleCount(ctx, s); n != 1 {
+		t.Errorf("应当有一条待定记录，得到 %d", n)
+	}
+	call.FinishedAt = s.Now() + 20
+	call.Outcome = model.OutcomeSuccess
+	call.HTTPStatus = 200
+	status := 200
+	call.Attempts = []model.Attempt{{Seq: 1, UpstreamID: u.ID, UpstreamName: "A", StartedAt: call.StartedAt, FinishedAt: call.FinishedAt, Outcome: model.AttemptSuccess, HTTPStatus: &status}}
+	if err := s.FinishCall(ctx, call); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetCall(ctx, call.RequestID)
+	if err != nil || got.Outcome != model.OutcomeSuccess || len(got.Attempts) != 1 || got.Attempts[0].HTTPStatus == nil || *got.Attempts[0].HTTPStatus != 200 {
+		t.Fatalf("读回的调用不对：%+v err=%v", got, err)
+	}
+	charges, _ := s.ChargesForCall(ctx, call.RequestID)
+	if len(charges) != 1 || charges[0].ThresholdName != "t" {
+		t.Errorf("扣减记录不对：%+v", charges)
+	}
+	uid := u.ID
+	list, total, err := s.ListCalls(ctx, CallFilter{UpstreamID: &uid, Outcome: string(model.OutcomeSuccess)})
+	if err != nil || total != 1 || len(list) != 1 {
+		t.Errorf("按上游筛选不对：total=%d len=%d err=%v", total, len(list), err)
+	}
+	// 调用日志的列表项直接带每次尝试（规格 FR-045），内容与详情一致。
+	if len(list) == 1 && (len(list[0].Attempts) != 1 || list[0].Attempts[0].HTTPStatus == nil || *list[0].Attempts[0].HTTPStatus != 200 ||
+		list[0].Attempts[0].Outcome != model.AttemptSuccess || list[0].Attempts[0].UpstreamName != "A") {
+		t.Errorf("列表里的调用应带每次尝试：%+v", list[0].Attempts)
+	}
+	// 退还
+	tx, _ = s.Begin(ctx)
+	if ok, err := refundChargeTx(ctx, tx, call.RequestID, th.ID, s.Now()); err != nil || !ok {
+		t.Errorf("退还失败：ok=%v err=%v", ok, err)
+	}
+	tx.Commit()
+	tx, _ = s.Begin(ctx)
+	if n, _ := chargedThresholdsTx(ctx, tx, call.RequestID); len(n) != 0 {
+		t.Errorf("退还后不应再有未退还的扣减：%v", n)
+	}
+	tx.Rollback()
+	// 待定记录在重启后标记为失败
+	tx, _ = s.Begin(ctx)
+	pending := &model.Call{RequestID: model.NewRequestID(), StartedAt: s.Now(), InboundProtocol: model.ProtocolAnthropic}
+	StartCallTx(ctx, tx, pending)
+	tx.Commit()
+	if n, err := s.FailStaleCalls(ctx, s.Now()); err != nil || n != 1 {
+		t.Errorf("FailStaleCalls 不对：n=%d err=%v", n, err)
+	}
+	// 事件
+	ev := &model.Event{Type: model.EventUpstreamEjected, ObjectType: "upstream", ObjectID: u.ID, ObjectName: "A", Reason: "failure", Source: "auto", Detail: "boom"}
+	if err := s.RecordEvent(ctx, ev); err != nil || ev.ID == 0 {
+		t.Fatalf("写事件失败：%v", err)
+	}
+	events, total, err := s.ListEvents(ctx, EventFilter{ObjectType: "upstream"})
+	if err != nil || total != 1 || len(events) != 1 || events[0].ObjectName != "A" {
+		t.Errorf("事件查询不对：%v %d %+v", err, total, events)
+	}
+	// 扣减记录的清理要尊重窗口长度
+	s.clock.(*model.Fake).Advance(2 * time.Hour)
+	now := s.Now()
+	// 这条扣减发生在 2 小时前，既超过了 1 小时的保留期，也早于 1 小时的窗口，应当被删除。
+	if n, err := s.DeleteChargesBefore(ctx, now, model.HourMS); err != nil || n != 1 {
+		t.Errorf("超过保留期且早于窗口的扣减应当被删除：n=%d err=%v", n, err)
+	}
+	// 反例：刚发生的扣减不能被删除。
+	tx, _ = s.Begin(ctx)
+	insertChargeTx(ctx, tx, "fresh", th.ID, now)
+	tx.Commit()
+	if n, _ := s.DeleteChargesBefore(ctx, now, model.HourMS); n != 0 {
+		t.Errorf("保留期内的扣减不应被删除：n=%d", n)
+	}
+}
+
+// FailStaleCount 统计待定记录数（测试辅助）。
+func FailStaleCount(ctx context.Context, s *Store) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM calls WHERE outcome = ?", OutcomePending).Scan(&n)
+	return n, err
+}
+
+func (s *Store) SnapshotGroupByName(t *testing.T, name string) *model.TokenGroup {
+	t.Helper()
+	g, err := s.LoadSnapshot(context.Background(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g.GroupByModel(name)
+}

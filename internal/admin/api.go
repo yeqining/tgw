@@ -1,0 +1,204 @@
+package admin
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"sync"
+
+	"tgw/internal/health"
+	"tgw/internal/model"
+	"tgw/internal/store"
+	"tgw/internal/threshold"
+)
+
+// ProbeFunc 执行一次立即检测。
+type ProbeFunc func(ctx context.Context, upstreamID int64) (ProbeResult, error)
+
+// ProbeResult 是一次探测的结果（contracts/dashboard-api.md 第 5 节）。
+type ProbeResult struct {
+	OK           bool   `json:"ok"`
+	Status       int    `json:"status"`
+	DurationMS   int64  `json:"durationMs"`
+	InputTokens  *int64 `json:"inputTokens"`
+	OutputTokens *int64 `json:"outputTokens"`
+	ErrorHint    string `json:"errorHint"`
+}
+
+// API 是看板后端接口。
+type API struct {
+	Store  *store.Store
+	Snap   *model.Holder
+	Health *health.Manager
+	Engine *threshold.Engine
+	Clock  model.Clock
+	// Probe 执行立即检测；为空时该接口返回 503。
+	Probe ProbeFunc
+	// EffectiveListen 返回当前进程实际监听的地址与端口（测试里替换它）。
+	EffectiveListen func() (string, int)
+	// ListenOverride 是启动参数对监听地址的覆盖（环境变量 TGW_LISTEN）。不为空时以它为准，
+	// 设置页里的监听地址不作用于本次运行，看板上会说明。
+	ListenOverride *model.ListenSettings
+	Version        string
+
+	guard *guard
+	hub   *hub
+	// mu 串行化写操作，保证「写数据库 → 刷新快照」是原子的。
+	mu  sync.Mutex
+	ver uint64
+}
+
+// New 创建 API。
+func New(st *store.Store, snap *model.Holder, h *health.Manager, th *threshold.Engine, clock model.Clock) *API {
+	return &API{Store: st, Snap: snap, Health: h, Engine: th, Clock: clock, guard: newGuard(), hub: newHub()}
+}
+
+// Handler 返回 /api 的处理器。
+func (a *API) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /api/session", a.session)
+	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
+	mux.HandleFunc("GET /api/overview", a.overview)
+	mux.HandleFunc("GET /api/stats/series", a.series)
+
+	mux.HandleFunc("GET /api/upstreams", a.listUpstreams)
+	mux.HandleFunc("POST /api/upstreams", a.createUpstream)
+	mux.HandleFunc("GET /api/upstreams/{id}", a.getUpstream)
+	mux.HandleFunc("PATCH /api/upstreams/{id}", a.patchUpstream)
+	mux.HandleFunc("DELETE /api/upstreams/{id}", a.deleteUpstream)
+	mux.HandleFunc("GET /api/upstreams/{id}/delete-impact", a.upstreamImpact)
+	mux.HandleFunc("POST /api/upstreams/{id}/pin", a.pin(true))
+	mux.HandleFunc("POST /api/upstreams/{id}/unpin", a.pin(false))
+	mux.HandleFunc("POST /api/upstreams/{id}/relist", a.relist)
+	mux.HandleFunc("POST /api/upstreams/{id}/probe", a.probe)
+
+	mux.HandleFunc("GET /api/groups", a.listGroups)
+	mux.HandleFunc("POST /api/groups", a.createGroup)
+	mux.HandleFunc("GET /api/groups/{id}", a.getGroup)
+	mux.HandleFunc("PATCH /api/groups/{id}", a.patchGroup)
+	mux.HandleFunc("DELETE /api/groups/{id}", a.deleteGroup)
+	mux.HandleFunc("GET /api/groups/{id}/delete-impact", a.groupImpact)
+
+	mux.HandleFunc("GET /api/keys", a.listKeys)
+	mux.HandleFunc("POST /api/keys", a.createKey)
+	mux.HandleFunc("GET /api/keys/{id}", a.getKey)
+	mux.HandleFunc("PATCH /api/keys/{id}", a.patchKey)
+	mux.HandleFunc("DELETE /api/keys/{id}", a.deleteKey)
+	mux.HandleFunc("POST /api/keys/{id}/disable", a.keyStatus(model.KeyDisabled))
+	mux.HandleFunc("POST /api/keys/{id}/enable", a.keyStatus(model.KeyActive))
+	mux.HandleFunc("POST /api/keys/{id}/revoke", a.keyStatus(model.KeyRevoked))
+
+	mux.HandleFunc("GET /api/thresholds", a.listThresholds)
+	mux.HandleFunc("POST /api/thresholds", a.createThreshold)
+	mux.HandleFunc("PATCH /api/thresholds/{id}", a.patchThreshold)
+	mux.HandleFunc("DELETE /api/thresholds/{id}", a.deleteThreshold)
+
+	mux.HandleFunc("GET /api/calls", a.listCalls)
+	mux.HandleFunc("GET /api/calls/{id}", a.getCall)
+	mux.HandleFunc("GET /api/events", a.listEvents)
+	mux.HandleFunc("GET /api/settings", a.getSettings)
+	mux.HandleFunc("PUT /api/settings", a.putSettings)
+	return a.guard.wrap(mux)
+}
+
+// Start 启动推送中心的后台协程。
+func (a *API) Start(ctx context.Context) { go a.hub.run(ctx) }
+
+// Reload 从数据库重新加载配置快照，并让健康状态与成员关系保持同步。
+func (a *API) Reload(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.reload(ctx)
+}
+
+func (a *API) reload(ctx context.Context) error {
+	a.ver++
+	snap, err := a.Store.LoadSnapshot(ctx, a.ver)
+	if err != nil {
+		return err
+	}
+	a.Snap.Store(snap)
+	a.Health.Sync()
+	return nil
+}
+
+// NotifyCall 在一条调用记录写入之后调用：统计、调用日志与阈值用量都可能变了，合并后推送一次。
+func (a *API) NotifyCall() {
+	a.hub.publishLater("calls.changed")
+	a.hub.publishLater("thresholds.changed")
+}
+
+// NotifyHealth 把健康状态的变化变成事件记录并推送给看板。
+func (a *API) NotifyHealth(changes []health.Change) {
+	for _, c := range changes {
+		if c.Event != nil {
+			if err := a.Store.RecordEvent(context.Background(), c.Event); err == nil {
+				a.hub.publishLater("calls.changed") // 事件视图也要刷新
+			}
+		}
+	}
+	for _, c := range changes {
+		if c.Runtime != nil {
+			a.hub.publish("runtime.changed", `{"upstreamIds":[`+strconv.FormatInt(c.Runtime.UpstreamID, 10)+`]}`)
+		}
+	}
+	a.hub.publishLater("thresholds.changed")
+}
+
+// mutate 串行执行一次写操作：数据库 → 刷新快照 → 推送配置变更。
+func (a *API) mutate(w http.ResponseWriter, fn func(ctx context.Context) error) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ctx := context.Background()
+	if err := fn(ctx); err != nil {
+		fail(w, err)
+		return false
+	}
+	if err := a.reload(ctx); err != nil {
+		fail(w, err)
+		return false
+	}
+	a.hub.publish("config.changed", "{}")
+	return true
+}
+
+// configEvent 记录一次人工的配置变更。
+func configEvent(ctx context.Context, st *store.Store, now int64, action, objectType string, id int64, name string) {
+	st.RecordEvent(ctx, &model.Event{At: now, Type: model.EventConfigChanged, ObjectType: objectType,
+		ObjectID: id, ObjectName: name, Reason: action, Source: "user"})
+}
+
+func (a *API) session(w http.ResponseWriter, r *http.Request) {
+	addr, port, overridden := a.Listen()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token": a.guard.token, "version": a.Version,
+		"listenAddress": addr, "listenPort": port, "listenOverridden": overridden,
+		"isLoopback": model.IsLoopbackAddress(addr), "restartRequired": a.restartRequired(addr, port, overridden),
+	})
+}
+
+// listen 返回当前进程监听的地址与端口，以及它是否来自启动参数的覆盖。
+// 优先级：启动参数（TGW_LISTEN）> 测试注入的 EffectiveListen > 设置页里的监听地址。
+func (a *API) Listen() (addr string, port int, overridden bool) {
+	if a.ListenOverride != nil {
+		return a.ListenOverride.Address, a.ListenOverride.Port, true
+	}
+	if a.EffectiveListen != nil {
+		addr, port = a.EffectiveListen()
+		return addr, port, false
+	}
+	l := a.Snap.Load().Settings.Listen
+	return l.Address, l.Port, false
+}
+
+func (a *API) restartRequired(addr string, port int, overridden bool) bool {
+	// 启动参数覆盖时，重启也不会换成设置页里的地址，所以不存在「等待重启生效」。
+	if overridden {
+		return false
+	}
+	l := a.Snap.Load().Settings.Listen
+	return l.Address != addr || l.Port != port
+}

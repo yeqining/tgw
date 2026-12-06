@@ -1,0 +1,53 @@
+{
+  "model": "upstream-gpt",
+  "request": {
+    "model": "coding-test",
+    "max_tokens": 256,
+    "system": "You are a terse assistant.",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Say hi."
+      }
+    ]
+  },
+  "input": {
+    "id": "chatcmpl-3",
+    "object": "chat.completion",
+    "created": 1700000000,
+    "model": "upstream-gpt",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Truncated out"
+        },
+        "finish_reason": "length"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 12,
+      "completion_tokens": 256,
+      "total_tokens": 268
+    }
+  },
+  "want": {
+    "content": [
+      {
+        "text": "Truncated out",
+        "type": "text"
+      }
+    ],
+    "id": "chatcmpl-3",
+    "model": "upstream-gpt",
+    "role": "assistant",
+    "stop_reason": "max_tokens",
+    "stop_sequence": null,
+    "type": "message",
+    "usage": {
+      "input_tokens": 12,
+      "output_tokens": 256
+    }
+  }
+}
