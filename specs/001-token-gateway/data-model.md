@@ -1,0 +1,293 @@
+# 数据模型：Token 网关 TGW
+
+**Date**: 2026-12-05 | **Spec**: [spec.md](spec.md) | **Plan**: [plan.md](plan.md)
+
+本文定义 TGW 持久化的实体、字段、约束与状态迁移。存储选型见 plan.md 的 Technical Context；本文只用逻辑类型，具体 DDL 在实现阶段编写。
+
+## 1. 约定
+
+- **主键**：配置类实体用自增整数；调用记录用随机的 26 位字符串 `request_id`（会返回给调用方，用于在看板检索）。
+- **时间**：一律存 UTC 的 Unix 毫秒整数。窗口边界与重置时刻用这种墙钟时间；「等待多久」的计时在进程内用单调时钟。
+- **软删除不使用**：删除即物理删除，删除前由接口层检查引用并要求确认（Spec User Story 4 场景 8）。
+- **敏感字段**：上游凭据只以密文存储（`credential_ct`、`credential_nonce`）；对外 Key 只存 SHA-256 指纹与掩码片段。明文不落库。
+- **枚举**：用 `TEXT` 加 `CHECK` 约束。
+
+## 2. 实体与字段
+
+### 2.1 settings（全局设置）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| key | TEXT PK | 设置项名称 |
+| value | TEXT | JSON 编码的值 |
+
+按组存储，一组一行：`listen`（监听地址、端口）、`health`（失败判定次数、冷却起始与上限、抖动、退避默认时长、连续退避转下架次数、尝试上限、时间预算、各类超时、恢复期参数）、`probe`（巡检开关、间隔）、`timezone`、`log_retention_days`。缺少的键使用代码内的默认值（默认值见 Spec Assumptions）。`listen` 的修改需要重启进程才生效。
+
+### 2.2 upstreams（上游）
+
+| 字段 | 类型 | 约束 / 说明 |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| name | TEXT | 唯一，非空 |
+| base_url | TEXT | 厂商的 API 根地址：必须是 http 或 https 的绝对地址，不带查询串；保存时去掉末尾的斜杠。网关在后面接上协议端点（地址以版本段结尾时只补 `/chat/completions` 或 `/messages`，规则与示例见 contracts/dashboard-api.md 第 5 节） |
+| protocol | TEXT | `openai`（OpenAI Chat Completions）或 `anthropic`（Anthropic Messages） |
+| credential_ct | BLOB | 凭据密文（AES-256-GCM），非空 |
+| credential_nonce | BLOB | 对应的随机数，非空 |
+| credential_hint | TEXT | 掩码片段，只保留末 4 位，用于看板辨认 |
+| is_subscription | INTEGER | 0 或 1；为 1 时看板显示订阅制标识与条款提示 |
+| connect_timeout_ms | INTEGER | 可空；为空用全局默认 |
+| response_timeout_ms | INTEGER | 可空；为空用全局默认（流式指首字节与空闲超时，非流式指总时长超时） |
+| note | TEXT | |
+| created_at / updated_at | INTEGER | |
+
+### 2.3 upstream_models（上游可提供的模型）
+
+| 字段 | 类型 | 约束 |
+| --- | --- | --- |
+| upstream_id | INTEGER | 外键 → upstreams，级联删除 |
+| model | TEXT | 上游自己的模型名 |
+
+主键为 `(upstream_id, model)`。
+
+### 2.4 quota_rules（自定义配额耗尽规则）
+
+| 字段 | 类型 | 约束 / 说明 |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| upstream_id | INTEGER | 外键 → upstreams，级联删除 |
+| name | TEXT | |
+| match_status | INTEGER | 可空；匹配的 HTTP 状态码 |
+| match_body_keyword | TEXT | 可空；响应体包含该关键字即匹配；两者至少填一个 |
+| cooldown_ms | INTEGER | 可空；上游未给出重置时间时使用的下架时长，为空则按故障下架的冷却规则 |
+| enabled | INTEGER | 0 或 1 |
+
+### 2.5 token_groups 与 group_members（token group）
+
+token_groups：
+
+| 字段 | 类型 | 约束 |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| model_name | TEXT | 全局唯一，非空；调用方用它作为 `model`；允许字母、数字、点、下划线、连字符、斜杠 |
+| note | TEXT | |
+| created_at / updated_at | INTEGER | |
+
+group_members：
+
+| 字段 | 类型 | 约束 |
+| --- | --- | --- |
+| token_group_id | INTEGER | 外键 → token_groups，级联删除 |
+| upstream_id | INTEGER | 外键 → upstreams，级联删除 |
+| upstream_model | TEXT | 非空；必须是该上游 `upstream_models` 中已有的模型 |
+| weight | INTEGER | ≥ 1，默认 1 |
+
+主键为 `(token_group_id, upstream_id)`：同一上游在一个组里只出现一次。
+
+### 2.6 issued_keys 与 key_groups（对外 Key）
+
+issued_keys：
+
+| 字段 | 类型 | 约束 / 说明 |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| name | TEXT | 唯一，非空 |
+| key_hash | BLOB | 完整 Key 的 SHA-256，唯一，非空；鉴权时用它查找 |
+| key_hint | TEXT | 掩码，例如 `sk-tgw-…7f3a` |
+| status | TEXT | `active`、`disabled`、`revoked`；`revoked` 不可逆 |
+| expires_at | INTEGER | 可空；为空表示不过期 |
+| created_at / revoked_at / last_used_at | INTEGER | |
+
+Key 的明文格式为 `sk-tgw-` 加 40 位十六进制随机串，只在创建响应里返回一次。
+
+key_groups：`(key_id, token_group_id)` 联合主键，两列都是外键并级联删除。
+
+### 2.7 thresholds（阈值）
+
+| 字段 | 类型 | 约束 / 说明 |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| owner_type | TEXT | `upstream` 或 `issued_key` |
+| owner_id | INTEGER | 对应实体的 id；实体删除时级联删除 |
+| name | TEXT | 同一对象内唯一 |
+| unit | TEXT | 首版固定为 `requests` |
+| window_kind | TEXT | `fixed`（首次调用起算）、`sliding`（滑动）、`calendar`（日历对齐） |
+| window_size_ms | INTEGER | > 0，且是整分钟；`calendar` 时还必须不超过 24 小时并能整除 24 小时 |
+| timezone | TEXT | `calendar` 时必填，IANA 时区名；其他语义下为空 |
+| limit_count | INTEGER | > 0 |
+| mode | TEXT | `enforce`（拦截）或 `observe`（仅观察） |
+| created_at / updated_at | INTEGER | |
+
+### 2.8 threshold_windows（固定窗口与日历窗口的当前窗口）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| threshold_id | INTEGER PK | 外键 → thresholds，级联删除 |
+| window_start | INTEGER | 窗口开始时刻 |
+| window_end | INTEGER | 窗口结束时刻，即重置时刻 |
+| count | INTEGER | 窗口内已放行的次数，≥ 0 |
+| enforced_since | INTEGER | 可空；从「未达上限」变为「达到上限」的时刻，用于只触发一次事件 |
+
+只用于 `fixed` 与 `calendar`。`fixed` 的窗口在第一次放行时创建，`window_end = window_start + window_size_ms`；`calendar` 的窗口按时区对齐，跨过边界即换新窗口。
+
+### 2.9 call_threshold_charges（调用与阈值的计费关系）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| request_id | TEXT | 外键 → calls |
+| threshold_id | INTEGER | 外键 → thresholds |
+| charged_at | INTEGER | 计入时刻；滑动窗口按它判断是否仍在窗口内 |
+| refunded_at | INTEGER | 可空；退还计数时填写 |
+
+主键 `(request_id, threshold_id)`，索引 `(threshold_id, charged_at)`。一个调用对一条阈值最多一行，用来保证「只计一次」；滑动窗口的已用量等于窗口内未退还的行数。调用记录按保留期清理时一并删除。
+
+### 2.10 upstream_runtime（上游运行状态快照）
+
+健康状态主要在内存里维护，这张表是落盘的快照，每次状态迁移时写入，进程重启时据此恢复。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| upstream_id | INTEGER PK | 外键 → upstreams，级联删除 |
+| pinned_off | INTEGER | 1 表示人工下架，与自动判定无关 |
+| auto_state | TEXT | `serving` 或 `ejected` |
+| eject_reason | TEXT | 可空；`failure`、`quota_exhausted`、`threshold`、`credential_invalid`、`model_not_found` |
+| ejected_at | INTEGER | 本次下架的开始时刻 |
+| recover_at | INTEGER | 可空；预计恢复时刻（冷却结束、上游重置时间或窗口重置） |
+| consecutive_failures | INTEGER | 连续失败信号数，成功即清零 |
+| consecutive_ejections | INTEGER | 连续下架次数，决定冷却时长 |
+| in_recovery | INTEGER | 1 表示处于恢复期（份额降低） |
+| recovery_successes | INTEGER | 恢期内连续成功次数 |
+| backoff_until | INTEGER | 可空；限流退避截止时刻 |
+| backoff_streak | INTEGER | 连续进入退避的次数 |
+| needs_manual | INTEGER | 1 表示不参与自动恢复 |
+| last_probe_at / last_probe_ok | INTEGER | 最近一次探测的时间与结果 |
+| last_error_hint | TEXT | 最近一次上游错误的一句话摘要，已脱敏，用于看板 |
+
+对外可见的服务状态由这张表推导：`pinned_off = 1` 是「人工下架」；否则 `auto_state` 即「在架」或「下架」；`backoff_until` 晚于当前时刻时在架成员带「限流退避中」标记。
+
+### 2.11 calls 与 call_attempts（调用记录）
+
+calls：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| request_id | TEXT PK | 返回给调用方的请求标识 |
+| started_at / finished_at | INTEGER | |
+| key_id | INTEGER | 可空；鉴权失败时可能没有 |
+| key_name | TEXT | 快照 |
+| token_group_id / model_name | TEXT | 快照；被鉴权或阈值拒绝的调用可能没有 token group |
+| inbound_protocol | TEXT | `openai` 或 `anthropic` |
+| converted | INTEGER | 是否经过协议转换 |
+| switched | INTEGER | 是否发生过切换 |
+| outcome | TEXT | 见 3.3 |
+| http_status | INTEGER | 返回给调用方的状态码 |
+| error_code | TEXT | 可空；TGW 错误码，见 contracts/gateway-api.md |
+| attempt_count | INTEGER | |
+| input_tokens / output_tokens | INTEGER | 上游返回的用量；取不到时为空 |
+| is_probe | INTEGER | 1 表示这是探测请求 |
+
+探测也是一条 `calls` 记录：`key_id` 为空，不对应任何对外 Key；`model_name` 写成 `(探测) <上游名称>`，
+因为它不属于任何 token group，这样在统计与调用日志里不会和真正的模型混在一起；`call_attempts` 里是那一次探测请求。
+上游的阈值已达到上限时探测不会发出，`call_attempts` 为空、`outcome` 是 `rejected_threshold`。
+
+call_attempts：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| request_id | TEXT | 外键 → calls，级联删除 |
+| seq | INTEGER | 第几次尝试，从 1 开始 |
+| upstream_id / upstream_name | INTEGER / TEXT | |
+| started_at / finished_at | INTEGER | |
+| outcome | TEXT | `success`、`failure`、`caller_error`、`rate_limited`、`quota_exhausted`、`credential_invalid`、`model_not_found`、`cancelled`、`midstream_failure` |
+| http_status | INTEGER | 上游返回的状态码，可空 |
+| first_byte_ms | INTEGER | 首字节耗时，可空 |
+| input_tokens / output_tokens | INTEGER | 可空 |
+
+主键 `(request_id, seq)`。请求与响应的正文不记录（Spec FR-053）。
+
+### 2.12 events（事件）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id | INTEGER PK | |
+| at | INTEGER | |
+| type | TEXT | `upstream_ejected`、`upstream_relisted`、`upstream_pinned_off`、`upstream_pinned_on`、`threshold_enforced`、`threshold_recovered`、`threshold_would_enforce`、`config_changed`、`probe_finished` |
+| object_type / object_id | TEXT / INTEGER | 事件指向的对象 |
+| object_name | TEXT | 快照 |
+| reason | TEXT | 原因 |
+| source | TEXT | `auto` 或 `user` |
+| detail | TEXT | JSON，已脱敏 |
+
+## 3. 状态迁移
+
+### 3.1 上游的自动状态
+
+`serving` 与 `ejected` 之间的迁移。括号内是对应的规格条目。
+
+| 当前 | 触发 | 之后 | 附带效果 |
+| --- | --- | --- | --- |
+| serving | 连续失败达到阈值（FR-016） | ejected(`failure`) | `consecutive_ejections` 加 1；`recover_at = 现在 + 冷却时长 × 2^(次数-1)`，上限 10 分钟，再加 0–5 秒抖动（FR-017） |
+| serving | 401 / 403 | ejected(`credential_invalid`) | `needs_manual = 1`，不自动恢复（FR-016） |
+| serving | 404 模型不存在 | ejected(`model_not_found`) | `needs_manual = 1` |
+| serving | 配额耗尽且带重置时间 | ejected(`quota_exhausted`) | `recover_at` = 上游给的重置时间（FR-020） |
+| serving | 配额耗尽且无重置时间 | ejected(`quota_exhausted`) | `recover_at` = 自定义规则的时长，未配置则按故障冷却 |
+| serving | 任一上游阈值达到上限 | ejected(`threshold`) | `recover_at` = 窗口重置时刻（FR-033） |
+| serving | 上游 429 且非配额耗尽 | serving（退避） | `backoff_until` = retry-after 或默认 60 秒；`backoff_streak` 加 1；不计失败（FR-019） |
+| serving（退避） | 退避期间有成功调用 | serving | `backoff_streak` 清零 |
+| serving（退避） | `backoff_streak` 达到 5 | ejected(`failure`) | 按故障冷却处理（FR-019） |
+| ejected(`failure`) | 到达 `recover_at` 后的第一次试探成功 | serving（恢复期） | `in_recovery = 1`，份额降为 20%（FR-018） |
+| ejected(`failure`) | 试探失败 | ejected(`failure`) | `consecutive_ejections` 加 1，冷却继续翻倍（FR-018） |
+| serving（恢复期） | 连续成功达到 5 次 | serving | `in_recovery = 0`，`consecutive_ejections` 清零（FR-018） |
+| serving（恢复期） | 出现失败信号 | ejected(`failure`) | 不需要连续 3 次（FR-018） |
+| ejected(`quota_exhausted` / `threshold`) | 到达 `recover_at` | serving | 不经试探，直接上架（FR-020、FR-033） |
+| ejected(`credential_invalid` / `model_not_found`) | 使用者更新凭据或模型列表，或手动上架 | serving | `needs_manual = 0`，失败计数清零 |
+
+冷却时长的例外：该上游所属的 token group 中已没有任何在架成员时，冷却固定为 30 秒，不翻倍（FR-017）。
+
+### 3.2 人工下架
+
+`pinned_off` 与自动状态正交：人工下架只把 `pinned_off` 置 1，不改动自动状态；人工上架把 `pinned_off` 置 0，并把自动状态重置为 `serving`、清零失败计数。`pinned_off = 1` 期间没有流量，自动判定与探测都不改变它（FR-022）；探测只更新 `last_probe_*`。
+
+### 3.3 一次调用的结果
+
+`success`（调用方收到完整响应）、`failed`（尝试了成员并以失败告终）、`unavailable`（组内没有可承接的成员）、`rejected_auth`、`rejected_model`、`rejected_threshold`、`cancelled`（调用方主动断开）、`midstream_failure`（流式输出开始后中断）。
+
+只有 `success`、`failed`、`unavailable`、`midstream_failure` 与 `cancelled` 会进入对外 Key 阈值的计数；其中 `unavailable` 退还计数（FR-031）。
+
+### 3.4 对外 Key 的状态
+
+`active` → `disabled` → `active` 可往返；任何状态 → `revoked` 单向。
+
+## 4. 阈值的三种窗口如何落到数据上
+
+| 窗口语义 | 使用的表 | 已用量的含义 | 可重试时间 |
+| --- | --- | --- | --- |
+| `fixed` 首次调用起算 | threshold_windows | 当前窗口的 `count` | `window_end`；没有进行中的窗口时为空 |
+| `calendar` 日历对齐 | threshold_windows | 当前对齐窗口的 `count` | 当前对齐窗口的结束时刻 |
+| `sliding` 滑动窗口 | call_threshold_charges | 最近 `window_size_ms` 内未退还的行数 | 最早一条在窗记录的时刻加窗口长度 |
+
+检查与扣减在同一个写事务里完成（FR-030）：读取已用量，判断是否还有额度，有则写入扣减并继续；没有则不写并返回可重试时间。退还把对应行的 `refunded_at` 填上，并把固定窗口与日历窗口的 `count` 减 1。
+
+## 5. 校验规则（来自规格）
+
+- `token_groups.model_name` 全局唯一（FR-002）。
+- `group_members.upstream_model` 必须属于该上游的 `upstream_models`（FR-001、FR-002）。
+- `thresholds.window_size_ms` 为 `calendar` 时必须不超过 24 小时且能整除 24 小时（FR-029）。
+- `settings.log_retention_days` 对应的时长不得短于任何一条在用阈值的窗口长度（FR-060）。
+- 删除上游或 token group 前，必须返回引用它的对外 Key 列表并要求确认（User Story 4 场景 8）。
+- 把阈值上限改到低于当前已用量是允许的，保存后立即视为达到上限（FR-036）。
+- 对外 Key 必须至少绑定一个 token group。
+
+## 6. 保留与清理
+
+- 调用记录（`calls`、`call_attempts`、`call_threshold_charges` 中超过保留期的部分）按 `log_retention_days` 定期删除。
+- `call_threshold_charges` 的删除还要满足：对应阈值不存在，或记录已早于该阈值窗口的长度。清理任务在删除前做这两项判断。
+- 事件的保留期与调用记录相同（规格没有单独规定，这里取相同值，见 `checklists/gateway.md` CHK034）。
+
+## 7. 统计口径
+
+看板的统计直接从 `calls` 聚合，口径如下（对应 `checklists/gateway.md` CHK031、CHK032）：
+
+- **请求总数**：时间范围内所有 `calls` 记录，包含被拒绝的调用与探测。
+- **成功数**：`outcome = success`。**失败数**：`failed`、`unavailable`、`midstream_failure`。被拒绝与调用方取消的调用单独计数，不计入成功率。
+- **切换次数**：`switched = 1` 的调用数（按调用计，不按尝试计）。
+- **token 用量**：`calls` 上的 `input_tokens` 与 `output_tokens` 之和；取不到用量的记录不计入。

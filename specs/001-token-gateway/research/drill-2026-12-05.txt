@@ -1,0 +1,90 @@
+TGW 端到端故障演练记录
+========================
+
+日期：2026-12-05
+命令：go test ./tests/drill/... -count=1 -timeout 20m -v
+环境：Windows Server 2022（本机虚拟机，8 个逻辑处理器）；go version go1.26.11 windows/amd64。
+      可执行文件由演练当场用 go build 构建（未去符号），与 tgw.exe 是同一份代码；
+      网关经环境变量 TGW_LISTEN 监听临时端口，数据目录是临时目录；
+      假上游是 tools/fakeupstream 的三个进程（A、B 为 OpenAI 协议，C 为 Anthropic 协议）。
+参数：演练把冷却起步时长设为 2 秒、上限 8 秒、抖动 0（规格默认是 30 秒、10 分钟、5 秒），
+      SC-001 把各类超时设为下限 1000 毫秒；其余都是规格的默认值。首字节时延测的是本机回环网络上的开销。
+耗时：约 213 秒。
+结果：13 项全部通过。
+
+下面是 go test -v 的完整输出，以 SC- 开头的行是测量结果。
+
+=== RUN   TestSC009Latency
+    latency_test.go:49: SC-009（各 500 次）：直连首字节 P50 532.4µs、P95 1.3722ms；经 TGW P50 5.2507ms、P95 12.7889ms；P95 增加 11.4167ms（上限 100 毫秒）
+--- PASS: TestSC009Latency (4.04s)
+=== RUN   TestS1BasicRelay
+    us2_test.go:31: S1：非流式首字节 6.775ms，流式首字节 6.6723ms，响应头 X-TGW-Request-Id=l0ukife735uvsk7od0k3opldpo
+--- PASS: TestS1BasicRelay (0.03s)
+=== RUN   TestS2SwitchAndFailover
+    us2_test.go:81: SC-002：A 下架后 20 次调用全部成功，A 的请求数保持 4
+--- PASS: TestS2SwitchAndFailover (0.23s)
+=== RUN   TestS3Recovery
+    us2_test.go:132: SC-003：冷却结束到 A 第一次成功承接 23.8205ms（要求不超过 60 秒）
+    us2_test.go:149: S3：连续第二次下架的冷却为 4s（起步 2 秒的 2 倍）
+    us2_test.go:171: SC-003：恢复期间共调用 20 次，失败 0 次
+--- PASS: TestS3Recovery (6.65s)
+=== RUN   TestS4ManualPin
+--- PASS: TestS4ManualPin (0.19s)
+=== RUN   TestS5RateLimitAndQuota
+    us2_test.go:277: S5：等待配额窗口重置，约 60 秒
+--- PASS: TestS5RateLimitAndQuota (62.78s)
+=== RUN   TestS6MidstreamFailure
+--- PASS: TestS6MidstreamFailure (0.04s)
+=== RUN   TestS7AllDown
+    us2_test.go:350: SC-011：全部成员下架时 6.6 毫秒内收到 503，Retry-After=2
+--- PASS: TestS7AllDown (2.39s)
+=== RUN   TestSC001FailoverSuccessRate
+    us2_test.go:447: SC-001 连接失败：50 个样本，调用方不重试时 50 次得到正常结果（100%）
+    us2_test.go:447: SC-001 首字节超时：50 个样本，调用方不重试时 50 次得到正常结果（100%）
+    us2_test.go:447: SC-001 服务端错误：50 个样本，调用方不重试时 50 次得到正常结果（100%）
+    us2_test.go:447: SC-001 凭据失效：50 个样本，调用方不重试时 50 次得到正常结果（100%）
+    us2_test.go:453: SC-001：四类失败合计 200 个样本，成功率 100.00%（目标不低于 99%）
+--- PASS: TestSC001FailoverSuccessRate (55.92s)
+=== RUN   TestS8Threshold
+    us3_test.go:45: S8：前 3 次成功，之后 7 次都被阈值拒绝，上游只收到 3 个请求
+--- PASS: TestS8Threshold (0.09s)
+=== RUN   TestSC004ConcurrentLastQuota
+    us3_test.go:90: SC-004：20 轮，每轮 100 个并发请求争抢最后 1 个额度，恰好 1 个成功
+--- PASS: TestSC004ConcurrentLastQuota (12.56s)
+=== RUN   TestSC005WindowReset
+    us3_test.go:130: 首次调用起算 1 分钟：窗口在 21:44:49.816 结束
+    us3_test.go:130: 滑动窗口 1 分钟：窗口在 21:44:49.887 结束
+    us3_test.go:130: 日历对齐 1 分钟：窗口在 21:44:00.000 结束
+    us3_test.go:141: SC-005：等待窗口结束，约 9 秒
+    us3_test.go:176: SC-005 首次调用起算 1 分钟：窗口结束前被拒绝 818 次；窗口结束后 58.9355ms 第一次被放行（轮询间隔 50 毫秒）
+    us3_test.go:176: SC-005 滑动窗口 1 分钟：窗口结束前被拒绝 819 次；窗口结束后 52.8909ms 第一次被放行（轮询间隔 50 毫秒）
+    us3_test.go:176: SC-005 日历对齐 1 分钟：窗口结束前被拒绝 18 次；窗口结束后 51.4584ms 第一次被放行（轮询间隔 50 毫秒）
+--- PASS: TestSC005WindowReset (60.17s)
+=== RUN   TestS8RestartPersistence
+    us3_test.go:211: S8：进程重启后已用量仍为 2，重置时间仍为 22:44:49
+--- PASS: TestS8RestartPersistence (0.55s)
+=== RUN   TestS10ProtocolConversion
+    us6_test.go:42: S10：OpenAI → Anthropic 转换（stream=false）成功，converted=1
+    us6_test.go:42: S10：OpenAI → Anthropic 转换（stream=true）成功，converted=1
+    us6_test.go:63: S10：组内有同协议成员时，30 轮调用都没有发生转换
+--- PASS: TestS10ProtocolConversion (0.52s)
+PASS
+ok  	tgw/tests/drill	212.938s
+exit=0
+
+================================================================================
+补充记录（2026-12-06）：监听范围的验证
+================================================================================
+
+下面的测试是在上面那次演练之后加入 tests/drill 的，单独运行过一次，结果通过。
+它对应规格 FR-057 与任务 T079 的一半：WSL 与容器里的实际可达性仍然没有验证。
+
+    go test ./tests/drill/... -count=1 -run TestListenAddressScope -v
+
+=== RUN   TestListenAddressScope
+    listen_test.go:68: 监听在 127.0.0.1:5077：经本机地址 192.0.2.10 连接被拒绝
+    listen_test.go:81: 监听在 0.0.0.0:5077：经本机地址 192.0.2.10 可以访问（/api/health 返回 200）
+    listen_test.go:94: 看板的会话接口报告 listenAddress=0.0.0.0 listenPort=5077 isLoopback=false（顶栏据此提示「监听地址不是回环地址」）
+--- PASS: TestListenAddressScope (1.94s)
+PASS
+ok  	tgw/tests/drill	10.306s

@@ -1,0 +1,42 @@
+# 本机私有配置与凭据
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 运行时数据（上游凭据、对外 Key、用量记录）；目录名在技术计划阶段确定后同步
+data/
+
+# Claude Code 本机私有设置（.claude/skills 下的 Spec Kit 技能需要纳入版本管理）
+.claude/settings.local.json
+
+# 调研用的只读源码副本：体积大、可随时删除，对应 commit 见
+# specs/001-token-gateway/research/_meta/clone-manifest-2026-11-28.txt
+.research-scratch/
+
+# 依赖与构建产物
+node_modules/
+.venv/
+__pycache__/
+dist/
+build/
+coverage/
+*.log
+
+# 编译出的可执行文件
+tgw.exe
+*.exe
+
+# 看板的构建产物：只保留占位文件，保证 go:embed 在全新克隆上也能编译
+!web/dist/
+web/dist/*
+!web/dist/.keep
+web/test-results/
+web/playwright-report/
+# 端到端测试用的临时数据目录
+web/.e2e-data/
+
+# 系统文件
+.DS_Store
+Thumbs.db
