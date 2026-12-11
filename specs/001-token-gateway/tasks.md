@@ -276,13 +276,15 @@
 
 按「规格先于实现」追加：使用者发现上游页的「最近探测」只反映手动检测，真实流量下架的上游仍显示几小时前的成功。把这一列改为「最近请求结果」，由真实调用与主动探测共同更新。规格修订见 spec.md FR-042、FR-062，data-model.md 2.10 与 3.2，contracts/dashboard-api.md 第 5 节。
 
-- [ ] T091 迁移 `internal/store/migrations/003_last_request.sql`：`upstream_runtime` 增加 `last_request_at`、`last_request_ok`、`last_request_outcome`，并用已有的 `last_probe_at` / `last_probe_ok` 回填（升级后看板不丢已有信息）
-- [ ] T092 模型与存储：`model.UpstreamRuntime` 改为 `LastRequestAt` / `LastRequestOK` / `LastRequestOutcome`；`internal/store/runtime.go` 的列清单、scan 与 upsert 同步
-- [ ] T093 健康状态机：`Observe` 与 `RecordProbe` 都写入最近请求结果；调用方请求错误与调用方断开不覆盖；人工下架期间只更新该字段
-- [ ] T094 看板：`runtimeView` 输出 `lastRequestAt` / `lastRequestOk` / `lastRequestOutcome`；上游页的列改为「最近请求」，按结果类别显示标签与时间
-- [ ] T095 测试：健康状态机的单元测试覆盖「真实流量更新最近请求结果」与「调用方错误不覆盖」；更新原有对探测字段的断言；`scripts/check.ps1` 全部通过
+- [X] T091 迁移 `internal/store/migrations/003_last_request.sql`：`upstream_runtime` 增加 `last_request_at`、`last_request_ok`、`last_request_outcome`，并用已有的 `last_probe_at` / `last_probe_ok` 回填（升级后看板不丢已有信息）
+- [X] T092 模型与存储：`model.UpstreamRuntime` 改为 `LastRequestAt` / `LastRequestOK` / `LastRequestOutcome`；`internal/store/runtime.go` 的列清单、scan 与 upsert 同步
+- [X] T093 健康状态机：`Observe` 与 `RecordProbe` 都写入最近请求结果；调用方请求错误与调用方断开不覆盖；人工下架期间只更新该字段
+- [X] T094 看板：`runtimeView` 输出 `lastRequestAt` / `lastRequestOk` / `lastRequestOutcome`；上游页的列改为「最近请求」，按结果类别显示标签与时间
+- [X] T095 测试：健康状态机的单元测试覆盖「真实流量更新最近请求结果」与「调用方错误不覆盖」；更新原有对探测字段的断言；`scripts/check.ps1` 全部通过
 
 **Checkpoint**: 用真实调用把上游打下架后，上游页显示该次失败的结果类别与时间，而不是更早的手动检测结果
+
+**验证记录（2026-12-11）**：`scripts/check.ps1` 的 Go 部分全部通过；看板 9 个测试文件 46 个用例通过。新构建的 `tgw.exe` 在临时端口与临时数据目录上对着 mock 上游做了端到端验证：真实调用后 `lastRequestOutcome=success`；手动检测后为 `success`；真实流量连续 3 次 502 后该上游为 `ejected/failure`，`lastRequestOutcome=failure`，页面显示的是这次失败而不是更早的检测成功。
 
 ---
 
