@@ -161,7 +161,9 @@ key_groups：`(key_id, token_group_id)` 联合主键，两列都是外键并级�
 | backoff_until | INTEGER | 可空；限流退避截止时刻 |
 | backoff_streak | INTEGER | 连续进入退避的次数 |
 | needs_manual | INTEGER | 1 表示不参与自动恢复 |
-| last_probe_at / last_probe_ok | INTEGER | 最近一次探测的时间与结果 |
+| last_request_at | INTEGER | 最近一次发往该上游并得到结果的请求的结束时刻（FR-062） |
+| last_request_ok | INTEGER | 该次请求是否成功（2xx 且完整结束） |
+| last_request_outcome | TEXT | 该次请求的结果类别，取值同 `call_attempts.outcome`；人工下架期间或探测被阈值挡下时不会有新值 |
 | last_error_hint | TEXT | 最近一次上游错误的一句话摘要，已脱敏，用于看板 |
 
 对外可见的服务状态由这张表推导：`pinned_off = 1` 是「人工下架」；否则 `auto_state` 即「在架」或「下架」；`backoff_until` 晚于当前时刻时在架成员带「限流退避中」标记。
@@ -247,7 +249,7 @@ call_attempts：
 
 ### 3.2 人工下架
 
-`pinned_off` 与自动状态正交：人工下架只把 `pinned_off` 置 1，不改动自动状态；人工上架把 `pinned_off` 置 0，并把自动状态重置为 `serving`、清零失败计数。`pinned_off = 1` 期间没有流量，自动判定与探测都不改变它（FR-022）；探测只更新 `last_probe_*`。
+`pinned_off` 与自动状态正交：人工下架只把 `pinned_off` 置 1，不改动自动状态；人工上架把 `pinned_off` 置 0，并把自动状态重置为 `serving`、清零失败计数。`pinned_off = 1` 期间没有流量，自动判定与探测都不改变它（FR-022）；探测只更新 `last_request_*`。
 
 ### 3.3 一次调用的结果
 

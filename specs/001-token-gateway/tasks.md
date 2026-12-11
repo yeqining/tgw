@@ -198,7 +198,7 @@
 - [X] T062 [US4] 看板骨架 `web/src/App.tsx`、`web/src/api/client.ts`（自动携带会话令牌与统一错误处理）、`web/src/api/stream.ts`（订阅 `/api/stream`，收到事件后重新拉取）
 - [X] T063 [US4] 引导页 `web/src/pages/Setup.tsx`：没有任何配置时列出接入 agent 之前的步骤（FR-051）
 - [X] T064 [US4] 总览页 `web/src/pages/Overview.tsx`：时间范围筛选与总体指标；按模型的调用量、成功率、切换次数；需人工处理的上游有醒目提示
-- [X] T065 [US4] 上游页 `web/src/pages/Upstreams.tsx`：列表（状态、原因、开始时间、预计恢复时间、连续失败次数、最近探测结果）；新增、编辑（凭据只显示掩码，可重新填写）、删除确认；手动上架与下架；立即检测按钮（接口在 US8 实现，在此之前置灰）；配额耗尽自定义规则；订阅制标识与条款提示（FR-059）
+- [X] T065 [US4] 上游页 `web/src/pages/Upstreams.tsx`：列表（状态、原因、开始时间、预计恢复时间、连续失败次数、最近请求结果（原为最近探测结果，T094 起按 FR-062 改为由真实调用与探测共同更新））；新增、编辑（凭据只显示掩码，可重新填写）、删除确认；手动上架与下架；立即检测按钮（接口在 US8 实现，在此之前置灰）；配额耗尽自定义规则；订阅制标识与条款提示（FR-059）
 - [X] T066 [US4] token group 页 `web/src/pages/Groups.tsx`：成员与各自状态；调用量、成功率、平均耗时与 P95 耗时、切换次数随时间的变化
 - [X] T067 [US4] 对外 Key 页 `web/src/pages/Keys.tsx`：创建时显示一次完整明文并可复制；接入方式（两种协议的地址与常见 agent 的配置示例）；停用、启用、吊销；各阈值用量
 - [X] T068 [US4] 阈值页 `web/src/pages/Thresholds.tsx`：列表、新增、修改、删除；显示已用量、下次重置时间、模式
@@ -230,7 +230,7 @@
 **Independent Test**: 对一个下架的上游点击立即检测，看板显示结果、耗时与消耗；把凭据改错后检测显示凭据失效
 
 - [X] T074 [P] [US8] 探测测试 `internal/probe/probe_test.go` 与集成测试 `tests/integration/us8_probe_test.go`：探测成功使恢复期成员上架；探测失败记一次失败信号；人工下架的上游探测后状态不变；探测计入被探测上游的阈值、不计入任何对外 Key
-- [X] T075 [US8] 立即检测 `internal/probe/probe.go` 与 `POST /api/upstreams/{id}/probe`：使用该上游的协议发一个输出长度最小的请求；结果记入 `calls` 且标记为探测；更新最近探测时间与结果；发现凭据失效时下架并标记需人工处理
+- [X] T075 [US8] 立即检测 `internal/probe/probe.go` 与 `POST /api/upstreams/{id}/probe`：使用该上游的协议发一个输出长度最小的请求；结果记入 `calls` 且标记为探测；更新最近请求时间与结果（T093 起与真实调用共用 `last_request_*`）；发现凭据失效时下架并标记需人工处理
 - [X] T076 [US8] 周期巡检 `internal/probe/scheduler.go`：默认关闭，间隔默认 300 秒，只对处于恢复期的成员发起探测；设置变更后立即生效
 
 **Checkpoint**: 巡检关闭且没有流量时，假上游收到的请求数为 0
@@ -272,7 +272,17 @@
 
 **Checkpoint**: `scripts/check.ps1 -WithDrill` 全部通过；看板 e2e 通过
 
-**Checkpoint**: 全部测试通过；S1 到 S12 都有执行记录
+## 增量任务：上游页展示「最近请求结果」（FR-062，2026-12-11）
+
+按「规格先于实现」追加：使用者发现上游页的「最近探测」只反映手动检测，真实流量下架的上游仍显示几小时前的成功。把这一列改为「最近请求结果」，由真实调用与主动探测共同更新。规格修订见 spec.md FR-042、FR-062，data-model.md 2.10 与 3.2，contracts/dashboard-api.md 第 5 节。
+
+- [ ] T091 迁移 `internal/store/migrations/003_last_request.sql`：`upstream_runtime` 增加 `last_request_at`、`last_request_ok`、`last_request_outcome`，并用已有的 `last_probe_at` / `last_probe_ok` 回填（升级后看板不丢已有信息）
+- [ ] T092 模型与存储：`model.UpstreamRuntime` 改为 `LastRequestAt` / `LastRequestOK` / `LastRequestOutcome`；`internal/store/runtime.go` 的列清单、scan 与 upsert 同步
+- [ ] T093 健康状态机：`Observe` 与 `RecordProbe` 都写入最近请求结果；调用方请求错误与调用方断开不覆盖；人工下架期间只更新该字段
+- [ ] T094 看板：`runtimeView` 输出 `lastRequestAt` / `lastRequestOk` / `lastRequestOutcome`；上游页的列改为「最近请求」，按结果类别显示标签与时间
+- [ ] T095 测试：健康状态机的单元测试覆盖「真实流量更新最近请求结果」与「调用方错误不覆盖」；更新原有对探测字段的断言；`scripts/check.ps1` 全部通过
+
+**Checkpoint**: 用真实调用把上游打下架后，上游页显示该次失败的结果类别与时间，而不是更早的手动检测结果
 
 ---
 

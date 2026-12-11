@@ -87,13 +87,15 @@
     "effectiveState": "serving|ejected|pinned_off", "reason": null, "since": null,
     "recoverAt": null, "backoffUntil": null, "consecutiveFailures": 0,
     "consecutiveEjections": 0, "inRecovery": false, "needsManual": false,
-    "lastProbeAt": null, "lastProbeOk": null, "lastErrorHint": null
+    "lastRequestAt": null, "lastRequestOk": null, "lastRequestOutcome": null, "lastErrorHint": null
   },
   "groups": [{"id": 1, "modelName": ""}],
   "thresholds": ["第 8 节的阈值对象，含用量"],
   "createdAt": 0, "updatedAt": 0
 }
 ```
+
+`runtime` 里的最近请求结果由真实调用与主动探测共同更新（规格 FR-062）：`lastRequestAt` 是该次请求的结束时刻，`lastRequestOk` 表示是否成功，`lastRequestOutcome` 是结果类别（取值同调用记录里每次尝试的 `outcome`）。调用方请求错误、调用方断开，以及因阈值达到上限而没有发出的请求不更新它。上游从未被请求过时三个字段都是 `null`。
 
 新增上游的请求体：`name`、`baseUrl`、`protocol`、`credential`、`models` 必填，其余可选。修改时 `credential` 留空表示不修改；`connectTimeoutMs` 与 `responseTimeoutMs` 传 `0` 表示恢复全局默认。修改凭据或模型列表会清除 `needsManual` 并把该上游重新上架（Spec 状态迁移表）。`probe` 的响应：`{"ok": true, "status": 200, "durationMs": 0, "inputTokens": 0, "outputTokens": 0, "errorHint": null}`。
 
