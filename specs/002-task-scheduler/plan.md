@@ -34,7 +34,7 @@ agent 适配通过启动子进程与环境变量完成，不依赖任何 agent �
 
 **Testing**: 调度器的单元与集成测试用可推进的假时钟加一个假 agent（`tools/fakeagent`，按脚本决定退出码、
 调用网关的次数与每次调用的结果）；看板用组件测试与端到端冒烟；真实 Claude Code 的冒烟作为发布前的最后一道验证。
-实现之前先做两项对真实 agent 的验证（tasks.md 的 T01、T02）：Codex 的非交互模式与会话续接；Claude Code 的自定义请求头与 `stream-json` 事件结构。
+实现之前先做两项对真实 agent 的验证（tasks.md 的 T101、T102）：Codex 的非交互模式与会话续接；Claude Code 的自定义请求头与 `stream-json` 事件结构。
 
 **Target Platform**: 与 v0.1 相同（Windows、Linux、macOS 的 64 位桌面系统，单个可执行文件）。
 启动子进程、终止进程组、扫描 PATH 的代码按平台各写一份（`_windows.go` 与 `_other.go`）。
@@ -91,8 +91,9 @@ specs/002-task-scheduler/
 ```text
 cmd/tgw/              程序入口。v0.2 新增子命令分发：无参数为启动服务，`tgw task ...` 为命令行
 internal/scheduler/   调度器：任务状态机、排队与挑选、让路规则、重试计时、额度判定、重启恢复
-internal/agent/       agent 定义、本机扫描（PATH 与常见安装位置）、启动命令行模板、平台相关的进程启动与终止
-internal/taskstore/   任务、执行、任务事件、agent 定义的读写（与 internal/store 共用同一个 SQLite 连接）
+internal/agent/       agent 定义、本机扫描（PATH 与常见安装位置）、启动命令行模板、各 agent 的适配器
+internal/store/       v0.1 的存储层。v0.2 在这里新增迁移 004 与任务、执行、任务事件、agent 定义的读写
+                      （与 calls、issued_keys 共用同一个 SQLite 连接与事务；不另拆包）
 internal/taskexec/    执行器：启动 agent 进程、注入环境变量、采集输出、等待退出、超时终止
 internal/admin/       看板后端接口。v0.2 新增 /api/tasks、/api/agents、调度设置
 internal/gateway/     v0.1 的转发编排。v0.2 只加一处：从请求头读出执行标识写进调用记录
@@ -108,6 +109,9 @@ web/src/pages/        新增 Tasks.tsx（任务看板）与 Agents.tsx（agent �
 所以接口响应时间不依赖调度器当时的忙碌程度（FR-109 的 2 秒目标由此保证）。
 `taskexec` 只负责「启动一个进程并盯着它」，不知道任务状态机；它把进程退出、输出行、超时报告给 `scheduler`。
 `gateway` 对执行标识的处理只有三行（读请求头、写进 `call`），不让网关依赖调度器。
+
+任务的读写放在现有的 `store` 包里而不是另拆一个：四张新表与 `calls`、`issued_keys`、`settings` 在同一个数据库文件里，
+状态迁移要和事件插入在同一个事务里完成，agent 的 Key 留存要复用 `store.keys` 的创建逻辑。拆开只会带来重复的连接管理或循环依赖。
 
 ## 设计
 
@@ -223,7 +227,7 @@ agent 级的并发上限是附加约束：某个 agent 的上限为 2 时，即�
 **为什么不用进程退出码判断额度不足**：research 的实测显示，Claude Code 被阈值拒绝时退出码为 1、`is_error` 为真，
 但 `subtype` 仍是 `success`，输出文本里也没有稳定的机器可读标记。其他失败（代码写错）同样是退出码 1。两者无法靠退出码区分。
 
-**待验证（T02，排在实现之前）**：用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端，确认三件事：
+**待验证（T102，排在实现之前）**：用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端，确认三件事：
 (a) 设置 `ANTHROPIC_CUSTOM_HEADERS` 后每个请求都带上 `X-TGW-Task-Run`；
 (b) 该变量的多行格式（同时带多个请求头）是否被接受；
 (c) `--output-format stream-json` 的首个 `system/init` 事件里 `session_id` 字段的名字与位置。
@@ -273,15 +277,15 @@ agent 种类登记在一张表里，新增一种 agent 就是加一行（名称�
 | 用途 | 参数或环境变量 |
 | --- | --- |
 | 非交互单次执行 | `-p` |
-| 输出格式 | `--output-format stream-json --verbose`（逐行 JSON 事件，便于采集工具调用与结果；事件结构见 T02 的验证项 (c)） |
+| 输出格式 | `--output-format stream-json --verbose`（逐行 JSON 事件，便于采集工具调用与结果；事件结构见 T102 的验证项 (c)） |
 | 续接会话 | `--resume <session-id>`（首次执行不带；`-p` 下保留上下文已实测） |
 | 跳过权限确认 | `--dangerously-skip-permissions` |
 | 隔离配置 | `CLAUDE_CONFIG_DIR` 指向 `data/agents/<agent名>/config`（已实测可用） |
 | 指向 TGW | `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`、`ANTHROPIC_AUTH_TOKEN=<对外 Key>`（已实测可用） |
-| 执行标识 | `ANTHROPIC_CUSTOM_HEADERS=X-TGW-Task-Run: <runID>`（待 T02 验证，降级方案见第 5 节） |
+| 执行标识 | `ANTHROPIC_CUSTOM_HEADERS=X-TGW-Task-Run: <runID>`（待 T102 验证，降级方案见第 5 节） |
 | 工作目录 | 进程的当前目录设为任务的工作目录 |
 
-会话标识计划从输出流的第一个 `system/init` 事件里取（字段名与位置由 T02 核实），记在任务上，供 `--resume` 使用。
+会话标识计划从输出流的第一个 `system/init` 事件里取（字段名与位置由 T102 核实），记在任务上，供 `--resume` 使用。
 对外 Key 经环境变量进入子进程，不出现在命令行里（命令行可能被其他进程看到），也不写进 agent 的配置文件。
 
 **凭据为什么走环境变量而不是 `--settings`**：`--settings` 需要写一个 JSON 文件，Key 会落盘；环境变量只存在于子进程的内存里。
@@ -338,8 +342,8 @@ v0.1 的监听地址本来就持久化在这张表里，所以不需要新增任
 
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
-| `ANTHROPIC_CUSTOM_HEADERS` 不随请求带出，或格式不符 | 额度判定无法按执行标识精确关联调用记录 | T02 排在最前面验证；不成立时走第 5 节的降级方案（会话标识 + 时间窗反查） |
-| Codex 的非交互模式、会话续接、自定义请求头未验证 | Codex 适配器可能做不出来 | T01 验证；不成立时 v0.2 首批只支持 Claude Code，Codex 标为「扫描到但不可启用」，规格的 FR-103 相应修订 |
+| `ANTHROPIC_CUSTOM_HEADERS` 不随请求带出，或格式不符 | 额度判定无法按执行标识精确关联调用记录 | T102 排在最前面验证；不成立时走第 5 节的降级方案（会话标识 + 时间窗反查） |
+| Codex 的非交互模式、会话续接、自定义请求头未验证 | Codex 适配器可能做不出来 | T101 验证；不成立时 v0.2 首批只支持 Claude Code，Codex 标为「扫描到但不可启用」，规格的 FR-103 相应修订 |
 | agent 的输出格式随版本变化（事件字段改名） | 会话标识取不到，续接失败 | 适配器对事件解析做容错：取不到会话标识时任务仍可执行，只是续接会从头开始并记录这一事实（FR-123） |
 | 终止 agent 进程后子进程残留（agent 启动的 shell、测试进程） | 占用资源，或继续消耗额度 | 按平台用进程组/job object 终止整棵进程树；在假 agent 里启动一个长 sleep 的子进程来验证 |
 | 使用者自己也在用同一个 agent（同一个可执行文件） | 不冲突：TGW 启动的执行用独立的 `CLAUDE_CONFIG_DIR` 与注入的环境变量，使用者自己的登录状态与会话不受影响 | 已在 research 中实测；写进用户文档 |
