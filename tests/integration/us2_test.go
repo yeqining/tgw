@@ -532,8 +532,8 @@ func TestUS2ManualPin(t *testing.T) {
 	if !probe.OK || probe.Status != 200 {
 		t.Errorf("探测应当成功：%+v", probe)
 	}
-	if rt := e.Runtime(ua); !rt.PinnedOff || rt.AutoState != model.AutoEjected || rt.LastProbeOK == nil || !*rt.LastProbeOK {
-		t.Errorf("探测成功不应解除人工下架，也不应改动自动状态，但应记录探测结果：%+v", rt)
+	if rt := e.Runtime(ua); !rt.PinnedOff || rt.AutoState != model.AutoEjected || rt.LastRequestOK == nil || !*rt.LastRequestOK {
+		t.Errorf("探测成功不应解除人工下架，也不应改动自动状态，但应记录最近请求结果：%+v", rt)
 	}
 	hits := a.Requests()
 	for i := 0; i < 10; i++ {

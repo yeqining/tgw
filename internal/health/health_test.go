@@ -332,8 +332,8 @@ func TestManualPinIsOrthogonal(t *testing.T) {
 		t.Errorf("人工下架期间自动判定不应生效：%+v", f.get(1))
 	}
 	f.m.RecordProbe(1, signals.Result{Kind: signals.KindSuccess})
-	if !f.get(1).PinnedOff || f.get(1).LastProbeOK == nil {
-		t.Error("探测成功不应解除人工下架，但应记录探测结果")
+	if !f.get(1).PinnedOff || f.get(1).LastRequestOK == nil {
+		t.Error("探测成功不应解除人工下架，但应记录最近请求结果")
 	}
 	f.m.Pin(1, false)
 	if r := f.get(1); r.PinnedOff || r.AutoState != model.AutoServing || r.ConsecutiveFailures != 0 {
@@ -365,7 +365,7 @@ func TestProbeAndReload(t *testing.T) {
 	f.fail(1, 3)
 	f.clock.Advance(40 * time.Second)
 	f.m.RecordProbe(1, signals.Result{Kind: signals.KindSuccess})
-	if r := f.get(1); r.AutoState != model.AutoServing || !r.InRecovery || r.LastProbeOK == nil || !*r.LastProbeOK || r.LastProbeAt == nil {
+	if r := f.get(1); r.AutoState != model.AutoServing || !r.InRecovery || r.LastRequestOK == nil || !*r.LastRequestOK || r.LastRequestAt == nil {
 		t.Errorf("探测成功应使冷却结束的成员上架：%+v", r)
 	}
 	f.fail(1, 1)
@@ -382,6 +382,9 @@ func TestProbeAndReload(t *testing.T) {
 	if got := g.Get(1); got == nil || got.ConsecutiveEjections != 2 || got.AutoState != model.AutoEjected {
 		t.Errorf("重启后应恢复运行状态：%+v", got)
 	}
+	if got := g.Get(1); got == nil || got.LastRequestOutcome != model.AttemptFailure || got.LastRequestOK == nil || *got.LastRequestOK {
+		t.Errorf("重启后应恢复最近请求结果：%+v", got)
+	}
 	// 配置变化后，被删除上游的状态会被丢弃。
 	delete(f.snap.Upstreams, 3)
 	f.m.Sync()
@@ -390,5 +393,42 @@ func TestProbeAndReload(t *testing.T) {
 	}
 	if f.m.Get(99) != nil {
 		t.Error("未知上游不应有运行状态")
+	}
+}
+
+// TestLastRequestResult 对应规格 FR-062：最近请求结果由真实流量更新，调用方错误与断开不覆盖。
+func TestLastRequestResult(t *testing.T) {
+	f := newFixture(t)
+	if r := f.get(1); r.LastRequestAt != nil || r.LastRequestOK != nil || r.LastRequestOutcome != "" {
+		t.Errorf("从未被请求的上游不应有最近请求结果：%+v", r)
+	}
+	start := f.clock.Now()
+	f.fail(1, 1)
+	f.clock.Advance(5 * time.Second)
+	f.m.Observe(1, signals.Result{Kind: signals.KindRateLimited})
+	if r := f.get(1); r.LastRequestOutcome != model.AttemptRateLimited || r.LastRequestOK == nil || *r.LastRequestOK ||
+		r.LastRequestAt == nil || *r.LastRequestAt != start+5_000 {
+		t.Errorf("瞬时限流应覆盖为最近请求结果：%+v", r)
+	}
+	// 调用方请求错误与断开不是上游的证据，不覆盖上一条记录。
+	f.m.Observe(1, signals.Result{Kind: signals.KindCallerError})
+	f.m.Observe(1, signals.Result{Kind: signals.KindCancelled})
+	if r := f.get(1); r.LastRequestOutcome != model.AttemptRateLimited || r.LastRequestAt == nil || *r.LastRequestAt != start+5_000 {
+		t.Errorf("调用方错误与断开不应覆盖最近请求结果：%+v", r)
+	}
+	// 成功覆盖失败。
+	f.clock.Advance(1 * time.Second)
+	f.ok(1, 1)
+	if r := f.get(1); r.LastRequestOutcome != model.AttemptSuccess || r.LastRequestOK == nil || !*r.LastRequestOK ||
+		r.LastRequestAt == nil || *r.LastRequestAt != start+6_000 {
+		t.Errorf("成功应覆盖为最近请求结果：%+v", r)
+	}
+	// 人工下架期间没有流量，探测仍更新最近请求结果。
+	f.m.Pin(1, true)
+	f.clock.Advance(1 * time.Second)
+	f.m.RecordProbe(1, signals.Result{Kind: signals.KindCredentialInvalid, Hint: "401"})
+	if r := f.get(1); !r.PinnedOff || r.AutoState != model.AutoServing ||
+		r.LastRequestOutcome != model.AttemptCredentialFail || r.LastRequestOK == nil || *r.LastRequestOK {
+		t.Errorf("人工下架期间探测应只更新最近请求结果：%+v", r)
 	}
 }

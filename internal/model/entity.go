@@ -251,9 +251,11 @@ type UpstreamRuntime struct {
 	BackoffUntil         *int64      `json:"backoffUntil"`
 	BackoffStreak        int         `json:"backoffStreak"`
 	NeedsManual          bool        `json:"needsManual"`
-	LastProbeAt          *int64      `json:"lastProbeAt"`
-	LastProbeOK          *bool       `json:"lastProbeOk"`
-	LastErrorHint        string      `json:"lastErrorHint"`
+	// 最近一次发往该上游并得到结果的请求（真实调用与主动探测都算，规格 FR-062）。
+	LastRequestAt      *int64         `json:"lastRequestAt"`
+	LastRequestOK      *bool          `json:"lastRequestOk"`
+	LastRequestOutcome AttemptOutcome `json:"lastRequestOutcome"`
+	LastErrorHint      string         `json:"lastErrorHint"`
 }
 
 // Effective 返回此刻对外可见的服务状态。

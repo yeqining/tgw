@@ -101,7 +101,7 @@ func TestStreamPushesChanges(t *testing.T) {
 	e.wants(e.API(http.MethodPost, "/api/upstreams/"+strconv.FormatInt(ub, 10)+"/unpin", nil), http.StatusOK, "手动上架")
 	expect("手动上架之后", 5*time.Second, "runtime.changed")
 
-	// 立即检测：探测计入调用记录，运行状态（最近探测结果）也变了。
+	// 立即检测：探测计入调用记录，运行状态（最近请求结果）也变了。
 	e.wants(e.API(http.MethodPost, "/api/upstreams/"+strconv.FormatInt(ub, 10)+"/probe", nil), http.StatusOK, "立即检测")
 	expect("检测之后", 5*time.Second, "calls.changed", "runtime.changed")
 

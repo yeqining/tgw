@@ -125,8 +125,9 @@ type runtimeView struct {
 	ConsecutiveEjections int                  `json:"consecutiveEjections"`
 	InRecovery           bool                 `json:"inRecovery"`
 	NeedsManual          bool                 `json:"needsManual"`
-	LastProbeAt          *int64               `json:"lastProbeAt"`
-	LastProbeOk          *bool                `json:"lastProbeOk"`
+	LastRequestAt        *int64               `json:"lastRequestAt"`
+	LastRequestOk        *bool                `json:"lastRequestOk"`
+	LastRequestOutcome   model.AttemptOutcome `json:"lastRequestOutcome,omitempty"`
 	LastErrorHint        string               `json:"lastErrorHint"`
 }
 
@@ -138,7 +139,8 @@ func (a *API) runtimeView(id int64) runtimeView {
 	v := runtimeView{EffectiveState: rt.Effective(a.Clock.Now()), Reason: string(rt.EjectReason), Since: rt.EjectedAt,
 		RecoverAt: rt.RecoverAt, BackoffUntil: rt.BackoffUntil, ConsecutiveFailures: rt.ConsecutiveFailures,
 		ConsecutiveEjections: rt.ConsecutiveEjections, InRecovery: rt.InRecovery, NeedsManual: rt.NeedsManual,
-		LastProbeAt: rt.LastProbeAt, LastProbeOk: rt.LastProbeOK, LastErrorHint: rt.LastErrorHint}
+		LastRequestAt: rt.LastRequestAt, LastRequestOk: rt.LastRequestOK, LastRequestOutcome: rt.LastRequestOutcome,
+		LastErrorHint: rt.LastErrorHint}
 	if v.EffectiveState != model.StateEjected {
 		v.Reason = ""
 	}

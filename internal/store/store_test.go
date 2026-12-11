@@ -255,9 +255,12 @@ func TestRuntimeAndSnapshot(t *testing.T) {
 	th, _ := s.CreateThreshold(ctx, ThresholdInput{OwnerType: model.OwnerIssuedKey, OwnerID: k.ID, Name: "t", WindowKind: model.WindowSliding, WindowSizeMS: model.HourMS, LimitCount: 5, Mode: mode0()})
 
 	rt := &model.UpstreamRuntime{UpstreamID: u.ID, AutoState: model.AutoEjected, EjectReason: model.ReasonFailure,
-		ConsecutiveFailures: 3, ConsecutiveEjections: 2, NeedsManual: true, LastErrorHint: "boom"}
+		ConsecutiveFailures: 3, ConsecutiveEjections: 2, NeedsManual: true, LastErrorHint: "boom",
+		LastRequestOutcome: model.AttemptFailure}
 	at := s.Now()
-	rt.EjectedAt, rt.RecoverAt = &at, &at
+	rt.EjectedAt, rt.RecoverAt, rt.LastRequestAt = &at, &at, &at
+	ok := false
+	rt.LastRequestOK = &ok
 	if err := s.SaveRuntime(ctx, rt); err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +268,10 @@ func TestRuntimeAndSnapshot(t *testing.T) {
 	if err != nil || loaded[u.ID] == nil || loaded[u.ID].ConsecutiveEjections != 2 || loaded[u.ID].EjectReason != model.ReasonFailure ||
 		loaded[u.ID].RecoverAt == nil || !loaded[u.ID].NeedsManual {
 		t.Errorf("运行状态没有正确落盘：%v %+v", err, loaded[u.ID])
+	}
+	if got := loaded[u.ID]; got.LastRequestAt == nil || *got.LastRequestAt != at || got.LastRequestOK == nil || *got.LastRequestOK ||
+		got.LastRequestOutcome != model.AttemptFailure {
+		t.Errorf("最近请求结果没有正确落盘：%+v", got)
 	}
 
 	snap, err := s.LoadSnapshot(ctx, 7)

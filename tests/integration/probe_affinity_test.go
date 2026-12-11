@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func TestUS8Probe(t *testing.T) {
 	if r := e.probe(uid); !r.OK {
 		t.Errorf("冷却结束后的探测应成功：%+v", r)
 	}
-	if rt := e.Runtime(uid); rt.AutoState != model.AutoServing || !rt.InRecovery || rt.LastProbeOK == nil || !*rt.LastProbeOK {
+	if rt := e.Runtime(uid); rt.AutoState != model.AutoServing || !rt.InRecovery || rt.LastRequestOK == nil || !*rt.LastRequestOK {
 		t.Errorf("探测成功应使冷却结束的成员上架：%+v", rt)
 	}
 
@@ -169,8 +170,8 @@ func TestUS8Scheduler(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		return e.Runtime(uid).AutoState == model.AutoServing
 	})
-	if rt := e.Runtime(uid); !rt.InRecovery || rt.LastProbeAt == nil {
-		t.Errorf("巡检的成功探测应让上游上架并记录探测时间：%+v", rt)
+	if rt := e.Runtime(uid); !rt.InRecovery || rt.LastRequestAt == nil {
+		t.Errorf("巡检的成功探测应让上游上架并记录最近请求时间：%+v", rt)
 	}
 	scheduler.Stop()
 
@@ -185,6 +186,94 @@ func TestUS8Scheduler(t *testing.T) {
 	}
 	if rt := e.Runtime(uid); rt.AutoState == model.AutoEjected {
 		t.Log("上游仍在等待试探（符合预期：巡检关闭）")
+	}
+}
+
+// TestLastRequestShownOnDashboard 对应规格 FR-062 与 tasks.md T095 的 Checkpoint：
+// 真实调用把上游打下架后，看板接口给出的最近请求结果是这次失败，而不是更早的手动检测结果。
+func TestLastRequestShownOnDashboard(t *testing.T) {
+	e := New(t)
+	f, uid, key := e.solo("lr")
+	type runtimeView struct {
+		LastRequestAt      *int64  `json:"lastRequestAt"`
+		LastRequestOk      *bool   `json:"lastRequestOk"`
+		LastRequestOutcome *string `json:"lastRequestOutcome"`
+	}
+	view := func() runtimeView {
+		e.t.Helper()
+		var ups []struct {
+			Runtime runtimeView `json:"runtime"`
+		}
+		e.decode(e.API(http.MethodGet, "/api/upstreams", nil), &ups)
+		if len(ups) != 1 {
+			e.t.Fatalf("应恰好列出一个上游，得到 %d", len(ups))
+		}
+		return ups[0].Runtime
+	}
+	if v := view(); v.LastRequestAt != nil || v.LastRequestOk != nil || v.LastRequestOutcome != nil {
+		t.Fatalf("从未被请求的上游不应有最近请求结果：%+v", v)
+	}
+
+	// 真实调用成功。
+	e.wants(e.Chat(key, "lr", false), http.StatusOK, "成功的调用")
+	if v := view(); v.LastRequestAt == nil || v.LastRequestOk == nil || !*v.LastRequestOk || *v.LastRequestOutcome != "success" {
+		t.Errorf("成功的调用应写入最近请求结果：%+v", v)
+	}
+
+	// 手动检测是更早的一次记录；随后的真实流量要覆盖它。
+	e.Advance(time.Minute)
+	if r := e.probe(uid); !r.OK {
+		t.Fatalf("检测应成功：%+v", r)
+	}
+	e.Advance(time.Minute)
+
+	// 真实调用把上游打下架（单成员组，三次失败后下架）。
+	f.Set(fakeupstream.ModeStatus500)
+	e.until("上游因故障下架", 10, func() bool {
+		e.wants(e.Chat(key, "lr", false), http.StatusBadGateway, "失败的调用")
+		return e.Runtime(uid).AutoState == model.AutoEjected
+	})
+	v := view()
+	if v.LastRequestAt == nil || v.LastRequestOk == nil || *v.LastRequestOk || *v.LastRequestOutcome != "failure" {
+		t.Errorf("真实流量下架后，最近请求结果应是这次失败而不是更早的检测：%+v", v)
+	}
+	last := e.LastCall()
+	if v.LastRequestAt != nil && last.Attempts != nil && len(last.Attempts) > 0 {
+		if got, want := *v.LastRequestAt, last.Attempts[len(last.Attempts)-1].FinishedAt; got != want {
+			t.Errorf("最近请求时刻应是最后一次尝试的结束时刻：得到 %d，应为 %d", got, want)
+		}
+	}
+
+	// 调用方请求错误不覆盖上一条记录：换成一个总是返回 400 的上游，再发一次调用。
+	bad := e.Custom("bad", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":{"message":"messages: required","type":"invalid_request_error"}}`)
+	})
+	ubad := e.AddUpstream("bad", bad.URL(), model.ProtocolOpenAI, modelFake)
+	gbad := e.AddGroup("lr-bad", Member{Upstream: ubad, Model: modelFake})
+	_, kbad := e.AddKey("key-lr-bad", gbad)
+	viewOf := func(name string) runtimeView {
+		e.t.Helper()
+		var ups []struct {
+			Name    string      `json:"name"`
+			Runtime runtimeView `json:"runtime"`
+		}
+		e.decode(e.API(http.MethodGet, "/api/upstreams", nil), &ups)
+		for _, u := range ups {
+			if u.Name == name {
+				return u.Runtime
+			}
+		}
+		e.t.Fatalf("没有列出上游 %s", name)
+		return runtimeView{}
+	}
+	if v := viewOf("bad"); v.LastRequestAt != nil || v.LastRequestOk != nil || v.LastRequestOutcome != nil {
+		t.Fatalf("从未被请求的上游不应有最近请求结果：%+v", v)
+	}
+	e.wants(e.Chat(kbad, "lr-bad", false), http.StatusBadRequest, "被上游拒绝的请求")
+	if v := viewOf("bad"); v.LastRequestAt != nil || v.LastRequestOk != nil || v.LastRequestOutcome != nil {
+		t.Errorf("调用方请求错误不应写入最近请求结果：%+v", v)
 	}
 }
 

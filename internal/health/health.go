@@ -255,10 +255,22 @@ func (m *Manager) Observe(id int64, res signals.Result) {
 	default:
 		// 调用方请求错误与调用方断开不改变上游状态。
 	}
+	m.recordRequestLocked(r, now, res)
 	cp := r.UpstreamRuntime
 	m.emitLocked(&cp, nil)
 	m.mu.Unlock()
 	m.flush()
+}
+
+// recordRequestLocked 记录「最近请求结果」（规格 FR-062）：真实调用与主动探测共用。
+// 调用方请求错误与调用方断开不是上游的证据，不覆盖上一条记录。
+func (m *Manager) recordRequestLocked(r *runtime, now int64, res signals.Result) {
+	switch res.Kind {
+	case signals.KindCallerError, signals.KindCancelled:
+		return
+	}
+	at, ok := now, res.Kind == signals.KindSuccess
+	r.LastRequestAt, r.LastRequestOK, r.LastRequestOutcome = &at, &ok, res.Kind.AttemptOutcome()
 }
 
 // onSuccessLocked 处理一次成功：清零失败计数，完成或推进恢复期（规格 FR-016、FR-018、FR-019）。
@@ -380,12 +392,10 @@ func (m *Manager) Relist(id int64, reason string) {
 
 // RecordProbe 记录一次探测的结果。探测与真实流量走同一套归类：
 // 成功可以让冷却结束的成员上架；故障、瞬时限流、配额耗尽、凭据失效各自按对应规则处理；
-// 人工下架的成员只更新探测字段，状态不变（规格 FR-022、FR-025）。
+// 人工下架的成员只更新最近请求结果，状态不变（规格 FR-022、FR-025、FR-062）。
 func (m *Manager) RecordProbe(id int64, res signals.Result) {
 	m.apply(id, func(r *runtime, now int64) {
-		at := now
-		ok := res.Kind == signals.KindSuccess
-		r.LastProbeAt, r.LastProbeOK = &at, &ok
+		m.recordRequestLocked(r, now, res)
 		if r.PinnedOff {
 			return
 		}
@@ -600,15 +610,15 @@ func (m *Manager) deliver(runtimes []*model.UpstreamRuntime, events []*model.Eve
 func cloneRuntime(src *model.UpstreamRuntime, id int64) *model.UpstreamRuntime {
 	cp := *src
 	cp.UpstreamID = id
-	for _, p := range []**int64{&cp.EjectedAt, &cp.RecoverAt, &cp.BackoffUntil, &cp.LastProbeAt} {
+	for _, p := range []**int64{&cp.EjectedAt, &cp.RecoverAt, &cp.BackoffUntil, &cp.LastRequestAt} {
 		if *p != nil {
 			v := **p
 			*p = &v
 		}
 	}
-	if cp.LastProbeOK != nil {
-		v := *cp.LastProbeOK
-		cp.LastProbeOK = &v
+	if cp.LastRequestOK != nil {
+		v := *cp.LastRequestOK
+		cp.LastRequestOK = &v
 	}
 	return &cp
 }
