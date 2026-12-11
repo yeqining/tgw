@@ -1,0 +1,291 @@
+# Tasks: 长任务调度平台——把 agent 当作可调度的执行单元
+
+**Input**: Design documents from `/specs/002-task-scheduler/`
+
+**Prerequisites**: [plan.md](plan.md)（必需）、[spec.md](spec.md)（必需，用户故事）、[data-model.md](data-model.md)（必需，状态机与让路规则）、[contracts/](contracts/)（必需）、[research/](research/)（agent 的实测依据）
+
+**Tests**: 包含测试任务。让路规则、额度判定、重启恢复是整个功能里最容易出错的部分，所以这三块都先写测试、确认失败后再实现。
+
+**Organization**: 任务按用户故事分组。Phase 1 是对真实 agent 的两项验证，结论可能改变后面的做法，所以排在最前面。
+
+## Format: `[ID] [P?] [Story] Description`
+
+- **[P]**: 可以并行执行（改动的文件互不重叠，且不依赖未完成的任务）
+- **[Story]**: 任务所属的用户故事（US1 到 US5，对应 spec.md）
+- 每条任务都写明文件路径
+- 编号从 T101 起，接续 v0.1 的 T001 到 T095
+
+## Path Conventions
+
+- 后端：`cmd/tgw/`、`internal/<包>/`，单元测试与被测代码同目录（`*_test.go`）
+- 集成测试：`tests/integration/`；端到端演练：`tests/drill/`
+- 看板：`web/src/`；组件测试 `web/src/**/*.test.tsx`；端到端 `web/e2e/`
+- 假 agent：`tools/fakeagent/`（假上游沿用 v0.1 的 `tools/fakeupstream/`）
+
+路径以 plan.md 的 Project Structure 为准。
+
+---
+
+## Phase 1: 对真实 agent 的验证（阻塞性前置）
+
+**Purpose**: plan.md 里有两项设计依赖真实 agent 的行为，但还没有实测。它们的结论决定后面怎么实现，所以排在一切之前。
+
+**⚠ CRITICAL**: 这两项没有结论之前不要开始 Phase 3 及之后的实现。结论写回 research/2026-12-11-probe.md。
+
+- [ ] T101 验证 Claude Code 的自定义请求头与事件结构：按 research/2026-12-11-probe.md 第 7 节记录的步骤，用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端（不触碰真实上游）运行 `claude -p … --output-format stream-json --verbose --dangerously-skip-permissions`，确认 (a) 设置 `ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <值>"` 后每个请求都带这个请求头；(b) 该变量多行写法（同时带多个请求头）是否被接受；(c) 首个 `system/init` 事件里会话标识的字段名；(d) 子 agent（Task 工具）发起的请求是否也带这个请求头。把结果写进 research 第 7 节。(a) 不成立时在 plan.md 第 5 节把降级方案改为主方案，再继续
+- [ ] T102 验证 Codex 的非交互模式：确认 `codex exec`（或等价子命令）的无人值守执行方式、如何指向自定义接口地址与 Key、如何续接会话、如何附加自定义请求头、结构化输出里会话标识的位置。能确认的写进 research 第 2、4 节；确认不了的，在 spec.md 的 Assumptions 把 v0.2 首批适配范围改为只有 Claude Code，并把 FR-103 的「至少认识两种」改为「认识 Claude Code，Codex 能扫到但标为暂不可启用」
+
+**Checkpoint**: research 第 7 节有 T101 的四个结论；plan.md 第 5、8 节与实现一致（要么请求头方案，要么降级方案）
+
+---
+
+## Phase 2: Foundational（阻塞性前置）
+
+**Purpose**: 调度器、执行器、agent 适配、命令行都要依赖的基础设施
+
+**⚠ CRITICAL**: 这个阶段完成之前不能开始任何用户故事
+
+- [ ] T103 [P] 领域模型：`internal/model/task.go`（`TaskState`、`TaskPriority`、`RunEndReason`、`QuotaKind` 的枚举常量；`Task`、`TaskRun`、`TaskEvent`、`AgentProfile`、`ScheduleSettings` 结构体，字段逐个来自 data-model.md 第 2 节）与 `internal/model/task_validate.go`（校验规则逐条来自 data-model.md 第 6 节）及 `task_test.go`、`task_validate_test.go`
+- [ ] T104 [P] 调度设置的默认值：`internal/model/schedule_defaults.go`（`maxConcurrent = 3`、`retryIntervalMs = 1 800 000`、`quotaWaitMaxMs = 43 200 000`、`lowMaxWaitMs = 3 600 000`、`workdirExclusive = true`、`pauseAll = false`、默认提示词模板全文来自 data-model.md 第 9 节、`scanPaths` 的内置常见安装位置）及测试（默认模板包含 spec FR-128 的六个要件）
+- [ ] T105 迁移 `internal/store/migrations/004_tasks.sql`：`agent_profiles`（含 `key_secret_ct`、`key_secret_nonce`）、`tasks`、`task_runs`、`task_events` 四张表与索引（data-model.md 第 2 节逐列）；`ALTER TABLE calls ADD COLUMN task_run_id TEXT` 与索引 `idx_calls_task_run`；扩展 `internal/store/migrate003_test.go` 的做法写 `migrate004_test.go`（从 003 升级后旧数据完整、`calls` 旧行的 `task_run_id` 为 NULL）
+- [ ] T106 实体的读写：`internal/store/agents.go`（agent 定义的增删改查；`key_secret` 用 `internal/crypto` 的 `Seal`/`Open`，AAD 为 `"agent-key:" + id`）、`internal/store/tasks.go`（任务的增删改查；**`TransitionTx`：状态迁移、对应字段修改、`task_events` 插入在同一个事务里**；`task_runs` 的创建与结束）、`internal/store/tasks_list.go`（列表筛选与排序，终态超过 24 小时的默认排除）及各自的 `_test.go`（每个状态迁移行至少一个用例，时长累加的断言精确到毫秒）
+- [ ] T107 调度设置的存取：扩展 `internal/store/settings.go`（新增键 `schedule`，`GetSettings` 读出、`setSettingsTx` 写入）与 `internal/model/settings.go`（`Settings` 结构体加 `Schedule` 字段）；校验「`quotaWaitMaxMs ≥ retryIntervalMs × 2`」；及测试
+- [ ] T108 agent 的 Key 留存：扩展 `internal/store/keys.go`（创建对外 Key 的函数增加一个「同时返回明文」的内部变体，仅供 agent 启用时调用）与 `internal/store/agents.go` 的 `SetKeySecret`/`ClearKeySecret`；测试「停用后密文被清除」「密文不能被挪到另一个 agent 上解密」（AAD 绑定）
+- [ ] T109 [P] 假 agent `tools/fakeagent/main.go`：一个按脚本行动的命令行程序。参数 `--script <json>`；脚本的每一步是 `{"call": N, "exit": 0, "sleepMs": 0, "print": "…", "session": "…"}` 之一：`call` 表示用环境变量里的接入地址与 Key 调用网关 N 次（带 `X-TGW-Task-Run` 请求头，值取自 `ANTHROPIC_CUSTOM_HEADERS` 或参数）、`exit` 表示以该退出码结束、`sleepMs` 表示等待、`print` 表示向标准输出打印一行（可用来模拟 Claude Code 的 `system/init` 事件以输出会话标识）、`session` 表示把会话标识写进输出。另支持 `--resume-check <file>`：文件存在就打印「resumed」。配套单元测试
+- [ ] T110 [P] 进程启动与终止的平台实现：`internal/taskexec/proc_windows.go`（`CreateProcess` 挂进 Job Object，终止时结束整个 Job）与 `internal/taskexec/proc_other.go`（进程组，终止时 `kill(-pgid)`）；统一接口 `Start(ctx, spec) (Process, error)`，`spec` 含可执行文件、参数、工作目录、环境变量；`Process` 提供 `Wait() (exitCode int, err error)`、`Terminate()`、标准输出管道。测试：假 agent 启动一个长 sleep 的子进程，终止后子进程不残留
+
+**Checkpoint**: `go test ./...` 通过；`004_tasks.sql` 能从 v0.1 的数据库升级；假 agent 能按脚本调用网关并以指定退出码结束
+
+---
+
+## Phase 3: User Story 1 - 找到本机的 agent 并配置好 (P1)
+
+**Goal**: 使用者在看板上点扫描，看到本机能运行的 agent 及其版本与路径；启用后 TGW 为它准备好接入地址与对外 Key，任务可以交给它
+
+**Independent Test**: 在一台装有 Claude Code 的机器上点扫描，列表里出现 Claude Code 及其版本；启用后，用命令行下发一个最小任务，它被执行并得到结果
+
+### Tests for US1 ⚠ 先写测试，确认失败后再实现
+
+- [ ] T111 [P] [US1] agent 种类登记表的单元测试 `internal/agent/kinds_test.go`：Claude Code 与 Codex 各自的版本命令、候选位置正确；位置列表含 PATH 与至少一个该 agent 的常见安装目录（Windows 与 Unix 各一）
+- [ ] T112 [P] [US1] 扫描逻辑的单元测试 `internal/agent/scan_test.go`，用一个临时目录放假的可执行文件，覆盖 spec US1 的场景 1 到 4 与 FR-102：能运行的被列出并带版本；运行失败的（退出码非 0）不列出；超时的（5 秒）不列出；只有配置目录、没有可执行文件的不列出；同名的多个候选只列 PATH 顺序里第一个能运行的；Windows 上 npm 的 `.cmd`、无扩展名脚本、`.ps1` 三个文件算同一个安装（去重）
+- [ ] T113 [P] [US1] Claude Code 适配器的单元测试 `internal/agent/claudecode_test.go`：把一次执行翻译成参数与环境变量，逐项核对 plan.md 第 8 节的表格（`-p`、`--output-format stream-json --verbose`、有会话标识时才带 `--resume`、`--dangerously-skip-permissions`、`CLAUDE_CONFIG_DIR`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`）；**Key 不出现在命令行参数里，只出现在环境变量里**；工作目录正确。从一段样例输出流里取会话标识（样例来自 T101 的实测）
+- [ ] T114 [P] [US1] 集成测试 `tests/integration/v2_agents_test.go`：`POST /api/agents/scan` 的响应结构；登记、`PATCH` 启动参数；`POST /api/agents/{id}/enable` 不带 `ackUnattended` 时 422 且 agent 不被启用（FR-107）；带确认时启用成功，响应含一次 Key 明文与掩码，此后任何接口都读不到明文（FR-105）；停用后 Key 密文被清除；再次启用得到新的 Key，旧的已吊销
+
+### Implementation for US1
+
+- [ ] T115 [P] [US1] agent 种类登记表 `internal/agent/kinds.go`：每种 agent 一行——种类标识、显示名、版本命令、候选安装位置（按平台）、适配器构造函数。首批登记 `claude-code` 与 `codex`（Codex 的适配器在 T102 结论出来之前只登记、不启用）
+- [ ] T116 [P] [US1] 扫描 `internal/agent/scan.go`：按 PATH 顺序与候选位置查找；对每个候选做最小调用取版本（超时 5 秒）；结果去重。扫描范围可被设置里的 `scanPaths` 扩展（FR-103）。使用 Go 标准库 `os/exec`，不依赖 shell
+- [ ] T117 [P] [US1] Claude Code 适配器 `internal/agent/claudecode.go`：实现 `Adapter` 接口（`Build(run) → 参数、环境变量`；`ParseSession(outputLine) → 会话标识`）。输出流按行解析 JSON 事件，取会话标识；解析失败不报错，只是取不到会话标识（FR-123：续接时从头开始并记录）。Key 只经环境变量传入（plan.md 第 8 节）
+- [ ] T118 [US1] agent 的接口 `internal/admin/agents.go`：`POST /api/agents/scan`、`GET /api/agents`、`POST /api/agents`、`GET /api/agents/{id}`、`PATCH /api/agents/{id}`、`POST /api/agents/{id}/enable`、`/disable`、`DELETE /api/agents/{id}`，请求与响应逐项见 contracts/dashboard-api.md 第 2 节。启用时创建名为 `agent:<name>` 的对外 Key（至少绑定一个 token group：绑到第一个可用的组；没有任何组时拒绝启用并提示先建 token group）、加密留存明文、置 `enabled`；推送 `config.changed`（`type = "agent"`）。错误码 `unattended_ack_required`、`agent_in_use`、`agent_enabled`
+- [ ] T119 [P] [US1] 看板的 agent 配置页 `web/src/pages/Agents.tsx`、`web/src/api/agents.ts`：扫描按钮与进度、扫描结果列表（名称、版本、路径、是否已登记）、登记、启用（弹出无人值守风险的确认对话框，明确写「agent 将跳过它自身的权限确认，在你的工作目录里读写文件、执行命令」，确认后展示一次 Key 明文并提供复制）、停用、启动参数（最长运行时长、并发上限、命令行模板）、接入地址与 Key 掩码、当前占用的并发数。组件测试 `web/src/pages/__tests__/agents.test.tsx`（未勾选确认时启用按钮不可用；Key 明文只在启用成功后的对话框里出现一次）
+
+**Checkpoint**: T111 到 T114 通过；在本机点扫描能找到 Claude Code；启用后 agent 页显示接入地址与 Key 掩码
+
+---
+
+## Phase 4: User Story 2 - 用命令行下发一个任务 (P1)
+
+**Goal**: 使用者在项目目录下执行一条命令，2 秒内拿到任务编号；任务出现在看板上并被执行
+
+**Independent Test**: 用命令行提交一个任务，命令立刻返回任务编号；看板的任务看板上出现它；几秒内状态变为「执行中」；agent 完成后变为「已完成」
+
+### Tests for US2 ⚠ 先写测试，确认失败后再实现
+
+- [ ] T120 [P] [US2] 提交校验的单元测试 `internal/scheduler/submit_test.go`，覆盖 spec US2 的场景 1 到 7、9、10 与 FR-127：不指定优先级时为「中」；指定的 agent 不存在或未启用时拒绝；没有已启用的 agent 时拒绝；工作目录不存在时拒绝；提示词为空时拒绝；没有规格文档且未跳过时拒绝并附引导；多份规格文档未指定时拒绝；恰好一份时受理。另断言受理后 `full_prompt` 已固定且包含三段（模板、任务、规格文档路径）
+- [ ] T121 [P] [US2] 命令行参数解析的单元测试 `internal/cli/args_test.go`：任务描述与 `--prompt-file` 互斥（都给或都不给 → 用法错误）；`--priority` 取值校验；`--cwd` 默认为当前目录；`--follow`、`--json` 开关；contracts/cli.md 第 5 节的每个退出码各一个用例
+- [ ] T122 [P] [US2] 地址解析的单元测试 `internal/cli/endpoint_test.go`：`--url` > `TGW_URL` > `TGW_LISTEN` > 只读打开数据库里的 `listen` > 默认 `127.0.0.1:8787`；数据库不存在时不算错误；只读打开不会创建文件
+- [ ] T123 [US2] 命令行端到端测试 `tests/drill/v2_cli_test.go`：启动真实的 TGW（`TGW_LISTEN` 固定端口）与假 agent，在测试里以子进程方式运行 `tgw task submit/list/show/cancel`，逐条核对 contracts/cli.md：提交后退出码 0 且输出含任务编号；TGW 未运行时退出码 3 并提示先启动；提交一个必然失败的任务后 `--follow` 以 1 退出；取消后以 1 退出；`list` 的表格包含状态名。**测量提交延迟（对应 spec SC-105）**：连续提交 30 次，记录从进程启动到退出的耗时，P95 不超过 2 秒；另外在调度器正忙时（队列里先压 100 个任务）再测 10 次，延迟不显著上升——证明提交接口不等待调度器
+
+### Implementation for US2
+
+- [ ] T124 [P] [US2] 子命令分发 `cmd/tgw/main.go`：`os.Args[1] == "task"` 时进入 `internal/cli`，否则保持 v0.1 的启动流程不变；`tgw --version` 输出 `tgw 0.2.0`；`internal/cli/root.go`（解析子命令、统一错误输出到 stderr、退出码）
+- [ ] T125 [P] [US2] 命令行实现 `internal/cli/endpoint.go`（地址解析，见 contracts/cli.md 第 2 节；只读打开 SQLite 时用 `mode=ro` 的 DSN）、`internal/cli/client.go`（`GET /api/session` 取凭证后带 `X-TGW-Session` 做写操作；连接失败与超时统一映射为退出码 3）、`internal/cli/submit.go`、`list.go`（表格输出）、`show.go`（概况、输出末尾、`--follow`）、`actions.go`（取消、重试、暂停、继续）
+- [ ] T126 [P] [US2] 提交接口 `POST /api/tasks`：`internal/admin/tasks_submit.go`，校验与请求体见 contracts/dashboard-api.md 第 1.1 节；规格文档的查找规则（`cwd/specs/**/spec.md`，恰好一份则用）写在 `internal/scheduler/submit.go` 的纯函数里便于测试；受理后递交调度器并返回 202
+- [ ] T127 [P] [US2] 跟随模式 `internal/cli/follow.go`：订阅 `GET /api/stream`，收到 `tasks.changed` 且含本任务时重新拉取详情，打印新出现的输出行与状态变化行；到达终态后按结果码退出；Ctrl+C（`SIGINT`）只断开跟随、退出码 130，**不向服务端发取消**
+
+**Checkpoint**: T120 到 T123 通过；`tgw task submit` 在真实 TGW 上 2 秒内返回任务编号，看板上能看到这个任务
+
+---
+
+## Phase 5: User Story 3 与 3b - 额度不足时等待与让路、非额度失败自动重试一次 (P1) ⭐ 核心
+
+**Goal**: 调度器按优先级与并发上限启动任务；额度不足时进入等待并按间隔续接会话重试；高优先级任务受阻时低优先级让路；其他失败自动重试一次；进程重启后一切恢复
+
+**Independent Test**: 给任务用的对外 Key 挂一个很快打满的阈值，提交一个高优先级和一个低优先级任务。高优先级任务被额度不足打断后，低优先级任务让路；高优先级任务重试并完成；低优先级任务自动恢复并续接原来的会话。重启 TGW 后状态不变。
+
+### Tests for US3/US3b ⚠ 先写测试，确认失败后再实现
+
+**测试基础设施**
+
+- [ ] T128 [US3] 集成测试骨架扩展 `tests/integration/v2_harness_test.go`：在 v0.1 的 `Env` 上加调度器、假 agent 与「等待调度器空闲」（推进时钟后调用 `scheduler.Tick()` 并等待本轮处理完成，不用 sleep 轮询）。辅助函数：登记并启用一个使用假 agent 的 `Agent`（绕过扫描，直接写 `agent_profiles`）、`Submit(prompt, priority, agent)`、`Task(id)`、`Runs(id)`、`Drain()`
+
+**调度：执行位、排序、并发**
+
+- [ ] T129 [P] [US3] 排序与挑选的单元测试 `internal/scheduler/pick_test.go`：高 > 中 > 低；同级按进入排队时间；低优先级等待超过 `lowMaxWaitMs` 后按中优先级参与排序（FR-116）；让路的时间不计入这段等待；`maxConcurrent = 3` 时第 4 个任务不启动（FR-113）；agent 级上限为 2 时该 agent 最多同时 2 个；工作目录互斥开着时同目录的第二个任务等待；「全部暂停」打开时不启动新的；并发数从 3 改为 2 后正在执行的 3 个继续跑完，直到降到 2 以下才启动新的（spec Edge Cases）。**否定行为也要断言（FR-115）**：执行位占满时来了高优先级任务，正在执行的低优先级任务**不会**被终止，新任务只是排在队首等最近的执行位
+- [ ] T130 [US3] 集成测试 `tests/integration/v2_concurrency_test.go`：对应 spec SC-101（30 个任务、执行位 2、高优先级全部开始之前没有中或低优先级任务开始）与 SC-115（默认 3；改为 2 后最多 2）
+
+**额度不足：判定、等待、重试、续接**
+
+- [ ] T131 [P] [US3] 执行结果判定的单元测试 `internal/scheduler/classify_test.go`：data-model.md 第 4 节的表格每一行一个用例。构造带 `task_run_id` 的调用记录，覆盖：最后一条调用是 `rejected_threshold` / `unavailable` / `failed`（全部 attempt 为 `rate_limited` 或 `quota_exhausted`）→ 额度不足及对应的 `quota_kind`；`failed` 含 `failure` → 其他失败；含 `credential_fail` → 其他失败；最后一条成功但退出码非 0 → 其他失败；没有任何调用记录且退出码非 0 → 其他失败（agent 启动失败）；退出码 0 → 成功；先有 `caller_error` 后有 `rejected_threshold` → 额度不足（以最后一条为准）
+- [ ] T132 [P] [US3] 等待与重试的单元测试 `internal/scheduler/retry_test.go`，覆盖 spec US3 的场景 1 到 5、7 到 11 与 FR-121 到 FR-126：进入等待时 `next_retry_at = 现在 + 间隔`；不占用执行位；间隔从 30 分钟改为 10 分钟后已在等待的任务按新间隔重算（以进入等待的时刻为起点）；重试时刻到了之后按优先级与其他任务一起排序、不插队；「立即重试」清空 `next_retry_at`；累计等待达到上限后转「失败」且原因含「额度不足，已等待」；等待期间使用者取消 → 「已取消」；修改间隔为 0 或负数被拒绝
+- [ ] T133 [US3] 续接会话的单元测试 `internal/scheduler/session_test.go`：第一次执行后任务记下会话标识；重试时执行记录 `resumed = 1` 且启动参数含 `--resume`；会话标识丢失时从头开始并写事件「会话已丢失，重新开始」（FR-123）
+- [ ] T134 [US3] 集成测试 `tests/integration/v2_quota_test.go`：对应 spec SC-102（额度耗尽 → 等待额度 → 进入等待的时刻 + 间隔后的 5 秒内重新开始执行并续接同一个会话；用假 agent 的 `--resume-check` 证明续接）与 SC-104（额度不足、代码问题、进程崩溃各 10 次，分类全部正确）
+
+**让路规则**
+
+- [ ] T135 [P] [US3b] 让路判断的表驱动单元测试 `internal/scheduler/yield_test.go`：让路判断是纯函数（data-model.md 第 3.3 节），每个用例给出「一组任务的状态与优先级」并断言「输出」。逐条覆盖 spec US3b 的 16 个验收场景与 Edge Cases：没有阻塞任务时无人让路（场景 1）；阻塞任务出现时 `queued` 与 `waiting_quota` 的低优先级任务转 `yielding`，`running` 的不动（场景 2）；只有不比它低的任务可被调度（场景 3）；阻塞任务重试仍受阻时暂停 `running` 的低优先级任务（场景 4），且这一步至多做一次；无可暂停对象时什么都不做（场景 5）；阻塞任务到达终态或被取消后解除，续接原会话（场景 6）；多个阻塞任务并存时任一完成不解除（场景 7）；`yielding_to` 与让路开始时刻可查（场景 8）；让路时长不计入等待额度累计（场景 9）；可取消（场景 10）；手动继续后若仍被阻塞则再次转 `yielding` 并记原因（场景 11）；中优先级给高优先级让路、触发者是中优先级时只暂停低优先级（场景 13）；改阻塞任务的优先级后重判（场景 14、16）；一个任务既在等待额度又给更高优先级让路，解除后回到等待额度且 `next_retry_at` 不变（场景 15）；优先级相同互不让路；`paused` 的任务不被让路规则改动
+- [ ] T136 [US3b] 重启恢复的集成测试 `tests/integration/v2_restart_test.go`：对应 spec SC-103 与 US3b 场景 12、Edge Cases：任务等待额度时重启 → 状态、下次重试时刻、重试次数不变且仍能续接会话；`yielding` 的任务重启后仍有更高优先级阻塞任务则保持，否则回到排队；执行中时重启 → 任务回到排队、执行记录的结束原因为「进程重启」、不消耗自动重试机会；非正常退出（不走关闭流程）后启动同样恢复
+- [ ] T137 [US3b] 让路的端到端演练 `tests/drill/v2_yield_test.go`：对应 spec SC-111（高、低优先级任务共用一个额度很小的 Key；高优先级受阻后低优先级让路；高优先级完成后低优先级自动恢复并续接会话；重复 5 次无需人工介入）、SC-112（没有额度压力时没有任何任务进入让路中）、SC-110（中途制造一次额度耗尽，无人工介入到达已完成）、SC-113（让路 13 小时后恢复的任务不被判为额度不足失败——用假时钟或直接改数据库里的累计时长来构造）
+
+**非额度失败自动重试一次**
+
+- [ ] T138 [P] [US3] 自动重试的单元测试 `internal/scheduler/autoretry_test.go`，覆盖 spec US3 场景 13、14 与 FR-144：其他失败后自动重试一次、不必等重试间隔、续接会话、执行记录标明 `is_auto_retry`；第二次仍失败转「失败」；已用过自动重试的任务再次失败直接转「失败」；自动重试的那一次赶上额度不足时不消耗机会（`auto_retry_count` 不变，任务进等待额度）；手动重试失败的任务后计数清零（US4 场景 6）；重启不消耗；超时（超过 `max_run_ms`）按其他失败处理，连续两次超时转「失败」
+
+### Implementation for US3/US3b
+
+- [ ] T139 [US3] 网关记录执行标识：`internal/gateway/gateway.go` 的 `parseMeta` 读请求头 `X-TGW-Task-Run`，`model.Call` 加 `TaskRunID` 字段，`internal/store/calls.go` 的 `RecordCall`/`FinishCall` 写入 `task_run_id` 列（data-model.md 第 2.6 节）；`internal/store/calls.go` 加 `CallsForRun(ctx, runID) ([]*Call, error)`（取一次执行的全部调用记录，含 attempts）。改动尽量小，不让网关依赖调度器。及测试（带该请求头的调用被记录；不带的为 NULL）
+- [ ] T140 [US3] 执行器 `internal/taskexec/exec.go`：`Start`（按适配器给出的参数、环境变量、工作目录启动进程；环境变量在父进程环境的基础上追加，不整体替换）；逐行读取标准输出与标准错误，写入内存环形缓冲（默认 2000 行）；向调度器报告输出行与结束事件。输出落库前对 `sk-tgw-` 开头的串做掩码（FR-137）；**日志里不记录环境变量**。超时由调度器决定并调用 `Terminate`
+- [ ] T141 [US3] 调度器主体 `internal/scheduler/scheduler.go`：单一 goroutine 的事件循环（plan.md 第 2 节）。对外方法 `Submit`、`Cancel`、`Pause`、`Resume`、`Retry`、`SetPriority`、`Reconfigure` 都只是把变更放进队列后立即返回；内部串行处理并落盘。`Tick()` 在时钟推进或定时器触发时跑「重试时刻已到的任务转排队 → 让路重算 → 挑选并启动」。定时器取所有 `next_retry_at` 与「全部暂停」之外最早需要醒来的时刻
+- [ ] T142 [US3b] 让路规则 `internal/scheduler/yield.go`：纯函数 `EvaluateYield(tasks []TaskView, now) []YieldDecision`（输入输出见 data-model.md 第 3.3 节），以及事件驱动的「暂停」一步（阻塞任务重试仍受阻时触发，至多一次）。调度器在每次状态或优先级变化后调用它并应用结果
+- [ ] T143 [US3] 执行结果的判定与后续 `internal/scheduler/classify.go`（data-model.md 第 4 节）与 `internal/scheduler/finish.go`（进程退出后：取调用记录 → 判定 → 按状态机迁移 → 累计时长 → 触发让路重算或自动重试 → 汇总本次执行的 token 用量写到任务上）。时钟回拨的保守处理：比较重试时刻时同时看墙钟与单调时钟经过的时长（spec Edge Cases 最后一条；复用 v0.1 的 `Clock.Mono`）
+- [ ] T144 [US3b] 启动恢复 `internal/scheduler/recover.go`：按 data-model.md 第 5 节（补写被打断的执行、`running` 转回 `queued`、重建阻塞状态、让路重算）；正常关闭时终止全部 agent 进程并把 `running` 转为 `queued`。接入 `cmd/tgw/main.go` 的启动与关闭流程
+- [ ] T145 [US3] 任务状态变化的推送：调度器每次迁移后调用通知回调，`internal/admin` 推送 `tasks.changed`（带任务编号，每秒合并，contracts/dashboard-api.md 第 6 节）
+
+**Checkpoint**: T128 到 T138 全部通过；`tests/drill/v2_yield_test.go` 的 SC-110 到 SC-113 通过；在真实 TGW 上用假 agent 演示一次完整的「额度耗尽 → 等待 → 让路 → 恢复 → 完成」
+
+---
+
+## Phase 6: User Story 4 - 在看板上掌握所有任务的情况 (P1)
+
+**Goal**: 看板的任务看板按状态分列展示全部任务，5 秒内自动更新；使用者可以暂停、继续、重试、取消任务，调整优先级
+
+**Independent Test**: 提交几个不同优先级的任务，任务看板按状态分列显示，5 秒内自动更新；点击暂停后任务不再被执行
+
+### Tests for US4 ⚠ 先写测试，确认失败后再实现
+
+- [ ] T146 [P] [US4] 操作接口的集成测试 `tests/integration/v2_task_actions_test.go`，覆盖 spec US4 场景 3 到 8 与 FR-117、FR-125、FR-143、FR-144：排队中的任务改优先级立即生效且让路规则重判；执行中的任务暂停 → 进程被终止、状态「已暂停」、执行位释放、会话标识保留；「已暂停」点继续 → 回到排队并在轮到时续接会话；「失败」点重试 → 回到排队、自动重试计数清零、手动重试次数加 1；「已完成」「已取消」点重试 → 409；任何非终态可取消；对不允许的状态做暂停/继续 → 409 且 `error.code = invalid_state`；写操作返回 202 且响应体是任务当前状态
+- [ ] T147 [P] [US4] 列表与详情接口的集成测试 `tests/integration/v2_task_views_test.go`：筛选（状态、优先级、agent、工作目录、关键字）可重复取值；默认不返回到达终态超过 24 小时的任务，`includeFinished = true` 时返回（US4 场景 11）；排序规则（contracts/dashboard-api.md 第 1.3 节）；详情含执行列表、事件历史、输出末尾；`outputTail` 行数受 `tailLines` 限制且上限 2000；`fullPrompt` 与 `GET /api/tasks/{id}/prompt` 里的 Key 已掩码；全部任务相关的响应里不出现 `sk-tgw-` 开头的完整 Key（对应 spec SC-109）；`GET /api/tasks/cwds` 只返回最近 20 个且不提供目录浏览
+
+### Implementation for US4
+
+- [ ] T148 [P] [US4] 任务的查看接口 `internal/admin/tasks_views.go`：`GET /api/tasks`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/prompt`、`GET /api/tasks/cwds`（contracts/dashboard-api.md 第 1.2 到 1.4 节与第 4 节）；`effectivePriority` 由服务端现算
+- [ ] T149 [P] [US4] 任务的操作接口 `internal/admin/tasks_actions.go`：`POST /api/tasks/{id}/cancel|pause|resume|retry` 与 `PATCH /api/tasks/{id}`（第 1.5 节）；全部递交调度器后返回 202；状态不允许时 409
+- [ ] T150 [P] [US4] 调度设置并入设置接口：`internal/admin/settings.go` 的 `GET`/`PUT /api/settings` 增加 `schedule`（第 3 节）；校验失败 422 且 `error.code = schedule_invalid`；修改后调用 `scheduler.Reconfigure`；推送 `config.changed`（`type = "settings"`）
+- [ ] T151 [P] [US4] 前端接口层 `web/src/api/tasks.ts`、`web/src/api/agents.ts`、`web/src/api/index.ts` 订阅 `tasks.changed`；`web/src/lib/labels.ts` 增加任务状态与优先级的中文名；`web/src/lib/format.ts` 增加时长格式（已运行、已等待、已让路）
+- [ ] T152 [P] [US4] 任务看板页 `web/src/pages/Tasks.tsx`：八列（排队中、执行中、等待额度、让路中、已暂停、已完成、失败、已取消），每张卡片显示标题、优先级、agent、已运行或已等待的时长、token 用量、自动与手动重试次数；卡片上的操作按钮（暂停、继续、重试、取消）与优先级下拉；筛选栏与「显示已完成」开关；「全部暂停」开关放在页面顶部。组件测试 `web/src/pages/__tests__/tasks.test.tsx`（按状态分到正确的列；`effectivePriority` 的显示；让路中的卡片显示「在给任务 #N 让路」；「全部暂停」的开关调用接口）
+- [ ] T153 [P] [US4] 任务详情抽屉 `web/src/components/TaskDetail.tsx`：任务描述、优先级、agent、规格文档路径（及执行期间是否被修改）、状态变化历史（时间、从什么变成什么、原因、自动或人工）、每次执行的起止时间与结果（标明是否自动重试）、累计 token 用量、发给 agent 的完整提示词（掩码后）、最近一次执行的输出（可刷新）。组件测试 `web/src/components/__tests__/taskDetail.test.tsx`
+- [ ] T154 [P] [US4] 看板里创建任务的入口 `web/src/components/TaskSubmitDrawer.tsx`：工作目录只能从 `GET /api/tasks/cwds` 返回的列表里选或手填路径，**不提供目录树浏览**（FR-138）；优先级、agent、规格文档路径、「跳过规格文档」复选框（勾选后出现醒目提示）；提交后打开该任务的详情。组件测试
+- [ ] T155 [P] [US4] 设置页加「调度」分组 `web/src/pages/Settings.tsx`：全局并发数（默认 3，最小 1）、重试间隔（分钟）、等待额度上限（小时）、低优先级最长等待（分钟，0 表示关闭）、同一工作目录互斥、默认提示词模板（多行文本，带「恢复默认」）、扫描范围。校验失败的提示来自服务端的 `error.message`。不另开页面（FR-136）。扩展现有的 `web/src/pages/__tests__/settings.test.tsx`
+- [ ] T156 [P] [US4] 看板端到端冒烟 `web/e2e/tasks.spec.ts`：提交任务 → 看板上出现 → 状态在 5 秒内变为执行中（对应 spec SC-106）→ 点暂停 → 状态变为已暂停 → 点继续 → 最终完成；agent 页点扫描并启用
+
+**Checkpoint**: T146、T147、T152 到 T155 的组件测试与 `web/e2e/tasks.spec.ts` 通过；在看板上完成一次「提交 → 暂停 → 继续 → 完成」
+
+---
+
+## Phase 7: User Story 5 - 先有规格文档，再让 agent 无人值守地干 (P1)
+
+**Goal**: 提交任务时默认要求规格文档存在，否则给出 spec kit 的引导；发给 agent 的提示词包含用户指定的无人值守说明并引用规格文档；提示词可在设置页修改，任务详情能核对实际发送的内容
+
+**Independent Test**: 提交一个没有规格文档的任务，命令给出引导；补上规格文档后再提交，任务被受理；查看任务实际发给 agent 的完整提示词，其中包含用户指定的无人值守说明
+
+### Tests for US5 ⚠ 先写测试，确认失败后再实现
+
+- [ ] T157 [P] [US5] 提示词生成的单元测试 `internal/scheduler/prompt_test.go`，覆盖 spec US5 的场景 4 到 6 与 FR-128 到 FR-130：最终提示词由三部分按序组成（模板、任务、规格文档路径）；默认模板包含六个要件（使用者已休息不会再回复、自主决策、严格按规格文档、不提问不等待确认、操作仔细小心、任务非常重要）；`--no-spec` 时没有第三段；修改模板后新受理的任务用新模板、**已受理的任务保持受理时的提示词不变**；提示词里 `sk-tgw-` 开头的串被掩码。对应 spec SC-108
+- [ ] T158 [US5] 规格引导文案的单元测试 `internal/cli/guide_test.go`：没有规格文档时输出包含 spec kit 的生成命令与 `--no-spec` 的说明（contracts/cli.md 第 4.1.1 节）；有多份时列出候选
+
+### Implementation for US5
+
+- [ ] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec bool) string`（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
+- [ ] T160 [P] [US5] 规格文档的认定与引导 `internal/scheduler/spec.go`：`FindSpec(cwd string) (path string, err error)`，返回「没有」「恰好一份」「多份」三种结果；`internal/cli/guide.go` 按当前 agent 的种类给出对应的生成指引
+- [ ] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 8）
+- [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 7）。并入 T152、T153
+
+**Checkpoint**: T157、T158 通过；`tgw task submit` 在没有规格文档的目录下给出引导；任务详情里能核对实际发送的提示词
+
+---
+
+## Phase 8: Polish（跨故事的收尾）
+
+**Purpose**: 用真实的 agent 验证、补文档、更新版本
+
+- [ ] T163 真实环境验证（对应 spec SC-107 与 SC-108 的真实部分；需要真实上游可用，且使用者已同意消耗少量额度）：(a) **扫描准确**：在本机点扫描，找到的每个 agent 的版本号与直接运行 `<可执行文件> --version` 的输出一致；本机只有配置目录、没有可执行文件的 agent（`.gemini`、`.kiro`、`.config/opencode` 等）不出现在结果里。(b) **真实 Claude Code 冒烟**：启用真实的 Claude Code，提交一个最小任务（例如「在工作目录下创建 hello.txt，内容为 done」），确认它被执行并完成、任务详情里实际发送的提示词包含无人值守说明；再提交一个会失败的任务，确认自动重试一次后转「失败」。把结果写进 quickstart.md 的验证记录。无法进行时如实记录原因，不伪造
+- [ ] T164 版本号与文档：`cmd/tgw/main.go` 的 `Version` 改为 `0.2.0`；`README.md` 增加「长任务调度」一节（扫描与启用 agent、命令行提交任务、无人值守的含义与风险、让路与重试的规则）与「从 v0.1 升级」（数据库自动迁移、旧数据保留）；更新 AGENTS.md 的包结构说明（新增 `scheduler`、`agent`、`taskstore`、`taskexec`、`cli`、`tools/fakeagent`）
+- [ ] T165 质量清单：按 spec.md 的 FR 与成功标准写 `specs/002-task-scheduler/checklists/requirements.md`，按宪章写 `checklists/architecture.md`；逐项标注通过或说明
+- [ ] T166 全量检查与打包：`scripts/check.ps1` 的显式包列表加上新包（`internal/scheduler`、`internal/agent`、`internal/taskexec`、`internal/cli`、`tools/fakeagent`）；`scripts/build.ps1` 产出 `tgw.exe`；记录可执行文件体积并与 v0.1 比较；`go test ./...`、`npm --prefix web run lint`、`npm --prefix web run test`、端到端全部通过
+
+**Checkpoint**: `scripts/check.ps1` 通过；`tgw --version` 输出 `tgw 0.2.0`；quickstart.md 的每一步都在真实 TGW 上走过一遍
+
+---
+
+## Dependencies & Execution Order
+
+### Phase Dependencies
+
+```text
+Phase 1（验证 T101、T102）
+   │
+   ▼
+Phase 2（基础设施 T103 到 T110）
+   │
+   ├──▶ Phase 3（US1 agent：T111 到 T119）
+   │        │
+   │        ▼
+   ├──▶ Phase 5（US3/US3b 调度：T128 到 T145）─── 依赖执行器与假 agent，不依赖看板
+   │        │
+   │        ▼
+   └──▶ Phase 4（US2 命令行：T120 到 T127）─── 依赖调度器能受理任务
+            │
+            ▼
+       Phase 6（US4 看板：T146 到 T156）
+            │
+            ▼
+       Phase 7（US5 规格引导与提示词：T157 到 T162）─── 提示词组装是纯函数，可提前；看板标识依赖 Phase 6
+            │
+            ▼
+       Phase 8（收尾 T163 到 T166）
+```
+
+### User Story Dependencies
+
+- **US1（agent）**：只依赖 Phase 2。它是最小可演示闭环的前置——没有启用的 agent，任务提交不了。
+- **US2（命令行）**：依赖 US1（要有可用的 agent）与 US3 的受理与调度（提交后要能被执行）。
+- **US3/US3b（调度）**：依赖 Phase 2 的执行器、假 agent、迁移。它的测试全部用假 agent，不需要 US1 的扫描与看板。
+- **US4（看板）**：依赖 US3 的任务接口与 US3b 的状态。
+- **US5（规格引导与提示词）**：`prompt.go` 与 `spec.go` 是纯函数，只依赖 Phase 2，可以早做；US2 的命令行在提交时用到它们。
+
+### Within Each User Story
+
+先写测试任务（T111 到 T114 这样的「Tests for」），运行确认失败，再写实现任务，最后运行确认通过。
+
+### 并行机会
+
+标了 **[P]** 的任务改动的文件互不重叠，可以并行。单人顺序执行时按编号做即可；下面几组是天然独立的：
+
+- T103 与 T104（都是 `internal/model` 下的纯定义，文件不同）
+- T109（假 agent）与 T110（进程启动的平台实现）
+- T115、T116、T117（agent 的三个文件互不依赖）
+- T120 到 T123（命令行与提交校验的测试，互不依赖）
+- T129、T131 到 T133、T135、T138、T146、T147、T157、T158（全是测试，测的是不同的纯函数或接口）
+
+## Implementation Strategy
+
+### MVP First
+
+最小的可演示闭环是：**Phase 2 → T115/T117（适配器）→ T126（提交接口）→ T139 到 T143（调度器、执行器、判定）→ `tgw task submit`**。
+走通「提交 → 启动假 agent → 完成」之后，再按 US1 → US3/US3b 的让路与重试 → US4 → US5 的顺序补齐。
+
+### Incremental Delivery
+
+每个 Phase 结束都有一个 Checkpoint，是可以独立验证的状态。Phase 5 结束时系统已经能无人值守地跑完带额度中断的任务（用假 agent）；
+Phase 6 结束时使用者可以在看板上掌握全部情况；Phase 7 结束时规格引导与默认提示词到位。
+
+### 单人顺序执行
+
+按 T101 → T166 的编号顺序做。Phase 1 的两个验证必须最先做，因为它们的结论可能改变 T117（适配器）与 T139（执行标识）的做法。
+
+## Notes
+
+- **Phase 1 的两项验证如果做不了**（例如没有可用的环境去运行真实 agent）：不要跳过后直接实现。把 T139 做成两种方案都可切换（请求头或会话标识反查），默认走请求头，并在 README 与 quickstart 里注明「尚未在真实 agent 上验证」。
+- **T163 需要消耗真实额度**，做之前先征得使用者同意；不同意就跳过并记录。
+- **T054 的半成品**（`openai-go`、`anthropic-sdk-go` 测试依赖）仍在 v0.1 分支的 `stash@{0}` 里，不属于 v0.2 的范围，不在这个清单里。
+- 让路规则是整个功能里最复杂的一块。实现时先把 T135 的表驱动测试写全，再写 `yield.go`；不要先写实现再补测试。
