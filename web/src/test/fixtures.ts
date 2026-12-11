@@ -19,8 +19,9 @@ export function runtime(overrides: Partial<Upstream['runtime']> = {}): Upstream[
     consecutiveEjections: 0,
     inRecovery: false,
     needsManual: false,
-    lastProbeAt: null,
-    lastProbeOk: null,
+    lastRequestAt: null,
+    lastRequestOk: null,
+    lastRequestOutcome: null,
     lastErrorHint: '',
     ...overrides,
   };

@@ -31,7 +31,7 @@ import { useConfirmDelete } from '../components/ConfirmDelete';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtDuration, fmtTime, fmtUntil } from '../lib/format';
-import { PROTOCOL_LABEL, PROTOCOL_SHORT, STATE_LABEL } from '../lib/labels';
+import { ATTEMPT_COLOR, ATTEMPT_LABEL, PROTOCOL_LABEL, PROTOCOL_SHORT, STATE_LABEL } from '../lib/labels';
 
 interface FormValues {
   name: string;
@@ -362,18 +362,21 @@ export default function Upstreams() {
       align: 'right',
     },
     {
-      title: '最近探测',
-      key: 'probe',
-      width: 150,
+      title: '最近请求',
+      key: 'last-request',
+      width: 170,
       render: (_, row) =>
-        row.runtime.lastProbeAt ? (
+        row.runtime.lastRequestAt ? (
           <div>
-            <Tag color={row.runtime.lastProbeOk ? 'green' : 'red'} style={{ marginInlineEnd: 0 }}>
-              {row.runtime.lastProbeOk ? '成功' : '失败'}
+            <Tag
+              color={ATTEMPT_COLOR[row.runtime.lastRequestOutcome ?? ''] ?? 'default'}
+              style={{ marginInlineEnd: 0 }}
+            >
+              {ATTEMPT_LABEL[row.runtime.lastRequestOutcome ?? ''] ?? row.runtime.lastRequestOutcome}
             </Tag>
             <div>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                {fmtTime(row.runtime.lastProbeAt)}
+                {fmtTime(row.runtime.lastRequestAt)}
               </Typography.Text>
             </div>
           </div>
@@ -504,7 +507,8 @@ export default function Upstreams() {
         )}
       </Modal>
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12 }}>
-        状态含义：{Object.values(STATE_LABEL).join('、')}。探测是一次真实的请求，会消耗少量上游额度。
+        状态含义：{Object.values(STATE_LABEL).join('、')}。「最近请求」是最近一次发往该上游并得到结果的请求，
+        真实调用与立即检测都算，随流量实时更新。立即检测是一次真实的请求，会消耗少量上游额度。
       </Typography.Paragraph>
     </div>
   );

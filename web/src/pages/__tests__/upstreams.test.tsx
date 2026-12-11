@@ -25,8 +25,9 @@ describe('上游页', () => {
           since: T0,
           recoverAt: T0 + 5 * 60_000,
           consecutiveFailures: 3,
-          lastProbeAt: T0,
-          lastProbeOk: false,
+          lastRequestAt: T0,
+          lastRequestOk: false,
+          lastRequestOutcome: 'failure',
           lastErrorHint: 'HTTP 502 Bad Gateway',
         }),
       }),
@@ -38,10 +39,37 @@ describe('上游页', () => {
     expect(screen.getByText('订阅制')).toBeInTheDocument();
     expect(screen.getByText('下架 · 上游故障')).toBeInTheDocument();
     expect(screen.getByText('HTTP 502 Bad Gateway')).toBeInTheDocument();
+    // 「最近请求」按结果类别显示：真实流量把上游打下架后，这里是这次失败而不是更早的检测。
     expect(screen.getByText('失败')).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: '最近请求' })).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: '最近探测' })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'coding-standard' })).toHaveAttribute('href', '/groups/7');
     // 普通故障会自动恢复，不出现「解除标记」。
     expect(screen.queryByRole('button', { name: '解除标记' })).not.toBeInTheDocument();
+  });
+
+  it('最近请求显示结果类别：瞬时限流、凭据失效，以及从未请求过', async () => {
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([
+      upstream({
+        id: 1,
+        name: '限流的',
+        runtime: runtime({ lastRequestAt: T0, lastRequestOk: false, lastRequestOutcome: 'rate_limited' }),
+      }),
+      upstream({
+        id: 2,
+        name: '失效的',
+        runtime: runtime({ lastRequestAt: T0, lastRequestOk: false, lastRequestOutcome: 'credential_invalid' }),
+      }),
+      upstream({ id: 3, name: '没用过', runtime: runtime() }),
+    ]);
+
+    renderWith('/upstreams', <Upstreams />);
+
+    expect(await screen.findByText('限流的')).toBeInTheDocument();
+    expect(screen.getByText('瞬时限流')).toBeInTheDocument();
+    expect(screen.getByText('凭据失效')).toBeInTheDocument();
+    const row = screen.getByText('没用过').closest('tr');
+    expect(row && within(row).getAllByText('—').length).toBeGreaterThan(0);
   });
 
   it('凭据失效的上游标记为需要人工处理', async () => {

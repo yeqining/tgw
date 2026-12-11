@@ -143,8 +143,11 @@ export interface UpstreamRuntime {
   consecutiveEjections: number;
   inRecovery: boolean;
   needsManual: boolean;
-  lastProbeAt: number | null;
-  lastProbeOk: boolean | null;
+  /** 最近一次发往该上游并得到结果的请求（真实调用与主动探测都算）；调用方错误与断开不更新。 */
+  lastRequestAt: number | null;
+  lastRequestOk: boolean | null;
+  /** 结果类别，取值同调用记录里每次尝试的 outcome。 */
+  lastRequestOutcome: string | null;
   lastErrorHint: string;
 }
 
