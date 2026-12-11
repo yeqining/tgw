@@ -24,9 +24,9 @@
 | 字段 | 类型 | 默认 | 取值范围 | 对应规格 |
 | --- | --- | --- | --- | --- |
 | `maxConcurrent` | 整数 | 3 | ≥ 1 | FR-113 |
-| `retryIntervalMS` | 整数 | 1 800 000（30 分钟） | ≥ 60 000 | FR-121 |
-| `quotaWaitMaxMS` | 整数 | 43 200 000（12 小时） | ≥ `retryIntervalMS` × 2 | FR-124 |
-| `lowMaxWaitMS` | 整数 | 3 600 000（1 小时） | ≥ 0 | FR-116 |
+| `retryIntervalMs` | 整数 | 1 800 000（30 分钟） | ≥ 60 000 | FR-121 |
+| `quotaWaitMaxMs` | 整数 | 43 200 000（12 小时） | ≥ `retryIntervalMs` × 2 | FR-124 |
+| `lowMaxWaitMs` | 整数 | 3 600 000（1 小时） | ≥ 0 | FR-116 |
 | `workdirExclusive` | 布尔 | true | — | 边界情况 |
 | `promptTemplate` | 字符串 | 第 6 节的默认模板 | 非空 | FR-129 |
 | `scanPaths` | 字符串数组 | 内置的常见安装位置 | — | FR-103 |
@@ -133,7 +133,7 @@
 | （新提交） | 提交被受理 | `queued` | `queued_at = 现在`；生成并固定 `full_prompt` | FR-109 |
 | `queued` | 调度器选中它，且执行位与 agent、工作目录约束都满足 | `running` | 新建一条 `task_runs`；生成 `run_id`；有 `session_id` 则续接 | FR-113、FR-123 |
 | `running` | agent 进程退出码为 0 | `done` | 执行的 `end_reason = success` | — |
-| `running` | 进程非 0 退出，按第 4 节判定为额度不足 | `waiting_quota` | `end_reason = quota`；`next_retry_at = 现在 + retryIntervalMS`；触发让路判断（3.3） | FR-119、FR-120 |
+| `running` | 进程非 0 退出，按第 4 节判定为额度不足 | `waiting_quota` | `end_reason = quota`；`next_retry_at = 现在 + retryIntervalMs`；触发让路判断（3.3） | FR-119、FR-120 |
 | `running` | 超过 agent 的 `max_run_ms` | 按「其他失败」处理 | 终止进程；`end_reason = timeout` | 边界情况 |
 | `running` | 其他失败，且 `auto_retry_count = 0` | `queued` | `auto_retry_count = 1`；下次执行 `is_auto_retry = 1` | FR-144 |
 | `running` | 其他失败，且 `auto_retry_count = 1` | `failed` | `failure_reason` 写退出码与输出末尾 | FR-144 |
@@ -141,7 +141,7 @@
 | `running` | 使用者取消 | `cancelled` | 终止进程；`end_reason = cancelled` | FR-117 |
 | `running` | 被阻塞任务暂停（让路的第二步） | `yielding` | 终止进程；`end_reason = yielded`；`yielding_to`、`yield_since` | FR-141 |
 | `waiting_quota` | 到达 `next_retry_at`，重新参与调度 | `queued` | 把这段时长累加进 `wait_quota_ms`；`next_retry_at` 清空；若仍被更高优先级阻塞则转 `yielding`（见 3.3） | FR-121 |
-| `waiting_quota` | `wait_quota_ms` 达到 `quotaWaitMaxMS` | `failed` | `failure_reason` 写「额度不足，已等待 N 小时」 | FR-124 |
+| `waiting_quota` | `wait_quota_ms` 达到 `quotaWaitMaxMs` | `failed` | `failure_reason` 写「额度不足，已等待 N 小时」 | FR-124 |
 | `waiting_quota` | 使用者点「立即重试」 | `queued` | 累加时长；`next_retry_at` 清空 | FR-125 |
 | `waiting_quota` | 更高优先级任务触发让路 | `yielding` | `resume_state = waiting_quota`；`next_retry_at` 与 `quota_blocked` 保持不变 | FR-140 |
 | `queued` | 更高优先级任务触发让路 | `yielding` | `resume_state = queued`；`quota_blocked` 保持不变（若它原本在阻塞集合里） | FR-140 |
@@ -168,7 +168,7 @@
 ### 3.2 公平性与有效优先级
 
 `queued` 的任务按（有效优先级降序，`queued_at` 升序）排序。有效优先级在挑选时现算，不落盘：
-`low` 且「现在 − `queued_at` − `yield_ms_since_queue`」> `lowMaxWaitMS` 时取 `medium`。
+`low` 且「现在 − `queued_at` − `yield_ms_since_queue`」> `lowMaxWaitMs` 时取 `medium`。
 `yield_ms_since_queue` 在任务每次离开 `yielding` 时与 `yield_ms` 一起累加，在 `queued_at` 重置时清零，
 这样「让路的时间不计入低优先级最长等待」（FR-116）才成立。
 
@@ -274,9 +274,9 @@ attempt 的 outcome 取值见 v0.1 data-model.md 第 2.11 节（`success`、`fai
 | `agent_id` | 提交时必须指向一个已启用的 agent；默认 agent 也必须存在 | FR-110 |
 | `spec_path` | 默认必须存在（`specs/**/spec.md`）；多份且未指定时拒绝；`--no-spec` 可跳过 | FR-127 |
 | `schedule.maxConcurrent` | ≥ 1 | FR-113 |
-| `schedule.retryIntervalMS` | ≥ 60 000 | FR-121 |
-| `schedule.quotaWaitMaxMS` | ≥ `retryIntervalMS` × 2；冲突时提示 | 边界情况 |
-| `schedule.lowMaxWaitMS` | ≥ 0；0 表示关闭公平性提升 | FR-116 |
+| `schedule.retryIntervalMs` | ≥ 60 000 | FR-121 |
+| `schedule.quotaWaitMaxMs` | ≥ `retryIntervalMs` × 2；冲突时提示 | 边界情况 |
+| `schedule.lowMaxWaitMs` | ≥ 0；0 表示关闭公平性提升 | FR-116 |
 | `schedule.promptTemplate` | 非空 | FR-129 |
 | `agent_profiles.max_concurrent` | 空或 ≥ 1 | FR-106 |
 | `agent_profiles.max_run_ms` | 空或 ≥ 1 000 | FR-106 |
