@@ -153,7 +153,7 @@
 - [X] T049 [US5] SSE 分帧器 `internal/protocol/sse.go`：增量解析，保留事件边界与顺序，心跳事件即时转发不缓冲
 - [X] T050 [US5] 用量提取 `internal/protocol/usage.go`：Anthropic 取 `message_start` 与 `message_delta`；OpenAI 流式补上 `stream_options.include_usage` 并去掉多出的只含用量的数据段；上游因该选项返回 400 时不再重试、用量记为空
 - [X] T051 [US5] 流内错误结束：Anthropic 发送 `event: error`；OpenAI 发送一个错误数据段后关闭流、不发送 `data: [DONE]`（contracts/gateway-api.md 第 4.4 节）
-- [ ] T052 [US5] 用真实的 Claude Code 按 quickstart.md 的 S9 验证一次，把结果（成功或差异）记录到 `specs/001-token-gateway/checklists/gateway.md` 的 Notes
+- [X] T052 [US5] 用真实的 Claude Code 按 quickstart.md 的 S9 验证一次，把结果（成功或差异）记录到 `specs/001-token-gateway/checklists/gateway.md` 的 Notes
 
 **Checkpoint**: T047 通过；Claude Code 经 TGW 能完成一段带工具调用的对话
 
@@ -401,7 +401,6 @@ Task: "T018 假上游 in tools/fakeupstream/"
 
 | 任务 | 状态 |
 | --- | --- |
-| T052 | 需要真实的 Claude Code 与真实的上游 Key。等使用者提供环境后执行，结果记到 `checklists/gateway.md` 的 Notes |
 | T054 | 需要把 `github.com/openai/openai-go` 与 `github.com/anthropics/anthropic-sdk-go` 加进模块，作为只在测试里用的依赖。执行时被权限检查拦下，等待使用者明确同意这两个来源。已有的补偿：T053 的固定样本、集成测试 `us6_test.go` 与演练的 S10 |
 | T079 | 风险提示与监听范围已验证（演练的 `TestListenAddressScope`：监听 `127.0.0.1` 时经本机的其他地址连不上，改成 `0.0.0.0` 后可以访问）。WSL 与容器里的实际可达性没有验证：实施所用的机器上没有这两种环境。README 里写了做法与防火墙提示 |
 | T082 | S1 至 S8、S10、S12 已由自动化测试覆盖，结果记在 `checklists/requirements.md` 的 Notes。S9 与 S11 的 WSL / 容器部分依赖 T052、T079，所以整条任务还不算完成 |
