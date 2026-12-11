@@ -112,13 +112,13 @@ function KeyDrawer({ issuedKey, groups, onClose, onCreated, onSaved }: DrawerPro
         </Form.Item>
         <Form.Item
           name="groupIds"
-          label="绑定的模型"
-          extra="这个 Key 能调用哪些模型（token group）。"
-          rules={[{ required: true, type: 'array', min: 1, message: '至少绑定一个模型' }]}
+          label="绑定的 Token组"
+          extra="这个 Key 能调用哪些 Token组（对外各是一个模型名）。"
+          rules={[{ required: true, type: 'array', min: 1, message: '至少绑定一个 Token组' }]}
         >
           <Select
             mode="multiple"
-            placeholder="选择模型"
+            placeholder="选择 Token组"
             options={groups.map((g) => ({ value: g.id, label: g.modelName }))}
           />
         </Form.Item>
@@ -165,7 +165,7 @@ export default function Keys() {
       render: (_, row) => <Tag color={STATUS_COLOR[row.status]}>{KEY_STATUS_LABEL[row.status] ?? row.status}</Tag>,
     },
     {
-      title: '绑定的模型',
+      title: '绑定的 Token组',
       key: 'groups',
       render: (_, row) => (
         <Space size={4} wrap>
@@ -283,7 +283,7 @@ export default function Keys() {
         loading={keys.loading}
         pagination={false}
         locale={{
-          emptyText: <Typography.Text type="secondary">还没有对外 Key。先创建模型，再创建 Key。</Typography.Text>,
+          emptyText: <Typography.Text type="secondary">还没有对外 Key。先创建 Token组，再创建 Key。</Typography.Text>,
         }}
       />
       {editing !== undefined && (

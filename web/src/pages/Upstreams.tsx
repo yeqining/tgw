@@ -168,7 +168,7 @@ function UpstreamDrawer({ upstream, onClose, onSaved }: DrawerProps) {
         <Form.Item
           name="models"
           label="能提供的模型"
-          extra="上游自己的模型名。创建模型（token group）时从这里选。"
+          extra="上游自己的模型名。创建 Token组时从这里选。"
           rules={[{ required: true, type: 'array', min: 1, message: '至少填一个模型' }]}
         >
           <Select mode="tags" placeholder="输入模型名后回车" tokenSeparators={[',', ' ', '\n']} />
@@ -283,9 +283,9 @@ export default function Upstreams() {
           )}
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              所属模型：
+              所属 Token组：
               {row.groups.length === 0 ? (
-                '未加入任何模型'
+                '未加入任何 Token组'
               ) : (
                 <Space size={4} wrap>
                   {row.groups.map((g) => (

@@ -21,7 +21,7 @@ describe('总览页', () => {
 
     expect(await screen.findByText(GUIDE)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: '新增上游' })).toHaveAttribute('href', '/upstreams');
-    expect(screen.getByRole('link', { name: '创建模型并加入成员' })).toHaveAttribute('href', '/groups');
+    expect(screen.getByRole('link', { name: '创建 Token组并加入成员' })).toHaveAttribute('href', '/groups');
     expect(screen.getByRole('link', { name: '把 agent 指向网关' })).toHaveAttribute('href', '/keys');
   });
 

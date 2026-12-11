@@ -18,7 +18,7 @@ import './styles.css';
 
 const MENU = [
   { key: '/', label: '总览' },
-  { key: '/groups', label: '模型' },
+  { key: '/groups', label: 'Token组' },
   { key: '/upstreams', label: '上游' },
   { key: '/keys', label: '对外 Key' },
   { key: '/thresholds', label: '阈值' },

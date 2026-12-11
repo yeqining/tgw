@@ -43,7 +43,7 @@ export function useConfirmDelete() {
             </Typography.Paragraph>
             {impact && impact.groups.length > 0 && (
               <Typography.Paragraph style={{ marginBottom: 4 }}>
-                模型：{impact.groups.map((g) => g.modelName).join('、')}
+                Token组：{impact.groups.map((g) => g.modelName).join('、')}
               </Typography.Paragraph>
             )}
             {impact && impact.keys.length > 0 && (

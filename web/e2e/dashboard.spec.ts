@@ -50,8 +50,8 @@ async function createUpstream(page: Page, name: string, baseUrl: string, secret:
 
 /** 通过看板页面创建一个 token group，成员是指定的两个上游。 */
 async function createGroup(page: Page, first: string, second: string) {
-  await page.getByRole('menuitem', { name: '模型', exact: true }).click();
-  await page.getByRole('button', { name: '创建模型' }).click();
+  await page.getByRole('menuitem', { name: 'Token组', exact: true }).click();
+  await page.getByRole('button', { name: '创建 Token组' }).click();
   const drawer = page.getByRole('dialog');
   await drawer.getByLabel('模型名', { exact: true }).fill(GROUP);
   for (const [index, name] of [first, second].entries()) {
@@ -79,7 +79,7 @@ async function createKey(page: Page): Promise<string> {
   await page.getByRole('button', { name: '创建对外 Key' }).click();
   const drawer = page.getByRole('dialog');
   await drawer.getByLabel('名称', { exact: true }).fill('e2e agent');
-  await drawer.getByLabel('绑定的模型', { exact: true }).click();
+  await drawer.getByLabel('绑定的 Token组', { exact: true }).click();
   await page
     .locator(`.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${GROUP}"]`)
     .click();
@@ -103,7 +103,7 @@ async function chat(request: APIRequestContext, key: string, stream = false) {
   });
 }
 
-test('从零配置到无感切换：引导页 → 上游 → 模型 → 对外 Key → 调用 → 实时刷新', async ({ page, request }) => {
+test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外 Key → 调用 → 实时刷新', async ({ page, request }) => {
   await page.goto('/');
 
   await test.step('没有任何配置时显示引导页', async () => {
@@ -124,7 +124,7 @@ test('从零配置到无感切换：引导页 → 上游 → 模型 → 对外 K
     expect(listed).not.toContain(SECRET_B);
   });
 
-  await test.step('创建模型并加入两个成员', async () => {
+  await test.step('创建 Token组并加入两个成员', async () => {
     await createGroup(page, 'Fake A', 'Fake B');
   });
 

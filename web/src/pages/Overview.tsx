@@ -16,7 +16,7 @@ type ModelRow = ModelStats & { key: string };
 
 const COLUMNS: ColumnsType<ModelRow> = [
   {
-    title: '模型',
+    title: 'Token组',
     dataIndex: 'modelName',
     key: 'modelName',
     render: (_, row) => (row.groupId > 0 ? <Link to={`/groups/${row.groupId}`}>{row.modelName}</Link> : row.modelName),
@@ -37,9 +37,9 @@ const COLUMNS: ColumnsType<ModelRow> = [
 const STEPS = [
   { title: '新增上游', to: '/upstreams', text: '登记各家厂商的接口地址、Key 与它能提供的模型。' },
   {
-    title: '创建模型并加入成员',
+    title: '创建 Token组并加入成员',
     to: '/groups',
-    text: '把属性相近的上游放进同一个模型（token group），调用方只用一个模型名。',
+    text: '把属性相近的上游放进同一个 Token组，调用方只用一个模型名。',
   },
   { title: '创建对外 Key', to: '/keys', text: '网关签发给 agent 使用的 Key，可以设置调用次数的阈值。' },
   { title: '把 agent 指向网关', to: '/keys', text: '对外 Key 的页面里有 Claude Code 与 OpenAI 兼容客户端的配置示例。' },
@@ -175,7 +175,7 @@ export default function Overview() {
 
       <Card
         size="small"
-        title="按模型的调用情况"
+        title="按 Token组 的调用情况"
         style={{ marginTop: 16 }}
         extra={<Link to="/calls">查看调用日志</Link>}
       >

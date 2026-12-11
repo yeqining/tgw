@@ -1,4 +1,4 @@
-// 模型（token group）：把属性相近的上游打包成一组资源，对外是一个模型名（规格 FR-002、FR-041）。
+// Token组（token group）：把属性相近的上游打包成一组资源，对外是一个模型名（规格 FR-002、FR-041）。
 
 import { Button, Drawer, Empty, Form, Input, InputNumber, Select, Space, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -57,7 +57,7 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
     <Drawer
       open
       width={560}
-      title={editing ? `编辑模型 ${group.modelName}` : '创建模型'}
+      title={editing ? `编辑 Token组 ${group.modelName}` : '创建 Token组'}
       onClose={onClose}
       destroyOnHidden
       extra={
@@ -86,7 +86,7 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
           };
           const ok = await run(
             () => (editing ? api.patchGroup(group.id, input) : api.createGroup(input)),
-            editing ? '已保存' : '模型已创建',
+            editing ? '已保存' : 'Token组已创建',
           );
           if (ok) {
             onSaved();
@@ -188,7 +188,7 @@ export default function Groups() {
 
   const columns: ColumnsType<TokenGroup> = [
     {
-      title: '模型',
+      title: 'Token组',
       dataIndex: 'modelName',
       key: 'modelName',
       render: (_, row) => <Link to={`/groups/${row.id}`}>{row.modelName}</Link>,
@@ -249,7 +249,7 @@ export default function Groups() {
             danger
             onClick={() =>
               confirmDelete({
-                title: '删除模型',
+                title: '删除 Token组',
                 what: <b>{row.modelName}</b>,
                 impact: () => api.groupDeleteImpact(row.id),
                 onConfirm: () => api.deleteGroup(row.id),
@@ -271,22 +271,22 @@ export default function Groups() {
     <div>
       {contextHolder}
       <PageTitle
-        title="模型"
-        hint="token group：属性相近的上游打包成的一组资源。调用方只看到一个模型名，成员之间的切换对调用方不可见。"
+        title="Token组"
+        hint="Token组：属性相近的上游打包成的一组资源。调用方只看到一个模型名，成员之间的切换对调用方不可见。"
         extra={
           <Button type="primary" onClick={() => setEditing(null)} disabled={(upstreams.data?.length ?? 0) === 0}>
-            创建模型
+            创建 Token组
           </Button>
         }
       />
-      {groups.error && <Typography.Text type="danger">无法读取模型：{groups.error}</Typography.Text>}
+      {groups.error && <Typography.Text type="danger">无法读取 Token组：{groups.error}</Typography.Text>}
       <Table<TokenGroup>
         rowKey="id"
         columns={columns}
         dataSource={groups.data ?? []}
         loading={groups.loading}
         pagination={false}
-        locale={{ emptyText: <Empty description="还没有模型" /> }}
+        locale={{ emptyText: <Empty description="还没有 Token组" /> }}
       />
       {editing !== undefined && (
         <GroupDrawer
@@ -302,7 +302,7 @@ export default function Groups() {
       <Drawer
         open={id !== undefined}
         width={680}
-        title={g ? `模型 ${g.modelName}` : '模型'}
+        title={g ? `Token组 ${g.modelName}` : 'Token组'}
         onClose={() => navigate('/groups')}
         destroyOnHidden
       >

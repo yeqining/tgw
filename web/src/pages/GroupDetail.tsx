@@ -1,4 +1,4 @@
-// 模型详情（抽屉里的内容）：调用量、成功率、耗时、切换次数、token 用量的变化，各成员的当前状态与最近事件
+// Token组详情（抽屉里的内容）：调用量、成功率、耗时、切换次数、token 用量的变化，各成员的当前状态与最近事件
 //（规格 FR-041、FR-050）。
 
 import { Button, Popconfirm, Space, Statistic, Table, Tag, Typography } from 'antd';
@@ -101,8 +101,8 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
           编辑
         </Button>
         <Popconfirm
-          title="删除这个模型"
-          description="删除后不再恢复，使用它的对外 Key 会失去对这个模型的访问。"
+          title="删除这个 Token组"
+          description="删除后不再恢复，使用它的对外 Key 会失去对这个 Token组的访问。"
           okText="删除"
           okButtonProps={{ danger: true }}
           onConfirm={onDelete}

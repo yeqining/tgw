@@ -37,7 +37,7 @@ describe('对外 Key 页', () => {
 
     const dialog = await screen.findByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '我的 Claude Code' } });
-    fireEvent.mouseDown(within(dialog).getByLabelText('绑定的模型'));
+    fireEvent.mouseDown(within(dialog).getByLabelText('绑定的 Token组'));
     fireEvent.click(await screen.findByTitle('coding-standard'));
     fireEvent.click(within(dialog).getByRole('button', { name: named('创建') }));
 

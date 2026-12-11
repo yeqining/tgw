@@ -131,7 +131,7 @@ describe('上游页', () => {
     const modal = await screen.findByRole('dialog');
     expect(within(modal).getByText('智谱主号')).toBeInTheDocument();
     expect(within(modal).getByText(/它仍然被下面的对象使用，删除后这些对象会失去对它的访问/)).toBeInTheDocument();
-    expect(within(modal).getByText(/模型：coding-standard/)).toBeInTheDocument();
+    expect(within(modal).getByText(/Token组：coding-standard/)).toBeInTheDocument();
     expect(within(modal).getByText(/对外 Key：我的 Claude Code（sk-tgw-…c21e）/)).toBeInTheDocument();
     expect(api.deleteUpstream).not.toHaveBeenCalled();
     fireEvent.click(within(modal).getByRole('button', { name: '仍然删除' }));

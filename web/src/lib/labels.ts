@@ -1,5 +1,5 @@
 // 界面上各种枚举值的中文名称。术语与规格一致：
-// token group 叫「模型」，上游叫「上游」，签发给 agent 的凭据叫「对外 Key」。
+// token group 叫「Token组」，上游叫「上游」，签发给 agent 的凭据叫「对外 Key」。
 
 import type { CallOutcome, EffectiveState, EventType, Protocol, WindowKind } from '../api/types';
 
@@ -121,7 +121,7 @@ export const EVENT_TYPE_COLOR: Record<string, string> = {
 /** 事件涉及的对象类型（与后端写入 events.object_type 的取值一致）。 */
 export const OBJECT_TYPE_LABEL: Record<string, string> = {
   upstream: '上游',
-  group: '模型',
+  group: 'Token组',
   key: '对外 Key',
   issued_key: '对外 Key',
   threshold: '阈值',
