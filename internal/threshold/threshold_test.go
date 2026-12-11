@@ -78,6 +78,40 @@ func (e *env) threshold(kind model.WindowKind, size int64, limit int64, mode mod
 	return th
 }
 
+// tokensThreshold 建一条计量单位为 tokens 的阈值（FR-061）。
+func (e *env) tokensThreshold(kind model.WindowKind, size int64, limit int64, mode model.ThresholdMode, tz string) *model.Threshold {
+	e.t.Helper()
+	e.seq++
+	th, err := e.st.CreateThreshold(context.Background(), store.ThresholdInput{
+		OwnerType: model.OwnerUpstream, OwnerID: e.owner, Name: "tok-" + string(kind) + "-" + string(mode) + "-" + strconv.Itoa(e.seq),
+		Unit: model.UnitTokens, WindowKind: kind, WindowSizeMS: size, Timezone: tz, LimitCount: limit, Mode: mode,
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if th.Unit != model.UnitTokens {
+		e.t.Fatalf("阈值的计量单位应是 tokens，得到 %s", th.Unit)
+	}
+	return th
+}
+
+// charge 按响应完成后记账的方式把用量记入一条 tokens 阈值（FR-061）。
+func (e *env) charge(reqID string, th *model.Threshold, input, output *int64) {
+	e.t.Helper()
+	if err := e.e.ChargeTokens(context.Background(), reqID, []*model.Threshold{th}, input, output, e.clock.Now()); err != nil {
+		e.t.Fatalf("记账失败：%v", err)
+	}
+}
+
+func (e *env) mustUsage(th *model.Threshold) model.ThresholdUsage {
+	e.t.Helper()
+	u, err := e.e.Usage(context.Background(), th, e.clock.Now())
+	if err != nil {
+		e.t.Fatalf("读取用量失败：%v", err)
+	}
+	return u
+}
+
 // admit 以 reqID 的名义做一次带扣减的检查，返回结论与错误。
 func (e *env) admit(reqID string, list ...*model.Threshold) (Decision, error) {
 	ctx := context.Background()
@@ -350,6 +384,88 @@ func TestPersistAcrossReopen(t *testing.T) {
 	}
 	e.mustAdmit("c", true, th2)
 	e.mustAdmit("d", false, th2)
+}
+
+// TestTokensFixedWindow 对应 FR-061：tokens 阈值调用前只检查，记账在响应完成后；已用量达到上限才拒绝。
+func TestTokensFixedWindow(t *testing.T) {
+	e := newEnv(t)
+	th := e.tokensThreshold(model.WindowFixed, model.HourMS, 1000, model.ModeEnforce, "")
+	t0 := e.clock.Now()
+	e.mustAdmit("a", true, th) // 没有已用量：放行
+	e.charge("a", th, at(600), at(100))
+	e.mustAdmit("b", true, th) // 700 < 1000：仍放行（软上限，调用前不预测本次用量）
+	e.charge("b", th, at(200), at(100))
+	e.mustAdmit("c", false, th)
+	u := e.mustUsage(th)
+	if u.Used != 1000 || u.Remaining != 0 || u.ResetAt == nil || *u.ResetAt != t0+model.HourMS {
+		t.Errorf("用量应是 1000/1000，重置时刻为窗口结束：%+v", u)
+	}
+	// 上游没有报告用量：不记账（FR-061）。
+	e.clock.Advance(time.Hour)
+	e.charge("d", th, nil, nil)
+	e.mustAdmit("d", true, th)
+	if u := e.mustUsage(th); u.Used != 0 {
+		t.Errorf("没有用量时不应记账，得到 used=%d", u.Used)
+	}
+}
+
+func TestTokensSlidingWindow(t *testing.T) {
+	e := newEnv(t)
+	th := e.tokensThreshold(model.WindowSliding, model.HourMS, 1000, model.ModeEnforce, "")
+	t0 := e.clock.Now()
+	e.charge("a", th, at(600), nil)
+	e.clock.Advance(30 * time.Minute)
+	e.charge("b", th, at(400), nil)
+	e.mustAdmit("c", false, th) // 1000 ≥ 1000
+	d := e.mustAdmit("d", false, th)
+	if r := d.EarliestReset(); r == nil || *r != t0+model.HourMS {
+		t.Errorf("可重试时间应是最早在窗记账滑出窗口的时刻，得到 %v", r)
+	}
+	e.clock.SetWall(start.Add(time.Hour).Add(time.Millisecond))
+	e.mustAdmit("e", true, th) // a 滑出窗口
+	if u := e.mustUsage(th); u.Used != 400 {
+		t.Errorf("滑出后已用量应是 400，得到 %d", u.Used)
+	}
+}
+
+func TestTokensCalendarWindowAndObserve(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	// 日历对齐：当天用完，次日 00:00 重置（FR-061 复用 FR-029）。
+	daily := e.tokensThreshold(model.WindowCalendar, model.DayMS, 1000, model.ModeEnforce, "Asia/Shanghai")
+	e.charge("a", daily, at(900), at(100))
+	e.mustAdmit("b", false, daily)
+	e.clock.SetWall(time.Date(2026, 12, 6, 0, 0, 0, 0, sh(0, 0).Location()))
+	e.mustAdmit("c", true, daily)
+	e.charge("c", daily, at(10), nil)
+	if _, total, _ := e.st.ListEvents(ctx, store.EventFilter{Type: string(model.EventThresholdRecovered)}); total != 1 {
+		t.Errorf("跨过日历边界重新记账后应有一条恢复事件：%d", total)
+	}
+	// 仅观察：跨过上限只记录「本应拒绝」，照常放行（FR-037）。
+	obs := e.tokensThreshold(model.WindowFixed, model.HourMS, 500, model.ModeObserve, "")
+	e.charge("x", obs, at(600), nil)
+	e.mustAdmit("y", true, obs)
+	if events, total, _ := e.st.ListEvents(ctx, store.EventFilter{Type: string(model.EventThresholdWouldEnf)}); total != 1 || len(events) != 1 {
+		t.Errorf("tokens 阈值的「本应拒绝」事件只应记录一次：%d %v", total, events)
+	}
+}
+
+func TestTokensMixedWithRequests(t *testing.T) {
+	e := newEnv(t)
+	counts := e.threshold(model.WindowFixed, model.HourMS, 1, model.ModeEnforce, "")
+	tokens := e.tokensThreshold(model.WindowFixed, model.HourMS, 1000, model.ModeEnforce, "")
+	e.mustAdmit("a", true, counts, tokens) // requests 扣 1 次，tokens 未记账
+	e.charge("a", tokens, at(1000), nil)
+	e.mustAdmit("b", false, counts, tokens) // 两条都达到上限
+	e.mustAdmit("c", false, counts)         // 单独检查也达到上限
+	// tokens 阈值不参与退还：退还 requests 的计数不影响 tokens 的记账。
+	if err := e.e.Refund(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	e.mustAdmit("a2", true, counts)
+	if u := e.mustUsage(tokens); u.Used != 1000 {
+		t.Errorf("退还不应影响 tokens 记账，得到 used=%d", u.Used)
+	}
 }
 
 func TestMultipleThresholdsAndLoweredLimit(t *testing.T) {

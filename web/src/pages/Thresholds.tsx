@@ -1,7 +1,7 @@
-// 阈值：挂在「上游」或「对外 Key」上的窗口调用上限（规格 FR-026～FR-037、FR-044）。
+// 阈值：挂在「上游」或「对外 Key」上的窗口用量上限（规格 FR-026～FR-037、FR-044、FR-061）。
 //
-// 从上游页或对外 Key 页点「添加阈值」进来时，地址里带着 ownerType / ownerId / new=1：
-// 列表按这个对象筛选，并直接打开预填好对象的新增表单。
+// 计量单位有调用次数与流量（token）两种；从上游页或对外 Key 页点「添加阈值」进来时，地址里带着
+// ownerType / ownerId / new=1：列表按这个对象筛选，并直接打开预填好对象的新增表单。
 
 import {
   Button,
@@ -28,6 +28,7 @@ import type {
   Threshold,
   ThresholdInput,
   ThresholdMode,
+  ThresholdUnit,
   Upstream,
   WindowKind,
 } from '../api/types';
@@ -39,6 +40,9 @@ import { useResource } from '../hooks/useResource';
 import { useUrlState } from '../hooks/useUrlState';
 import { DAY_MS, fmtNumber, fmtTime, fmtWindow, HOUR_MS, MINUTE_MS } from '../lib/format';
 import { OWNER_LABEL, WINDOW_KIND_HINT, WINDOW_KIND_LABEL } from '../lib/labels';
+
+/** 计量单位（FR-026）：requests 按次数，tokens 按流量。 */
+const UNIT_LABELS: Record<ThresholdUnit, string> = { requests: '次数', tokens: '流量（token）' };
 
 type Unit = 'minute' | 'hour' | 'day';
 
@@ -64,6 +68,7 @@ interface FormValues {
   ownerType: OwnerType;
   ownerId: number;
   name: string;
+  unit: ThresholdUnit;
   windowKind: WindowKind;
   windowSize: number;
   windowUnit: Unit;
@@ -101,6 +106,7 @@ function toInput(v: FormValues): ThresholdInput {
     ownerType: v.ownerType,
     ownerId: v.ownerId,
     name: v.name.trim(),
+    unit: v.unit,
     windowKind: v.windowKind,
     windowSizeMs: v.windowSize * UNIT_MS[v.windowUnit],
     // 只有日历对齐用到时区；其他语义下清空。
@@ -136,6 +142,7 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
         ownerType: threshold.ownerType,
         ownerId: threshold.ownerId,
         name: threshold.name,
+        unit: threshold.unit,
         windowKind: threshold.windowKind,
         ...splitSize(threshold.windowSizeMs),
         timezone: threshold.timezone || defaultTimezone,
@@ -146,6 +153,7 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
         ownerType: initialOwner?.type ?? 'upstream',
         ownerId: initialOwner?.id as number,
         name: '',
+        unit: 'requests',
         windowKind: 'fixed',
         windowSize: 5,
         windowUnit: 'hour',
@@ -156,6 +164,7 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
   const ownerType = Form.useWatch('ownerType', form) ?? initialValues.ownerType;
   const windowKind = Form.useWatch('windowKind', form) ?? initialValues.windowKind;
   const windowUnit = Form.useWatch('windowUnit', form) ?? initialValues.windowUnit;
+  const unit = Form.useWatch('unit', form) ?? initialValues.unit;
 
   const quickPicks = QUICK_PICKS.filter(
     (pick) => windowKind !== 'calendar' || DAY_MS % (pick.windowSize * UNIT_MS[pick.windowUnit]) === 0,
@@ -214,7 +223,7 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
           extra="达到上限时，拒绝调用的提示里会带上这个名称"
           rules={[{ required: true, whitespace: true, message: '请填写名称' }]}
         >
-          <Input maxLength={64} placeholder="例如 每 5 小时 300 次" />
+          <Input maxLength={64} placeholder={unit === 'tokens' ? '例如 每天 500M token' : '例如 每 5 小时 300 次'} />
         </Form.Item>
         <Form.Item
           label="窗口长度"
@@ -279,9 +288,30 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
           </Form.Item>
         )}
         <Form.Item
+          name="unit"
+          label="计量单位"
+          extra={
+            unit === 'tokens'
+              ? '按窗口内消耗的 token 总量（输入与输出之和）限制，适合按流量计费的 plan。用量在响应完成后才记账，单次调用可能略超上限。'
+              : '按调用次数限制：一次调用只计一次，网关内部的切换不重复计数。'
+          }
+          rules={[{ required: true }]}
+        >
+          <Radio.Group
+            options={(Object.keys(UNIT_LABELS) as ThresholdUnit[]).map((value) => ({
+              value,
+              label: UNIT_LABELS[value],
+            }))}
+          />
+        </Form.Item>
+        <Form.Item
           name="limitCount"
-          label="上限（调用次数）"
-          extra="一次调用只计一次，网关内部的切换不重复计数。降低上限到已用量之下是允许的，保存后立即视为达到上限。"
+          label={unit === 'tokens' ? '上限（token）' : '上限（调用次数）'}
+          extra={
+            unit === 'tokens'
+              ? '窗口内最多消耗多少 token。已用量在响应完成后记账；降低上限到已用量之下是允许的，保存后立即视为达到上限。'
+              : '一次调用只计一次，网关内部的切换不重复计数。降低上限到已用量之下是允许的，保存后立即视为达到上限。'
+          }
           rules={[{ required: true, message: '请填写上限' }]}
         >
           <InputNumber min={1} precision={0} style={{ width: 160 }} />
@@ -381,9 +411,13 @@ export default function Thresholds() {
       title: '上限',
       dataIndex: 'limitCount',
       key: 'limitCount',
-      width: 100,
+      width: 110,
       align: 'right',
-      render: (_, row) => <span style={{ whiteSpace: 'nowrap' }}>{fmtNumber(row.limitCount)} 次</span>,
+      render: (_, row) => (
+        <span style={{ whiteSpace: 'nowrap' }}>
+          {fmtNumber(row.limitCount)} {row.unit === 'tokens' ? 'tokens' : '次'}
+        </span>
+      ),
     },
     { title: '已用', key: 'used', width: 220, render: (_, row) => <ThresholdBar threshold={row} /> },
     {
@@ -444,7 +478,7 @@ export default function Thresholds() {
     <div>
       <PageTitle
         title="阈值"
-        hint="「某个时间窗口内最多调用多少次」。挂在对外 Key 上：达到上限后拒绝调用；挂在上游上：达到上限后下架，窗口重置后自动上架。"
+        hint="「某个时间窗口内最多用多少」。计量单位可以是调用次数或流量（token 总量）；挂在对外 Key 上：达到上限后拒绝调用；挂在上游上：达到上限后下架，窗口重置后自动上架。"
         extra={
           <Button
             type="primary"
@@ -495,9 +529,13 @@ export default function Thresholds() {
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
         {WINDOW_KIND_LABEL.calendar}：{WINDOW_KIND_HINT.calendar}
       </Typography.Paragraph>
+      <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
+        计量单位「次数」：一次调用只计一次，网关内部的切换不重复计数；因组内没有可用成员而失败的调用，不占用对外 Key
+        的额度。
+      </Typography.Paragraph>
       <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-        首版按「调用次数」计量：一次调用只计一次，网关内部的切换不重复计数；因组内没有可用成员而失败的调用，不占用对外
-        Key 的额度。
+        计量单位「流量（token）」：按窗口内上游报告的 token 用量（输入与输出之和）记账，适合按流量计费的
+        plan。用量要到响应完成后才确定，所以调用前只检查已用量是否达到上限，最后一次放行的调用可能略超上限；上游没有报告用量的调用不计入。
       </Typography.Paragraph>
       {draft !== undefined && (
         <ThresholdDrawer

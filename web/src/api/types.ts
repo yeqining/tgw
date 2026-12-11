@@ -13,6 +13,8 @@ export type KeyStatus = 'active' | 'disabled' | 'revoked';
 export type OwnerType = 'upstream' | 'issued_key';
 export type WindowKind = 'fixed' | 'sliding' | 'calendar';
 export type ThresholdMode = 'enforce' | 'observe';
+/** 计量单位：requests 按调用次数，tokens 按窗口内 token 总量（FR-061）。 */
+export type ThresholdUnit = 'requests' | 'tokens';
 
 export type CallOutcome =
   | 'success'
@@ -167,7 +169,7 @@ export interface Threshold {
   ownerId: number;
   ownerName: string;
   name: string;
-  unit: 'requests';
+  unit: ThresholdUnit;
   windowKind: WindowKind;
   windowSizeMs: number;
   timezone: string | null;
@@ -330,6 +332,7 @@ export interface ThresholdInput {
   ownerType?: OwnerType;
   ownerId?: number;
   name?: string;
+  unit?: ThresholdUnit;
   windowKind?: WindowKind;
   windowSizeMs?: number;
   timezone?: string | null;

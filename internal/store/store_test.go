@@ -290,7 +290,7 @@ func TestCallsAndEvents(t *testing.T) {
 	if err := StartCallTx(ctx, tx, call); err != nil {
 		t.Fatal(err)
 	}
-	if err := insertChargeTx(ctx, tx, call.RequestID, th.ID, s.Now()); err != nil {
+	if err := insertChargeTx(ctx, tx, call.RequestID, th.ID, s.Now(), 0); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()
@@ -360,7 +360,7 @@ func TestCallsAndEvents(t *testing.T) {
 	}
 	// 反例：刚发生的扣减不能被删除。
 	tx, _ = s.Begin(ctx)
-	insertChargeTx(ctx, tx, "fresh", th.ID, now)
+	insertChargeTx(ctx, tx, "fresh", th.ID, now, 0)
 	tx.Commit()
 	if n, _ := s.DeleteChargesBefore(ctx, now, model.HourMS); n != 0 {
 		t.Errorf("保留期内的扣减不应被删除：n=%d", n)

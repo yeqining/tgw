@@ -70,8 +70,10 @@ func ValidateThreshold(t *Threshold) error {
 	if err := ValidateName("阈值名称", t.Name); err != nil {
 		return err
 	}
-	if t.Unit != "requests" {
-		return Invalid("阈值的计量单位首版只支持 requests")
+	switch t.Unit {
+	case UnitRequests, UnitTokens:
+	default:
+		return Invalid("阈值的计量单位「%s」无效：只支持 requests（次数）与 tokens（流量）", t.Unit)
 	}
 	switch t.WindowKind {
 	case WindowFixed, WindowSliding, WindowCalendar:

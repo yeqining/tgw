@@ -27,7 +27,7 @@ describe('阈值页', () => {
     expect(await screen.findByText('每 5 小时 100 次')).toBeInTheDocument();
     expect(screen.getByText('首次调用起算 · 5 小时')).toBeInTheDocument();
     expect(screen.getByText('100 次')).toBeInTheDocument();
-    expect(screen.getByText('40 / 100')).toBeInTheDocument();
+    expect(screen.getByText('40 / 100 次')).toBeInTheDocument();
     expect(screen.getAllByText('智谱主号').length).toBeGreaterThan(0);
     expect(screen.getByText(dayjs(T0 + 5 * HOUR).format('YYYY-MM-DD HH:mm:ss'))).toBeInTheDocument();
   });
@@ -82,6 +82,32 @@ describe('阈值页', () => {
 
     expect(await within(dialog).findByText('日历对齐的窗口长度必须能整除 24 小时，且不超过一天')).toBeInTheDocument();
     expect(api.createThreshold).not.toHaveBeenCalled();
+  });
+
+  it('选择流量计量单位时，上限按 token 记账并随表单提交', async () => {
+    vi.spyOn(api, 'listThresholds').mockResolvedValue([]);
+    vi.spyOn(api, 'createThreshold').mockResolvedValue(threshold());
+
+    renderWith('/thresholds?ownerType=upstream&ownerId=1&new=1', <Thresholds />);
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '流量（token）' }));
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '每天 500M token' } });
+    fireEvent.click(within(dialog).getByRole('radio', { name: '日历对齐' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: named('每天') }));
+    fireEvent.change(within(dialog).getByLabelText(/上限/), { target: { value: '500000000' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() =>
+      expect(api.createThreshold).toHaveBeenCalledWith(
+        expect.objectContaining({
+          unit: 'tokens',
+          windowKind: 'calendar',
+          windowSizeMs: DAY,
+          limitCount: 500000000,
+        }),
+      ),
+    );
   });
 
   it('关闭表单后地址栏里的 new=1 被清掉，筛选条件保留', async () => {

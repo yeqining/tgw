@@ -12,6 +12,7 @@ type ThresholdInput struct {
 	OwnerType    model.OwnerType
 	OwnerID      int64
 	Name         string
+	Unit         model.ThresholdUnit
 	WindowKind   model.WindowKind
 	WindowSizeMS int64
 	Timezone     string
@@ -39,10 +40,14 @@ func ownerExistsTx(ctx context.Context, tx *sql.Tx, ownerType model.OwnerType, o
 	return n > 0, nil
 }
 
-// CreateThreshold 新增阈值。
+// CreateThreshold 新增阈值。Unit 为空时取 requests（次数）。
 func (s *Store) CreateThreshold(ctx context.Context, in ThresholdInput) (*model.Threshold, error) {
+	unit := in.Unit
+	if unit == "" {
+		unit = model.UnitRequests
+	}
 	t := &model.Threshold{
-		OwnerType: in.OwnerType, OwnerID: in.OwnerID, Name: in.Name, Unit: "requests",
+		OwnerType: in.OwnerType, OwnerID: in.OwnerID, Name: in.Name, Unit: unit,
 		WindowKind: in.WindowKind, WindowSizeMS: in.WindowSizeMS, Timezone: in.Timezone,
 		LimitCount: in.LimitCount, Mode: in.Mode,
 	}
@@ -75,9 +80,14 @@ func (s *Store) CreateThreshold(ctx context.Context, in ThresholdInput) (*model.
 }
 
 // UpdateThreshold 修改阈值。已用量保留：降低上限到已用量之下是允许的，保存后立即视为达到上限（规格 FR-036）。
+// Unit 为空时取 requests；管理接口修改时必须带上当前值，改计量单位会让窗口内的已用量失去意义。
 func (s *Store) UpdateThreshold(ctx context.Context, id int64, in ThresholdInput) (*model.Threshold, error) {
+	unit := in.Unit
+	if unit == "" {
+		unit = model.UnitRequests
+	}
 	t := &model.Threshold{
-		ID: id, OwnerType: in.OwnerType, OwnerID: in.OwnerID, Name: in.Name, Unit: "requests",
+		ID: id, OwnerType: in.OwnerType, OwnerID: in.OwnerID, Name: in.Name, Unit: unit,
 		WindowKind: in.WindowKind, WindowSizeMS: in.WindowSizeMS, Timezone: in.Timezone,
 		LimitCount: in.LimitCount, Mode: in.Mode,
 	}
@@ -149,9 +159,11 @@ func (s *Store) ListThresholds(ctx context.Context) ([]*model.Threshold, error) 
 }
 
 // windowRow 是 threshold_windows 表里的一行。
+// Count 是窗口内的调用次数（requests 阈值使用）；Tokens 是窗口内记账的 token 总量（tokens 阈值使用，FR-061）。
 type windowRow struct {
 	Start, End      int64
 	Count           int64
+	Tokens          int64
 	EnforcedSince   *int64
 	LastTriggeredAt *int64
 }
@@ -160,8 +172,8 @@ type windowRow struct {
 func loadWindowTx(ctx context.Context, tx *sql.Tx, thresholdID int64) (*windowRow, error) {
 	var w windowRow
 	var enforced, triggered sql.NullInt64
-	err := tx.QueryRowContext(ctx, `SELECT window_start, window_end, count, enforced_since, last_triggered_at
-		FROM threshold_windows WHERE threshold_id = ?`, thresholdID).Scan(&w.Start, &w.End, &w.Count, &enforced, &triggered)
+	err := tx.QueryRowContext(ctx, `SELECT window_start, window_end, count, tokens, enforced_since, last_triggered_at
+		FROM threshold_windows WHERE threshold_id = ?`, thresholdID).Scan(&w.Start, &w.End, &w.Count, &w.Tokens, &enforced, &triggered)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -176,17 +188,26 @@ func loadWindowTx(ctx context.Context, tx *sql.Tx, thresholdID int64) (*windowRo
 // saveWindowTx 写入或更新阈值的当前窗口。
 func saveWindowTx(ctx context.Context, tx *sql.Tx, thresholdID int64, w *windowRow) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO threshold_windows
-		(threshold_id, window_start, window_end, count, enforced_since, last_triggered_at) VALUES (?, ?, ?, ?, ?, ?)
+		(threshold_id, window_start, window_end, count, tokens, enforced_since, last_triggered_at) VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(threshold_id) DO UPDATE SET window_start = excluded.window_start, window_end = excluded.window_end,
-		count = excluded.count, enforced_since = excluded.enforced_since, last_triggered_at = excluded.last_triggered_at`,
-		thresholdID, w.Start, w.End, w.Count, nullInt64(w.EnforcedSince), nullInt64(w.LastTriggeredAt))
+		count = excluded.count, tokens = excluded.tokens, enforced_since = excluded.enforced_since,
+		last_triggered_at = excluded.last_triggered_at`,
+		thresholdID, w.Start, w.End, w.Count, w.Tokens, nullInt64(w.EnforcedSince), nullInt64(w.LastTriggeredAt))
 	return err
 }
 
-// countChargesSinceTx 统计某时刻之后未退还的扣减条数（滑动窗口的已用量）。
+// countChargesSinceTx 统计某时刻之后未退还的扣减条数（requests 滑动窗口的已用量）。
 func countChargesSinceTx(ctx context.Context, tx *sql.Tx, thresholdID, since int64) (int64, error) {
 	var n int64
 	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM call_threshold_charges
+		WHERE threshold_id = ? AND charged_at > ? AND refunded_at IS NULL`, thresholdID, since).Scan(&n)
+	return n, err
+}
+
+// sumTokensSinceTx 汇总某时刻之后未退还扣减计入的 token 量（tokens 滑动窗口的已用量，FR-061）。
+func sumTokensSinceTx(ctx context.Context, tx *sql.Tx, thresholdID, since int64) (int64, error) {
+	var n int64
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(tokens), 0) FROM call_threshold_charges
 		WHERE threshold_id = ? AND charged_at > ? AND refunded_at IS NULL`, thresholdID, since).Scan(&n)
 	return n, err
 }
@@ -205,10 +226,10 @@ func earliestChargeSinceTx(ctx context.Context, tx *sql.Tx, thresholdID, since i
 	return at.Int64, true, nil
 }
 
-// insertChargeTx 记录一次调用对一条阈值的扣减。
-func insertChargeTx(ctx context.Context, tx *sql.Tx, requestID string, thresholdID, chargedAt int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO call_threshold_charges (request_id, threshold_id, charged_at)
-		VALUES (?, ?, ?)`, requestID, thresholdID, chargedAt)
+// insertChargeTx 记录一次调用对一条阈值的扣减。tokens 是本次记账计入的 token 量（requests 记账传 0，FR-061）。
+func insertChargeTx(ctx context.Context, tx *sql.Tx, requestID string, thresholdID, chargedAt, tokens int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO call_threshold_charges (request_id, threshold_id, charged_at, tokens)
+		VALUES (?, ?, ?, ?)`, requestID, thresholdID, chargedAt, tokens)
 	return err
 }
 

@@ -320,6 +320,9 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 	exclude := map[int64]bool{}
 	attempts := []model.Attempt{}
 	converted := false
+	// 对外 Key 的 tokens 阈值按全部尝试的用量之和记账（FR-061）；known 表示至少一次尝试报告了用量。
+	var keyIn, keyOut int64
+	keyKnown := false
 
 	for {
 		cand, ok := h.pick(snap, group, proto, exclude, m.Session)
@@ -364,6 +367,22 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 		attempts = append(attempts, at)
 		converted = converted || out.converted
 
+		// 这次尝试消耗的 token 记入该上游的 tokens 阈值（FR-061）；记账失败不影响调用本身。
+		if out.usage.Input != nil || out.usage.Output != nil {
+			if out.usage.Input != nil {
+				keyIn += *out.usage.Input
+				keyKnown = true
+			}
+			if out.usage.Output != nil {
+				keyOut += *out.usage.Output
+				keyKnown = true
+			}
+			if err := h.Threshold.ChargeTokens(context.Background(), call.RequestID,
+				snap.ThresholdsFor(model.OwnerUpstream, up.ID), out.usage.Input, out.usage.Output, h.now()); err != nil {
+				slog.Warn("记入上游 token 阈值失败", "err", err, "upstream", up.Name)
+			}
+		}
+
 		// 把结果告诉健康状态机：成功、失败、限流、配额耗尽都会迁移状态；调用方错误与断开不改变状态。
 		h.Health.Observe(up.ID, out.res)
 
@@ -371,6 +390,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 			call.Attempts, call.Converted = attempts, converted
 			call.Switched = len(attempts) > 1
 			call.InputTokens, call.OutputTokens = out.usage.Input, out.usage.Output
+			h.chargeKeyTokens(snap, call, keyKnown, keyIn, keyOut)
 			switch {
 			case out.res.Kind == signals.KindSuccess:
 				call.Outcome, call.HTTPStatus = model.OutcomeSuccess, http.StatusOK
@@ -402,6 +422,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 
 	// 走到这里说明没有成员能完成这次调用。
 	call.Attempts, call.Converted, call.Switched = attempts, converted, false
+	h.chargeKeyTokens(snap, call, keyKnown, keyIn, keyOut)
 	var apiErr *protocol.APIError
 	if len(attempts) > 0 {
 		call.Outcome = model.OutcomeFailed
@@ -421,6 +442,18 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 		slog.Warn("写入调用记录失败", "err", err)
 	}
 	h.noteCall()
+}
+
+// chargeKeyTokens 把本次调用全部尝试的 token 用量之和记入对外 Key 的 tokens 阈值（FR-061）。
+// 没有报告过用量（keyKnown 为假）时不记账；记账失败只记日志，不影响调用记录的写入。
+func (h *Handler) chargeKeyTokens(snap *model.Snapshot, call *model.Call, known bool, in, out int64) {
+	if !known || call.KeyID == nil {
+		return
+	}
+	if err := h.Threshold.ChargeTokens(context.Background(), call.RequestID,
+		snap.ThresholdsFor(model.OwnerIssuedKey, *call.KeyID), &in, &out, h.now()); err != nil {
+		slog.Warn("记入对外 Key token 阈值失败", "err", err, "key", call.KeyName)
+	}
 }
 
 // pick 在组内可选的成员里选一个。

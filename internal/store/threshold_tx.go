@@ -23,9 +23,14 @@ func SaveWindowTx(ctx context.Context, tx *sql.Tx, thresholdID int64, w *WindowR
 	return saveWindowTx(ctx, tx, thresholdID, w)
 }
 
-// CountChargesSinceTx 统计某时刻之后未退还的扣减条数（滑动窗口的已用量）。
+// CountChargesSinceTx 统计某时刻之后未退还的扣减条数（requests 滑动窗口的已用量）。
 func CountChargesSinceTx(ctx context.Context, tx *sql.Tx, thresholdID, since int64) (int64, error) {
 	return countChargesSinceTx(ctx, tx, thresholdID, since)
+}
+
+// SumTokensSinceTx 汇总某时刻之后未退还扣减计入的 token 量（tokens 滑动窗口的已用量，FR-061）。
+func SumTokensSinceTx(ctx context.Context, tx *sql.Tx, thresholdID, since int64) (int64, error) {
+	return sumTokensSinceTx(ctx, tx, thresholdID, since)
 }
 
 // EarliestChargeSinceTx 返回窗口内最早一条未退还扣减的时刻（滑动窗口的可重试时间依据）。
@@ -33,9 +38,9 @@ func EarliestChargeSinceTx(ctx context.Context, tx *sql.Tx, thresholdID, since i
 	return earliestChargeSinceTx(ctx, tx, thresholdID, since)
 }
 
-// InsertChargeTx 记录一次调用对一条阈值的扣减。
-func InsertChargeTx(ctx context.Context, tx *sql.Tx, requestID string, thresholdID, chargedAt int64) error {
-	return insertChargeTx(ctx, tx, requestID, thresholdID, chargedAt)
+// InsertChargeTx 记录一次调用对一条阈值的扣减。tokens 是本次记账计入的 token 量（requests 记账传 0）。
+func InsertChargeTx(ctx context.Context, tx *sql.Tx, requestID string, thresholdID, chargedAt, tokens int64) error {
+	return insertChargeTx(ctx, tx, requestID, thresholdID, chargedAt, tokens)
 }
 
 // RefundChargeTx 退还一次调用对某条阈值的扣减；返回是否真的退了。

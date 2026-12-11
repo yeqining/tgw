@@ -258,6 +258,20 @@
 - [ ] T082 完整执行 quickstart.md 的 S1 到 S12 与全部自动化测试，把结果记录在 `specs/001-token-gateway/checklists/requirements.md` 的 Notes
 - [X] T083 把实现过程中发现的与规格不一致之处回写到 spec.md 与 plan.md，并在 `checklists/gateway.md` 中勾选已被实现证实的条目（只勾选有证据的）
 
+## 增量任务：阈值支持流量计量（FR-061，2026-12-11）
+
+按「规格先于实现」追加：阈值新增计量单位 `tokens`（窗口内 token 总量），检查在调用前、记账在响应完成后（软上限）。规格修订见 spec.md FR-026、FR-061 与 data-model.md 2.7/2.8/2.9/第 4 节。
+
+- [X] T084 迁移 `internal/store/migrations/002_threshold_tokens.sql`：`threshold_windows` 与 `call_threshold_charges` 增加 `tokens` 列
+- [X] T085 模型与校验：`model.ThresholdUnit`（`requests`/`tokens`）、`ValidateThreshold` 放宽 unit、`ThresholdInput` 带 unit；存储层窗口行与扣减行支持 tokens 求和
+- [X] T086 阈值引擎：`checkOne` 按 unit 分派；新增 `ChargeTokens`（响应后记账，维护窗口与达到上限事件）；`Usage` 按 unit 取次数或 token 量；`Refund` 跳过 tokens 阈值
+- [X] T087 网关接线：每次尝试结束后把用量记入该上游的 tokens 阈值，调用收尾把全部尝试用量之和记入对外 Key 的 tokens 阈值；探测请求同样记账
+- [X] T088 管理接口：`thresholdReq`/`thresholdInput` 支持 `unit`，修改时保留当前值
+- [X] T089 看板：新增阈值表单支持计量单位选择，列表与进度条按单位显示（次/tokens）
+- [X] T090 测试：引擎的 tokens 固定/滑动/日历/仅观察/混合退还用例；组件测试覆盖流量表单；`scripts/check.ps1`、`-WithDrill` 与看板 e2e 的验证记录
+
+**Checkpoint**: `scripts/check.ps1 -WithDrill` 全部通过；看板 e2e 通过
+
 **Checkpoint**: 全部测试通过；S1 到 S12 都有执行记录
 
 ---

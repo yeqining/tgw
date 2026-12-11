@@ -41,6 +41,16 @@ const (
 	WindowCalendar WindowKind = "calendar" // 日历对齐
 )
 
+// ThresholdUnit 是阈值的计量单位（FR-026）。
+type ThresholdUnit string
+
+const (
+	// UnitRequests 按调用次数计量：一次调用计 1。
+	UnitRequests ThresholdUnit = "requests"
+	// UnitTokens 按窗口内消耗的 token 总量计量（输入与输出之和，FR-061）。
+	UnitTokens ThresholdUnit = "tokens"
+)
+
 // ThresholdMode 是阈值的模式。
 type ThresholdMode string
 
@@ -191,13 +201,14 @@ type IssuedKey struct {
 	LastUsedAt *int64    `json:"lastUsedAt"`
 }
 
-// Threshold 是一条「某个时间窗口内最多允许多少次调用」的规则。
+// Threshold 是一条「某个时间窗口内最多允许多少」的规则。
+// Unit 决定 LimitCount 与用量的含义：requests 是调用次数，tokens 是 token 总量（FR-061）。
 type Threshold struct {
 	ID           int64         `json:"id"`
 	OwnerType    OwnerType     `json:"ownerType"`
 	OwnerID      int64         `json:"ownerId"`
 	Name         string        `json:"name"`
-	Unit         string        `json:"unit"`
+	Unit         ThresholdUnit `json:"unit"`
 	WindowKind   WindowKind    `json:"windowKind"`
 	WindowSizeMS int64         `json:"windowSizeMs"`
 	Timezone     string        `json:"timezone"`

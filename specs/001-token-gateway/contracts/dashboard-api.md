@@ -160,7 +160,7 @@
 ```json
 {
   "id": 1, "ownerType": "upstream|issued_key", "ownerId": 1, "ownerName": "",
-  "name": "", "unit": "requests",
+  "name": "", "unit": "requests|tokens",
   "windowKind": "fixed|sliding|calendar", "windowSizeMs": 18000000, "timezone": null,
   "limitCount": 100, "mode": "enforce|observe",
   "usage": {"used": 0, "remaining": 100, "windowStart": null, "windowEnd": null,
@@ -170,6 +170,8 @@
 ```
 
 校验（data-model.md 第 5 节）不通过时返回 422，`message` 说明原因。`calendar` 语义的窗口长度不超过 24 小时且能整除 24 小时。
+
+新增与修改可传 `unit`（`requests` 或 `tokens`，缺省 `requests`；修改时不传保持原值）。`unit` 决定 `limitCount`、`usage.used`、`usage.remaining` 的含义：`requests` 是调用次数，`tokens` 是窗口内 token 总量（FR-061）。
 
 ## 9. 调用记录与事件
 

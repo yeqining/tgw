@@ -109,11 +109,11 @@ key_groups：`(key_id, token_group_id)` 联合主键，两列都是外键并级�
 | owner_type | TEXT | `upstream` 或 `issued_key` |
 | owner_id | INTEGER | 对应实体的 id；实体删除时级联删除 |
 | name | TEXT | 同一对象内唯一 |
-| unit | TEXT | 首版固定为 `requests` |
+| unit | TEXT | `requests`（按调用次数）或 `tokens`（按窗口内 token 总量，FR-061） |
 | window_kind | TEXT | `fixed`（首次调用起算）、`sliding`（滑动）、`calendar`（日历对齐） |
 | window_size_ms | INTEGER | > 0，且是整分钟；`calendar` 时还必须不超过 24 小时并能整除 24 小时 |
 | timezone | TEXT | `calendar` 时必填，IANA 时区名；其他语义下为空 |
-| limit_count | INTEGER | > 0 |
+| limit_count | INTEGER | > 0；含义随 `unit`：次数上限或 token 上限 |
 | mode | TEXT | `enforce`（拦截）或 `observe`（仅观察） |
 | created_at / updated_at | INTEGER | |
 
@@ -124,10 +124,11 @@ key_groups：`(key_id, token_group_id)` 联合主键，两列都是外键并级�
 | threshold_id | INTEGER PK | 外键 → thresholds，级联删除 |
 | window_start | INTEGER | 窗口开始时刻 |
 | window_end | INTEGER | 窗口结束时刻，即重置时刻 |
-| count | INTEGER | 窗口内已放行的次数，≥ 0 |
+| count | INTEGER | 窗口内已放行的次数，≥ 0；tokens 阈值不使用（恒为 0） |
+| tokens | INTEGER | 窗口内已记账的 token 总量，≥ 0；requests 阈值不使用（恒为 0） |
 | enforced_since | INTEGER | 可空；从「未达上限」变为「达到上限」的时刻，用于只触发一次事件 |
 
-只用于 `fixed` 与 `calendar`。`fixed` 的窗口在第一次放行时创建，`window_end = window_start + window_size_ms`；`calendar` 的窗口按时区对齐，跨过边界即换新窗口。
+只用于 `fixed` 与 `calendar`。`fixed` 的窗口在第一次放行（requests）或第一次记账（tokens）时创建，`window_end = window_start + window_size_ms`；`calendar` 的窗口按时区对齐，跨过边界即换新窗口。
 
 ### 2.9 call_threshold_charges（调用与阈值的计费关系）
 
@@ -136,9 +137,10 @@ key_groups：`(key_id, token_group_id)` 联合主键，两列都是外键并级�
 | request_id | TEXT | 外键 → calls |
 | threshold_id | INTEGER | 外键 → thresholds |
 | charged_at | INTEGER | 计入时刻；滑动窗口按它判断是否仍在窗口内 |
-| refunded_at | INTEGER | 可空；退还计数时填写 |
+| refunded_at | INTEGER | 可空；退还计数时填写；tokens 记账不退还，恒为空 |
+| tokens | INTEGER | 本次记账计入的 token 量；requests 记账恒为 0 |
 
-主键 `(request_id, threshold_id)`，索引 `(threshold_id, charged_at)`。一个调用对一条阈值最多一行，用来保证「只计一次」；滑动窗口的已用量等于窗口内未退还的行数。调用记录按保留期清理时一并删除。
+主键 `(request_id, threshold_id)`，索引 `(threshold_id, charged_at)`。一个调用对一条阈值最多一行，用来保证「只计一次」；requests 阈值滑动窗口的已用量等于窗口内未退还的行数，tokens 阈值滑动窗口的已用量等于窗口内未退还行的 `tokens` 之和。调用记录按保留期清理时一并删除。
 
 ### 2.10 upstream_runtime（上游运行状态快照）
 
@@ -261,16 +263,19 @@ call_attempts：
 
 | 窗口语义 | 使用的表 | 已用量的含义 | 可重试时间 |
 | --- | --- | --- | --- |
-| `fixed` 首次调用起算 | threshold_windows | 当前窗口的 `count` | `window_end`；没有进行中的窗口时为空 |
-| `calendar` 日历对齐 | threshold_windows | 当前对齐窗口的 `count` | 当前对齐窗口的结束时刻 |
-| `sliding` 滑动窗口 | call_threshold_charges | 最近 `window_size_ms` 内未退还的行数 | 最早一条在窗记录的时刻加窗口长度 |
+| `fixed` 首次调用起算 | threshold_windows | 当前窗口的 `count`（requests）或 `tokens`（tokens） | `window_end`；没有进行中的窗口时为空 |
+| `calendar` 日历对齐 | threshold_windows | 当前对齐窗口的 `count`（requests）或 `tokens`（tokens） | 当前对齐窗口的结束时刻 |
+| `sliding` 滑动窗口 | call_threshold_charges | 最近 `window_size_ms` 内未退还记录的行数（requests）或 `tokens` 之和（tokens） | 最早一条在窗记录的时刻加窗口长度 |
 
 检查与扣减在同一个写事务里完成（FR-030）：读取已用量，判断是否还有额度，有则写入扣减并继续；没有则不写并返回可重试时间。退还把对应行的 `refunded_at` 填上，并把固定窗口与日历窗口的 `count` 减 1。
+
+tokens 阈值（FR-061）把「检查」与「记账」拆成两步：调用前在同一类写事务里只读已用量并判断是否放行，不写扣减行；记账在尝试或调用结束、拿到上游报告的用量之后，写入带 `tokens` 的扣减行（滑动）或把窗口行的 `tokens` 加上用量（固定与日历），并在跨过上限时记录「达到上限」事件。窗口行的创建规则与 requests 相同：`fixed` 从第一次记账起算，`calendar` 取包含记账时刻的对齐窗口。
 
 ## 5. 校验规则（来自规格）
 
 - `token_groups.model_name` 全局唯一（FR-002）。
 - `group_members.upstream_model` 必须属于该上游的 `upstream_models`（FR-001、FR-002）。
+- `thresholds.unit` 只能是 `requests` 或 `tokens`（FR-026）。
 - `thresholds.window_size_ms` 为 `calendar` 时必须不超过 24 小时且能整除 24 小时（FR-029）。
 - `settings.log_retention_days` 对应的时长不得短于任何一条在用阈值的窗口长度（FR-060）。
 - 删除上游或 token group 前，必须返回引用它的对外 Key 列表并要求确认（User Story 4 场景 8）。

@@ -3,6 +3,7 @@ package probe
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -93,6 +94,13 @@ func (p *Prober) Run(ctx context.Context, upstreamID int64) (admin.ProbeResult, 
 	outcome := model.OutcomeFailed
 	if ok {
 		outcome = model.OutcomeSuccess
+	}
+	// 探测消耗的 token 同样计入该上游的 tokens 阈值（FR-031 对次数、FR-061 对流量的处理一致）。
+	if usage.Input != nil || usage.Output != nil {
+		if err := p.Engine.ChargeTokens(ctx, call.RequestID, snap.ThresholdsFor(model.OwnerUpstream, u.ID),
+			usage.Input, usage.Output, p.Clock.Now()); err != nil {
+			slog.Warn("记入上游 token 阈值失败", "err", err, "upstream", u.Name)
+		}
 	}
 	// 与真实调用一样留下这次尝试的明细：成员、结果、状态码、耗时与用量。
 	call.Attempts = []model.Attempt{{Seq: 1, UpstreamID: u.ID, UpstreamName: u.Name, StartedAt: call.StartedAt,

@@ -427,6 +427,7 @@ type thresholdReq struct {
 	OwnerType    *model.OwnerType     `json:"ownerType"`
 	OwnerID      *int64               `json:"ownerId"`
 	Name         *string              `json:"name"`
+	Unit         *model.ThresholdUnit `json:"unit"`
 	WindowKind   *model.WindowKind    `json:"windowKind"`
 	WindowSizeMS *int64               `json:"windowSizeMs"`
 	Timezone     *string              `json:"timezone"`
@@ -489,7 +490,7 @@ func (a *API) listThresholds(w http.ResponseWriter, r *http.Request) {
 func thresholdInput(req thresholdReq, cur *model.Threshold, defaultTZ string) (store.ThresholdInput, error) {
 	in := store.ThresholdInput{}
 	if cur != nil {
-		in = store.ThresholdInput{OwnerType: cur.OwnerType, OwnerID: cur.OwnerID, Name: cur.Name,
+		in = store.ThresholdInput{OwnerType: cur.OwnerType, OwnerID: cur.OwnerID, Name: cur.Name, Unit: cur.Unit,
 			WindowKind: cur.WindowKind, WindowSizeMS: cur.WindowSizeMS, Timezone: cur.Timezone,
 			LimitCount: cur.LimitCount, Mode: cur.Mode}
 	}
@@ -501,6 +502,9 @@ func thresholdInput(req thresholdReq, cur *model.Threshold, defaultTZ string) (s
 	}
 	if req.Name != nil {
 		in.Name = *req.Name
+	}
+	if req.Unit != nil {
+		in.Unit = *req.Unit
 	}
 	if req.WindowKind != nil {
 		in.WindowKind = *req.WindowKind
