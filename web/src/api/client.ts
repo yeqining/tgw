@@ -3,7 +3,7 @@
 // 写操作（POST / PATCH / PUT / DELETE）必须带请求头 X-TGW-Session，令牌来自 GET /api/session，
 // 这里在第一次写操作时懒加载并缓存；网关重启后令牌会变，收到 401 时换新令牌重试一次。
 
-import type { DeleteImpact, Session } from './types';
+import type { DeleteImpact, GroupChoice, Session } from './types';
 
 const SESSION_HEADER = 'X-TGW-Session';
 const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
@@ -14,13 +14,16 @@ export class ApiError extends Error {
   readonly code: string;
   /** 删除被引用的对象时（409 confirm_required）附带的受影响对象。 */
   readonly impact?: DeleteImpact;
+  /** group_invalid 时（422）附带的可用 token group，供页面直接列出来让使用者选。 */
+  readonly groups?: GroupChoice[];
 
-  constructor(status: number, code: string, message: string, impact?: DeleteImpact) {
+  constructor(status: number, code: string, message: string, impact?: DeleteImpact, groups?: GroupChoice[]) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.impact = impact;
+    this.groups = groups;
   }
 
   /** 是否是「仍有引用，需要带 confirm=true 重发」。 */
@@ -90,13 +93,14 @@ async function toApiError(res: Response): Promise<ApiError> {
   try {
     const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === 'object' && 'error' in parsed) {
-      const error = (parsed as { error: { code?: string; message?: string }; impact?: DeleteImpact }).error;
+      const error = (parsed as { error: { code?: string; message?: string; groups?: GroupChoice[] } }).error;
       const impact = 'impact' in parsed ? (parsed as { impact?: DeleteImpact }).impact : undefined;
       return new ApiError(
         res.status,
         error?.code ?? 'unknown',
         error?.message ?? `请求失败（HTTP ${res.status}）`,
         impact,
+        error?.groups,
       );
     }
   } catch {

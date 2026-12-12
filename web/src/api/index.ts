@@ -1,6 +1,7 @@
 // 看板接口的全部调用函数。页面只通过这里访问后端（契约 dashboard-api.md）。
 
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from './client';
+import { agentCalls } from './agents';
 import type {
   Call,
   CallListQuery,
@@ -29,6 +30,17 @@ import type {
 
 export { ApiError, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
 export type { ApiError as ApiErrorType, RequestOptions } from './client';
+export { isRegistered, sameExe } from './agents';
+export type {
+  AgentEnabled,
+  AgentFound,
+  AgentInput,
+  AgentKeyRef,
+  AgentProfile,
+  AgentScanResult,
+  AgentTier,
+  GroupChoice,
+} from './types';
 
 /** 时间常量（毫秒）。 */
 export const HOUR_MS = 3_600_000;
@@ -105,4 +117,7 @@ export const api = {
   // 设置
   getSettings: () => apiGet<SettingsView>('/settings'),
   putSettings: (input: SettingsInput) => apiPut<SettingsView>('/settings', input),
+
+  // agent（v0.2）
+  ...agentCalls,
 };

@@ -1,6 +1,18 @@
 // 测试用的样例数据：每个工厂函数返回一份完整的对象，测试只覆盖自己关心的字段。
 
-import type { Call, EventItem, IssuedKey, Overview, SettingsView, Threshold, TokenGroup, Upstream } from '../api/types';
+import type {
+  AgentFound,
+  AgentProfile,
+  AgentTier,
+  Call,
+  EventItem,
+  IssuedKey,
+  Overview,
+  SettingsView,
+  Threshold,
+  TokenGroup,
+  Upstream,
+} from '../api/types';
 
 /** 2026-12-05 10:00:00 UTC。 */
 export const T0 = Date.UTC(2026, 11, 5, 10, 0, 0);
@@ -230,6 +242,72 @@ export function settings(overrides: Partial<SettingsView> = {}): SettingsView {
     restartRequired: false,
     effective: { address: '127.0.0.1', port: 8787 },
     listenOverridden: false,
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// agent（v0.2）
+// ---------------------------------------------------------------------------
+
+export function agentTier(overrides: Partial<AgentTier> = {}): AgentTier {
+  return {
+    groupId: 7,
+    groupLabel: 'coding-standard',
+    modelName: 'coding-standard',
+    usage: { requests: 120, inputTokens: 4521, outputTokens: 987 },
+    ...overrides,
+  };
+}
+
+/** 一个已启用的 Claude Code（主配置用 coding-standard，没有子 agent 配置）。 */
+export function agent(overrides: Partial<AgentProfile> = {}): AgentProfile {
+  return {
+    id: 1,
+    kind: 'claude-code',
+    name: 'claude-code',
+    supportsSubagent: true,
+    exePath: 'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd',
+    version: '2.1.325',
+    enabled: true,
+    unattendedAck: true,
+    cmdTemplate: '',
+    maxRunMs: null,
+    maxConcurrent: null,
+    baseUrl: 'http://127.0.0.1:8787',
+    key: { id: 3, name: 'agent:claude-code', hint: 'sk-tgw-…a1b2', status: 'active' },
+    main: agentTier(),
+    subagent: null,
+    runningCount: 0,
+    createdAt: T0,
+    updatedAt: T0,
+    ...overrides,
+  };
+}
+
+/** 一个已登记但未启用的 Codex。 */
+export function codexAgent(overrides: Partial<AgentProfile> = {}): AgentProfile {
+  return agent({
+    id: 2,
+    kind: 'codex',
+    name: 'codex',
+    supportsSubagent: false,
+    exePath: 'C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd',
+    version: '0.166.0',
+    enabled: false,
+    unattendedAck: false,
+    key: null,
+    main: null,
+    ...overrides,
+  });
+}
+
+export function agentFound(overrides: Partial<AgentFound> = {}): AgentFound {
+  return {
+    kind: 'claude-code',
+    name: 'claude-code',
+    exePath: 'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd',
+    version: '2.1.325',
     ...overrides,
   };
 }

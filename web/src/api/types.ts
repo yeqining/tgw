@@ -335,6 +335,96 @@ export interface KeyInput {
 }
 
 // ---------------------------------------------------------------------------
+// agent（规格 FR-101 到 FR-108、FR-133、FR-146；契约第 2 节）
+// ---------------------------------------------------------------------------
+
+/** agent 的种类。v0.2 支持 Claude Code 与 Codex。 */
+export type AgentKind = 'claude-code' | 'codex';
+
+/** 扫描本机找到的一个可运行的 agent（通过了最小调用验证）。 */
+export interface AgentFound {
+  kind: AgentKind;
+  name: string;
+  exePath: string;
+  version: string;
+}
+
+/** 扫描响应：found 是可运行的候选，registered 是已登记的 agent 编号。 */
+export interface AgentScanResult {
+  found: AgentFound[];
+  registered: number[];
+}
+
+/** 一档配置（主配置或子 agent 配置）绑定的 token group 与累计用量。 */
+export interface AgentTier {
+  groupId: number;
+  /** 看板显示用的标签：token group 没有独立的名称，取它的模型名。 */
+  groupLabel: string;
+  modelName: string;
+  usage: { requests: number; inputTokens: number; outputTokens: number };
+}
+
+/** agent 的 Key 引用。明文只在启用的响应里出现一次，这里只有掩码。 */
+export interface AgentKeyRef {
+  id: number;
+  name: string;
+  hint: string;
+  status: 'active' | 'disabled' | 'revoked';
+}
+
+/** 登记的 agent（契约 2.2）。未启用时 key 为 null、main 的 groupId 为 0。 */
+export interface AgentProfile {
+  id: number;
+  kind: AgentKind;
+  name: string;
+  /** 由种类决定：v0.2 只有 Claude Code 支持子 agent 配置。 */
+  supportsSubagent: boolean;
+  exePath: string;
+  version: string;
+  enabled: boolean;
+  unattendedAck: boolean;
+  cmdTemplate: string;
+  maxRunMs: number | null;
+  maxConcurrent: number | null;
+  /** 交给 agent 的接入地址（TGW 自己的监听地址）。 */
+  baseUrl: string;
+  key: AgentKeyRef | null;
+  main: AgentTier | null;
+  subagent: AgentTier | null;
+  /** 当前执行中的任务数。 */
+  runningCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 登记或修改 agent 的请求体（契约 2.2 的 POST / PATCH）。 */
+export interface AgentInput {
+  kind?: AgentKind;
+  name?: string;
+  exePath?: string;
+  version?: string;
+  cmdTemplate?: string;
+  maxRunMs?: number | null;
+  maxConcurrent?: number | null;
+}
+
+/** 启用 agent 的响应（契约 2.3）：keyPlaintext 只在这里出现一次。 */
+export interface AgentEnabled {
+  id: number;
+  enabled: boolean;
+  baseUrl: string;
+  keyPlaintext: string;
+  keyHint: string;
+}
+
+/** group_invalid 时 error 对象里附带的一个可用 token group。 */
+export interface GroupChoice {
+  id: number;
+  label: string;
+  modelName: string;
+}
+
+// ---------------------------------------------------------------------------
 // 阈值
 // ---------------------------------------------------------------------------
 

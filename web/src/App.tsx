@@ -6,6 +6,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from
 import { api } from './api';
 import { useStreamStatus } from './api/stream';
 import { useResource } from './hooks/useResource';
+import Agents from './pages/Agents';
 import Calls from './pages/Calls';
 import Events from './pages/Events';
 import Groups from './pages/Groups';
@@ -18,6 +19,7 @@ import './styles.css';
 
 const MENU = [
   { key: '/', label: '总览' },
+  { key: '/agents', label: 'agent' },
   { key: '/groups', label: 'Token组' },
   { key: '/upstreams', label: '上游' },
   { key: '/keys', label: '对外 Key' },
@@ -82,6 +84,7 @@ function Shell() {
         >
           <Routes>
             <Route path="/" element={<Overview />} />
+            <Route path="/agents" element={<Agents />} />
             <Route path="/upstreams" element={<Upstreams />} />
             <Route path="/groups" element={<Groups />} />
             <Route path="/groups/:id" element={<Groups />} />
