@@ -41,7 +41,7 @@
 7. **Given** 扫描结果里有使用者不想用的 agent，**When** 使用者不启用它，**Then** 它不会被任何任务选中，即使是默认 agent 也不会是它。
 8. **Given** 一个 agent 已启用，**When** 使用者为它指定子 agent 配置用另一个 token group 并保存，**Then** 看板显示两档各自绑定的 token group 与各自 Key 的掩码；之后启动的执行里，子 agent 的调用走子 agent 配置的组与 Key。
 9. **Given** 一个 agent 没有配置子 agent 配置，**When** 任务执行，**Then** 子 agent 与父 agent 使用同一个 token group 和同一个 Key，看板上只显示一档。
-10. **Given** 一个 agent 配置了子 agent 配置，**When** 使用者修改主配置绑定的 token group，**Then** 修改对之后启动的执行生效，子 agent 配置不受影响；主配置的 Key 保持不变（它只是换绑了组）。
+10. **Given** 一个 agent 配置了子 agent 配置，**When** 使用者修改主配置绑定的 token group，**Then** 系统为主配置签发一个新的对外 Key 并吊销旧的，修改对之后启动的执行生效，子 agent 配置不受影响。换 Key 而不是只换绑，是为了让每个 Key 只对应一个 token group，调用记录按 Key 就能分清父、子各走了哪个组。
 11. **Given** 一个 agent 配置了子 agent 配置，**When** 使用者清除子 agent 配置，**Then** 它的子 agent Key 被吊销，之后子 agent 回到使用主配置。
 
 ---

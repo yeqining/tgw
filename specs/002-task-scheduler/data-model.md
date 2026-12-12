@@ -28,7 +28,7 @@
 | `quotaWaitMaxMs` | 整数 | 43 200 000（12 小时） | ≥ `retryIntervalMs` × 2 | FR-124 |
 | `lowMaxWaitMs` | 整数 | 3 600 000（1 小时） | ≥ 0 | FR-116 |
 | `workdirExclusive` | 布尔 | true | — | 边界情况 |
-| `promptTemplate` | 字符串 | 第 6 节的默认模板 | 非空 | FR-129 |
+| `promptTemplate` | 字符串 | 第 9 节的默认模板 | 非空 | FR-129 |
 | `scanPaths` | 字符串数组 | 内置的常见安装位置 | — | FR-103 |
 | `pauseAll` | 布尔 | false | — | FR-118 |
 
@@ -49,13 +49,32 @@
 | `cmd_template` | 文本 | 启动命令行模板，默认由适配器给出 |
 | `max_run_ms` | 整数，可空 | 单次执行的最长运行时长；空表示不限 |
 | `max_concurrent` | 整数，可空 | 该 agent 的并发上限；空表示只受全局上限约束 |
-| `key_id` | 整数，可空 | 关联的对外 Key（`issued_keys.id`）；启用时创建 |
 | `base_url` | 文本 | 交给 agent 的接入地址（`http://127.0.0.1:<port>`） |
 | `created_at`、`updated_at` | 整数 | |
 
-对外 Key 的明文不在这张表里：它在 `issued_keys` 里只存指纹（v0.1 的做法），明文只在启用 agent 时展示一次。
-那么 TGW 之后怎么拿到 Key 去启动 agent？**明文用主密钥加密后存在 `agent_profiles.key_secret`**（新增一列，blob），
-这是 v0.2 相对 v0.1「对外 Key 只存指纹」的一处必要扩展，理由见第 7 节。
+对外 Key 的关联不在这张表里，而在下一节的 `agent_tiers`（一个 agent 有两档配置，每档一个 Key）。
+
+### 2.2b agent_tiers（agent 的接入配置，两档）
+
+一个 agent 至多两行：`tier = 'main'`（主配置，父 agent 用）必有；`tier = 'subagent'`（子 agent 配置）可以没有。
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `agent_id` | 整数 | 所属 agent |
+| `tier` | 文本 | `main` 或 `subagent`；与 `agent_id` 合为主键 |
+| `token_group_id` | 整数 | 这档绑定的 token group（`token_groups.id`） |
+| `key_id` | 整数 | 这档关联的对外 Key（`issued_keys.id`） |
+| `key_secret_ct`、`key_secret_nonce` | blob | 对外 Key 明文的密文（理由见第 7 节）；AAD 为 `"agent-key:" + agent_id + ":" + tier` |
+| `created_at`、`updated_at` | 整数 | |
+
+**一个 Key 只对应一个 token group**：`issued_keys` 在 v0.1 里可以绑多个组（按模型名选组），但 `agent_tiers` 里的 Key 一律只绑 `token_group_id` 这一个组。
+这样一条调用记录按它的 `key_id` 就能确定走的是哪个 agent 的哪一档、哪个组，不需要再看模型名，也不存在两个组有同名模型时的歧义。
+使用者修改某一档绑定的 token group 时，系统为这一档签发新 Key 并吊销旧的（规格 US1 场景 10），而不是给旧 Key 换绑。
+
+**子 agent 配置为空**：没有 `tier = 'subagent'` 的行。此时 agent 的两档配置都按 `main` 那一行对待，提示词里不出现关于子 agent 的指示（FR-128）。
+
+**停用与删除**：停用 agent 时两档的密文都被清除、两个 Key 保持记录但被吊销；再次启用时两档都签发新 Key。
+删除 agent 时两档的 Key 一并吊销（`issued_keys` 的记录按 v0.1 的保留期清理）。
 
 ### 2.3 tasks（任务）
 
@@ -225,6 +244,11 @@
 
 「最后一条模型调用」= 该 `run_id` 下路径为 `/v1/messages` 或 `/v1/chat/completions` 的调用里 `started_at` 最大的一条。
 
+**父、子 agent 的调用在同一次执行里**：子 agent 是 agent 进程自己派生的，不是 TGW 另起的一个执行，所以它们与父 agent 的调用
+共用同一个 `task_run_id`，区别只在 `key_id`——父 agent 的调用记在主配置的 Key 上，子 agent 的记在子 agent 配置的 Key 上
+（一个 Key 只绑一个组，见 2.2b）。上面的判定表不区分两者：不管最后一条被额度挡住的调用是哪一档发出的，这一次执行都算额度不足。
+任务的累计 token 用量把两档加在一起；按档拆分的用量在 agent 页显示（规格 SC-116）。
+
 | 顺序 | 条件 | 结论 | `end_reason` / `quota_kind` |
 | --- | --- | --- | --- |
 | 1 | 进程是被调度器终止的（暂停、取消、让路） | 按终止原因 | `paused` / `cancelled` / `yielded` |
@@ -280,7 +304,9 @@ attempt 的 outcome 取值见 v0.1 data-model.md 第 2.11 节（`success`、`fai
 | `schedule.promptTemplate` | 非空 | FR-129 |
 | `agent_profiles.max_concurrent` | 空或 ≥ 1 | FR-106 |
 | `agent_profiles.max_run_ms` | 空或 ≥ 1 000 | FR-106 |
-| `agent_profiles.enabled` | 为 1 时 `unattended_ack` 必须为 1、`key_id` 必须非空 | FR-107 |
+| `agent_profiles.enabled` | 为 1 时 `unattended_ack` 必须为 1，且 `agent_tiers` 里必须有 `tier = 'main'` 的一行 | FR-107 |
+| `agent_tiers.token_group_id` | 必须指向一个存在的 token group；同一 agent 的两档可以指向同一个组 | FR-105、FR-146 |
+| `agent_tiers.key_id` | 必须指向一个 `active` 的对外 Key，且该 Key 只绑了 `token_group_id` 这一个组 | FR-146 |
 
 ## 7. 对外 Key 的留存：对 v0.1 的一处必要扩展
 
@@ -290,16 +316,18 @@ attempt 的 outcome 取值见 v0.1 data-model.md 第 2.11 节（`success`、`fai
 **v0.2 的新情况**：agent 用的 Key 是 TGW 替使用者创建的，TGW 自己要在每次启动 agent 进程时把明文交给它。
 所以 TGW 必须能在之后重新拿到明文。这是使用方式的变化带来的必要扩展，不是对规则的疏忽。
 
-**做法**：明文用主密钥 AES-256-GCM 加密后存在 `agent_profiles.key_secret`（`ct` 与 `nonce`），
-AAD 用 `UpstreamAAD` 同样的构造方式加一个 agent 专属的前缀（`"agent-key:" + id`），使这份密文不能被挪到别的上下文里解密。
+**做法**：明文用主密钥 AES-256-GCM 加密后存在 `agent_tiers.key_secret_ct` 与 `key_secret_nonce`，
+AAD 用 `UpstreamAAD` 同样的构造方式加上 agent 与档的标识（`"agent-key:" + agent_id + ":" + tier`），
+使这份密文不能被挪到别的 agent 或别的档上解密——主配置的密文拿到子 agent 配置上用会被拒绝。
 v0.1 的 `crypto.Seal` / `Open` 直接复用，不引入新的加密手段。
 
 **边界（保持宪章 I 的精神）**：
 
-- 这份密文只属于 agent 定义，与 `issued_keys` 里那条 Key 记录通过 `key_id` 对应；Key 被吊销或 agent 被停用后，密文随之作废（停用时清除）。
-- 明文只在两个地方出现：创建时展示给使用者的那一次；启动子进程时写入它的环境变量。不写日志、不进任务与执行记录、不进 agent 输出（输出落库前对 `sk-tgw-` 开头的串做掩码）。
+- 密文只属于 `agent_tiers` 的某一行，与 `issued_keys` 里那条 Key 记录通过 `key_id` 对应；Key 被吊销或 agent 被停用后，密文随之作废（停用时清除）。
+- 明文只在两个地方出现：签发时展示给使用者的那一次；启动 agent 进程时写入它的环境变量。不写日志、不进任务与执行记录、不进 agent 输出（输出落库前对 `sk-tgw-` 开头的串做掩码）。
 - 看板永远只返回掩码；接口层没有任何途径读出明文。
-- 使用者手动为 agent 指定一个已有的 Key 时（如果实现这个功能），TGW 没有它的明文，只能让使用者在录入时提供一次——同样只展示一次。
+- v0.2 不提供「让使用者把自己已有的 Key 指定给 agent」的功能：TGW 没有那个 Key 的明文，无法在启动 agent 时交给它。agent 的 Key 一律由 TGW 签发。
+- **一个 Key 只绑一个 token group**（见 2.2b）：这样凭 `key_id` 就能断定一条调用走的是哪一档、哪个组。父、子 agent 的调用在网关里是两个不同的 Key，调度器判定额度不足时两档都要看（FR-119）。
 
 ## 8. 保留与清理
 
@@ -321,8 +349,24 @@ v0.1 的 `crypto.Seal` / `Open` 直接复用，不引入新的加密手段。
 - 不使用会丢失已有工作的操作（例如强制重置、强制检出、清理未提交的改动）；
 - 修改前先读懂已有的实现，改动要做到可以回归验证；
 - 遇到不确定的地方，选择风险更小的做法，并把你的判断和理由写进工作记录。
-这个任务非常重要（6），请把它完整做完。
+{{subagent}}这个任务非常重要（6），请把它完整做完。
 ```
+
+**`{{subagent}}` 占位符**按 agent 是否配置了子 agent 配置展开（FR-128、规格 US5 场景 5 到 7）：
+
+- **配置了子 agent 配置**，展开为下面三行（末尾留一个空行，与下文隔开）：
+
+  ```text
+  【关于子 agent】
+  简单、机械的工作（例如批量修改、跑测试、整理文件）交给子 agent 去做，这样更省额度；需要判断和决策的工作你自己做。
+  子 agent 做完后，你必须自己检查它的结果再继续：确认它做的正是你要的、没有改坏别的地方。不检查就不要采信它的结论。
+  ```
+
+- **没有配置子 agent 配置**，展开为空（一个字符都不留）。此时模板里不出现任何关于子 agent 的字样，
+  否则 agent 会徒劳地尝试派生子 agent。
+
+使用者修改模板时可以保留或删除 `{{subagent}}`；删掉了就两种情况都不含子 agent 指示。模板里不写「子 agent 用哪个模型」——
+那由 agent 的子 agent 配置决定，不是提示词的事。
 
 任务受理时，最终的 `full_prompt` 为：
 
