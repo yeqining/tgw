@@ -1,0 +1,150 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+
+	"tgw/internal/model"
+	"tgw/internal/store"
+)
+
+// handle 在循环 goroutine 里处理一个事件。每个分支自己把结果送回 reply（有则必送，且只送一次）。
+func (s *Scheduler) handle(ev event) {
+	switch ev.kind {
+	case evSubmit:
+		task, err := s.submit(ev.arg.(SubmitInput))
+		ev.reply <- reply{task, err}
+	case evCancel, evPause, evResume, evRetry:
+		task, err := s.userAction(ev.kind, ev.taskID)
+		ev.reply <- reply{task, err}
+	case evSetPriority:
+		task, err := s.setPriority(ev.taskID, ev.arg.(model.TaskPriority))
+		ev.reply <- reply{task, err}
+	case evPauseAgent:
+		ev.reply <- reply{nil, s.pauseAgent(ev.arg.(int64))}
+	case evExited:
+		s.finish(ev.taskID)
+	}
+}
+
+// submit 受理一个任务：写库（状态 queued、记受理事件），然后通知看板。
+func (s *Scheduler) submit(in SubmitInput) (*model.Task, error) {
+	ctx := context.Background()
+	task, err := s.store.CreateTask(ctx, &in)
+	if err != nil {
+		return nil, err
+	}
+	s.notify(task.ID)
+	return task, nil
+}
+
+// userAction 处理使用者的一次操作。正在执行的任务收到暂停/取消时，只设终止原因并终止进程，
+// 状态迁移留给进程退出报告（finish）：迁移与执行记录的结束原因在同一个时点写入。
+func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
+	ctx := context.Background()
+	cur, err := s.store.GetTask(ctx, id)
+	if err != nil {
+		return nil, mapTaskErr(err)
+	}
+	rt := s.running[id]
+
+	switch kind {
+	case evCancel:
+		if cur.State.Terminal() {
+			return nil, stateErr(cur, "取消")
+		}
+		if rt != nil {
+			rt.stop = stopCancel
+			rt.proc.Terminate()
+			return s.store.GetTask(ctx, id)
+		}
+		return s.transition(id, model.TaskCancelled, "使用者取消")
+
+	case evPause:
+		switch cur.State {
+		case model.TaskQueued, model.TaskWaitingQuota, model.TaskYielding:
+			return s.transition(id, model.TaskPaused, "使用者暂停")
+		case model.TaskRunning:
+			rt.stop = stopPause
+			rt.proc.Terminate()
+			return s.store.GetTask(ctx, id)
+		}
+		return nil, stateErr(cur, "暂停")
+
+	case evResume:
+		switch cur.State {
+		case model.TaskPaused:
+			// queued_at 保持不变（不算新的尝试）
+			return s.transition(id, model.TaskQueued, "使用者继续")
+		case model.TaskYielding:
+			// 先放回排队；调度前重新判断让路，仍被阻塞则再次转 yielding 并记原因（FR-143）
+			return s.transition(id, model.TaskQueued, "使用者继续")
+		}
+		return nil, stateErr(cur, "继续")
+
+	case evRetry:
+		if !cur.State.Retryable() {
+			return nil, stateErr(cur, "重试")
+		}
+		return s.transition(id, model.TaskQueued, "使用者重试")
+	}
+	return nil, ErrInvalidState
+}
+
+// setPriority 改优先级。让路重算由随后的一轮调度执行（pass 里的 applyYield）。
+func (s *Scheduler) setPriority(id int64, p model.TaskPriority) (*model.Task, error) {
+	task, err := s.store.SetPriorityTx(context.Background(), nil, id, p)
+	if err != nil {
+		return nil, mapTaskErr(err)
+	}
+	s.notify(task.ID)
+	return task, nil
+}
+
+// pauseAgent 终止该 agent 正在执行的全部任务并把它们置为已暂停（FR-104）。
+// 任务的迁移同样留给进程退出报告，所以这里只设终止原因。
+func (s *Scheduler) pauseAgent(agentID int64) error {
+	for _, rt := range s.running {
+		if rt.task.AgentID == nil || *rt.task.AgentID != agentID {
+			continue
+		}
+		rt.stop = stopPause
+		rt.proc.Terminate()
+	}
+	return nil
+}
+
+// transition 执行一次状态迁移并通知看板。存储层的 ErrInvalidTransition 映射为 ErrInvalidState。
+func (s *Scheduler) transition(id int64, to model.TaskState, reason string) (*model.Task, error) {
+	task, err := s.store.TransitionTx(context.Background(), nil, id, to, reason, model.SourceUser)
+	if err != nil {
+		return nil, mapTaskErr(err)
+	}
+	s.notify(task.ID)
+	return task, nil
+}
+
+// notify 推送一次任务状态变化。
+func (s *Scheduler) notify(taskID int64) {
+	if s.opts.Notify != nil {
+		s.opts.Notify(taskID)
+	}
+}
+
+// mapTaskErr 把存储层的错误映射成调度器对外的错误。
+func mapTaskErr(err error) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return ErrNotFound
+	case errors.Is(err, store.ErrInvalidTransition):
+		return fmtStateErr(err)
+	}
+	return err
+}
+
+// stateErr 构造「当前状态不允许这个操作」的错误，消息里带上状态与操作。
+func stateErr(cur *model.Task, action string) error {
+	return fmtStateErr(errors.New(action + "：" + string(cur.State)))
+}
+
+func fmtStateErr(err error) error { return errors.Join(ErrInvalidState, err) }

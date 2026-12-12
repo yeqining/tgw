@@ -1,0 +1,317 @@
+// Package scheduler 是 v0.2 的调度器：把任务按优先级与并发上限交给 agent 进程执行，盯着它的额度与结果，
+// 额度不足时等一会儿再续接同一个会话重试。
+//
+// 调度器是一个单一 goroutine 拥有的状态机（plan.md 第 2 节）：所有任务状态变更都经它排队执行。
+// 接口层与命令行通过 Submit、Cancel、Pause、Resume、Retry、SetPriority、Reconfigure 递交变更，
+// 这些方法把变更放进事件队列后立即返回，所以接口响应时间不依赖调度器当时的忙碌程度。
+//
+// 内部循环每次做三件事：收取变更 → 重新判断（重试时刻已到、等待上限、让路重算）→ 挑选并启动。
+// 时钟可以替换（测试里用 model.Fake），测试靠 Tick() 主动推进并等待调度器空闲，不用 sleep 轮询。
+//
+// 并发约定：循环 goroutine 拥有全部可变状态（执行中的任务表）。每次执行另起三个 goroutine
+// （读标准输出、读标准错误、等进程退出），它们只往事件队列送报告，不碰调度器的状态。
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"tgw/internal/agent"
+	"tgw/internal/model"
+	"tgw/internal/store"
+	"tgw/internal/taskexec"
+)
+
+// ErrNotFound 报告任务不存在。
+var ErrNotFound = errors.New("任务不存在")
+
+// ErrInvalidState 报告当前状态不允许这个操作（接口层映射为 409 invalid_state）。
+var ErrInvalidState = errors.New("当前状态不允许这个操作")
+
+// ErrStopped 报告调度器已关闭。
+var ErrStopped = errors.New("调度器已关闭")
+
+// DefaultTailLines 是输出环形缓冲的默认行数（FR-139）。
+const DefaultTailLines = 2000
+
+// Options 是 New 的参数。
+type Options struct {
+	Store *store.Store
+	Clock model.Clock
+	// DataDir 是数据目录：agent 隔离的配置目录在 data/agents/<名>/config 下。
+	DataDir string
+	// BaseURL 是交给 agent 的接入地址（http://127.0.0.1:<port>）。
+	BaseURL string
+	// Start 覆盖进程启动（测试里换成不真正起进程的实现）。
+	Start func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	// Notify 在任务状态变化后被调用（看板推送 tasks.changed）。在循环 goroutine 里调用，不要阻塞。
+	Notify func(taskID int64)
+	// TailLines 是输出末尾保留的行数；0 表示默认 2000。
+	TailLines int
+}
+
+// SubmitInput 是受理一个任务需要的全部信息（接口层已校验并生成 full_prompt）。
+type SubmitInput = store.TaskInput
+
+// Scheduler 是调度器。
+type Scheduler struct {
+	opts     Options
+	store    *store.Store
+	clock    model.Clock
+	startFn  func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	tailLine int
+
+	events    chan event
+	done      chan struct{}
+	kick      chan struct{}
+	timer     *time.Timer
+	timerCh   <-chan time.Time
+	wg        sync.WaitGroup
+	startOnce sync.Once
+	closeOnce sync.Once
+	closed    chan struct{}
+
+	// busy 计「还没处理完的事」：队列里的事件数 + 执行中的进程数。递增在递交方，递减在循环里。
+	busyMu sync.Mutex
+	busy   int
+	// idleCh 在 busy 归零时关闭并重建；idleMu 保护它的读写。
+	idleMu sync.Mutex
+	idleCh chan struct{}
+
+	// ---- 以下字段只属于循环 goroutine ----
+	running  map[int64]*runningTask
+	schedule model.ScheduleSettings
+	monoBase time.Duration
+	// nextWake 是本轮算出的、下一次需要「因为时间到了」而醒来的墙钟时刻（最早还没到的重试时刻、
+	// 等待额度上限到期的时刻取小者）；< 0 表示没有。armTimer 据此设定时器。
+	nextWake int64
+	// quotaEntered 记每个等待额度任务进入该状态时的单调时钟读数，供 promoteDue 做时钟回拨的保守判断。
+	quotaEntered map[int64]time.Duration
+	// shuttingDown 表示已收到关闭请求：不再启动新的执行，s.running 清空后循环退出。
+	shuttingDown bool
+}
+
+// runningTask 是一个执行中的任务。
+type runningTask struct {
+	task   *model.Task
+	run    *model.TaskRun
+	prof   *model.AgentProfile
+	proc   taskexec.Process
+	parser agent.OutputParser
+	buf    *ring
+	// stop 是「调度器主动终止」的原因（stopPause 等）；为空表示进程是自己退出的。
+	stop string
+	// monoAtStart 是启动时的单调时钟读数；deadline 是超时时刻（墙钟毫秒），nil 表示不限。
+	monoAtStart time.Duration
+	deadline    *int64
+	// wasBlocked 表示这次执行启动前任务在阻塞集合里（quota_blocked = 1）：它再次受阻时触发让路的第二步。
+	wasBlocked bool
+	// exited 表示进程退出的报告已经处理过（以第一次为准）。
+	exited bool
+}
+
+// 调度器主动终止进程的原因。
+const (
+	stopPause    = "paused"
+	stopCancel   = "cancelled"
+	stopYield    = "yielded"
+	stopTimeout  = "timeout"
+	stopShutdown = "restart"
+)
+
+// event 是事件队列里的一项。
+type event struct {
+	kind   eventKind
+	taskID int64
+	arg    any
+	// reply 把处理结果送回（同步的递交方法用）。
+	reply chan reply
+}
+
+type reply struct {
+	task *model.Task
+	err  error
+}
+
+type eventKind int
+
+const (
+	evSubmit eventKind = iota
+	evCancel
+	evPause
+	evResume
+	evRetry
+	evSetPriority
+	evPauseAgent
+	evExited // 进程退出报告：taskID 指向执行中的任务
+	evShutdown
+)
+
+// New 创建调度器（不启动）。调用 Start 启动事件循环。
+func New(o Options) *Scheduler {
+	if o.Clock == nil {
+		o.Clock = model.Real()
+	}
+	if o.Start == nil {
+		o.Start = taskexec.Start
+	}
+	if o.TailLines <= 0 {
+		o.TailLines = DefaultTailLines
+	}
+	return &Scheduler{
+		opts:         o,
+		store:        o.Store,
+		clock:        o.Clock,
+		startFn:      o.Start,
+		tailLine:     o.TailLines,
+		events:       make(chan event, 256),
+		done:         make(chan struct{}),
+		closed:       make(chan struct{}),
+		kick:         make(chan struct{}, 1),
+		running:      make(map[int64]*runningTask),
+		idleCh:       make(chan struct{}),
+		nextWake:     -1,
+		quotaEntered: make(map[int64]time.Duration),
+	}
+}
+
+// Start 启动事件循环。重复调用无事。
+func (s *Scheduler) Start() {
+	s.startOnce.Do(func() {
+		s.monoBase = s.clock.Mono()
+		s.wg.Add(1)
+		go s.loop()
+	})
+}
+
+// enqueue 把一个事件放进队列；队列满时阻塞，调度器已关闭时返回 ErrStopped。
+func (s *Scheduler) enqueue(ev event) error {
+	select {
+	case <-s.closed:
+		return ErrStopped
+	default:
+	}
+	s.busyMu.Lock()
+	s.busy++
+	s.busyMu.Unlock()
+	select {
+	case s.events <- ev:
+		return nil
+	case <-s.closed:
+		s.busyDone()
+		return ErrStopped
+	}
+}
+
+// busyDone 把忙碌计数减一；归零时发出空闲信号。
+func (s *Scheduler) busyDone() {
+	s.busyMu.Lock()
+	s.busy--
+	if s.busy < 0 {
+		s.busy = 0
+	}
+	zero := s.busy == 0
+	s.busyMu.Unlock()
+	if zero {
+		s.idleMu.Lock()
+		close(s.idleCh)
+		s.idleCh = make(chan struct{})
+		s.idleMu.Unlock()
+	}
+}
+
+// Submit 受理一个任务：校验与 full_prompt 由接口层完成。返回任务与初始状态。
+func (s *Scheduler) Submit(ctx context.Context, in SubmitInput) (*model.Task, error) {
+	return s.call(ctx, event{kind: evSubmit, arg: in})
+}
+
+// Cancel 取消一个任务。任何非终态都可以取消；正在执行的终止进程。
+func (s *Scheduler) Cancel(ctx context.Context, id int64) (*model.Task, error) {
+	return s.call(ctx, event{kind: evCancel, taskID: id})
+}
+
+// Pause 暂停一个任务：排队中的直接转已暂停；正在执行的终止进程并保留会话。
+func (s *Scheduler) Pause(ctx context.Context, id int64) (*model.Task, error) {
+	return s.call(ctx, event{kind: evPause, taskID: id})
+}
+
+// Resume 让已暂停的任务回到排队；「让路中」的先放回排队，调度前再判断一次（FR-143）。
+func (s *Scheduler) Resume(ctx context.Context, id int64) (*model.Task, error) {
+	return s.call(ctx, event{kind: evResume, taskID: id})
+}
+
+// Retry 手动重试一个失败的任务：回到排队、自动重试计数清零、手动重试次数加 1。
+func (s *Scheduler) Retry(ctx context.Context, id int64) (*model.Task, error) {
+	return s.call(ctx, event{kind: evRetry, taskID: id})
+}
+
+// SetPriority 修改任务的优先级，随后让路规则重算（US3b 场景 14、16）。
+func (s *Scheduler) SetPriority(ctx context.Context, id int64, p model.TaskPriority) (*model.Task, error) {
+	if !p.Valid() {
+		return nil, model.Invalid("优先级只能是 high、medium 或 low")
+	}
+	return s.call(ctx, event{kind: evSetPriority, taskID: id, arg: p})
+}
+
+// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（规格 FR-104：停用 agent 前调用）。
+// 之后调度器不再为这个 agent 启动新的执行，直到它重新启用。
+func (s *Scheduler) PauseAgentFor(ctx context.Context, agentID int64) error {
+	_, err := s.call(ctx, event{kind: evPauseAgent, arg: agentID})
+	return err
+}
+
+// Reconfigure 在调度设置变化后调用：让循环重新读设置并跑一轮。
+func (s *Scheduler) Reconfigure() { s.kickNow() }
+
+// call 递交一个事件并等结果。
+func (s *Scheduler) call(ctx context.Context, ev event) (*model.Task, error) {
+	ev.reply = make(chan reply, 1)
+	if err := s.enqueue(ev); err != nil {
+		return nil, err
+	}
+	select {
+	case r := <-ev.reply:
+		return r.task, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Tick 推进一轮调度并等待调度器空闲：测试在推进假时钟后调用它（tasks.md T128）。
+func (s *Scheduler) Tick() {
+	s.kickNow()
+	s.WaitIdle()
+}
+
+// WaitIdle 等到调度器处理完已递交的全部变更。忙碌计数归零时返回。
+func (s *Scheduler) WaitIdle() {
+	s.idleMu.Lock()
+	ch := s.idleCh
+	s.idleMu.Unlock()
+	select {
+	case <-ch:
+	case <-s.closed:
+	}
+}
+
+// kickNow 请求循环立刻跑一轮（合并多次请求）。
+func (s *Scheduler) kickNow() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Close 正常关闭：终止全部 agent 进程、把执行中的任务转为排队（保留会话），执行记录写 end_reason = restart，
+// 然后停止循环。阻塞到全部退出报告处理完。调度器没启动过或已关闭时立即返回。
+func (s *Scheduler) Close() error {
+	s.closeOnce.Do(func() {
+		if err := s.enqueue(event{kind: evShutdown}); err != nil {
+			return // 已关闭（或从未启动后又被关闭）：循环退出时已关 closed
+		}
+		<-s.closed
+	})
+	return nil
+}

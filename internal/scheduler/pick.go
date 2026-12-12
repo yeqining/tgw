@@ -1,0 +1,268 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sort"
+
+	"tgw/internal/agent"
+	"tgw/internal/model"
+	"tgw/internal/taskexec"
+)
+
+// Slot 描述挑选时「执行位与约束」的现状：全局执行中的数量、各 agent 执行中的数量、被占用的工作目录。
+// 它是纯函数 Pick 的输入之一，便于表驱动单测（T129）。
+type Slot struct {
+	MaxConcurrent    int
+	PauseAll         bool
+	WorkdirExclusive bool
+	RunningTotal     int
+	// RunningByAgent 是各 agent 当前执行中的任务数。
+	RunningByAgent map[int64]int
+	// BusyCwds 是有任务正在其中执行的工作目录。
+	BusyCwds map[string]bool
+	// Enabled 报告一个 agent 是否已启用。
+	Enabled func(agentID int64) bool
+	// DefaultAgent 是 agent_id 为空的任务使用的 agent；没有已启用的 agent 时为 nil。
+	DefaultAgent *int64
+	// MaxOf 返回 agent 的并发上限；nil 表示只受全局上限约束。
+	MaxOf func(agentID int64) *int
+}
+
+// candidate 是一个可参与挑选的排队中任务及其解析出的 agent。
+type candidate struct {
+	task  *model.Task
+	agent int64
+}
+
+// Pick 从排队中的任务里按排序规则挑出此刻可以启动的，直到执行位用完。它是纯函数，不改任何状态。
+//
+// 排序（plan.md 第 2 节）：有效优先级降序，进入排队的时间升序。有效优先级在挑选时现算（FR-116）：
+// low 在 queued 上连续等待（不含让路）超过 lowMaxWaitMs 时按 medium 计。
+//
+// 此刻可运行（全部满足）：全局未满、「全部暂停」关闭、agent 已启用且未超它的上限、同一工作目录没有
+// 正在执行的任务（互斥开着时）。
+//
+// 否定行为（FR-115）：执行位占满时来了高优先级任务，正在执行的低优先级任务不会被终止——这里只决定
+// 「启动谁」，从不终止谁。
+func Pick(queued []*model.Task, slot Slot, now, lowMaxWaitMS int64) []candidate {
+	cs := make([]candidate, 0, len(queued))
+	for _, t := range queued {
+		if t.State != model.TaskQueued {
+			continue
+		}
+		aid := slot.DefaultAgent
+		if t.AgentID != nil {
+			aid = t.AgentID
+		}
+		if aid == nil || slot.Enabled == nil || !slot.Enabled(*aid) {
+			continue
+		}
+		cs = append(cs, candidate{task: t, agent: *aid})
+	}
+	sort.SliceStable(cs, func(i, j int) bool {
+		pi, pj := cs[i].task.EffectivePriority(now, lowMaxWaitMS).Rank(), cs[j].task.EffectivePriority(now, lowMaxWaitMS).Rank()
+		if pi != pj {
+			return pi > pj
+		}
+		return cs[i].task.QueuedAt < cs[j].task.QueuedAt
+	})
+	used := slot.RunningTotal
+	byAgent := make(map[int64]int, len(slot.RunningByAgent))
+	for k, v := range slot.RunningByAgent {
+		byAgent[k] = v
+	}
+	busy := make(map[string]bool, len(slot.BusyCwds))
+	for k, v := range slot.BusyCwds {
+		busy[k] = v
+	}
+	var out []candidate
+	for _, c := range cs {
+		if slot.PauseAll || used >= slot.MaxConcurrent {
+			break
+		}
+		if slot.WorkdirExclusive && busy[c.task.Cwd] {
+			continue
+		}
+		if slot.MaxOf != nil {
+			if m := slot.MaxOf(c.agent); m != nil && byAgent[c.agent] >= *m {
+				continue
+			}
+		}
+		used++
+		byAgent[c.agent]++
+		busy[c.task.Cwd] = true
+		out = append(out, c)
+	}
+	return out
+}
+
+// ErrNoAgent 报告任务指定的 agent 不存在或未启用，任务保持排队。
+var ErrNoAgent = errors.New("没有可用的 agent")
+
+// pickAndStart 取出排队中的任务与执行位现状，调用 Pick，逐个启动。
+// 启动失败的按「其他失败」处理（规格边界情况：agent 进程启动失败）。
+func (s *Scheduler) pickAndStart() {
+	if s.shuttingDown || len(s.running) >= s.schedule.MaxConcurrent || s.schedule.PauseAll {
+		return
+	}
+	ctx := context.Background()
+	queued, err := s.store.PickableTasks(ctx)
+	if err != nil {
+		slogErr("读取排队中的任务失败", err)
+		return
+	}
+	if len(queued) == 0 {
+		return
+	}
+	profs, err := s.store.ListAgents(ctx)
+	if err != nil {
+		slogErr("读取 agent 列表失败", err)
+		return
+	}
+	slot := s.slot(profs)
+	for _, c := range Pick(queued, slot, s.clock.Now(), s.schedule.LowMaxWaitMS) {
+		if err := s.launch(c.task, c.agent); err != nil {
+			slogErr("启动执行失败", "task", c.task.ID, "err", err)
+		}
+	}
+}
+
+// slot 用当前的执行中任务表构造 Pick 的输入。
+func (s *Scheduler) slot(profs []*model.AgentProfile) Slot {
+	enabled := make(map[int64]bool, len(profs))
+	maxOf := make(map[int64]*int, len(profs))
+	var def *int64
+	for _, p := range profs {
+		enabled[p.ID] = p.Enabled
+		maxOf[p.ID] = p.MaxConcurrent
+		if p.Enabled && def == nil {
+			id := p.ID
+			def = &id
+		}
+	}
+	byAgent := make(map[int64]int, len(s.running))
+	busy := make(map[string]bool, len(s.running))
+	for _, rt := range s.running {
+		if rt.task.AgentID != nil {
+			byAgent[*rt.task.AgentID]++
+		} else if def != nil {
+			byAgent[*def]++
+		}
+		busy[rt.task.Cwd] = true
+	}
+	return Slot{
+		MaxConcurrent:    s.schedule.MaxConcurrent,
+		PauseAll:         s.schedule.PauseAll,
+		WorkdirExclusive: s.schedule.WorkdirExclusive,
+		RunningTotal:     len(s.running),
+		RunningByAgent:   byAgent,
+		BusyCwds:         busy,
+		Enabled:          func(id int64) bool { return enabled[id] },
+		DefaultAgent:     def,
+		MaxOf:            func(id int64) *int { return maxOf[id] },
+	}
+}
+
+// buildRun 为一次执行准备适配器的输入：agent 定义、两档的模型名、Key 明文。
+func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run, error) {
+	ctx := context.Background()
+	tiers, err := s.store.TiersOf(ctx, prof.ID)
+	if err != nil {
+		return agent.Run{}, err
+	}
+	var mainModel, subModel string
+	for _, tr := range tiers {
+		g, err := s.store.GetGroup(ctx, tr.TokenGroupID)
+		if err != nil {
+			return agent.Run{}, err
+		}
+		switch tr.Tier {
+		case model.TierMain:
+			mainModel = g.ModelName
+		case model.TierSubagent:
+			subModel = g.ModelName
+		}
+	}
+	key, err := s.store.AgentKeySecret(ctx, prof.ID)
+	if err != nil {
+		return agent.Run{}, err
+	}
+	return agent.Run{
+		ExePath:       prof.ExePath,
+		Prompt:        t.FullPrompt,
+		SessionID:     deref(t.SessionID),
+		BaseURL:       s.opts.BaseURL,
+		KeyPlaintext:  key,
+		MainModel:     mainModel,
+		SubagentModel: subModel,
+		Cwd:           t.Cwd,
+		ConfigDir:     agent.ConfigDirFor(s.opts.DataDir, prof.Name),
+		CmdTemplate:   prof.CmdTemplate,
+	}, nil
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// launch 启动一次执行：读 agent 与两档配置 → 写库（queued → running、新建 task_runs）→ 起进程 →
+// 起读进程的 goroutine。RunID 在写库时生成，随后放进环境变量随每个请求进入网关。
+//
+// 写库之后进程若起不来，任务已经处于 running、执行记录已建：这里自己结束它（规格边界情况
+// 「agent 进程启动失败」按其他失败处理），不留一个没有进程的 running 任务。
+func (s *Scheduler) launch(t *model.Task, agentID int64) error {
+	ctx := context.Background()
+	prof, err := s.store.GetAgent(ctx, agentID)
+	if err != nil {
+		return err
+	}
+	in, err := s.buildRun(t, prof)
+	if err != nil {
+		return err
+	}
+	ad, ok := agent.NewAdapter(prof.Kind)
+	if !ok {
+		return ErrNoAgent
+	}
+	// 启动前记下它是否在阻塞集合里：StartRunTx 会把 quota_blocked 置 0，
+	// 而它再次受阻时要靠这个标记触发让路的第二步
+	wasBlocked := t.QuotaBlocked
+	run, err := s.store.StartRunTx(ctx, nil, t.ID, t.AutoRetryCount > 0, t.SessionID != nil)
+	if err != nil {
+		return err
+	}
+	in.RunID = run.RunID
+	args, env, stdin := ad.Build(in)
+	spec := taskexec.Spec{Exe: in.ExePath, Args: args, Cwd: t.Cwd, Env: append(os.Environ(), env...), Stdin: stdin}
+	spec.Exe, spec.Args = agent.WrapScript(spec.Exe, spec.Args)
+	proc, err := s.startFn(ctx, spec)
+	if err != nil {
+		// 进程没起来：任务已是 running、执行记录已建，这里按「agent 无法启动」结束这次执行
+		s.conclude(t, run, classify(classifyInput{StartError: err.Error()}), finishExtra{})
+		return err
+	}
+	s.notify(t.ID)
+	rt := &runningTask{
+		task:   t,
+		run:    run,
+		prof:   prof,
+		proc:   proc,
+		parser: ad.NewOutput(),
+		buf:    newRing(s.tailLine),
+	}
+	if prof.MaxRunMS != nil && *prof.MaxRunMS > 0 {
+		d := s.clock.Now() + *prof.MaxRunMS
+		rt.deadline = &d
+	}
+	rt.monoAtStart = s.clock.Mono()
+	rt.wasBlocked = wasBlocked
+	s.running[t.ID] = rt
+	s.busyAdd()
+	s.readOutput(rt)
+	return nil
+}

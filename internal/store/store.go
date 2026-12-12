@@ -83,3 +83,17 @@ func mapErr(err error) error {
 	}
 	return err
 }
+
+// InTx 在一个写事务里执行 fn：fn 出错或返回错误时回滚，否则提交。给需要把若干事务型方法
+// （*Tx 方法）放进同一个事务的调用方用——例如调度器结束一次执行时要同时写执行记录、迁移任务、累计用量。
+func (s *Store) InTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
