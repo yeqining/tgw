@@ -34,10 +34,13 @@
 
 - [x] T101 验证 Claude Code 的自定义请求头、事件结构与子 agent 模型：按 research/2026-12-11-probe.md 第 7 节记录的步骤，用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端（不触碰真实上游）运行 `claude -p … --output-format stream-json --verbose --dangerously-skip-permissions`，确认 (a) 设置 `ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <值>"` 后每个请求都带这个请求头；(b) 该变量多行写法（同时带多个请求头）是否被接受；(c) 首个 `system/init` 事件里会话标识的字段名；(d) 子 agent（`Agent` 工具）发起的请求是否也带这个请求头；(e) 设置 `CLAUDE_CODE_SUBAGENT_MODEL=<名 B>`、`ANTHROPIC_MODEL=<名 A>` 后，子 agent 的请求 `body.model` 是名 B、父 agent 的是名 A；(f) 父、子 agent 的请求带的是不是同一个 `Authorization`（同一个 Key）。把结果写进 research 第 7 节。(a) 不成立时在 plan.md 第 5 节把降级方案改为主方案，再继续；(e) 不成立时按 spec.md Assumptions 的降级方案修订 FR-146 与 SC-116（agent 页标注不支持子 agent 配置），再继续
   **已完成（2026-12-12，本机 Claude Code 2.1.325）**：六项全部成立，结论与证据见 research 第 7.1 节；请求头方案定案，不需要降级方案，FR-146 与 SC-116 不变。附带的三个事实：派生工具叫 `Agent`（不是 `Task`）；子 agent 的请求多一个请求头 `x-claude-code-agent-id`；子 agent 请求的 `metadata.user_id` 里是父会话的标识。另一个教训：上游发完流式事件后不终止响应体时，agent 不报错也不结束（等到 300 秒空闲超时），所以假 agent 与假上游模拟流时必须发结束块，最长运行时长（FR-122）必须真正起作用
-- [ ] T102 验证 Codex 的非交互模式：确认 `codex exec`（或等价子命令）的无人值守执行方式、如何指向自定义接口地址与 Key、如何续接会话、如何附加自定义请求头、结构化输出里会话标识的位置。能确认的写进 research 第 2、4 节；确认不了的，在 spec.md 的 Assumptions 把 v0.2 首批适配范围改为只有 Claude Code，并把 FR-103 的「至少认识两种」改为「认识 Claude Code，Codex 能扫到但标为暂不可启用」
+- [x] T102 验证 Codex 的非交互模式：确认 `codex exec`（或等价子命令）的无人值守执行方式、如何指向自定义接口地址与 Key、如何续接会话、如何附加自定义请求头、结构化输出里会话标识的位置。能确认的写进 research 第 2、4 节；确认不了的，在 spec.md 的 Assumptions 把 v0.2 首批适配范围改为只有 Claude Code，并把 FR-103 的「至少认识两种」改为「认识 Claude Code，Codex 能扫到但标为暂不可启用」
+  **已完成（2026-12-12，本机 codex-cli 0.166.0）**：验证项全部成立，结论与证据见 research 第 2.1、4、5.1、8 节——`codex exec --json`；自定义 provider（`model_provider`、`base_url`、`env_key`，全部经 `-c` 传入、不写配置文件）；续接用 `codex exec resume <thread_id>`；会话标识在 `--json` 第一行的 `thread.started.thread_id`；执行标识用 `env_http_headers = {"X-TGW-Task-Run" = "<环境变量名>"}`。**但发现一个验证范围之外的障碍**：Codex 只讲 Responses API（`wire_api` 只有 `responses` 一个取值），而网关没有 `/v1/responses` 端点，所以 Codex 适配器现在做出来也用不了。转换库 v8.1.15 已有 `openai-response → openai/claude` 两个方向的转换器（请求侧已用 Codex 的真实请求体验证；响应侧未验证）。是否在 v0.2 给网关加这个端点，待用户决定（见 Phase 1 Checkpoint）
+  **影响适配器的四个事实**（research 第 8.3 节）：`--json` 里会有 `type: "error"` 的条目而执行成功（模型不在 Codex 内嵌目录里），判成败要看最后一行是不是 `turn.failed`；配置错误时退出码是 0，没有 `turn.completed` 事件要按失败处理；没给提示词时它读标准输入，子进程的标准输入要接到空输入；上游不终止响应体时它以 `turn.failed` 失败（不像 Claude Code 那样挂住）
 
 **Checkpoint**: research 第 7 节有 T101 的六个结论；plan.md 第 5、8 节与实现一致（要么请求头方案，要么降级方案）；子 agent 模型变量的结论已反映到 spec.md 的 FR-146（成立则不变，不成立则按降级方案修订）
-**进展（2026-12-12）**：T101 已完成，六项全部成立；research 第 7.1 节有结论，plan.md 第 5、8 节与风险表已按请求头方案更新，spec.md 的 Status 与 Assumptions 已标注「已实测成立」，FR-146 不变。剩 T102（Codex）
+**进展（2026-12-12）**：T101 已完成，六项全部成立；research 第 7.1 节有结论，plan.md 第 5、8 节与风险表已按请求头方案更新，spec.md 的 Status 与 Assumptions 已标注「已实测成立」，FR-146 不变。
+**T102 已完成，验证项全部成立**（research 第 8 节），但发现网关缺少 `/v1/responses` 端点（Codex 只讲 Responses API）。**待用户决定**：(A) v0.2 给网关新增 `/v1/responses`（转换器现成，改动在网关核心；需在 plan、tasks 里补一组任务）后 Codex 可启用；(B) v0.2 首批只启用 Claude Code，Codex 适配器照做但标为「扫描到但暂不可启用」（即本任务原定的退路，需修订 spec 的 FR-103 与 Assumptions）。决定之前可以先做 Phase 2 与 US1 里与 Codex 无关的部分
 
 ---
 
