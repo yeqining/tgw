@@ -89,8 +89,12 @@ type Scheduler struct {
 	nextWake int64
 	// quotaEntered 记每个等待额度任务进入该状态时的单调时钟读数，供 promoteDue 做时钟回拨的保守判断。
 	quotaEntered map[int64]time.Duration
+	// lastInterval 是上一轮调度看到的重试间隔；变化时已在等待的任务要重算下次重试时刻（FR-122）。
+	lastInterval int64
 	// shuttingDown 表示已收到关闭请求：不再启动新的执行，s.running 清空后循环退出。
 	shuttingDown bool
+	// pendingTicks 是等回执的 Tick（回执在一轮调度跑完后发，见 loop.replyTicks）。
+	pendingTicks []chan reply
 }
 
 // runningTask 是一个执行中的任务。
@@ -146,6 +150,8 @@ const (
 	evSetPriority
 	evPauseAgent
 	evExited // 进程退出报告：taskID 指向执行中的任务
+	// evTick 请求跑一轮调度（Tick 递交）：它排在队列里一定被处理，处理完才算空闲
+	evTick
 	evShutdown
 )
 
@@ -206,6 +212,7 @@ func (s *Scheduler) enqueue(ev event) error {
 }
 
 // busyDone 把忙碌计数减一；归零时发出空闲信号。
+// 递减与「判断是否归零」在 busyMu 内；关闭信号在 idleMu 内（两把锁不同时持有，不会与 WaitIdle 死锁）。
 func (s *Scheduler) busyDone() {
 	s.busyMu.Lock()
 	s.busy--
@@ -242,7 +249,8 @@ func (s *Scheduler) Resume(ctx context.Context, id int64) (*model.Task, error) {
 	return s.call(ctx, event{kind: evResume, taskID: id})
 }
 
-// Retry 手动重试一个失败的任务：回到排队、自动重试计数清零、手动重试次数加 1。
+// Retry 是重试接口：对 failed 的任务是手动重试（回到排队、自动重试计数清零、手动重试次数加 1）；
+// 对 waiting_quota 的任务是「立即重试」（不等重试时刻，立刻回到排队，FR-125）。其余状态被拒绝（ErrInvalidState）。
 func (s *Scheduler) Retry(ctx context.Context, id int64) (*model.Task, error) {
 	return s.call(ctx, event{kind: evRetry, taskID: id})
 }
@@ -279,24 +287,38 @@ func (s *Scheduler) call(ctx context.Context, ev event) (*model.Task, error) {
 	}
 }
 
-// Tick 推进一轮调度并等待调度器空闲：测试在推进假时钟后调用它（tasks.md T128）。
+// Tick 跑一轮调度并等这一轮跑完：测试在推进假时钟或摆完进程的输出后调用它（tasks.md T128）。
+// 它递交一个必被处理的空事件并等循环的回执——回执到达时，队列里排在它前面的变更都已处理完，
+// 随后那一轮调度也已跑完。执行中的进程不受影响（「跑完一轮」不等于「没有进程在跑」）。
 func (s *Scheduler) Tick() {
-	s.kickNow()
-	s.WaitIdle()
+	_, _ = s.call(context.Background(), event{kind: evTick})
 }
 
-// WaitIdle 等到调度器处理完已递交的全部变更。忙碌计数归零时返回。
+// WaitIdle 等到调度器处理完已递交的全部变更、且没有执行中的进程。
+// 测试里更常用 Tick()：它只等「这一轮跑完」，进程还在跑时也能返回。
 func (s *Scheduler) WaitIdle() {
-	s.idleMu.Lock()
-	ch := s.idleCh
-	s.idleMu.Unlock()
-	select {
-	case <-ch:
-	case <-s.closed:
+	for {
+		// 先取空闲信号、再看忙碌计数（两步都在 idleMu 内）：若此刻已空闲，计数为 0 直接返回；
+		// 否则等到的那个信号一定在计数归零时才发出，不会取到「归零之后新建的」那个。
+		s.idleMu.Lock()
+		ch := s.idleCh
+		s.busyMu.Lock()
+		idle := s.busy == 0
+		s.busyMu.Unlock()
+		s.idleMu.Unlock()
+		if idle {
+			return
+		}
+		select {
+		case <-ch:
+		case <-s.closed:
+			return
+		}
 	}
 }
 
-// kickNow 请求循环立刻跑一轮（合并多次请求）。
+// kickNow 请求循环立刻跑一轮（合并多次请求）。只用于「迟早要再跑一轮」的场合（设置变化）；
+// 它不保证某一轮一定已跑完——测试要确定性地推进时用 Tick。
 func (s *Scheduler) kickNow() {
 	select {
 	case s.kick <- struct{}{}:

@@ -169,7 +169,7 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 **额度不足：判定、等待、重试、续接**
 
 - [x] T131 [P] [US3] 执行结果判定的单元测试 `internal/scheduler/classify_test.go`：data-model.md 第 4 节的表格每一行一个用例。构造带 `task_run_id` 的调用记录（路径三种都要出现：`/v1/messages`、`/v1/chat/completions`、`/v1/responses`——最后一条模型调用的认定对三种一视同仁），覆盖：最后一条调用是 `rejected_threshold` / `unavailable` / `failed`（全部 attempt 为 `rate_limited` 或 `quota_exhausted`）→ 额度不足及对应的 `quota_kind`；`failed` 含 `failure` → 其他失败；含 `credential_fail` → 其他失败；最后一条成功但退出码非 0 → 其他失败；没有任何调用记录且退出码非 0 → 其他失败（agent 启动失败）；退出码 0 且适配器报告 `Completed` → 成功；**退出码 0 但适配器报告 `Failed` 或 `Unknown` → 其他失败，`failure_reason` 含「agent 没有报告完成」（Codex 配置错误的情形，research 第 8.3 节）**；先有 `caller_error` 后有 `rejected_threshold` → 额度不足（以最后一条为准）
-- [ ] T132 [P] [US3] 等待与重试的单元测试 `internal/scheduler/retry_test.go`，覆盖 spec US3 的场景 1 到 5、7 到 11 与 FR-121 到 FR-126：进入等待时 `next_retry_at = 现在 + 间隔`；不占用执行位；间隔从 30 分钟改为 10 分钟后已在等待的任务按新间隔重算（以进入等待的时刻为起点）；重试时刻到了之后按优先级与其他任务一起排序、不插队；「立即重试」清空 `next_retry_at`；累计等待达到上限后转「失败」且原因含「额度不足，已等待」；等待期间使用者取消 → 「已取消」；修改间隔为 0 或负数被拒绝
+- [x] T132 [P] [US3] 等待与重试的单元测试 `internal/scheduler/retry_test.go`，覆盖 spec US3 的场景 1 到 5、7 到 11 与 FR-121 到 FR-126：进入等待时 `next_retry_at = 现在 + 间隔`；不占用执行位；间隔从 30 分钟改为 10 分钟后已在等待的任务按新间隔重算（以进入等待的时刻为起点）；重试时刻到了之后按优先级与其他任务一起排序、不插队；「立即重试」清空 `next_retry_at`；累计等待达到上限后转「失败」且原因含「额度不足，已等待」；等待期间使用者取消 → 「已取消」；修改间隔为 0 或负数被拒绝
 - [ ] T133 [US3] 续接会话的单元测试 `internal/scheduler/session_test.go`：第一次执行后任务记下会话标识；重试时执行记录 `resumed = 1` 且启动参数含 `--resume`；会话标识丢失时从头开始并写事件「会话已丢失，重新开始」（FR-123）
 - [ ] T134 [US3] 集成测试 `tests/integration/v2_quota_test.go`：对应 spec SC-102（额度耗尽 → 等待额度 → 进入等待的时刻 + 间隔后的 5 秒内重新开始执行并续接同一个会话；用假 agent 的 `--resume-check` 证明续接）与 SC-104（额度不足、代码问题、进程崩溃各 10 次，分类全部正确）
 

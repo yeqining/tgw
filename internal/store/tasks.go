@@ -359,6 +359,20 @@ func setSpecModifiedTx(ctx context.Context, tx *sql.Tx, id int64, at int64) erro
 	return err
 }
 
+// SetNextRetryTx 只更新 next_retry_at（重试间隔被修改后重算已在等待的任务，FR-122）。tx 为 nil 时自己开事务。
+func (s *Store) SetNextRetryTx(ctx context.Context, tx *sql.Tx, id int64, at *int64) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(setNextRetryTx(ctx, tx, id, at))
+}
+
+func setNextRetryTx(ctx context.Context, tx *sql.Tx, id int64, at *int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE tasks SET next_retry_at = ? WHERE id = ?", nullInt64(at), id)
+	return err
+}
+
 // SetPriorityTx 修改任务的优先级（US3b 场景 14、16）。让路重算由调度器随后执行。
 func (s *Store) SetPriorityTx(ctx context.Context, tx *sql.Tx, id int64, p model.TaskPriority) (*model.Task, error) {
 	if !p.Valid() {

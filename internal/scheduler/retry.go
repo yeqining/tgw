@@ -39,6 +39,48 @@ func minWake(cur, v int64) int64 {
 	return cur
 }
 
+// applyIntervalChange 落实 FR-122（间隔变更的追溯）：重试间隔变了之后，已在等待额度的任务按下式重算
+// 下次重试时刻：进入等待的时刻 + 新间隔。进入等待的时刻 = state_since − 此前各段等待的累计（wait_quota_ms）。
+// 按新间隔已经过了时刻的，立刻转回排队（随后由挑选按优先级处理）；没过的只改 next_retry_at。
+//
+// 每轮调度都调用，用 lastInterval 记住上一轮的间隔，只在变化时重算（重启后第一次按「没变」处理：
+// 库里存的 next_retry_at 本来就是按当时的间隔算的）。只属于循环 goroutine。
+func (s *Scheduler) applyIntervalChange() {
+	interval := s.schedule.RetryIntervalMS
+	if s.lastInterval == interval {
+		return
+	}
+	first := s.lastInterval == 0
+	s.lastInterval = interval
+	if first {
+		return
+	}
+	ctx := context.Background()
+	now := s.clock.Now()
+	waiting, err := s.store.ActiveTasks(ctx)
+	if err != nil {
+		slogErr("读取等待额度的任务失败", "err", err)
+		return
+	}
+	for _, t := range waiting {
+		if t.State != model.TaskWaitingQuota {
+			continue
+		}
+		entered := t.StateSince - t.WaitQuotaMS
+		next := entered + interval
+		if next <= now {
+			if _, err := s.store.TransitionTx(ctx, nil, t.ID, model.TaskQueued, "重试间隔已修改，重试时刻已到", model.SourceAuto); err != nil {
+				slogErr("间隔修改后的迁移失败", "task", t.ID, "err", err)
+				continue
+			}
+		} else if err := s.store.SetNextRetryTx(ctx, nil, t.ID, &next); err != nil {
+			slogErr("重算重试时刻失败", "task", t.ID, "err", err)
+			continue
+		}
+		s.notify(t.ID)
+	}
+}
+
 // promoteDue 把「重试时刻已到」的等待额度任务转回排队（data-model 3.1 节：waiting_quota → queued）。
 // 到了时刻先转 queued，再在 queued 里按优先级与其他任务一起排序——不因到了时间而插队（US3 场景 4）。
 // 让路不会提前解除：转回 queued 后它仍在阻塞集合里（quota_blocked 不变），随后由 applyYield 处理。

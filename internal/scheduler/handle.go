@@ -24,6 +24,11 @@ func (s *Scheduler) handle(ev event) {
 		ev.reply <- reply{nil, s.pauseAgent(ev.arg.(int64))}
 	case evExited:
 		s.finish(ev.taskID)
+	case evShutdown:
+		// 正常关闭：终止全部执行，running 清空后循环退出（见 beginShutdown / maybeFinishShutdown）
+		s.beginShutdown()
+	case evTick:
+		// 不做事：回执由循环在随后那一轮调度跑完后发（见 loop.noteTick / replyTicks）
 	}
 }
 
@@ -83,10 +88,17 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 		return nil, stateErr(cur, "继续")
 
 	case evRetry:
-		if !cur.State.Retryable() {
-			return nil, stateErr(cur, "重试")
+		// 重试接口对两种状态有意义（contracts/dashboard-api.md 第 1.5 节）：
+		//   - failed → 手动重试：回到排队，自动重试计数清零，手动重试次数加 1（存储层 applyTransition）；
+		//   - waiting_quota → 立即重试：不等重试时刻，立刻回到排队（FR-125），next_retry_at 清空。
+		// 其余状态（含 done、cancelled）被拒绝。
+		switch cur.State {
+		case model.TaskFailed:
+			return s.transition(id, model.TaskQueued, "使用者重试")
+		case model.TaskWaitingQuota:
+			return s.transition(id, model.TaskQueued, "使用者立即重试")
 		}
-		return s.transition(id, model.TaskQueued, "使用者重试")
+		return nil, stateErr(cur, "重试")
 	}
 	return nil, ErrInvalidState
 }
