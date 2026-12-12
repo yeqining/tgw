@@ -180,7 +180,7 @@
 
 ```json
 {
-  "id": 1, "kind": "claude-code", "name": "claude-code",
+  "id": 1, "kind": "claude-code", "name": "claude-code", "supportsSubagent": true,
   "exePath": "", "version": "",
   "enabled": true, "unattendedAck": true,
   "cmdTemplate": "", "maxRunMs": null, "maxConcurrent": null,
@@ -197,7 +197,7 @@
 
 - **一个 agent 只有一个 `key`**（未启用的 agent 为 `null`）。`key.hint` 是掩码；接口没有任何途径读出 Key 明文（唯一例外是 `enable` 的响应，见 2.3）。
 - `main` 是主配置（父 agent 用），已启用的 agent 总是有。`subagent` 是子 agent 配置，没有配置时为 `null`。
-- `kind` 是 agent 的种类（`claude-code`、`codex`）。不是每种 agent 都支持子 agent 配置：v0.2 只有 `claude-code` 支持，
+- `kind` 是 agent 的种类（`claude-code`、`codex`），`supportsSubagent` 由种类决定：不是每种 agent 都支持子 agent 配置。v0.2 只有 `claude-code` 支持，
   `codex` 的 `subagent` 恒为 `null`，对它调用 `PUT /api/agents/{id}/subagent` 返回 `422`，`code = subagent_unsupported`（见 2.4）。
 - 每一档的 `groupId` 是它使用的 token group；`modelName` 是那个组的模型名——**父、子 agent 就是靠模型名不同而走到不同的组**（data-model.md 2.2b）。
   看板把它显示出来，是为了让使用者知道该给 agent 设哪个模型名；TGW 启动 agent 时会自己注入，使用者不需要手填。
