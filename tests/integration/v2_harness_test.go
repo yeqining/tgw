@@ -59,19 +59,53 @@ func NewSched(t *testing.T) *SchedEnv {
 		watchers: map[int]func(int64){},
 	}
 	se.bin = fakeAgentBin(t)
+	se.newSched()
+	se.Sched.Start()
+	// 测试结束后关闭**当前**的调度器（Restart / Crash 会把它换掉）
+	t.Cleanup(func() { _ = se.Sched.Close() })
+	return se
+}
+
+// newSched 按当前环境新建一个调度器（不启动）。时钟、存储、网关地址都不变——与「TGW 重启」一致：
+// 进程重来一遍，数据目录与监听地址还是那些。
+func (se *SchedEnv) newSched() {
 	se.Sched = scheduler.New(scheduler.Options{
-		Store:   e.Store,
-		Clock:   e.Clock,
-		DataDir: e.Dir,
+		Store:   se.Store,
+		Clock:   se.Clock,
+		DataDir: se.Dir,
 		// 假 agent 经这个地址调用进程内的网关（httptest.Server 的地址）
-		BaseURL: e.Server.URL,
+		BaseURL: se.Server.URL,
 		// 假 agent 不是第三种种类：给 kind = claude-code 的 agent 换上它的适配器
 		AdapterFor: func(model.AgentKind) (agent.Adapter, bool) { return agent.Fake{}, true },
 		Notify:     func(id int64) { se.note(id) },
 	})
+}
+
+// Restart 模拟 TGW 正常关闭后重新启动：关闭调度器（终止全部 agent 进程、执行中的任务回排队），
+// 再在同一个库上新建一个，先做启动恢复（Recover）再启动。
+func (se *SchedEnv) Restart() {
+	se.t.Helper()
+	if err := se.Sched.Close(); err != nil {
+		se.t.Fatalf("关闭调度器失败：%v", err)
+	}
+	se.newSched()
+	if err := se.Sched.Recover(context.Background()); err != nil {
+		se.t.Fatalf("启动恢复失败：%v", err)
+	}
 	se.Sched.Start()
-	t.Cleanup(func() { _ = se.Sched.Close() })
-	return se
+}
+
+// Crash 模拟 TGW 非正常退出后重新启动：没有关闭流程——执行中的任务在库里仍是 running、
+// 执行记录没有 finished_at（Scheduler.Abandon 终止 agent 进程，但不走收尾）。
+// 之后的启动靠 Recover 收尾。
+func (se *SchedEnv) Crash() {
+	se.t.Helper()
+	se.Sched.Abandon()
+	se.newSched()
+	if err := se.Sched.Recover(context.Background()); err != nil {
+		se.t.Fatalf("启动恢复失败：%v", err)
+	}
+	se.Sched.Start()
 }
 
 func (se *SchedEnv) note(id int64) {
@@ -284,6 +318,28 @@ func (se *SchedEnv) WaitTask(id int64, cond func(*model.Task) bool, desc string)
 			}
 			se.t.Fatalf("等任务 %d「%s」超时，当前 %s（%s）", id, desc, got.State, reason)
 			return got
+		}
+	}
+}
+
+// WaitSession 等任务记下会话标识并返回它（最多 schedWait）。
+//
+// 这是骨架里唯一按时间轮询的等待：别处都按状态推送同步，而「会话标识落库」不是状态迁移、不推送。
+// 假 agent 是真实进程，从它打印标识到调度器写库是一条异步的链（管道 → 读 goroutine → 解析器 → 事件 → 循环），
+// 期间任务一直是 running，没有推送可等。
+func (se *SchedEnv) WaitSession(id int64) string {
+	se.t.Helper()
+	deadline := time.After(schedWait)
+	for {
+		if sid := derefStr(se.Task(id).SessionID); sid != "" {
+			return sid
+		}
+		select {
+		case <-se.notes:
+		case <-time.After(5 * time.Millisecond):
+		case <-deadline:
+			se.t.Fatalf("等任务 %d 的会话标识超时", id)
+			return ""
 		}
 	}
 }

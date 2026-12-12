@@ -51,11 +51,22 @@ func sessionDirOf(task *model.Task) string {
 }
 
 // overwriteSession 改写某个会话的记录。用来制造「只有之前的会话才知道的信息」。
+//
+// 会重试几次：执行中的假 agent 可能正握着这个文件（它 remember 的那一刻）。Windows 上两个写入者同时打开
+// 同一个文件，后到的会被拒（sharing violation）；那是瞬时的，等一下再写即可。
 func overwriteSession(dir, sessionID, text string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, sessionID), []byte(text+"\n"), 0o644)
+	path := filepath.Join(dir, sessionID)
+	var err error
+	for i := 0; i < 50; i++ { // 最多约 1 秒
+		if err = os.WriteFile(path, []byte(text+"\n"), 0o644); err == nil {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return err
 }
 
 // reportedSession 从输出里取出假 agent 报出的会话标识：解析每一行 JSON，取 system/init 事件的 session_id

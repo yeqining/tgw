@@ -36,6 +36,7 @@ func (k Kind) Valid() bool { return k == KindClaudeCode || k == KindCodex }
 // Step 是脚本的一步。每一步只做一件事，按下面的顺序判断哪个字段被设置：
 // Call（调用网关）、Exit（结束）、SleepMS（等待）、Print（打印一行）、Session（写会话标识）、
 // Remember（往会话里记一段话）、Recall（把会话里记过的话打印出来）、Report（完成标志）。
+// UnlessResume 是步骤级的条件：这次执行是续接时整步跳过。
 type Step struct {
 	// Call 表示用环境变量里的接入地址与 Key 调用网关 N 次。
 	Call int `json:"call,omitempty"`
@@ -61,6 +62,10 @@ type Step struct {
 	Recall bool `json:"recall,omitempty"`
 	// Report 取 done、none 或 failed：done 打印完成标志，none 什么都不打印，failed 打印失败标志。空表示 done。
 	Report string `json:"report,omitempty"`
+	// UnlessResume 为真时这一步只在**首次执行**里执行；这次执行是续接（--resume）时跳过。
+	// 用来让同一份脚本在两次执行里表现不同，模仿真实 agent「续接后不会把做过的事重做一遍」：
+	// 例如首次执行把自己挂住等着被重启打断，续接的那次直接做完。
+	UnlessResume bool `json:"unlessResume,omitempty"`
 }
 
 // Script 是一份完整的脚本。
@@ -208,6 +213,9 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 		reported = true
 	}
 	for i, st := range r.Script {
+		if st.UnlessResume && r.isResume() {
+			continue
+		}
 		for n := 0; n < st.Call; n++ {
 			if err := r.callGateway(ctx, st.Model); err != nil {
 				fmt.Fprintf(r.Err, "fakeagent: 第 %d 步调用网关失败：%v\n", i+1, err)
@@ -308,6 +316,9 @@ func (r *Runner) recalled() []string {
 
 // sessionNew 是 session 步骤的 special 值：报一个新生成的会话标识（续接时报被续接的那个）。
 const sessionNew = "new"
+
+// isResume 报告这次执行是不是续接（启动时带了 --resume）。会话标识本身可能随后被脚本改掉，所以单独看启动参数。
+func (r *Runner) isResume() bool { return r.Resume != "" }
 
 // newSessionID 生成一个会话标识：8 字节随机数的十六进制，形如真实 agent 的标识。
 func newSessionID() string {

@@ -310,6 +310,38 @@ func TestSessionMemory(t *testing.T) {
 	}
 }
 
+// TestUnlessResume：unlessResume 的步骤只在首次执行里执行，续接时跳过——同一份脚本在两次执行里表现不同。
+func TestUnlessResume(t *testing.T) {
+	env := Env{SessionDir: t.TempDir()}
+	script := `[{"session":"new"},{"print":"每次都打印"},{"print":"只有首次","unlessResume":true},{"exit":0}]`
+
+	first, code := run(t, KindClaudeCode, script, env, nil)
+	if code != 0 || !strings.Contains(first, "每次都打印") || !strings.Contains(first, "只有首次") {
+		t.Fatalf("首次执行应两行都打印：code=%d\n%s", code, first)
+	}
+	// 取首次执行报出的标识，带着它续接
+	var ev struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal([]byte(strings.SplitN(first, "\n", 2)[0]), &ev); err != nil || ev.SessionID == "" {
+		t.Fatalf("应报出会话标识：%v", err)
+	}
+	r := New(Options{Script: mustScript(t, script), Kind: KindClaudeCode, Env: env, Resume: ev.SessionID})
+	var buf bytes.Buffer
+	r.Out = &buf
+	if code, err := r.Run(context.Background()); code != 0 || err != nil {
+		t.Fatalf("续接执行应成功：code=%d err=%v", code, err)
+	}
+	if out := buf.String(); !strings.Contains(out, "每次都打印") || strings.Contains(out, "只有首次") {
+		t.Errorf("续接时应跳过 unlessResume 的步骤：\n%s", out)
+	}
+	// 解析：字段名是 unlessResume
+	s := mustScript(t, `[{"sleepMs":5,"unlessResume":true}]`)
+	if len(s) != 1 || !s[0].UnlessResume || s[0].SleepMS != 5 {
+		t.Errorf("unlessResume 解析不对：%+v", s)
+	}
+}
+
 func mustScript(t *testing.T, s string) Script {
 	t.Helper()
 	parsed, err := ParseScript([]byte(s))
