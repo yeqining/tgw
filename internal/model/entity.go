@@ -320,8 +320,11 @@ type Call struct {
 	InputTokens     *int64      `json:"inputTokens"`
 	OutputTokens    *int64      `json:"outputTokens"`
 	IsProbe         bool        `json:"isProbe"`
-	Attempts        []Attempt   `json:"attempts,omitempty"`
-	Charges         []Charge    `json:"charges,omitempty"`
+	// TaskRunID 是这次调用所属的任务执行标识（v0.2，data-model.md 2.6 节）。
+	// 网关从请求头 X-TGW-Task-Run 读出；不是由调度器发起的调用为 nil。
+	TaskRunID *string   `json:"taskRunId"`
+	Attempts  []Attempt `json:"attempts,omitempty"`
+	Charges   []Charge  `json:"charges,omitempty"`
 }
 
 // Event 是一条状态变更记录。
