@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"tgw/internal/agent"
 	"tgw/internal/model"
 	"tgw/internal/protocol"
 )
@@ -110,6 +111,34 @@ func TestResponsesParseMetaSession(t *testing.T) {
 	// Responses 请求缺少 model 时的错误与别的端点一致。
 	if _, err := parseMeta(model.ProtocolResponses, []byte(`{"input":"hi"}`), http.Header{}); err == nil {
 		t.Error("缺少 model 字段应当报错")
+	}
+}
+
+// TestParseMetaTaskRun（T139）：三个入站端点读同一个请求头 X-TGW-Task-Run，供调度器把调用记录关联到任务执行。
+// 这是网关对调度器的唯一一处感知（plan.md 第 5 节）：只读请求头，不依赖调度器。
+func TestParseMetaTaskRun(t *testing.T) {
+	body := []byte(`{"model":"m","input":"hi"}`)
+	for _, proto := range []model.Protocol{model.ProtocolAnthropic, model.ProtocolOpenAI, model.ProtocolResponses} {
+		h := http.Header{}
+		h.Set(agent.RunIDHeader, "run-abc-123")
+		m, err := parseMeta(proto, body, h)
+		if err != nil {
+			t.Fatalf("%s：%v", proto, err)
+		}
+		if m.TaskRunID != "run-abc-123" {
+			t.Errorf("%s：TaskRunID=%q，想要 run-abc-123", proto, m.TaskRunID)
+		}
+		// 不带请求头时为空（使用者自己用 Key 的调用、主动探测）
+		m, err = parseMeta(proto, body, http.Header{})
+		if err != nil || m.TaskRunID != "" {
+			t.Errorf("%s：不带请求头时 TaskRunID 应为空，得到 %q（%v）", proto, m.TaskRunID, err)
+		}
+	}
+	// 请求头只有空白时也当作没有
+	h := http.Header{}
+	h.Set(agent.RunIDHeader, "   ")
+	if m, err := parseMeta(model.ProtocolAnthropic, body, h); err != nil || m.TaskRunID != "" {
+		t.Errorf("空白请求头应视为没有：TaskRunID=%q（%v）", m.TaskRunID, err)
 	}
 }
 

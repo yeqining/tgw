@@ -593,7 +593,9 @@ func (s *Store) OpenRuns(ctx context.Context) ([]*model.TaskRun, error) {
 	return out, rows.Err()
 }
 
-// CallsForRun 返回某次执行发起的调用（按开始时间升序）。调用记录由网关写入 calls.task_run_id。
+// CallsForRun 返回某次执行发起的调用（按开始时间升序），带每次尝试。调用记录由网关写入 calls.task_run_id。
+// 执行结果的判定（data-model.md 第 4 节）要看最后一条模型调用的 outcome，以及它全部 attempt 的 outcome，
+// 所以这里把 attempts 一并加载。
 func (s *Store) CallsForRun(ctx context.Context, runID string) ([]*model.Call, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+callColumns+" FROM calls c WHERE c.task_run_id = ? ORDER BY c.started_at, c.rowid", runID)
 	if err != nil {
@@ -608,7 +610,10 @@ func (s *Store) CallsForRun(ctx context.Context, runID string) ([]*model.Call, e
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, s.attachAttempts(ctx, out)
 }
 
 // TokenSum 是一次执行（或一个任务）的用量汇总。

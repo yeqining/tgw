@@ -170,6 +170,9 @@ type meta struct {
 	Model   string
 	Stream  bool
 	Session string
+	// TaskRunID 是请求头 X-TGW-Task-Run 的值（v0.2，data-model.md 2.6 节）：调度器发起的调用所属的任务执行。
+	// 三个入站端点读的是同一个请求头；不带时为空（使用者自己用 Key、主动探测）。
+	TaskRunID string
 }
 
 // parseMeta 读取 model、stream 与会话标识。TGW 不校验请求体的其他字段，那是上游的事。
@@ -178,6 +181,9 @@ type meta struct {
 //   - OpenAI 与 Anthropic 入站：请求头 x-session-id → Anthropic 请求体 metadata.user_id 里 _session_ 之后的部分 → user 字段；
 //   - Responses 入站：请求头 session-id → 请求体的 prompt_cache_key。**不读 user 字段**——它在 Responses 里
 //     不是会话标识，拿它做粘滞会把不相干的请求粘在一起。
+//
+// 执行标识对三个端点一视同仁：读 X-TGW-Task-Run（T139）。网关只做「读出来、写进调用记录」，
+// 不知道调度器的存在；取不到时 task_run_id 为 NULL，调度器退回只看进程退出码。
 func parseMeta(proto model.Protocol, body []byte, header http.Header) (meta, error) {
 	var m struct {
 		Model          string            `json:"model"`
@@ -189,7 +195,7 @@ func parseMeta(proto model.Protocol, body []byte, header http.Header) (meta, err
 	if err := json.Unmarshal(body, &m); err != nil {
 		return meta{}, errBadRequest("请求体不是合法的 JSON")
 	}
-	mm := meta{Model: strings.TrimSpace(m.Model), Stream: m.Stream}
+	mm := meta{Model: strings.TrimSpace(m.Model), Stream: m.Stream, TaskRunID: strings.TrimSpace(header.Get("X-TGW-Task-Run"))}
 	if mm.Model == "" {
 		return mm, errBadRequest("请求体缺少 model 字段")
 	}
@@ -258,6 +264,9 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto model.Prot
 		return
 	}
 	call.ModelName = m.Model
+	if m.TaskRunID != "" {
+		call.TaskRunID = &m.TaskRunID
+	}
 
 	key, apiErr := authenticate(snap, r, h.now())
 	if apiErr != nil {
