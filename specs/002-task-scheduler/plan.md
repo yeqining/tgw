@@ -29,7 +29,7 @@ TGW 不解析 agent 的思维过程，只以进程退出码与网关调用记录
 **Primary Dependencies**: 不引入新的运行时依赖。沿用 v0.1 的 `modernc.org/sqlite` 与 CLIProxyAPI（协议转换）。
 agent 适配通过启动子进程与环境变量完成，不依赖任何 agent 的 SDK。
 
-**Storage**: SQLite 单文件 `data/tgw.db`。v0.2 新增迁移 `004_tasks.sql`（agent 定义、任务、执行、任务事件四张表），
+**Storage**: SQLite 单文件 `data/tgw.db`。v0.2 新增迁移 `004_tasks.sql`（agent 定义、agent 两档配置、任务、执行、任务事件五张表），
 调度设置复用 v0.1 的 `settings` 表并新增几个键。`calls` 表新增一列 `task_run_id`，把调用记录关联到任务执行。
 
 **Testing**: 调度器的单元与集成测试用可推进的假时钟加一个假 agent（`tools/fakeagent`，按脚本决定退出码、
@@ -59,7 +59,7 @@ agent 输出只保留最近 2000 行，执行记录随 v0.1 的日志保留期�
 | I. 密钥不出本机 | 通过 | agent 用的对外 Key 只在创建时展示一次，此后只显示掩码（复用 v0.1）；启动 agent 进程时 Key 经环境变量传入子进程，不写入任务、执行记录、agent 输出与日志；任务详情展示的提示词里的 Key 以掩码替代（FR-130、FR-137）；监听地址沿用 v0.1 的默认回环 |
 | II. 故障切换对调用方透明 | 通过 | agent 的调用仍走 v0.1 的转发路径，成员切换对 agent 透明，本计划不改转发逻辑；调度器只读取切换后的最终调用结果 |
 | III. 上架与下架只依据证据 | 通过 | 不改健康状态机；调度器通过网关调用记录的 `outcome` 得知「组内无可用成员」，不自行判断上游健康 |
-| IV. 阈值计数精确且持久 | 通过 | 不改阈值引擎；每个 agent 一个对外 Key（FR-105），阈值、用量按 agent 区分；调度器只读调用记录，不读写阈值 |
+| IV. 阈值计数精确且持久 | 通过 | 不改阈值引擎；每个 agent 一个对外 Key（FR-105），父、子两档共用它，阈值、用量按 agent 区分；某一档的用量按调用记录的 `token_group_id` 归集（FR-146）；调度器只读调用记录，不读写阈值。阈值按 Key 生效、无法只限一档，这是已知限制（规格 Assumptions） |
 | V. 看板是唯一的查看与操作入口 | 通过（有一处需要说明） | 全部任务、agent、调度设置都在看板上查看和操作；命令行只是多一个**提交**入口，它走与看板相同的 `/api` 接口，受同一套访问保护；命令行能做的每件事（提交、列出、查看、取消）看板上都能做（FR-112 与 FR-131 到 FR-136）。详见下方说明 |
 | 开发与验证流程 | 通过 | agent 无人值守参数、会话续接、额度不足表现的依据都来自 research/2026-12-11-probe.md 的实测；未验证的项（Codex 非交互模式）在 tasks.md 里排在实现之前先验证 |
 
@@ -227,7 +227,7 @@ agent 级的并发上限是附加约束：某个 agent 的上限为 2 时，即�
 **为什么不用进程退出码判断额度不足**：research 的实测显示，Claude Code 被阈值拒绝时退出码为 1、`is_error` 为真，
 但 `subtype` 仍是 `success`，输出文本里也没有稳定的机器可读标记。其他失败（代码写错）同样是退出码 1。两者无法靠退出码区分。
 
-**待验证（T102，排在实现之前）**：用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端，确认三件事：
+**待验证（T101，排在实现之前）**：用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端，确认三件事：
 (a) 设置 `ANTHROPIC_CUSTOM_HEADERS` 后每个请求都带上 `X-TGW-Task-Run`；
 (b) 该变量的多行格式（同时带多个请求头）是否被接受；
 (c) `--output-format stream-json` 的首个 `system/init` 事件里 `session_id` 字段的名字与位置。
@@ -277,16 +277,24 @@ agent 种类登记在一张表里，新增一种 agent 就是加一行（名称�
 | 用途 | 参数或环境变量 |
 | --- | --- |
 | 非交互单次执行 | `-p` |
-| 输出格式 | `--output-format stream-json --verbose`（逐行 JSON 事件，便于采集工具调用与结果；事件结构见 T102 的验证项 (c)） |
+| 输出格式 | `--output-format stream-json --verbose`（逐行 JSON 事件，便于采集工具调用与结果；事件结构见 T101 的验证项 (c)） |
 | 续接会话 | `--resume <session-id>`（首次执行不带；`-p` 下保留上下文已实测） |
 | 跳过权限确认 | `--dangerously-skip-permissions` |
 | 隔离配置 | `CLAUDE_CONFIG_DIR` 指向 `data/agents/<agent名>/config`（已实测可用） |
 | 指向 TGW | `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>`、`ANTHROPIC_AUTH_TOKEN=<对外 Key>`（已实测可用） |
-| 执行标识 | `ANTHROPIC_CUSTOM_HEADERS=X-TGW-Task-Run: <runID>`（待 T102 验证，降级方案见第 5 节） |
+| 执行标识 | `ANTHROPIC_CUSTOM_HEADERS=X-TGW-Task-Run: <runID>`（待 T101 验证，降级方案见第 5 节） |
+| 父 agent 的模型 | `ANTHROPIC_MODEL=<主配置组的模型名>`（同时设 `ANTHROPIC_DEFAULT_OPUS_MODEL` 等同名，避免按档位回落） |
+| 子 agent 的模型 | `CLAUDE_CODE_SUBAGENT_MODEL=<子 agent 配置组的模型名>`；未配置子 agent 配置时不设（待 T101 验证，见下方「父、子两档如何交给 agent」） |
 | 工作目录 | 进程的当前目录设为任务的工作目录 |
 
-会话标识计划从输出流的第一个 `system/init` 事件里取（字段名与位置由 T102 核实），记在任务上，供 `--resume` 使用。
+会话标识计划从输出流的第一个 `system/init` 事件里取（字段名与位置由 T101 核实），记在任务上，供 `--resume` 使用。
 对外 Key 经环境变量进入子进程，不出现在命令行里（命令行可能被其他进程看到），也不写进 agent 的配置文件。
+
+**父、子两档如何交给 agent（FR-146）**：agent 只有一个对外 Key，Key 同时绑定两档的 token group。父 agent 与子 agent 在同一个进程里、
+共用同一组环境变量，所以**不可能给子 agent 另一个 Key**；能让它们走到不同组的是模型名——v0.1 的网关先按模型名找 token group，
+再检查 Key 是否绑定了这个组（data-model.md 2.2b）。所以适配器只做两件事：把主配置组的模型名放进父 agent 用的变量，
+把子 agent 配置组的模型名放进子 agent 用的变量。一条调用走了哪一档，看调用记录的 `token_group_id`，不需要额外的标识。
+子 agent 模型变量是否真的生效由 T101 的验证项 (e)、(f) 确认；不生效时按规格 Assumptions 的降级方案处理（agent 页如实标注不支持）。
 
 **凭据为什么走环境变量而不是 `--settings`**：`--settings` 需要写一个 JSON 文件，Key 会落盘；环境变量只存在于子进程的内存里。
 任务详情里「实际发给 agent 的提示词」不包含环境变量，但为防万一仍对 Key 的格式做一次掩码替换（FR-130）。
@@ -307,7 +315,8 @@ agent 种类登记在一张表里，新增一种 agent 就是加一行（名称�
 请严格按照 <规格文档绝对路径> 完成任务。
 ```
 
-默认模板的全文写在 data-model.md 第 6 节，覆盖 FR-128 要求的全部要点。
+默认模板的全文写在 data-model.md 第 9 节，覆盖 FR-128 要求的全部要点；模板里的 `{{subagent}}` 占位符在 agent 配置了子 agent 配置时展开为
+子 agent 指示（交给子 agent 做简单工作、做完后父 agent 必须自己检查），没有配置时展开为空（FR-128）。
 `--no-spec` 提交的任务省略第三段，并在任务上标记「无规格文档」。
 
 ### 10. 命令行
@@ -337,13 +346,16 @@ v0.1 的监听地址本来就持久化在这张表里，所以不需要新增任
 - 启用 agent 必须勾选「我了解 agent 将跳过权限确认运行」的确认（FR-107），未确认的不启用。
 - agent 输出在写入数据库前做一次 Key 格式的掩码替换（`sk-tgw-` 开头的串），防止 agent 自己把环境变量打印出来。
 - 工作目录必须是本机存在的目录；看板上只能从最近使用过的目录里选或手填路径，不提供目录树浏览（FR-138）。
+- 换组只改 Key 绑定哪些 token group，不换 Key、不动密文，所以不需要处理旧 Key 的失效（FR-146）。每个写操作后保持不变式：Key 绑定的组恰好等于 `agent_tiers` 各行 `token_group_id` 的集合。
 
 ## 风险与开放问题
 
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
-| `ANTHROPIC_CUSTOM_HEADERS` 不随请求带出，或格式不符 | 额度判定无法按执行标识精确关联调用记录 | T102 排在最前面验证；不成立时走第 5 节的降级方案（会话标识 + 时间窗反查） |
-| Codex 的非交互模式、会话续接、自定义请求头未验证 | Codex 适配器可能做不出来 | T101 验证；不成立时 v0.2 首批只支持 Claude Code，Codex 标为「扫描到但不可启用」，规格的 FR-103 相应修订 |
+| `ANTHROPIC_CUSTOM_HEADERS` 不随请求带出，或格式不符 | 额度判定无法按执行标识精确关联调用记录 | T101 排在最前面验证；不成立时走第 5 节的降级方案（会话标识 + 时间窗反查） |
+| Codex 的非交互模式、会话续接、自定义请求头未验证 | Codex 适配器可能做不出来 | T102 验证；不成立时 v0.2 首批只支持 Claude Code，Codex 标为「扫描到但不可启用」，规格的 FR-103 相应修订 |
+| 子 agent 模型变量（`CLAUDE_CODE_SUBAGENT_MODEL`）不生效，或子 agent 的请求仍用父 agent 的模型名 | 子 agent 配置无法生效，父、子都走主配置的组；一-Key 两档的做法在 Claude Code 上落不了地 | T101 的验证项 (e)、(f) 确认；不成立时按规格 Assumptions 的降级方案：agent 页如实标注「该 agent 暂不支持子 agent 配置」，提示词里不出现子 agent 指示，修订 FR-146 与 SC-116 |
+| 一-Key 两档下阈值只能按 Key 生效 | 一档的用量打满 Key 的阈值时，另一档的调用也被拒 | 这是 v0.1 阈值属主只有上游与 Key 决定的，v0.2 不扩展；如实写进规格 Assumptions 与用户文档，agent 页的阈值提示说明「两档共用」 |
 | agent 的输出格式随版本变化（事件字段改名） | 会话标识取不到，续接失败 | 适配器对事件解析做容错：取不到会话标识时任务仍可执行，只是续接会从头开始并记录这一事实（FR-123） |
 | 终止 agent 进程后子进程残留（agent 启动的 shell、测试进程） | 占用资源，或继续消耗额度 | 按平台用进程组/job object 终止整棵进程树；在假 agent 里启动一个长 sleep 的子进程来验证 |
 | 使用者自己也在用同一个 agent（同一个可执行文件） | 不冲突：TGW 启动的执行用独立的 `CLAUDE_CONFIG_DIR` 与注入的环境变量，使用者自己的登录状态与会话不受影响 | 已在 research 中实测；写进用户文档 |
