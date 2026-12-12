@@ -157,10 +157,10 @@
 | `GET /api/agents/{id}` | 详情 |
 | `PATCH /api/agents/{id}` | 修改名称、启动参数、并发上限、最长运行时长 |
 | `POST /api/agents/{id}/enable` | 启用；请求体必须带 `ackUnattended: true` 与主配置的 `mainGroupId`；响应含 Key 明文（仅此一次） |
-| `POST /api/agents/{id}/disable` | 停用；清除两档留存的 Key 密文，吊销两档的 Key |
-| `PUT /api/agents/{id}/subagent` | 设置子 agent 配置；请求体带 `groupId`；响应含这一档的 Key 明文（仅此一次） |
-| `DELETE /api/agents/{id}/subagent` | 清除子 agent 配置；吊销这一档的 Key，子 agent 回到使用主配置 |
-| `PUT /api/agents/{id}/main-group` | 修改主配置绑定的 token group；签发新 Key、吊销旧的，响应含新 Key 明文（仅此一次） |
+| `POST /api/agents/{id}/disable` | 停用；先暂停该 agent 正在执行的任务，吊销它的 Key |
+| `PUT /api/agents/{id}/subagent` | 设置子 agent 配置（指定子 agent 用的 token group）；只改 Key 的绑定，不换 Key |
+| `DELETE /api/agents/{id}/subagent` | 清除子 agent 配置；子 agent 回到使用主配置 |
+| `PUT /api/agents/{id}/main-group` | 修改主配置的 token group；只改 Key 的绑定，不换 Key |
 | `DELETE /api/agents/{id}` | 删除登记；已启用的需先停用；仍有非终态任务指定它时拒绝 |
 
 ### 2.1 扫描
@@ -185,32 +185,22 @@
   "enabled": true, "unattendedAck": true,
   "cmdTemplate": "", "maxRunMs": null, "maxConcurrent": null,
   "baseUrl": "http://127.0.0.1:8787",
-  "main": {
-    "groupId": 1, "groupName": "高档",
-    "key": {"id": 3, "name": "agent:claude-code:main", "hint": "sk-tgw-…a1b2", "status": "active"},
-    "usage": {"requests": 120, "inputTokens": 0, "outputTokens": 0}
-  },
-  "subagent": null,
+  "key": {"id": 3, "name": "agent:claude-code", "hint": "sk-tgw-…a1b2", "status": "active"},
+  "main":     {"groupId": 1, "groupName": "高档", "modelName": "claude-opus-4-6",
+               "usage": {"requests": 120, "inputTokens": 0, "outputTokens": 0}},
+  "subagent": {"groupId": 2, "groupName": "低档", "modelName": "claude-haiku-4-5",
+               "usage": {"requests": 830, "inputTokens": 0, "outputTokens": 0}},
   "runningCount": 1,
   "createdAt": 0, "updatedAt": 0
 }
 ```
 
-- `main` 是主配置（父 agent 用），总是存在（未启用的 agent 为 `null`）。
-- `subagent` 是子 agent 配置；没有配置时为 `null`，结构与 `main` 相同。
-- `key.hint` 是掩码；接口没有任何途径读出 Key 明文（唯一例外是签发 Key 的那几个响应，见 2.3、2.4）。
-- `usage` 是这一档的累计用量，取该档 Key 的调用记录之和（父、子分开计，规格 SC-116）。
+- **一个 agent 只有一个 `key`**（未启用的 agent 为 `null`）。`key.hint` 是掩码；接口没有任何途径读出 Key 明文（唯一例外是 `enable` 的响应，见 2.3）。
+- `main` 是主配置（父 agent 用），已启用的 agent 总是有。`subagent` 是子 agent 配置，没有配置时为 `null`。
+- 每一档的 `groupId` 是它使用的 token group；`modelName` 是那个组的模型名——**父、子 agent 就是靠模型名不同而走到不同的组**（data-model.md 2.2b）。
+  看板把它显示出来，是为了让使用者知道该给 agent 设哪个模型名；TGW 启动 agent 时会自己注入，使用者不需要手填。
+- `usage` 是这一档的累计用量：该 agent 的 Key 下、`token_group_id` 等于这一档 `groupId` 的调用记录之和（父、子分开计，规格 SC-116）。
 - `runningCount` 是该 agent 当前执行中的任务数，用于 agent 页显示并发占用（规格 FR-133）。
-
-配置了 `subagent` 时它长这样：
-
-```json
-"subagent": {
-  "groupId": 2, "groupName": "低档",
-  "key": {"id": 4, "name": "agent:claude-code:subagent", "hint": "sk-tgw-…c3d4", "status": "active"},
-  "usage": {"requests": 830, "inputTokens": 0, "outputTokens": 0}
-}
-```
 
 ### 2.3 启用
 
@@ -221,53 +211,43 @@
 ```
 
 - `ackUnattended` 不为 `true` → `422`，`code = unattended_ack_required`（规格 FR-107）。
-- `mainGroupId` 缺省、不存在 → `422`，`code = group_invalid`，`error.message` 附带当前可用的 token group 列表。
+- `mainGroupId` 缺省、不存在 → `422`，`code = group_invalid`，`error.message` 附带当前可用的 token group 列表（编号、名称、模型名）。
   数据库里一个 token group 都没有时同样返回这个错误，并提示先到 token group 页建一个。
-- 成功时为主配置创建对外 Key（名称 `agent:<name>:main`，**只绑 `mainGroupId` 这一个组**，复用 v0.1 的 Key 机制），
-  把明文加密留存，写入 `agent_tiers` 的 `main` 行，置 `enabled = 1`。响应：
+- 成功时创建对外 Key（名称 `agent:<name>`，**只绑 `mainGroupId` 这一个组**，复用 v0.1 的 Key 机制），把明文加密留存，
+  写入 `agent_tiers` 的 `main` 行，置 `enabled = 1`。响应：
 
 ```json
 {"id": 1, "enabled": true, "baseUrl": "http://127.0.0.1:8787",
- "main": {"groupId": 1, "groupName": "高档", "keyPlaintext": "sk-tgw-…完整明文…", "keyHint": "sk-tgw-…a1b2"}}
+ "keyPlaintext": "sk-tgw-…完整明文…", "keyHint": "sk-tgw-…a1b2"}
 ```
 
 `keyPlaintext` 只在这一个响应里出现一次。看板展示它供使用者核对，不保存。使用者不需要把它填到任何地方——
 TGW 启动 agent 时自己注入。
 
-停用后再次启用会创建**新的** Key（旧的保持吊销状态），避免已清除的明文被重新使用。子 agent 配置在停用时一并清除；
-再次启用后需要重新设置（规格 US1 场景 11 的吊销语义同样适用于停用）。
+停用后再次启用会创建**新的** Key（旧的已吊销），避免已清除的明文被重新使用。两档绑定的组在停用后保留，重新启用时沿用（但 Key 是新的）。
 
 ### 2.4 子 agent 配置与换组
 
+这三个操作都只改「哪一档用哪个 token group」和 Key 的绑定，**不换 Key**，所以正在执行的任务不受影响（它们手里的 Key 仍然有效）。
+
 **设置子 agent 配置**：`PUT /api/agents/{id}/subagent`，请求体 `{"groupId": 2}`。只能对已启用的 agent 操作（否则 `409`，`code = agent_disabled`）。
-`groupId` 可以与主配置相同。成功时为这一档创建对外 Key（名称 `agent:<name>:subagent`，只绑这一个组），响应：
+`groupId` 不存在 → `422`，`code = group_invalid`；与主配置相同 → `409`，`code = group_unchanged`（两档用同一个组没有意义，等于没配）。
+成功时写入 `agent_tiers` 的 `subagent` 行，并把 `groupId` 加进该 agent Key 的绑定。响应：
 
 ```json
-{"id": 1, "subagent": {"groupId": 2, "groupName": "低档", "keyPlaintext": "sk-tgw-…完整明文…", "keyHint": "sk-tgw-…c3d4"}}
+{"id": 1, "subagent": {"groupId": 2, "groupName": "低档", "modelName": "claude-haiku-4-5"}}
 ```
 
-对已经有子 agent 配置的 agent 再调用一次，等于换组：签发新 Key、吊销旧 Key（见下「换组」）。
+对已经有子 agent 配置的 agent 再调用一次，等于换组：更新这一行，并把 Key 绑定里的旧组换成新组（旧组若同时是主配置的组则保留）。
 
-**清除子 agent 配置**：`DELETE /api/agents/{id}/subagent`。吊销这一档的 Key、删除这一行。没有子 agent 配置时 `404`。
-清除后之后启动的执行里，子 agent 回到使用主配置；提示词里不再出现子 agent 指示（FR-128）。
+**清除子 agent 配置**：`DELETE /api/agents/{id}/subagent`。删除这一行；若子 agent 配置的组不是主配置的组，把它从 Key 的绑定里移除。
+没有子 agent 配置时 `404`。清除后之后启动的执行里，子 agent 回到使用主配置的模型；提示词里不再出现子 agent 指示（FR-128）。
 
-**换组**：`PUT /api/agents/{id}/main-group`，请求体 `{"groupId": 3}`。为主配置签发新 Key（只绑新组）、吊销旧 Key、更新 `main` 行，响应结构同启用。
-`groupId` 与当前相同 → `409`，`code = group_unchanged`。
+**换主配置的组**：`PUT /api/agents/{id}/main-group`，请求体 `{"groupId": 3}`。更新 `main` 行与 Key 的绑定（移除旧的主配置组，除非子 agent 配置还在用它；加上新组），
+响应结构同启用但不含 `keyPlaintext`。`groupId` 不存在 → `422`；与当前相同 → `409`，`code = group_unchanged`；与子 agent 配置的组相同 → `409`，`code = group_unchanged` 的另一种情形，
+`error.message` 说明「两档不能相同，请先清除或修改子 agent 配置」。
 
-**为什么换组要换 Key**：`agent_tiers` 里的 Key 一律只绑一个 token group（data-model.md 2.2b），这样凭一条调用记录的 `key_id`
-就能断定它走的是哪一档、哪个组。如果给旧 Key 换绑，调用记录里新旧两种走法会共用一个 `key_id`，父、子 agent 的用量就分不清了。
-
-**对正在执行的任务**：以上操作都只影响**之后启动**的执行。正在运行的 agent 进程拿着的是启动时的 Key，换组或清除子 agent 配置后它需要继续用旧 Key 跑完。
-但 v0.1 里 Key 一旦停用或吊销就立即被拒（FR-007：状态不是 `active` 就拒绝），正在跑的任务会因认证失败而中断——那会被判成「其他失败」并触发自动重试，白白浪费一次机会。
-所以旧 Key **不立即吊销**，而是沿用 v0.1 已有的过期时间（FR-006）：把它的 `expiresAt` 设为「该 agent 当前所有执行结束后再加 10 分钟」的预计时刻，
-到期之前它仍然可用，到期后鉴权自然拒绝。具体做法：
-
-- 旧 Key 保持 `active`，`expiresAt = now + 宽限时长`。宽限时长取「该 agent 的 `maxRunMs`（为空则取 24 小时）」——这是正在跑的执行最晚结束的时刻。
-- 该 agent 的所有执行结束、且已过 10 分钟后，由后台清理把旧 Key 正式吊销（`revoked`）。
-- 宽限期间旧 Key 的调用记录仍记在旧 Key 上，用量不会丢；agent 页的「这一档用量」只算当前 Key，旧 Key 的用量并入显示（标注含已更换的 Key）。
-
-这样既不打断正在跑的任务，也不会让换下来的 Key 长期有效。**停用 agent** 时不走宽限：停用的语义就是「不再让它跑」，
-所以先由调度器终止该 agent 的全部执行（等同暂停，任务转「已暂停」），再吊销两档的 Key。
+**不变式**：该 agent 的 Key 绑定的组，恰好等于它 `agent_tiers` 里各行 `token_group_id` 的集合（不多不少）。每个写操作完成后都要成立。
 
 ## 3. 调度设置
 
@@ -312,7 +292,7 @@ TGW 启动 agent 时自己注入。
 | `agent_in_use` | 409 | 仍有非终态任务指定这个 agent，不能删除 |
 | `agent_enabled` | 409 | agent 已启用，需先停用才能删除 |
 | `agent_disabled` | 409 | 对未启用的 agent 设置子 agent 配置 |
-| `group_unchanged` | 409 | 换组时指定的组与当前相同 |
+| `group_unchanged` | 409 | 指定的组与当前相同，或两档指定了同一个组 |
 
 其余错误码与状态码沿用 v0.1。
 
