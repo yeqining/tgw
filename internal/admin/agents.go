@@ -15,11 +15,26 @@ import (
 	"tgw/internal/store"
 )
 
-// Scheduler 是调度器暴露给接口层的钩子：停用 agent 前先暂停它正在执行的任务（规格 FR-104）。
-// 调度器在启动时把它注入；为 nil 时（调度器未运行）停用只吊销 Key。
+// Scheduler 是任务调度器暴露给接口层的钩子。调度器在启动时把它注入；为 nil 时（调度器未运行）
+// 与任务相关的写接口返回 503，停用 agent 只吊销 Key。
+// 接口层只通过它递交变更与读取任务，不直接改任务表——任务的状态只由调度器迁移。
 type Scheduler interface {
-	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为 queued（保留会话标识）。
+	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（保留会话标识）。
 	PauseAgentFor(ctx context.Context, agentID int64) error
+	// Submit 受理一个任务。校验与 full_prompt 由接口层完成后传入。
+	Submit(ctx context.Context, in store.TaskInput) (*model.Task, error)
+	// Cancel 取消任务：任何非终态都可以，正在执行的终止进程。
+	Cancel(ctx context.Context, id int64) (*model.Task, error)
+	// Pause 暂停任务；正在执行的终止进程并保留会话。
+	Pause(ctx context.Context, id int64) (*model.Task, error)
+	// Resume 让已暂停或让路中的任务回到排队。
+	Resume(ctx context.Context, id int64) (*model.Task, error)
+	// Retry 对失败的任务是手动重试，对等待额度的任务是立即重试。
+	Retry(ctx context.Context, id int64) (*model.Task, error)
+	// SetPriority 修改优先级，随后让路规则重算。
+	SetPriority(ctx context.Context, id int64, p model.TaskPriority) (*model.Task, error)
+	// Reconfigure 在调度设置变化后调用：让调度器重新读设置并跑一轮。
+	Reconfigure()
 }
 
 // agentView 是 agent 对象（contracts/dashboard-api.md 2.2）。
@@ -299,7 +314,7 @@ func (a *API) enableAgent(w http.ResponseWriter, r *http.Request) {
 		// 接入地址由 TGW 自己决定（本进程的监听地址），不接受请求体里的值：agent 在本机运行，
 		// 把它指向别的网关等于把 Key 交给别人。
 		p, plaintext, err := a.Store.EnableAgent(ctx, id, store.EnableAgentInput{AckUnattended: true,
-			MainGroupID: *req.MainGroupID, BaseURL: a.gatewayBaseURL()})
+			MainGroupID: *req.MainGroupID, BaseURL: a.GatewayBaseURL()})
 		if err != nil {
 			return err
 		}
@@ -315,9 +330,10 @@ func (a *API) enableAgent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// gatewayBaseURL 返回交给 agent 的接入地址：本进程实际监听的地址与端口。监听在通配地址上时
-// 用回环地址（agent 与 TGW 在同一台机器上运行，与启动时打印的看板地址同一规则）。
-func (a *API) gatewayBaseURL() string {
+// GatewayBaseURL 返回交给 agent 的接入地址：本进程实际监听的地址与端口。启用 agent 时写进它的配置，
+// 启动任务调度器时作为 agent 的 BaseURL——两处必须是同一个地址。
+// 监听在通配地址上时用回环地址（agent 与 TGW 在同一台机器上运行，与启动时打印的看板地址同一规则）。
+func (a *API) GatewayBaseURL() string {
 	addr, port, _ := a.Listen()
 	if addr == "" || addr == "0.0.0.0" || addr == "::" || addr == "[::]" {
 		addr = "127.0.0.1"

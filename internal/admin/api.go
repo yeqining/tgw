@@ -145,6 +145,13 @@ func (a *API) NotifyCall() {
 	a.hub.publishLater("thresholds.changed")
 }
 
+// NotifyTask 在一个任务的状态、优先级或 token 用量变化之后由调度器调用（在调度器的循环 goroutine 里，
+// 不要阻塞）：合并进 tasks.changed，带任务编号（contracts/dashboard-api.md 第 6 节）。
+// 任务的变化也会改动总览里的统计，一并标记。
+func (a *API) NotifyTask(taskID int64) {
+	a.hub.publishTaskChanged(taskID)
+}
+
 // NotifyHealth 把健康状态的变化变成事件记录并推送给看板。
 func (a *API) NotifyHealth(changes []health.Change) {
 	for _, c := range changes {

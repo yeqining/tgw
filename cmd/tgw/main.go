@@ -28,13 +28,14 @@ import (
 	"tgw/internal/health"
 	"tgw/internal/model"
 	"tgw/internal/probe"
+	"tgw/internal/scheduler"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
 	"tgw/web"
 )
 
 // Version 是程序版本。
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 func main() { os.Exit(run()) }
 
@@ -115,7 +116,7 @@ func run() int {
 	prober := &probe.Prober{Store: st, Snap: holder, Health: hm, Engine: engine, Clock: clock, Shoot: gw.ProbeUpstream,
 		Notify: api.NotifyCall}
 	api.Probe = prober.Run
-	scheduler := probe.NewScheduler(prober, holder, hm, clock)
+	probeSched := probe.NewScheduler(prober, holder, hm, clock)
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", gw)
@@ -133,7 +134,25 @@ func run() int {
 		return 1
 	}
 	api.EffectiveListen = func() (string, int) { return listen.Address, listen.Port }
-	scheduler.Reconfigure(ctx)
+	probeSched.Reconfigure(ctx)
+
+	// 任务调度器（v0.2）：先做启动恢复，再起事件循环。放在监听成功之后——agent 要用本进程的接入地址
+	// （BaseURL），而且监听失败时程序就要退出，不该先把调度器起来、让 agent 进程刚启动就被终止。
+	// api.GatewayBaseURL 此刻读的是 EffectiveListen（上面刚设过），即本进程实际监听的地址
+	taskSched := scheduler.New(scheduler.Options{
+		Store:   st,
+		Clock:   clock,
+		DataDir: dataDir,
+		BaseURL: api.GatewayBaseURL(),
+		Notify:  api.NotifyTask,
+	})
+	api.Scheduler = taskSched
+	if err := taskSched.Recover(ctx); err != nil {
+		slog.Error("启动恢复失败", "err", err)
+		fmt.Fprintln(os.Stderr, "启动恢复失败：", err)
+		return 1
+	}
+	taskSched.Start()
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
 	serveErr := make(chan error, 1)
@@ -158,7 +177,13 @@ func run() int {
 	case err := <-serveErr:
 		slog.Error("HTTP 服务异常退出", "err", err)
 	}
-	scheduler.Stop()
+	// 先关任务调度器：终止全部 agent 进程，执行中的任务回到排队（保留会话标识），执行记录写「进程重启」。
+	// 这一步放在 HTTP 服务之前——关闭期间看板还能访问，agent 在被终止前发出的最后几个请求也能正常落地。
+	// 下次启动时由 Recover 把它们重新调度。
+	if err := taskSched.Close(); err != nil {
+		slog.Warn("关闭任务调度器失败", "err", err)
+	}
+	probeSched.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
