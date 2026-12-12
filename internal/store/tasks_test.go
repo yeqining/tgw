@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -526,6 +527,188 @@ func TestListTasks(t *testing.T) {
 	if total != 0 {
 		t.Errorf("不存在的 agent 应为 0，得到 %d", total)
 	}
+}
+
+// TestListTasksMultiFilter 覆盖接口上可重复的筛选参数、关键字、有效优先级排序与分页
+// （contracts/dashboard-api.md 第 1.3 节）。
+func TestListTasksMultiFilter(t *testing.T) {
+	s, clock, _ := newTestStore(t)
+	ctx := context.Background()
+	// 两个 agent
+	a1 := mustAgent(t, s, "a1") // 已经是编号
+	a2 := mustAgent(t, s, "a2")
+	mk := func(priority model.TaskPriority, agentID int64, cwd, title string) *model.Task {
+		t.Helper()
+		task, err := s.CreateTask(ctx, &TaskInput{Cwd: cwd, Priority: priority, AgentID: &agentID,
+			UserPrompt: title, FullPrompt: "fp " + title})
+		if err != nil {
+			t.Fatalf("创建任务失败：%v", err)
+		}
+		return task
+	}
+	dirA := filepath.Join(t.TempDir(), "Alpha")
+	dirB := filepath.Join(t.TempDir(), "beta")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	qHigh := mk(TaskHigh, a1, dirA, "High 任务")
+	qLowA := mk(TaskLow, a1, dirA, "low_a")
+	qLowB := mk(TaskLow, a2, dirB, "low_b")
+	qMid := mk(TaskMedium, a2, dirB, "Mid_100% task")
+
+	ids := func(list []*model.Task) []int64 {
+		var out []int64
+		for _, task := range list {
+			out = append(out, task.ID)
+		}
+		return out
+	}
+
+	// 状态可重复：queued 与 running 之外没有别的，这里 queued 恰好 4 个
+	list, total, err := s.ListTasks(ctx, TaskFilter{States: []model.TaskState{TaskQueued, TaskRunning}})
+	if err != nil || total != 4 || len(list) != 4 {
+		t.Fatalf("state=queued&state=running 应有 4 个：%d/%d err=%v", len(list), total, err)
+	}
+	// 优先级可重复
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Priorities: []model.TaskPriority{TaskHigh, TaskMedium}})
+	if total != 2 {
+		t.Errorf("priority=high&priority=medium 应有 2 个，得到 %d", total)
+	}
+	// agent 可重复
+	_, total, _ = s.ListTasks(ctx, TaskFilter{AgentIDs: []int64{a1, a2}})
+	if total != 4 {
+		t.Errorf("两个 agent 合计应有 4 个，得到 %d", total)
+	}
+	_, total, _ = s.ListTasks(ctx, TaskFilter{AgentIDs: []int64{a1}})
+	if total != 2 {
+		t.Errorf("agent a1 应有 2 个，得到 %d", total)
+	}
+	// 关键字：对 title 与 cwd 做子串匹配，大小写不敏感
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Q: "high"})
+	if total != 1 {
+		t.Errorf("q=high 应匹配 1 个标题，得到 %d", total)
+	}
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Q: "ALPHA"})
+	if total != 2 {
+		t.Errorf("q=ALPHA 应按工作目录匹配 2 个，得到 %d", total)
+	}
+	// 关键字里的 % 与 _ 按字面处理，不当通配符
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Q: "100%"})
+	if total != 1 {
+		t.Errorf("q=100%% 里的 %% 应按字面匹配，应有 1 个，得到 %d", total)
+	}
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Q: "mid_"})
+	if total != 1 {
+		t.Errorf("q=mid_ 里的 _ 应按字面匹配，应有 1 个，得到 %d", total)
+	}
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Q: "low__"})
+	if total != 0 {
+		t.Errorf("q=low__ 不应把 _ 当成通配符，应为 0，得到 %d", total)
+	}
+	// 多个条件是与的关系
+	_, total, _ = s.ListTasks(ctx, TaskFilter{Priorities: []model.TaskPriority{TaskLow}, Cwd: dirA})
+	if total != 1 {
+		t.Errorf("low 且在 dirA 下应有 1 个，得到 %d", total)
+	}
+
+	// 有效优先级排序：lowMaxWaitMs 传 0 时按原始优先级；low 等待超过阈值后按 medium 参与排序
+	list, _, _ = s.ListTasks(ctx, TaskFilter{})
+	want := []int64{qHigh.ID, qMid.ID, qLowA.ID, qLowB.ID}
+	if got := ids(list); !sameInts(got, want) {
+		t.Fatalf("不提升时的排序不对：得到 %v，应为 %v", got, want)
+	}
+	// 推进 2 小时：low 在排队上已等了 2 小时，超过 1 小时的阈值 → 与 medium 同级，按 queued_at 排
+	clock.Advance(2 * time.Hour)
+	list, _, _ = s.ListTasks(ctx, TaskFilter{LowMaxWaitMS: 60 * 60 * 1000})
+	want = []int64{qHigh.ID, qLowA.ID, qLowB.ID, qMid.ID}
+	if got := ids(list); !sameInts(got, want) {
+		t.Errorf("low 等待超时后应按 medium 与其他中优先级任务一起按 queued_at 排：得到 %v，应为 %v", got, want)
+	}
+	// 阈值没到时仍是 low
+	list, _, _ = s.ListTasks(ctx, TaskFilter{LowMaxWaitMS: 3 * 60 * 60 * 1000})
+	want = []int64{qHigh.ID, qMid.ID, qLowA.ID, qLowB.ID}
+	if got := ids(list); !sameInts(got, want) {
+		t.Errorf("阈值没到时 low 仍在 medium 之后：得到 %v，应为 %v", got, want)
+	}
+
+	// 分页：排序在数据库里做，跨页不错位
+	page1, total, _ := s.ListTasks(ctx, TaskFilter{LowMaxWaitMS: 60 * 60 * 1000, PageSize: 3, Page: 1})
+	page2, _, _ := s.ListTasks(ctx, TaskFilter{LowMaxWaitMS: 60 * 60 * 1000, PageSize: 3, Page: 2})
+	if total != 4 || len(page1) != 3 || len(page2) != 1 {
+		t.Fatalf("分页不对：total=%d page1=%d page2=%d", total, len(page1), len(page2))
+	}
+	if got := append(ids(page1), ids(page2)...); !sameInts(got, []int64{qHigh.ID, qLowA.ID, qLowB.ID, qMid.ID}) {
+		t.Errorf("分页取回后拼起来应与整体排序一致：得到 %v", got)
+	}
+}
+
+// TestRecentCwds 覆盖「最近使用过的工作目录」（contracts/dashboard-api.md 第 4 节）。
+func TestRecentCwds(t *testing.T) {
+	s, clock, _ := newTestStore(t)
+	ctx := context.Background()
+	mk := func(cwd string, state model.TaskState) *model.Task {
+		t.Helper()
+		task := newTaskIn(t, s, TaskMedium, "p", cwd)
+		if state != TaskQueued {
+			startRun(t, s, task.ID)
+			transition(t, s, task.ID, state, "x")
+		}
+		return task
+	}
+	active := filepath.Join(t.TempDir(), "active")
+	oldDone := filepath.Join(t.TempDir(), "old-done")
+	recentDone := filepath.Join(t.TempDir(), "recent-done")
+	gone := filepath.Join(t.TempDir(), "gone")
+	for _, d := range []string{active, oldDone, recentDone, gone} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(oldDone, TaskDone) // 很久以前完成的：不再返回
+	mk(gone, TaskCancelled)
+	clock.Advance(40 * 24 * time.Hour)
+	mk(recentDone, TaskDone) // 近 30 天完成的
+	mk(active, TaskQueued)   // 非终态
+	clock.Advance(time.Second)
+	// 同一个目录再提交一次：它成为「最近使用」
+	mk(active, TaskQueued)
+
+	got, err := s.RecentCwds(ctx, 20, s.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{active, recentDone}
+	if !sameStrings(got, want) {
+		t.Errorf("应只返回非终态或近 30 天的目录、按最近使用降序：得到 %v，应为 %v", got, want)
+	}
+	// 上限生效
+	if got, _ := s.RecentCwds(ctx, 1, s.Now()); len(got) != 1 || got[0] != active {
+		t.Errorf("limit=1 应只返回最近的一个：%v", got)
+	}
+}
+
+func newTaskIn(t *testing.T, s *Store, priority model.TaskPriority, prompt, cwd string) *model.Task {
+	t.Helper()
+	task, err := s.CreateTask(context.Background(), &TaskInput{Cwd: cwd, Priority: priority, UserPrompt: prompt, FullPrompt: "fp"})
+	if err != nil {
+		t.Fatalf("创建任务失败：%v", err)
+	}
+	return task
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestTransitionCountGuards：running → queued / failed 受 auto_retry_count 约束（FR-144）。
