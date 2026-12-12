@@ -246,6 +246,9 @@ func (se *SchedEnv) SetSchedule(mod func(s *model.ScheduleSettings)) {
 func (se *SchedEnv) Drain() { se.Sched.Tick() }
 
 // AdvanceDrain 推进假时钟 d，再跑一轮调度：让调度器「认为时间到了」（重试时刻、超时、等待上限）。
+//
+// 注意 d 是 time.Duration（纳秒）：写 60_000 是 60 微秒，不是 60 毫秒。要推进一分钟写 time.Minute。
+// 库里的时刻是毫秒整数，换算时乘 time.Millisecond。
 func (se *SchedEnv) AdvanceDrain(d time.Duration) {
 	se.Clock.Advance(d)
 	se.Sched.Tick()
