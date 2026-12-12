@@ -14,9 +14,15 @@ import (
 )
 
 // format 把 TGW 的协议名映射成转换库的格式名。
+//
+// 注意转换库的一个行为：方向没有注册转换器时它**不报错**，请求转换只改一下 model 就原样返回
+// （2026-12-12 实测）。所以这里漏掉一个映射不会失败，只会静默转错——TestFormatMapping 守住每个取值。
 func format(p model.Protocol) sdk.Format {
-	if p == model.ProtocolAnthropic {
+	switch p {
+	case model.ProtocolAnthropic:
 		return sdk.FormatClaude
+	case model.ProtocolResponses:
+		return sdk.FormatOpenAIResponse
 	}
 	return sdk.FormatOpenAI
 }

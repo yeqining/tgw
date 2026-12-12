@@ -8,11 +8,20 @@ type Protocol string
 const (
 	ProtocolOpenAI    Protocol = "openai"    // OpenAI Chat Completions
 	ProtocolAnthropic Protocol = "anthropic" // Anthropic Messages
+	// ProtocolResponses 是 OpenAI 的 Responses API。它只用于**入站**：v0.2 没有这种协议的上游，
+	// 所以这种入站一定经过协议转换（contracts/gateway-responses.md）。Valid 对它返回假。
+	ProtocolResponses Protocol = "responses"
 )
 
-// Valid 报告 p 是否是受支持的协议。
+// Valid 报告 p 是否可以作**上游**协议。入站协议多一种（responses），上游协议没有。
+// 这个方法只被用来校验上游（store/upstreams.go），不要拿它判断入站协议是否受支持。
 func (p Protocol) Valid() bool {
 	return p == ProtocolOpenAI || p == ProtocolAnthropic
+}
+
+// InboundValid 报告 p 是否是受支持的入站协议。
+func (p Protocol) InboundValid() bool {
+	return p.Valid() || p == ProtocolResponses
 }
 
 // KeyStatus 是对外 Key 的状态。

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+
 	"tgw/internal/model"
 )
 
@@ -100,6 +102,34 @@ func TestSupported(t *testing.T) {
 	}
 	if Needed(model.ProtocolOpenAI, model.ProtocolOpenAI) {
 		t.Error("同协议不应需要转换")
+	}
+	// T171：Responses 入站的两个方向（上游只有这两种协议）。
+	for _, to := range []model.Protocol{model.ProtocolOpenAI, model.ProtocolAnthropic} {
+		if !Supported(model.ProtocolResponses, to) {
+			t.Errorf("缺少 Responses → %s 的请求转换器", to)
+		}
+		if !Needed(model.ProtocolResponses, to) {
+			t.Errorf("Responses 入站到 %s 上游一定经过转换", to)
+		}
+	}
+}
+
+// TestFormatMapping 守住每个协议取值映射到转换库的格式名。
+// 转换库对没有注册转换器的方向不报错（只改 model 就原样返回），所以映射漏了不会失败、只会静默转错。
+func TestFormatMapping(t *testing.T) {
+	cases := map[model.Protocol]sdk.Format{
+		model.ProtocolOpenAI:    sdk.FormatOpenAI,
+		model.ProtocolAnthropic: sdk.FormatClaude,
+		model.ProtocolResponses: sdk.FormatOpenAIResponse,
+	}
+	for p, want := range cases {
+		if got := format(p); got != want {
+			t.Errorf("format(%q) = %q，应为 %q", p, got, want)
+		}
+	}
+	// 没有转换器的方向必须被 Supported 报出来，而不是悄悄当成转换成功。
+	if Supported(model.ProtocolResponses, model.ProtocolResponses) {
+		t.Error("不存在 Responses 上游；这个方向不应有转换器")
 	}
 }
 
