@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +71,65 @@ func TestSettingsRoundTrip(t *testing.T) {
 	if got.Listen.Port != 9000 || got.Health.CooldownBaseMS != 5000 || got.Timezone != "Asia/Tokyo" ||
 		got.Health.FailureThreshold != 3 {
 		t.Errorf("保存后的设置不对：%+v", got)
+	}
+}
+
+// TestScheduleSettingsRoundTrip 覆盖 T107：settings 表新增键 schedule，GetSettings 读出、setSettingsTx 写入。
+func TestScheduleSettingsRoundTrip(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	// v0.1 的库里没有 schedule 键：读出的是默认值
+	got, err := s.GetSettings(ctx)
+	if err != nil || got.Schedule.MaxConcurrent != 3 || got.Schedule.RetryIntervalMS != 1_800_000 ||
+		got.Schedule.QuotaWaitMaxMS != 43_200_000 || got.Schedule.LowMaxWaitMS != 3_600_000 ||
+		!got.Schedule.WorkdirExclusive || got.Schedule.PauseAll || got.Schedule.PromptTemplate != model.DefaultPromptTemplate {
+		t.Fatalf("默认调度设置不对：%+v err=%v", got.Schedule, err)
+	}
+	// 从库里真的没有这个键（不是从别处读到的）
+	var n int
+	if err := s.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM settings WHERE key = 'schedule'").Scan(&n); err != nil || n != 0 {
+		t.Errorf("新库不应预先写入 schedule 键：n=%d err=%v", n, err)
+	}
+	want := got
+	want.Schedule.MaxConcurrent = 5
+	want.Schedule.RetryIntervalMS = 600_000
+	want.Schedule.QuotaWaitMaxMS = 7_200_000
+	want.Schedule.LowMaxWaitMS = 0
+	want.Schedule.WorkdirExclusive = false
+	want.Schedule.PauseAll = true
+	want.Schedule.PromptTemplate = "只按我的说明做。"
+	want.Schedule.ScanPaths = []string{`D:\tools\npm`, `/opt/bin`}
+	if err := s.SetSettings(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetSettings(ctx)
+	if got.Schedule.MaxConcurrent != 5 || got.Schedule.RetryIntervalMS != 600_000 || got.Schedule.QuotaWaitMaxMS != 7_200_000 ||
+		got.Schedule.LowMaxWaitMS != 0 || got.Schedule.WorkdirExclusive || !got.Schedule.PauseAll ||
+		got.Schedule.PromptTemplate != "只按我的说明做。" || len(got.Schedule.ScanPaths) != 2 || got.Schedule.ScanPaths[1] != "/opt/bin" {
+		t.Errorf("保存后的调度设置不对：%+v", got.Schedule)
+	}
+	// v0.1 的其他设置不受影响
+	if got.Listen.Port != 8787 || got.Health.FailureThreshold != 3 {
+		t.Errorf("其他设置不应被改动：%+v", got)
+	}
+	// 写入的 JSON 字段名与契约一致
+	var raw string
+	if err := s.DB().QueryRowContext(ctx, "SELECT value FROM settings WHERE key = 'schedule'").Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"maxConcurrent", "retryIntervalMs", "quotaWaitMaxMs", "lowMaxWaitMs",
+		"workdirExclusive", "promptTemplate", "scanPaths", "pauseAll"} {
+		if !strings.Contains(raw, `"`+key+`":`) {
+			t.Errorf("schedule 的 JSON 缺少字段 %s：%s", key, raw)
+		}
+	}
+	// 旧库升级：settings 里没有 schedule 键时读出默认值（迁移 004 不写任何行）
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM settings WHERE key = 'schedule'"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.GetSettings(ctx)
+	if got.Schedule.MaxConcurrent != 3 || got.Schedule.PauseAll {
+		t.Errorf("没有 schedule 键时应读出默认值：%+v", got.Schedule)
 	}
 }
 

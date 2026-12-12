@@ -44,6 +44,8 @@ type Settings struct {
 	Probe            ProbeSettings  `json:"probe"`
 	Timezone         string         `json:"timezone"`
 	LogRetentionDays int            `json:"logRetentionDays"`
+	// Schedule 是 v0.2 的调度设置（data-model.md 2.1 节），存放在同一个表的 schedule 键里。
+	Schedule ScheduleSettings `json:"schedule"`
 }
 
 // DefaultSettings 返回规格里的初始默认值（spec.md Assumptions 的默认值表）。
@@ -69,6 +71,7 @@ func DefaultSettings() Settings {
 		Probe:            ProbeSettings{Enabled: false, IntervalMS: 300_000},
 		Timezone:         "Asia/Shanghai",
 		LogRetentionDays: 30,
+		Schedule:         DefaultScheduleSettings(),
 	}
 }
 
@@ -118,6 +121,9 @@ func (s Settings) Validate() error {
 	}
 	if _, err := time.LoadLocation(s.Timezone); err != nil {
 		errs = append(errs, fmt.Sprintf("timezone 不是有效的时区名：%s", s.Timezone))
+	}
+	if err := ValidateScheduleSettings(&s.Schedule); err != nil {
+		errs = append(errs, err.Error())
 	}
 	if len(errs) > 0 {
 		return Invalid("设置无效：%s", strings.Join(errs, "；"))

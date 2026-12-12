@@ -12,7 +12,7 @@ import (
 func (s *Store) GetSettings(ctx context.Context) (model.Settings, error) {
 	st := model.DefaultSettings()
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT key, value FROM settings WHERE key IN ('listen','health','probe','timezone','log_retention_days')")
+		"SELECT key, value FROM settings WHERE key IN ('listen','health','probe','timezone','log_retention_days','schedule')")
 	if err != nil {
 		return st, err
 	}
@@ -33,6 +33,8 @@ func (s *Store) GetSettings(ctx context.Context) (model.Settings, error) {
 			json.Unmarshal([]byte(value), &st.Timezone)
 		case "log_retention_days":
 			json.Unmarshal([]byte(value), &st.LogRetentionDays)
+		case "schedule":
+			json.Unmarshal([]byte(value), &st.Schedule)
 		}
 	}
 	return st, rows.Err()
@@ -46,6 +48,7 @@ func setSettingsTx(ctx context.Context, tx *sql.Tx, st model.Settings) error {
 		"probe":              st.Probe,
 		"timezone":           st.Timezone,
 		"log_retention_days": st.LogRetentionDays,
+		"schedule":           st.Schedule,
 	}
 	for key, value := range groups {
 		if _, err := tx.ExecContext(ctx,
