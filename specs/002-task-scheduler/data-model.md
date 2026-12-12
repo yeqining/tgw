@@ -71,9 +71,9 @@
 
 1. 网关选组的方式（v0.1）：先按请求里的**模型名**找到 token group，再检查 Key 是否绑定了这个组（`GroupByModel` → `KeyAllowsGroup`）。
    模型名全局唯一，所以没有歧义。
-2. 父 agent 与子 agent 在**同一个进程**里（子 agent 是 Claude Code 自己用 Task 工具派生的），它们共用同一组环境变量，
-   所以只能拿到同一个 Key。能让子 agent 走另一条路的是「让子 agent 用另一个模型名」——本机 Claude Code 的可执行文件里
-   有 `CLAUDE_CODE_SUBAGENT_MODEL` 这类变量（是否生效待 T101 验证）。
+2. 父 agent 与子 agent 在**同一个进程**里（子 agent 是 Claude Code 自己用 `Agent` 工具派生的），它们共用同一组环境变量，
+   所以只能拿到同一个 Key。能让子 agent 走另一条路的是「让子 agent 用另一个模型名」——设置 `CLAUDE_CODE_SUBAGENT_MODEL` 后
+   子 agent 请求的模型名换成该值、父 agent 的不变，已在本机 Claude Code 2.1.325 上实测成立（research 第 7.1 节）。
 
 所以做法是：agent 的那一个 Key 同时绑定主配置和子 agent 配置的两个组；父 agent 用主配置那个组的模型名，子 agent 用子 agent 配置那个组的模型名。
 两条路在网关里自然分开。**一条调用走的是哪一档，看 `calls.token_group_id`**（v0.1 已有的列，每次调用都记），不需要额外的标识。
