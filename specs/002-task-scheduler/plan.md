@@ -436,7 +436,7 @@ TGW 的上游只有 openai 与 anthropic 两种，所以 Responses 入站**一�
 | `protocol/errors.go` `WriteStreamError` | Anthropic 发 `event: error`，OpenAI 发裸 `data:` 段 | Responses 发一帧 `event: error` + `data: {"type":"error","code":"server_error","message":"…","param":null}`，不发 `response.completed` |
 | `forward.go` `relay.write` | 看 `"message_stop"`（Anthropic）或 `[DONE]`（OpenAI）判结束 | Responses 看 `response.completed`（结束标记按入站协议取，三种各一个） |
 | `forward.go` `relay.ensureEnd` | 缺结束事件时补 `message_stop` 或 `[DONE]` | Responses **不补**。原因见下 |
-| `forward.go` `forward` 第 119 行 | 上游拒绝 `stream_options` 时，用**原始入站请求体**调 `rewriteBody` 去掉注入再发一次 | Responses 入站时原始请求体是另一种协议，`rewriteBody` 会把错误的字段改坏（现有代码对 Responses 入站一定会走错：它拿原始体重新生成请求，等于把转换结果丢掉）。改成对**已转换的请求** `sent` 操作：解析 JSON、删掉 `stream_options` 键、重新序列化，不重新转换。两种入站共用这一个「删键」函数，同协议直通时结果与现在等价 |
+| `forward.go` `forward` 第 119 行 | 上游拒绝 `stream_options` 时，用**原始入站请求体**调 `rewriteBody` 去掉注入再发一次 | Responses 入站时原始请求体是另一种协议，`rewriteBody` 会把错误的字段改坏（现有代码对 Responses 入站一定会走错：它拿原始体重新生成请求，等于把转换结果丢掉）。改成对**已转换的请求** `sent` 操作：解析 JSON、删掉 `stream_options` 键、重新序列化，不重新转换。**实现时发现这条重试路径从 v0.1 起就不可达**：`exchange` 对调用方错误写完 400 响应就置 `final`，而重试的条件第一个就是 `!final`；v0.1 契约第 5 节写的也是「不再重试」。按契约 `gateway-responses.md` 2.3 定为：跨协议时重发（请求体整个是 TGW 构造的），同协议直通保持 v0.1 的「400 原样返回」 |
 | `gateway.go` `parseMeta` | 会话标识取 `x-session-id` → `metadata.user_id` → `user` | Responses 请求体没有前两者；`user` 字段在 Responses 里有别的含义，不能沿用。Responses 入站时取 `session-id` 请求头，没有再取请求体的 `prompt_cache_key`（两者 Codex 都发，值相同，research 第 8.2 节） |
 | `gateway.go` `parseMeta` 的模型与流 | 读 `model`、`stream` | Responses 请求体也是顶层 `model` 与 `stream`，不用改 |
 
@@ -446,6 +446,13 @@ TGW 的上游只有 openai 与 anthropic 两种，所以 Responses 入站**一�
 这正好符合现有的判定：`Watch` 观察的是**上游**的流，`SawFinish`/`SawDone` 仍按上游协议判定；两者都没有就走「流不完整」
 → `WriteStreamError`，调用方收到错误帧而不是一个伪造的完成。所以 `ensureEnd` 对 Responses 什么都不做——
 `response.completed` 里带着完整输出与用量，网关没有能力凭空补一个，补了反而是假的。
+
+**实现时纠正的一处前提**：上面说「`SawFinish` 按上游协议判定」对 OpenAI 上游原本不成立——`observeOpenAI` 只要数据段里有
+`choices` 就置 `SawFinish`，不看 `finish_reason`。上游发出第一段内容后就断开时，最后一个数据段也带 `choices`，流被判成完整的：
+调用方拿到一个没有 `response.completed` 的流，调用记录却是 `success`（T170 的 (d) 测出来的）。已改为只认非空的 `finish_reason`。
+Anthropic 上游一直是对的（`SawFinish` 只在 `message_delta`）。v0.1 的两个入站端点在这条路径上有 `ensureEnd` 兜底，调用方看到的是
+补上的结束事件而不是错误，所以此前没有暴露；收紧后 OpenAI 上游中途断开、入站是 OpenAI/Anthropic 的调用会多出一帧流内错误，
+这本来就是 v0.1 契约 4.4 约定的行为。
 
 **前奏与提交时机**：转换器在上游第一个事件（`message_start` 或首个 `chat.completion.chunk`）到达时就一口气产出
 `response.created`、`response.in_progress`、`response.output_item.added`、`response.content_part.added` 四个事件，之后才是内容。

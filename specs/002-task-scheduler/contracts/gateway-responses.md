@@ -42,6 +42,18 @@ v0.2 的上游协议只有 OpenAI Chat Completions 与 Anthropic Messages 两种
   由上游拒绝，TGW 按「调用方请求错误」处理（第 4.2 节）。
 - 非流式响应会把请求里的 `tools` 定义原样回带；流式的 `response.completed` 事件里也回带。
 
+### 2.3 上游拒绝 `stream_options`
+
+为了从上游事件里提取用量，上游是 OpenAI 协议时 TGW 在转换后的请求里加上 `stream_options.include_usage`（与 v0.1 相同）。
+这个字段是 TGW 自己加的，调用方并没有要它，所以上游因为不支持它而拒绝请求（返回 400 且文案含 `stream_options`）时，
+TGW **去掉这个字段重发一次**，调用方不会感知。重发的请求体是上一次发出的请求体减去 `stream_options`，其余字段
+（包括转换结果）原样保留，不用入站请求体重新构造。
+
+重发后仍被拒绝、或第一次的 400 与 `stream_options` 无关时，不再重发，按 4.2 返回。重发算同一次尝试，不算切换成员；
+重发成功的调用用量为空（上游没有报告用量），调用记录的 `outcome` 仍是 `success`。
+
+这与 v0.1 同协议直通的行为**不同**：那边请求体是调用方自己的，上游拒绝时 400 原样返回、不再重试（`gateway-api.md` 第 5 节）。
+
 ## 3. 会话标识
 
 会话标识用于会话粘滞（同一个会话尽量交给同一个上游成员）。这个端点的取法与另外两个不同，因为 Responses 请求体没有
@@ -90,9 +102,9 @@ data: {"type":"error","code":"server_error","message":"...","param":null}
 
 ### 4.4 不完整的流
 
-上游的流缺少协议规定的结束事件（Anthropic 的 `message_stop`、OpenAI 的 `[DONE]`）时，TGW 不会替转换器补一个
-`response.completed`——那个事件需要完整的输出与用量，补出来的是假的。TGW 按 4.3 的方式以错误事件结束，
-调用记录的结果是 `midstream_failure`。
+上游的流缺少协议规定的结束事件（Anthropic 的 `message_stop`；OpenAI 的 `[DONE]`，或到最后也没有任何数据段带非空的
+`finish_reason`）时，TGW 不会替转换器补一个 `response.completed`——那个事件需要完整的输出与用量，补出来的是假的。
+TGW 按 4.3 的方式以错误事件结束，调用记录的结果是 `midstream_failure`。
 
 ## 5. 调用记录
 
