@@ -23,15 +23,25 @@ func (s *Scheduler) busyAdd() {
 
 // readOutput 起三个 goroutine 盯一个进程：读标准输出（每行喂适配器的解析器）、读标准错误、等进程退出。
 // 退出报告要等两个读 goroutine 都读到 EOF 之后再发：输出末尾与完成标志必须已经收齐，判定才准。
+//
+// 会话标识一取到就投递 evSession（不等进程退出）：TGW 可能在进程退出之前被杀，没有收尾流程，
+// 只在收尾时才写的话恢复后的执行就续接不上（data-model.md 第 5 节「会话标识何时写入」）。
+// 解析器取到标识后不再变，所以每个进程至多投递一次；它一定排在退出报告之前——
+// 退出报告要等两个读 goroutine 读到 EOF，而标识是从那些行里取出来的。
 func (s *Scheduler) readOutput(rt *runningTask) {
 	var readers sync.WaitGroup
 	readers.Add(2)
 	go func() {
 		defer readers.Done()
+		var reported string // 已投递过的标识；只在这个 goroutine 里访问
 		for line := range taskexec.Lines(rt.proc.Stdout()) {
 			// 每一行先掩码再落缓冲（FR-137）：agent 可能把环境变量里的 Key 打印出来
 			rt.parser.Feed(line)
 			rt.buf.Add(model.MaskKeyInText(line))
+			if sid := rt.parser.SessionID(); sid != "" && sid != reported {
+				reported = sid
+				_ = s.enqueue(event{kind: evSession, taskID: rt.task.ID, arg: sid})
+			}
 		}
 	}()
 	go func() {

@@ -22,6 +22,8 @@ func (s *Scheduler) handle(ev event) {
 		ev.reply <- reply{task, err}
 	case evPauseAgent:
 		ev.reply <- reply{nil, s.pauseAgent(ev.arg.(int64))}
+	case evSession:
+		s.recordSession(ev.taskID, ev.arg.(string))
 	case evExited:
 		s.finish(ev.taskID)
 	case evShutdown:

@@ -78,6 +78,9 @@ type Scheduler struct {
 	startOnce sync.Once
 	closeOnce sync.Once
 	closed    chan struct{}
+	// started 报告 Start 是否已调用过（Abandon 据此判断循环是否已经起来）。startMu 保护它。
+	startMu sync.Mutex
+	started bool
 
 	// busy 计「还没处理完的事」：队列里的事件数 + 执行中的进程数。递增在递交方，递减在循环里。
 	busyMu sync.Mutex
@@ -155,6 +158,9 @@ const (
 	evRetry
 	evSetPriority
 	evPauseAgent
+	// evSession 报告「这次执行的输出流里取到了会话标识」：一取到就落库，不等进程退出（见 readOutput）。
+	// 它一定排在同一个进程的 evExited 之前。
+	evSession
 	evExited // 进程退出报告：taskID 指向执行中的任务
 	// evTick 请求跑一轮调度（Tick 递交）：它排在队列里一定被处理，处理完才算空闲
 	evTick
@@ -199,6 +205,9 @@ func New(o Options) *Scheduler {
 func (s *Scheduler) Start() {
 	s.startOnce.Do(func() {
 		s.monoBase = s.clock.Mono()
+		s.startMu.Lock()
+		s.started = true
+		s.startMu.Unlock()
 		s.wg.Add(1)
 		go s.loop()
 		s.kickNow()
@@ -349,4 +358,33 @@ func (s *Scheduler) Close() error {
 		<-s.closed
 	})
 	return nil
+}
+
+// Abandon 模拟「本进程非正常退出」：停止事件循环并终止全部 agent 进程，但**不走收尾流程**——
+// 执行中的任务仍是 running，执行记录的 finished_at 仍为空，与 TGW 进程被杀时库里的状态一致
+// （真实情形下循环 goroutine 随进程消失，agent 进程由操作系统收尾：Windows 的 Job Object、Unix 的进程组）。
+// 之后的启动靠 Recover 恢复。只供测试与演练构造「非正常退出」；运行中的调度器不要调用。
+// 阻塞到循环退出。调度器没启动过或已关闭时立即返回。
+func (s *Scheduler) Abandon() {
+	s.closeOnce.Do(func() {
+		if s.startOnceDone() {
+			close(s.done)
+			<-s.closed
+		}
+	})
+	s.killRunning()
+}
+
+// startOnceDone 报告 Start 是否已经调用过（循环是否已经起来）。
+func (s *Scheduler) startOnceDone() bool {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	return s.started
+}
+
+// killRunning 终止循环留下的全部 agent 进程。循环已退出，s.running 不再有并发访问。
+func (s *Scheduler) killRunning() {
+	for _, rt := range s.running {
+		rt.proc.Terminate()
+	}
 }

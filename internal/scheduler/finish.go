@@ -59,6 +59,23 @@ func (s *Scheduler) finish(taskID int64) {
 	s.maybeFinishShutdown()
 }
 
+// recordSession 把执行中进程刚报出的会话标识写进库（data-model.md 第 5 节「会话标识何时写入」）。
+// 只在这个进程仍归调度器管时写：它的退出报告若已经处理过（任务已离开 running），这里无事可做——
+// 收尾事务里已按解析器最终的值写过。写库的同时更新执行中任务表里的副本：之后的收尾（writeSessionTx）
+// 与让路判断读的是它。
+func (s *Scheduler) recordSession(taskID int64, sessionID string) {
+	rt := s.running[taskID]
+	if rt == nil {
+		return
+	}
+	if err := s.store.SetSessionTx(context.Background(), nil, taskID, &sessionID); err != nil {
+		slogErr("记录会话标识失败", "task", taskID, "err", err)
+		return
+	}
+	sid := sessionID
+	rt.task.SessionID = &sid
+}
+
 // finishExtra 是 conclude 需要的、判定之外的事实。
 type finishExtra struct {
 	tokens store.TokenSum
