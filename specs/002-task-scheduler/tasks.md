@@ -287,5 +287,5 @@ Phase 6 结束时使用者可以在看板上掌握全部情况；Phase 7 结束�
 
 - **Phase 1 的两项验证如果做不了**（例如没有可用的环境去运行真实 agent）：不要跳过后直接实现。把 T139 做成两种方案都可切换（请求头或会话标识反查），默认走请求头，并在 README 与 quickstart 里注明「尚未在真实 agent 上验证」。
 - **T163 需要消耗真实额度**，做之前先征得使用者同意；不同意就跳过并记录。
-- **T054 的半成品**（`openai-go`、`anthropic-sdk-go` 测试依赖）仍在 v0.1 分支的 `stash@{0}` 里，不属于 v0.2 的范围，不在这个清单里。
+- **v0.1 遗留的 T054 已在 v0.2 上完成**（2026-12-12）：官方 SDK 解析转换后的流，`internal/convert/sdk_consume_test.go` 与 `tests/integration/us6_convert_test.go`。两个 SDK 只被 `_test.go` 引用，`go list -deps ./cmd/tgw` 的依赖图里没有它们，不进运行时二进制。
 - 让路规则是整个功能里最复杂的一块。实现时先把 T135 的表驱动测试写全，再写 `yield.go`；不要先写实现再补测试。

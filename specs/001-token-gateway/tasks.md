@@ -168,7 +168,7 @@
 ### Tests for US6 ⚠ 先写测试，确认失败后再实现
 
 - [X] T053 [P] [US6] 转换固定样本 `internal/convert/testdata/openai_to_claude/` 与 `internal/convert/testdata/claude_to_openai/`（请求、非流式响应、流式事件序列；来源见 research/deep-08-protocol-conversion-go.md 第 4.3 节）与对照测试 `internal/convert/convert_test.go`；样本覆盖系统提示、多轮工具调用、图片输入、结束原因、用量
-- [ ] T054 [P] [US6] SDK 解析测试 `internal/convert/sdk_consume_test.go`（仅在测试中引入 `openai/openai-go` 与 `anthropics/anthropic-sdk-go`，用它们解析转换后的流）与集成测试 `tests/integration/us6_convert_test.go`
+- [X] T054 [P] [US6] SDK 解析测试 `internal/convert/sdk_consume_test.go`（仅在测试中引入 `openai/openai-go` v1.12.0 与 `anthropics/anthropic-sdk-go` v1.84.0，用它们解析转换后的流）与集成测试 `tests/integration/us6_convert_test.go`。输入复用 T053 的固定样本；断言 SDK 能还原出文本、工具调用、结束原因、用量，以及事件顺序。2026-12-12 在分支 v0.2 上完成（v0.1 遗留）
 
 ### Implementation for US6
 
@@ -177,7 +177,7 @@
 - [X] T057 [US6] 转换接入转发编排：在 `internal/gateway/forward.go` 中按「同协议透传、异协议转换」分流，调用记录的 `converted` 置 1（FR-011）
 - [X] T058 [US6] 端到端演练 `tests/drill/us6_test.go`：对应 quickstart.md 的 S10
 
-**Checkpoint**: T054、T058 通过；升级转换库版本时 T053 必须重跑
+**Checkpoint**: T054、T058 通过；升级转换库版本时 T053 必须重跑，T054 也一并重跑（它证明转换结果能被官方 SDK 解析，转换库或 SDK 升级后结论都可能变）
 
 ---
 
@@ -401,6 +401,5 @@ Task: "T018 假上游 in tools/fakeupstream/"
 
 | 任务 | 状态 |
 | --- | --- |
-| T054 | 需要把 `github.com/openai/openai-go` 与 `github.com/anthropics/anthropic-sdk-go` 加进模块，作为只在测试里用的依赖。执行时被权限检查拦下，等待使用者明确同意这两个来源。已有的补偿：T053 的固定样本、集成测试 `us6_test.go` 与演练的 S10 |
 | T079 | 风险提示与监听范围已验证（演练的 `TestListenAddressScope`：监听 `127.0.0.1` 时经本机的其他地址连不上，改成 `0.0.0.0` 后可以访问）。WSL 与容器里的实际可达性没有验证：实施所用的机器上没有这两种环境。README 里写了做法与防火墙提示 |
 | T082 | S1 至 S8、S10、S12 已由自动化测试覆盖，结果记在 `checklists/requirements.md` 的 Notes。S9 与 S11 的 WSL / 容器部分依赖 T052、T079，所以整条任务还不算完成 |
