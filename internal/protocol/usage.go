@@ -151,10 +151,30 @@ func (w *Watch) observeOpenAI(data []byte) (EventClass, bool, *signals.Result) {
 		}
 	}
 	if len(env.Choices) > 0 {
-		w.SawFinish = true
+		if openAIFinished(env.Choices) {
+			w.SawFinish = true
+		}
 		return EventContent, false, nil
 	}
 	return EventOther, false, nil
+}
+
+// openAIFinished 报告 OpenAI 的一个流式数据段里是否有 choice 带非空的 finish_reason。
+//
+// 结束只认 finish_reason，「数据段里有 choices」不是结束标志：流在第一段内容之后断开时，最后一个数据段
+// 也带 choices（finish_reason 为 null），把它当结束会让不完整的流被判成完整的（contracts/gateway-responses.md 4.4）。
+// finish_reason 在数据段还没结束时是 null，有的上游直接省略这个字段，所以用指针区分「没有」与「空串」；
+// 只要有任意一个 choice 结束就算结束（n > 1 的流有多个 choice）。choice 不是对象时忽略它，不影响其他字段。
+func openAIFinished(choices []json.RawMessage) bool {
+	for _, raw := range choices {
+		var c struct {
+			FinishReason *string `json:"finish_reason"`
+		}
+		if json.Unmarshal(raw, &c) == nil && c.FinishReason != nil && *c.FinishReason != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func codeString(v any) string {

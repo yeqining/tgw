@@ -245,6 +245,42 @@ func TestWatchOpenAIStream(t *testing.T) {
 	}
 }
 
+// TestWatchOpenAIFinishReason（契约 gateway-responses.md 4.4）：OpenAI 上游的「结束」只认非空的 finish_reason，
+// 不认「数据段里有 choices」。带 choices 但 finish_reason 为 null 的数据段是普通的内容增量；把它当结束标志，
+// 上游在发出第一段内容后就断开时流会被判成完整的，调用方拿到一个没有结束事件的流、调用记录却是 success。
+func TestWatchOpenAIFinishReason(t *testing.T) {
+	w := NewWatch(model.ProtocolOpenAI, false)
+	c, _, _ := w.Observe(Event{Data: []byte(`{"choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}`)})
+	if c != EventContent {
+		t.Errorf("带内容的数据段应算内容事件：%v", c)
+	}
+	if w.SawFinish || w.SawDone {
+		t.Errorf("finish_reason 为 null 的数据段不是结束标志：SawFinish=%v SawDone=%v", w.SawFinish, w.SawDone)
+	}
+	w.Observe(Event{Data: []byte(`{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)})
+	if !w.SawFinish {
+		t.Error("非空的 finish_reason 应被识别为结束标志")
+	}
+	// 有的上游把 finish_reason 字段整个省略，同样不算结束。
+	w = NewWatch(model.ProtocolOpenAI, false)
+	w.Observe(Event{Data: []byte(`{"choices":[{"index":0,"delta":{"content":"a"}}]}`)})
+	if w.SawFinish {
+		t.Error("省略 finish_reason 的数据段不是结束标志")
+	}
+	// finish_reason 是空串时也不算（只有 null 与非空两种合法取值，空串按未结束处理）。
+	w = NewWatch(model.ProtocolOpenAI, false)
+	w.Observe(Event{Data: []byte(`{"choices":[{"index":0,"delta":{},"finish_reason":""}]}`)})
+	if w.SawFinish {
+		t.Error("finish_reason 为空串的数据段不是结束标志")
+	}
+	// 只含用量的数据段没有 choices，不影响。
+	w = NewWatch(model.ProtocolOpenAI, true)
+	w.Observe(Event{Data: []byte(`{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}}`)})
+	if w.SawFinish {
+		t.Error("只含用量的数据段不是结束标志")
+	}
+}
+
 func TestExtractUsageNonStream(t *testing.T) {
 	u := ExtractUsage(model.ProtocolOpenAI, []byte(`{"usage":{"prompt_tokens":3,"completion_tokens":4}}`))
 	if *u.Input != 3 || *u.Output != 4 {
