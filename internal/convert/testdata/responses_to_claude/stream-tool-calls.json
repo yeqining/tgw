@@ -1,0 +1,286 @@
+{
+  "model": "upstream-claude",
+  "stream": true,
+  "request": {
+    "model": "coding-test",
+    "stream": true,
+    "store": false,
+    "input": [
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "You are a coding agent running in a terminal."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "\u003cenvironment_context\u003e短的环境说明\u003c/environment_context\u003e"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "在工作目录下创建 hello.txt，内容为 done"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "exec_command",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "cmd": {
+              "type": "string"
+            },
+            "justification": {
+              "type": "string"
+            },
+            "login": {
+              "type": "boolean"
+            },
+            "max_output_tokens": {
+              "type": "number"
+            },
+            "prefix_rule": {
+              "type": "array"
+            },
+            "sandbox_permissions": {
+              "type": "string"
+            },
+            "shell": {
+              "type": "string"
+            },
+            "tty": {
+              "type": "boolean"
+            },
+            "workdir": {
+              "type": "string"
+            },
+            "yield_time_ms": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "write_stdin",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "chars": {
+              "type": "string"
+            },
+            "max_output_tokens": {
+              "type": "number"
+            },
+            "session_id": {
+              "type": "number"
+            },
+            "yield_time_ms": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "session_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "request_user_input",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "questions": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "questions"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "view_image",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "namespace",
+        "name": "multi_agent_v1",
+        "description": "命名空间工具",
+        "tools": [
+          {
+            "type": "function",
+            "name": "close_agent",
+            "description": "短说明",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target"
+              ],
+              "additionalProperties": false
+            }
+          },
+          {
+            "type": "function",
+            "name": "resume_agent",
+            "description": "短说明",
+            "strict": false,
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "additionalProperties": false
+            }
+          }
+        ]
+      },
+      {
+        "type": "function",
+        "name": "get_goal",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "create_goal",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "objective": {
+              "type": "string"
+            },
+            "token_budget": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "objective"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "update_goal",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "reasoning": {
+      "summary": "auto"
+    },
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "prompt_cache_key": "0195c0de-0000-7000-8000-000000000001",
+    "client_metadata": {
+      "thread_id": "0195c0de-0000-7000-8000-000000000001",
+      "turn_id": "0195c0de-0000-7000-8000-000000000002"
+    }
+  },
+  "input": [
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"upstream-claude\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":15,\"output_tokens\":1}}}",
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking.\"}}",
+    "data: {\"type\":\"content_block_stop\",\"index\":0}",
+    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"get_weather\",\"input\":{}}}",
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}",
+    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Paris\\\"}\"}}",
+    "data: {\"type\":\"content_block_stop\",\"index\":1}",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":22}}",
+    "data: {\"type\":\"message_stop\"}"
+  ],
+  "want": [
+    "event: response.created\ndata: {\"response\":{\"background\":false,\"created_at\":0,\"error\":null,\"id\":\"msg_2\",\"model\":\"coding-test\",\"object\":\"response\",\"output\":[],\"status\":\"in_progress\"},\"sequence_number\":1,\"type\":\"response.created\"}\n\n",
+    "event: response.in_progress\ndata: {\"response\":{\"created_at\":0,\"id\":\"msg_2\",\"model\":\"coding-test\",\"object\":\"response\",\"output\":[],\"status\":\"in_progress\"},\"sequence_number\":2,\"type\":\"response.in_progress\"}\n\n",
+    "event: response.output_item.added\ndata: {\"item\":{\"content\":[],\"id\":\"msg_msg_2_0\",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":3,\"type\":\"response.output_item.added\"}\n\n",
+    "event: response.content_part.added\ndata: {\"content_index\":0,\"item_id\":\"msg_msg_2_0\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"\",\"type\":\"output_text\"},\"sequence_number\":4,\"type\":\"response.content_part.added\"}\n\n",
+    "event: response.output_text.delta\ndata: {\"content_index\":0,\"delta\":\"Checking.\",\"item_id\":\"msg_msg_2_0\",\"logprobs\":[],\"output_index\":0,\"sequence_number\":5,\"type\":\"response.output_text.delta\"}\n\n",
+    "event: response.output_text.done\ndata: {\"content_index\":0,\"item_id\":\"msg_msg_2_0\",\"logprobs\":[],\"output_index\":0,\"sequence_number\":6,\"text\":\"Checking.\",\"type\":\"response.output_text.done\"}\n\n",
+    "event: response.content_part.done\ndata: {\"content_index\":0,\"item_id\":\"msg_msg_2_0\",\"output_index\":0,\"part\":{\"annotations\":[],\"logprobs\":[],\"text\":\"Checking.\",\"type\":\"output_text\"},\"sequence_number\":7,\"type\":\"response.content_part.done\"}\n\n",
+    "event: response.output_item.done\ndata: {\"item\":{\"content\":[{\"annotations\":[],\"logprobs\":[],\"text\":\"Checking.\",\"type\":\"output_text\"}],\"id\":\"msg_msg_2_0\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"},\"output_index\":0,\"sequence_number\":8,\"type\":\"response.output_item.done\"}\n\n",
+    "event: response.output_item.added\ndata: {\"item\":{\"arguments\":\"\",\"call_id\":\"toolu_9\",\"id\":\"fc_toolu_9\",\"name\":\"get_weather\",\"status\":\"in_progress\",\"type\":\"function_call\"},\"output_index\":1,\"sequence_number\":9,\"type\":\"response.output_item.added\"}\n\n",
+    "event: response.function_call_arguments.delta\ndata: {\"delta\":\"{\\\"city\\\":\",\"item_id\":\"fc_toolu_9\",\"output_index\":1,\"sequence_number\":10,\"type\":\"response.function_call_arguments.delta\"}\n\n",
+    "event: response.function_call_arguments.delta\ndata: {\"delta\":\"\\\"Paris\\\"}\",\"item_id\":\"fc_toolu_9\",\"output_index\":1,\"sequence_number\":11,\"type\":\"response.function_call_arguments.delta\"}\n\n",
+    "event: response.function_call_arguments.done\ndata: {\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"item_id\":\"fc_toolu_9\",\"output_index\":1,\"sequence_number\":12,\"type\":\"response.function_call_arguments.done\"}\n\n",
+    "event: response.output_item.done\ndata: {\"item\":{\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"toolu_9\",\"id\":\"fc_toolu_9\",\"name\":\"get_weather\",\"status\":\"completed\",\"type\":\"function_call\"},\"output_index\":1,\"sequence_number\":13,\"type\":\"response.output_item.done\"}\n\n",
+    "event: response.completed\ndata: {\"response\":{\"background\":false,\"created_at\":0,\"error\":null,\"id\":\"msg_2\",\"model\":\"coding-test\",\"object\":\"response\",\"output\":[{\"content\":[{\"annotations\":[],\"logprobs\":[],\"text\":\"Checking.\",\"type\":\"output_text\"}],\"id\":\"msg_msg_2_0\",\"role\":\"assistant\",\"status\":\"completed\",\"type\":\"message\"},{\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\",\"call_id\":\"toolu_9\",\"id\":\"fc_toolu_9\",\"name\":\"get_weather\",\"status\":\"completed\",\"type\":\"function_call\"}],\"parallel_tool_calls\":true,\"prompt_cache_key\":\"0195c0de-0000-7000-8000-000000000001\",\"reasoning\":{\"summary\":\"auto\"},\"status\":\"completed\",\"store\":false,\"tool_choice\":\"auto\",\"tools\":[{\"description\":\"短说明\",\"name\":\"exec_command\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"cmd\":{\"type\":\"string\"},\"justification\":{\"type\":\"string\"},\"login\":{\"type\":\"boolean\"},\"max_output_tokens\":{\"type\":\"number\"},\"prefix_rule\":{\"type\":\"array\"},\"sandbox_permissions\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"},\"tty\":{\"type\":\"boolean\"},\"workdir\":{\"type\":\"string\"},\"yield_time_ms\":{\"type\":\"number\"}},\"required\":[\"cmd\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"短说明\",\"name\":\"write_stdin\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"chars\":{\"type\":\"string\"},\"max_output_tokens\":{\"type\":\"number\"},\"session_id\":{\"type\":\"number\"},\"yield_time_ms\":{\"type\":\"number\"}},\"required\":[\"session_id\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"短说明\",\"name\":\"request_user_input\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"questions\":{\"type\":\"array\"}},\"required\":[\"questions\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"短说明\",\"name\":\"view_image\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"命名空间工具\",\"name\":\"multi_agent_v1\",\"tools\":[{\"description\":\"短说明\",\"name\":\"close_agent\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"短说明\",\"name\":\"resume_agent\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"}],\"type\":\"namespace\"},{\"description\":\"短说明\",\"name\":\"get_goal\",\"parameters\":{\"additionalProperties\":false,\"properties\":{},\"required\":[],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"短说明\",\"name\":\"create_goal\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"objective\":{\"type\":\"string\"},\"token_budget\":{\"type\":\"integer\"}},\"required\":[\"objective\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"},{\"description\":\"短说明\",\"name\":\"update_goal\",\"parameters\":{\"additionalProperties\":false,\"properties\":{\"status\":{\"type\":\"string\"}},\"required\":[\"status\"],\"type\":\"object\"},\"strict\":false,\"type\":\"function\"}],\"usage\":{\"input_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":22,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":37}},\"sequence_number\":14,\"type\":\"response.completed\"}\n\n"
+  ]
+}

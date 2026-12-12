@@ -38,11 +38,11 @@ type goldenSample struct {
 
 var updateGolden = flag.Bool("update", false, "把样本的期望输出更新为当前转换结果")
 
-// createdRe 匹配输出里由转换器现造的时间戳。
-var createdRe = regexp.MustCompile(`"created":\d+`)
+// createdRe 匹配输出里由转换器现造的时间戳：OpenAI 方向的 created、Responses 方向的 created_at。
+var createdRe = regexp.MustCompile(`"(created|created_at)":\d+`)
 
 // normalize 抹平与转换语义无关的差异，样本才能在不同时间、不同进程之间重复比较：
-//   - created：Anthropic 的响应里没有时间戳，转成 OpenAI 格式时转换器填的是当前时间，统一成 0；
+//   - created / created_at：Anthropic 的响应里没有时间戳，转成 OpenAI 或 Responses 格式时转换器填的是当前时间，统一成 0；
 //   - JSON 里键的顺序：转换器输出对象时键的顺序在进程之间不稳定，把 data: 后面的 JSON 重新序列化。
 func normalize(v any) any {
 	switch x := v.(type) {
@@ -50,9 +50,12 @@ func normalize(v any) any {
 		if _, present := x["created"]; present {
 			x["created"] = float64(0)
 		}
+		if _, present := x["created_at"]; present {
+			x["created_at"] = float64(0)
+		}
 	case []string:
 		for i, s := range x {
-			x[i] = canonicalEvent(createdRe.ReplaceAllString(s, `"created":0`))
+			x[i] = canonicalEvent(createdRe.ReplaceAllString(s, `"$1":0`))
 		}
 	}
 	return v
@@ -123,6 +126,10 @@ func TestGoldenSamples(t *testing.T) {
 	}{
 		{dir: "openai_to_claude", from: model.ProtocolOpenAI, to: model.ProtocolAnthropic},
 		{dir: "claude_to_openai", from: model.ProtocolAnthropic, to: model.ProtocolOpenAI},
+		// Responses 入站（T167）：入站请求整理自 Codex 0.166.0 的真实请求体（脱敏，见 research 第 8 节），
+		// 上游输入复用上面两个方向留下的样本。Responses 入站一定经过转换——没有 Responses 协议的上游。
+		{dir: "responses_to_openai", from: model.ProtocolResponses, to: model.ProtocolOpenAI},
+		{dir: "responses_to_claude", from: model.ProtocolResponses, to: model.ProtocolAnthropic},
 	} {
 		dir := filepath.Join("testdata", tc.dir)
 		entries, err := os.ReadDir(dir)

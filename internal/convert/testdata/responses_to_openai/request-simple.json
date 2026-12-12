@@ -1,0 +1,183 @@
+{
+  "model": "upstream-gpt",
+  "input": {
+    "model": "coding-test",
+    "stream": false,
+    "store": false,
+    "input": [
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "You are a coding agent running in a terminal."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "\u003cenvironment_context\u003e短的环境说明\u003c/environment_context\u003e"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "在工作目录下创建 hello.txt，内容为 done"
+          }
+        ]
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "exec_command",
+        "description": "短说明",
+        "strict": false,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "cmd": {
+              "type": "string"
+            },
+            "justification": {
+              "type": "string"
+            },
+            "login": {
+              "type": "boolean"
+            },
+            "max_output_tokens": {
+              "type": "number"
+            },
+            "prefix_rule": {
+              "type": "array"
+            },
+            "sandbox_permissions": {
+              "type": "string"
+            },
+            "shell": {
+              "type": "string"
+            },
+            "tty": {
+              "type": "boolean"
+            },
+            "workdir": {
+              "type": "string"
+            },
+            "yield_time_ms": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "additionalProperties": false
+        }
+      }
+    ],
+    "tool_choice": "auto",
+    "parallel_tool_calls": true,
+    "reasoning": {
+      "summary": "auto"
+    },
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "prompt_cache_key": "0195c0de-0000-7000-8000-000000000001",
+    "client_metadata": {
+      "thread_id": "0195c0de-0000-7000-8000-000000000001",
+      "turn_id": "0195c0de-0000-7000-8000-000000000002"
+    }
+  },
+  "want": {
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "You are a coding agent running in a terminal.",
+            "type": "text"
+          }
+        ],
+        "role": "developer"
+      },
+      {
+        "content": [
+          {
+            "text": "\u003cenvironment_context\u003e短的环境说明\u003c/environment_context\u003e",
+            "type": "text"
+          }
+        ],
+        "role": "developer"
+      },
+      {
+        "content": [
+          {
+            "text": "在工作目录下创建 hello.txt，内容为 done",
+            "type": "text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "model": "upstream-gpt",
+    "parallel_tool_calls": true,
+    "stream": false,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "短说明",
+          "name": "exec_command",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "cmd": {
+                "type": "string"
+              },
+              "justification": {
+                "type": "string"
+              },
+              "login": {
+                "type": "boolean"
+              },
+              "max_output_tokens": {
+                "type": "number"
+              },
+              "prefix_rule": {
+                "type": "array"
+              },
+              "sandbox_permissions": {
+                "type": "string"
+              },
+              "shell": {
+                "type": "string"
+              },
+              "tty": {
+                "type": "boolean"
+              },
+              "workdir": {
+                "type": "string"
+              },
+              "yield_time_ms": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "cmd"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  }
+}
