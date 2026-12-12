@@ -159,7 +159,12 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 **测试基础设施**
 
-- [ ] T128 [US3] 集成测试骨架扩展 `tests/integration/v2_harness_test.go`：在 v0.1 的 `Env` 上加调度器、假 agent 与「等待调度器空闲」（推进时钟后调用 `scheduler.Tick()` 并等待本轮处理完成，不用 sleep 轮询）。辅助函数：登记并启用一个使用假 agent 的 `Agent`（绕过扫描，直接写 `agent_profiles`）、`Submit(prompt, priority, agent)`、`Task(id)`、`Runs(id)`、`Drain()`
+- [x] T128 [US3] 集成测试骨架扩展 `tests/integration/v2_harness_test.go`：在 v0.1 的 `Env` 上加调度器、假 agent 与「等待调度器空闲」（推进时钟后调用 `scheduler.Tick()` 并等待本轮处理完成，不用 sleep 轮询）。辅助函数：登记并启用一个使用假 agent 的 `Agent`（绕过扫描，直接写 `agent_profiles`）、`Submit(prompt, priority, agent)`、`Task(id)`、`Runs(id)`、`Drain()`
+  **已完成（2026-12-12）**：`tests/integration/v2_harness_test.go`（`SchedEnv`）与两个冒烟用例 `v2_smoke_test.go`。假 agent 是**真实的子进程**（`tools/fakeagent`），经真实的 HTTP 往返调用进程内的网关、转到假上游；时钟仍是 `model.Fake`。辅助函数：`AddFakeAgent`、`Submit`、`Task`、`Runs`、`Events`、`CallsForRun`、`SetSchedule`、`Drain`、`AdvanceDrain`、`Settle`、`WaitState`、`WaitTask`、`WaitRuns`、`script`。
+  **与任务原文的两处出入**：① 登记 agent 没有直接写 `agent_profiles`，而是走存储层的生产路径（`CreateAgent` → `EnableAgent` → 可选的 `SetTierTx`），只绕过扫描——Key 的签发与留存、两档的绑定用的都是真实代码；② 假 agent **不是第三种种类**（data-model 2.2 节的 `kind` 只有 `claude-code` 与 `codex`，迁移 004 有 CHECK 约束），它是「可执行文件换成 fakeagent 的 Claude Code」。为此给调度器加了可选的 `Options.AdapterFor`（命中用它，否则回落登记表；生产代码不设，行为不变），`agent.Fake` 这才有了调用方——它自 T117 起一直是死代码。
+  **写骨架时查明的一处**：直接经存储层启用 agent 后必须 `Reload` 快照。签发的 Key 只写进库，网关鉴权查的是快照，不刷新就是 401；生产路径里这由接口层的 `mutateAs` 完成。去掉这一行后冒烟用例稳定变红，变异检查确认。
+  **等待的两种方式**（与调度器单测不同，进程真的在跑）：推进假时钟后 `Drain()` 让调度器「认为时间到了」；假 agent 自己退出是真实时间里的异步事件，等它必须用 `WaitState` / `Settle`（按 `Options.Notify` 的状态推送同步）。
+  **验证**：`TestV2HarnessSmoke`（提交 → 启动真实假 agent → 调用网关 2 次 → 完成，断言状态历史 `queued>running>done`、执行记录、会话标识、输出末尾、调用记录带 `task_run_id` 且记在 agent 的 Key 下）与 `TestV2HarnessQuotaRejected`（agent 的 Key 挂阈值上限 1 次 → 等待额度、`quota / key_threshold`、下次重试时刻 = 进入等待的时刻 + 间隔）。`GOMAXPROCS=1` 压 8 遍、默认并发 5 遍全过；`scripts/check.ps1 -GoOnly` 全部通过。
 
 **调度：执行位、排序、并发**
 
