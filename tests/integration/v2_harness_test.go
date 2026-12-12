@@ -38,17 +38,26 @@ type SchedEnv struct {
 	// bin 是编译好的假 agent 二进制。
 	bin string
 	// notes 是调度器每次推送状态变化时投递的任务编号（带缓冲；满了丢最旧的也不影响等待）。
+	// 它只该有**一个**读方：等待方（WaitTask、WaitState…）靠「收到一条就重新读库」工作，
+	// 两个等待方同时读会互相抢走通知。要同时观察每一次推送的测试用 Watch，不要另起 goroutine 读它。
 	notes chan int64
 	// notified 是各任务被推送的次数，与 notes 配合：等待方按次数判断，不依赖每一条都送达。
 	notifiedMu sync.Mutex
 	notified   map[int64]int
+	// watchers 是每一次推送都会被调用的观察者（与 notes 不同：每个观察者都收到每一条，不会被别人抢走）。
+	watchersMu sync.Mutex
+	watchers   map[int]func(taskID int64)
+	nextWatch  int
 }
 
 // NewSched 启动一个带调度器的测试环境，并启动调度器。
 func NewSched(t *testing.T) *SchedEnv {
 	t.Helper()
 	e := New(t)
-	se := &SchedEnv{Env: e, notified: map[int64]int{}, notes: make(chan int64, 1024)}
+	se := &SchedEnv{
+		Env: e, notified: map[int64]int{}, notes: make(chan int64, 1024),
+		watchers: map[int]func(int64){},
+	}
 	se.bin = fakeAgentBin(t)
 	se.Sched = scheduler.New(scheduler.Options{
 		Store:   e.Store,
@@ -69,9 +78,34 @@ func (se *SchedEnv) note(id int64) {
 	se.notifiedMu.Lock()
 	se.notified[id]++
 	se.notifiedMu.Unlock()
+	se.watchersMu.Lock()
+	fns := make([]func(int64), 0, len(se.watchers))
+	for _, fn := range se.watchers {
+		fns = append(fns, fn)
+	}
+	se.watchersMu.Unlock()
+	for _, fn := range fns {
+		fn(id)
+	}
 	select {
 	case se.notes <- id:
 	default:
+	}
+}
+
+// Watch 登记一个每一次推送都会被调用的观察者，返回取消函数。观察者在调度器的循环 goroutine 里被调用，
+// 不要阻塞。与 WaitTask 这类等待方不同：观察者收到**每一条**推送，不会与别的等待方互相抢走通知。
+// 取消函数返回时保证观察者不会再被调用。
+func (se *SchedEnv) Watch(fn func(taskID int64)) (cancel func()) {
+	se.watchersMu.Lock()
+	id := se.nextWatch
+	se.nextWatch++
+	se.watchers[id] = fn
+	se.watchersMu.Unlock()
+	return func() {
+		se.watchersMu.Lock()
+		delete(se.watchers, id)
+		se.watchersMu.Unlock()
 	}
 }
 
