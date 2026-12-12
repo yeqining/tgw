@@ -162,7 +162,7 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 | --- | --- | --- | --- | --- |
 | （新提交） | 提交被受理 | `queued` | `queued_at = 现在`；生成并固定 `full_prompt` | FR-109 |
 | `queued` | 调度器选中它，且执行位与 agent、工作目录约束都满足 | `running` | 新建一条 `task_runs`；生成 `run_id`；有 `session_id` 则续接 | FR-113、FR-123 |
-| `running` | agent 进程退出码为 0 | `done` | 执行的 `end_reason = success` | — |
+| `running` | agent 进程退出码为 0，且输出流里 agent 报告了完成（第 4 节） | `done` | 执行的 `end_reason = success` | — |
 | `running` | 进程非 0 退出，按第 4 节判定为额度不足 | `waiting_quota` | `end_reason = quota`；`next_retry_at = 现在 + retryIntervalMs`；触发让路判断（3.3） | FR-119、FR-120 |
 | `running` | 超过 agent 的 `max_run_ms` | 按「其他失败」处理 | 终止进程；`end_reason = timeout` | 边界情况 |
 | `running` | 其他失败，且 `auto_retry_count = 0` | `queued` | `auto_retry_count = 1`；下次执行 `is_auto_retry = 1` | FR-144 |
@@ -251,9 +251,14 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 
 ## 4. 一次执行的结果如何判定
 
-调度器在 agent 进程退出后判定，依据是进程退出码与该次执行的调用记录（`calls.task_run_id = run_id`）。
+调度器在 agent 进程退出后判定，依据是进程退出码、输出流里 agent 自己的完成标志，以及该次执行的调用记录（`calls.task_run_id = run_id`）。
 
-「最后一条模型调用」= 该 `run_id` 下路径为 `/v1/messages` 或 `/v1/chat/completions` 的调用里 `started_at` 最大的一条。
+「最后一条模型调用」= 该 `run_id` 下路径为 `/v1/messages`、`/v1/chat/completions` 或 `/v1/responses` 的调用里 `started_at` 最大的一条。
+
+「agent 报告完成」由适配器从输出流里识别（规格 Assumptions「agent 的成败不能只看进程退出码」）：Claude Code 是 `type: "result"`
+且 `is_error` 为假；Codex 是最后一行为 `turn.completed`。实测到两个反例：Codex 配置错误时退出码 0 却没有 `turn.completed`；
+Claude Code 被阈值拒绝时退出码 1 而事件的 `subtype` 仍是 `success`。所以完成标志只用来拦「退出码 0 却没做成」这一种假成功，
+不会把非 0 的退出码翻成成功。适配器识别不出任何标志时（输出格式随版本变了）退回只看退出码，执行记录上标明「未能从输出确认完成」。
 
 **父、子 agent 的调用在同一次执行里**：子 agent 是 agent 进程自己派生的，不是 TGW 另起的一个执行，所以它们与父 agent 的调用
 共用同一个 `task_run_id`，也共用同一个 `key_id`（一个 agent 一个 Key）。区别在 `token_group_id`——父 agent 的调用走主配置那个组，
@@ -264,13 +269,14 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 | --- | --- | --- | --- |
 | 1 | 进程是被调度器终止的（暂停、取消、让路） | 按终止原因 | `paused` / `cancelled` / `yielded` |
 | 2 | 超过 `max_run_ms` | 其他失败 | `timeout` |
-| 3 | 退出码为 0 | 成功 | `success` |
-| 4 | 最后一条模型调用 `outcome = rejected_threshold` | 额度不足 | `quota` / `key_threshold` |
-| 5 | 最后一条模型调用 `outcome = unavailable` | 额度不足 | `quota` / `no_upstream` |
-| 6 | 最后一条模型调用 `outcome = failed`，且它的全部 attempt 都是 `rate_limited` 或 `quota_exhausted` | 额度不足 | `quota` / `upstream_quota` |
-| 7 | 其余（退出码非 0，最后一条调用成功、是别的失败、或没有任何调用记录） | 其他失败 | `agent_failed` |
+| 3 | 退出码为 0，**且** agent 报告完成 | 成功 | `success` |
+| 4 | 退出码非 0，最后一条模型调用 `outcome = rejected_threshold` | 额度不足 | `quota` / `key_threshold` |
+| 5 | 退出码非 0，最后一条模型调用 `outcome = unavailable` | 额度不足 | `quota` / `no_upstream` |
+| 6 | 退出码非 0，最后一条模型调用 `outcome = failed`，且它的全部 attempt 都是 `rate_limited` 或 `quota_exhausted` | 额度不足 | `quota` / `upstream_quota` |
+| 7 | 其余 | 其他失败 | `agent_failed` |
 
-规则 7 覆盖的情形：agent 启动失败（没有调用记录）、代码写错或测试没过（调用都成功，agent 自己以非 0 退出）、
+规则 7 覆盖的情形：退出码为 0 但 agent 没有报告完成（Codex 配置错误；`failure_reason` 写「agent 没有报告完成」）、
+agent 启动失败（没有调用记录）、代码写错或测试没过（调用都成功，agent 自己以非 0 退出）、
 上游 5xx（`failed` 且含 `failure` attempt）、凭据失效（含 `credential_fail` attempt）。
 
 attempt 的 outcome 取值见 v0.1 data-model.md 第 2.11 节（`success`、`failure`、`rate_limited`、`quota_exhausted`、

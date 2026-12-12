@@ -197,6 +197,8 @@
 
 - **一个 agent 只有一个 `key`**（未启用的 agent 为 `null`）。`key.hint` 是掩码；接口没有任何途径读出 Key 明文（唯一例外是 `enable` 的响应，见 2.3）。
 - `main` 是主配置（父 agent 用），已启用的 agent 总是有。`subagent` 是子 agent 配置，没有配置时为 `null`。
+- `kind` 是 agent 的种类（`claude-code`、`codex`）。不是每种 agent 都支持子 agent 配置：v0.2 只有 `claude-code` 支持，
+  `codex` 的 `subagent` 恒为 `null`，对它调用 `PUT /api/agents/{id}/subagent` 返回 `422`，`code = subagent_unsupported`（见 2.4）。
 - 每一档的 `groupId` 是它使用的 token group；`modelName` 是那个组的模型名——**父、子 agent 就是靠模型名不同而走到不同的组**（data-model.md 2.2b）。
   看板把它显示出来，是为了让使用者知道该给 agent 设哪个模型名；TGW 启动 agent 时会自己注入，使用者不需要手填。
 - `usage` 是这一档的累计用量：该 agent 的 Key 下、`token_group_id` 等于这一档 `groupId` 的调用记录之和（父、子分开计，规格 SC-116）。
@@ -232,6 +234,8 @@ TGW 启动 agent 时自己注入。
 
 **设置子 agent 配置**：`PUT /api/agents/{id}/subagent`，请求体 `{"groupId": 2}`。只能对已启用的 agent 操作（否则 `409`，`code = agent_disabled`）。
 `groupId` 不存在 → `422`，`code = group_invalid`；与主配置相同 → `409`，`code = group_unchanged`（两档用同一个组没有意义，等于没配）。
+agent 的种类不支持子 agent 配置时（v0.2 只有 Claude Code 支持；Codex 没有指定子 agent 模型的配置项，规格 Assumptions）→ `422`，`code = subagent_unsupported`，
+`error.message` 说明「这种 agent 不支持子 agent 配置」。看板对这样的 agent 灰掉这一档，正常操作不会碰到这个错误码，它是服务端的兜底。
 成功时写入 `agent_tiers` 的 `subagent` 行，并把 `groupId` 加进该 agent Key 的绑定。响应：
 
 ```json
@@ -285,6 +289,7 @@ TGW 启动 agent 时自己注入。
 | `spec_ambiguous` | 422 | 多份规格文档且未指定 |
 | `unattended_ack_required` | 422 | 启用 agent 前必须确认无人值守的风险 |
 | `group_invalid` | 422 | 启用 agent 时没有指定主配置的 token group，或指定的组不存在 |
+| `subagent_unsupported` | 422 | 这种 agent 不支持子 agent 配置（v0.2 的 Codex） |
 | `schedule_invalid` | 422 | 调度设置取值不合法 |
 | `already_finished` | 409 | 对终态任务做取消或修改 |
 | `not_retryable` | 409 | 对已完成或已取消的任务做重试 |

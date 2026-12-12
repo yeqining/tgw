@@ -281,7 +281,7 @@ agent 执行任务时 token 额度不够，任务不会被判定为失败，而�
 **网关的 Responses 入站端点**（让 Codex 能接入；扩展 v0.1 的 FR-005）
 
 - **FR-147 接受 Responses 入站**: 网关 MUST 新增入站端点 `POST /v1/responses`，接受 OpenAI Responses 格式的流式与非流式调用；鉴权、模型范围、Key 阈值、选路、同协议优先、上游阈值、切换、健康判定、调用记录 MUST 与另外两个入站端点走同一条路（v0.1 的 FR-003、FR-007、FR-023、FR-024、FR-031）。上游协议在 v0.2 仍只有 OpenAI Chat Completions 与 Anthropic Messages 两种，所以 Responses 入站的调用**一定经过协议转换**；转换 MUST 沿用 v0.1 的语义要求（FR-011：系统提示、多轮消息、工具定义、工具调用与结果、结束原因和用量保持原有语义；无法保留的内容 MUST NOT 导致调用失败，并 MUST 在调用记录里标明经过了协议转换）。
-- **FR-148 Responses 的响应与错误**: 返回给调用方的响应 MUST 符合 OpenAI Responses 的格式（流式事件以 `response.completed` 结束），响应里的模型名 MUST 是 token group 的模型名，错误 MUST 用 Responses 的错误体形式且不带上游标识（沿用 v0.1 的 FR-008、FR-012）。`calls.inbound_protocol` MUST 记为 `responses`，调用日志 MUST 能显示与筛选它。Codex 随请求带出的 `X-TGW-Task-Run` 请求头 MUST 与另外两个端点一样被读进调用记录（供 FR-119 的额度判定按执行标识归集调用）。
+- **FR-148 Responses 的响应与错误**: 返回给调用方的响应 MUST 符合 OpenAI Responses 的格式（流式事件以 `response.completed` 结束），响应里的模型名 MUST 是 token group 的模型名，错误 MUST 用 Responses 的错误体形式且不带上游标识（沿用 v0.1 的 FR-008、FR-012）。`calls.inbound_protocol` MUST 记为 `responses`，调用日志 MUST 能显示它（入站协议一栏显示「OpenAI Responses」）。Codex 随请求带出的 `X-TGW-Task-Run` 请求头 MUST 与另外两个端点一样被读进调用记录（供 FR-119 的额度判定按执行标识归集调用）。
 
 ### Key Entities *(include if feature involves data)*
 
