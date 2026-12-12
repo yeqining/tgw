@@ -146,7 +146,7 @@ func run() int {
 
 	url := dashboardURL(listen.Address, listen.Port)
 	slog.Info("已就绪", "dashboard", url, "listen", addr, "loopback", model.IsLoopbackAddress(listen.Address))
-	fmt.Printf("TGW %s 已启动\n  看板：%s\n  网关：%s/v1（OpenAI Chat Completions）、%s（Anthropic Messages）\n",
+	fmt.Printf("TGW %s 已启动\n  看板：%s\n  网关：%s/v1（OpenAI Chat Completions、OpenAI Responses）、%s（Anthropic Messages）\n",
 		Version, url, url, url)
 	if !model.IsLoopbackAddress(listen.Address) {
 		fmt.Println("  注意：监听地址不是回环地址，本机以外的机器可能访问到网关与看板。")
