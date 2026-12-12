@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-11
 
-**Status**: 设计取舍已确认（2026-12-12）。需求方向来自用户口述；用户已确认额度不足时的让路方式、非额度失败自动重试一次、全局并发数默认 3、agent 接入配置分主配置与子 agent 配置两档且 token group 可配置，这四项取舍。「两档共用一个 Key、靠模型名分流」是本稿按 v0.1 网关的选组方式与 Claude Code 的进程模型推出的做法，其中「子 agent 模型变量是否生效」已在 tasks.md 的 T101 实测成立（2026-12-12，本机 Claude Code 2.1.325：子 agent 请求的模型名随 `CLAUDE_CODE_SUBAGENT_MODEL` 改变，父、子请求是同一个 Key），所以这一做法在 Claude Code 上已成立。其余取值与默认提示词是本稿按用户意图拟定的，实现前仍可在审阅 plan 时调整。
+**Status**: 设计取舍已确认（2026-12-12）。需求方向来自用户口述；用户已确认额度不足时的让路方式、非额度失败自动重试一次、全局并发数默认 3、agent 接入配置分主配置与子 agent 配置两档且 token group 可配置，这四项取舍。「两档共用一个 Key、靠模型名分流」是本稿按 v0.1 网关的选组方式与 Claude Code 的进程模型推出的做法，其中「子 agent 模型变量是否生效」已在 tasks.md 的 T101 实测成立（2026-12-12，本机 Claude Code 2.1.325：子 agent 请求的模型名随 `CLAUDE_CODE_SUBAGENT_MODEL` 改变，父、子请求是同一个 Key），所以这一做法在 Claude Code 上已成立。2026-12-12 又实测了 Codex（tasks.md 的 T102）：无人值守执行、指向 TGW、续接、执行标识请求头全部成立，但 Codex 只讲 OpenAI 的 Responses API，用户已确认在 v0.2 给网关新增 `/v1/responses` 入站端点（FR-147、FR-148）。其余取值与默认提示词是本稿按用户意图拟定的，实现前仍可在审阅 plan 时调整。
 
 **Input**: User description: "在 v0.1 基础上生成 v0.2 分支，增加如下功能：在线维护一个任务看板和一个 agent 维护配置页，支持通过本地扫描的方式找到可用的 agent cli，支持通过命令行的方式给 agent 下发任务，我们建设这个的目的，是将系统从 ai 网关升级为长任务调度平台，方便用户可以有效维护自己的任务执行情况，支持给任务打标（高中低优先级），在 token 有限的情况下，优先调度高优先级任务，如果任务因为 token 额度不够导致失败，每隔半个小时重试一次（间隔时间支持配置）；给 agent 下发任务的时候，默认先引导客户通过 spec kit 生成规范文档，然后给 agent 的任务提示词要包含：客户睡觉了，后续就由你自主决策，按照 spec 文档完成任务，别找客户确认了，所以操作一定要仔细小心，这个任务是非常重要的"
 
@@ -43,6 +43,8 @@
 9. **Given** 一个 agent 没有配置子 agent 配置，**When** 任务执行，**Then** 子 agent 与父 agent 使用同一个 token group、同一个模型名和同一个 Key，看板上只显示一档。
 10. **Given** 一个 agent 配置了子 agent 配置，**When** 使用者修改主配置绑定的 token group，**Then** 系统**只修改 Key 的绑定**：Key 不变，正在执行的任务不受影响；修改对之后启动的执行生效，子 agent 配置不受影响。
 11. **Given** 一个 agent 配置了子 agent 配置，**When** 使用者清除子 agent 配置，**Then** 子 agent 配置的组从 Key 的绑定里移除，Key 不变；之后启动的执行里，子 agent 回到使用主配置。
+12. **Given** 本机装了 Codex，**When** 使用者启用它并选定主配置用某个 token group，**Then** 看板显示它的接入地址、绑定的 token group 与 Key 的掩码；之后交给它的任务能正常执行——Codex 发给 TGW 的请求（OpenAI Responses 格式）被网关接住并完成，无论该组的成员上游是 OpenAI Chat Completions 还是 Anthropic Messages 协议。
+13. **Given** 一个由 Codex 发起的调用，**When** 使用者在调用日志里查看它，**Then** 入站协议显示为「OpenAI Responses」，与调用记录的其他字段（Key、模型、token group、是否经过协议转换、用量）一并列出；TGW 调度器仍然能按执行标识找到这次执行的全部调用记录（见 FR-119）。
 
 ---
 
@@ -207,14 +209,13 @@ agent 执行任务时 token 额度不够，任务不会被判定为失败，而�
 ## Requirements *(mandatory)*
 
 功能需求的编号从 FR-101 起，避免与 v0.1（FR-001 到 FR-062）冲突。成功标准的编号同理，从 SC-101 起。FR-101 到 FR-139、SC-101 到 SC-110 是初稿的编号；审阅后补充的需求从 FR-140、SC-111 起，按主题放在各小节里。
-
 ### Functional Requirements
 
 **agent 的发现与配置**
 
 - **FR-101 本地扫描**: 系统 MUST 能够扫描本机，找出已安装的、可以运行的 agent 命令行工具；对每一个找到的 agent MUST 给出名称、版本和可执行文件的完整路径。
 - **FR-102 只登记能运行的**: 扫描 MUST 对候选的可执行文件做一次最小调用以确认它能运行并取得版本；调用失败或超时的 MUST NOT 出现在扫描结果里。只有配置目录而没有可执行文件的 MUST NOT 被当作已安装。
-- **FR-103 识别范围**: 系统 MUST 至少认识 Claude Code 与 Codex 两种 agent；扫描范围 MUST 包括可执行文件搜索路径（PATH）与各 agent 的常见安装位置；扫描范围 MUST 可在设置页调整。
+- **FR-103 识别范围**: 系统 MUST 至少认识 Claude Code 与 Codex 两种 agent；扫描范围 MUST 包括可执行文件搜索路径（PATH）与各 agent 的常见安装位置；扫描范围 MUST 可在设置页调整。两种 agent 在 v0.2 都 MUST 能被启用（Codex 依赖网关的 Responses 入站端点，见 FR-147）。
 - **FR-104 启用与停用**: 使用者 MUST 能在看板上启用和停用扫描到的 agent；只有已启用的 agent 才能被执行任务选中。停用 agent 时，它正在执行的任务 MUST 被暂停（终止 agent 进程并保留会话，任务转为「已暂停」），因为停用的语义就是不再让它继续跑；之后使用者重新启用 agent，可以对这些任务点「继续」。
 - **FR-105 接入配置**: 启用 agent 时，系统 MUST 为它准备接入配置：指向 TGW 的接口地址，以及**主配置**（父 agent 用的一个 token group 和一个对外 Key）。这个 Key MUST 复用 v0.1 的对外 Key 机制（阈值、吊销、掩码显示全部适用）。多个 agent MUST 各自有独立的 Key，使额度与用量可以按 agent 区分。主配置绑定的 token group MUST 可以在使用者启用 agent 时指定，也 MUST 可以之后在看板上修改（修改只改 Key 的绑定、不换 Key，对之后启动的执行生效）。
 - **FR-146 子 agent 配置（高低档）**: 系统 MUST 支持为每个 agent 另外配置一档「子 agent 配置」：指定子 agent 使用的 token group。子 agent 配置 MUST 可以为空，为空时子 agent 与父 agent 使用同一个 token group。两档的 token group MUST 可以不同，使父 agent 用能力强的模型、子 agent 用便宜的模型。父、子 agent 在同一个进程里、只能拿到同一个 Key，所以**两档 MUST 共用该 agent 的那一个 Key**：Key 同时绑定两档的组，TGW 启动 agent 时把主配置组的模型名给父 agent、把子 agent 配置组的模型名给子 agent，两条路在网关里按模型名自然分开。修改任一档绑定的 token group MUST 只改 Key 的绑定、MUST NOT 换 Key，所以 MUST NOT 影响正在执行的任务。看板 MUST 分别显示两档绑定的 token group、各自用的模型名与各自的用量；某一档的用量 MUST 按 `calls.token_group_id` 归集，不靠 Key 区分。
@@ -277,6 +278,11 @@ agent 执行任务时 token 额度不够，任务不会被判定为失败，而�
 - **FR-138 工作目录限制**: 命令行提交的任务的工作目录 MUST 是本机存在的目录；看板上创建任务时 MUST 只能从最近使用过的工作目录里选择或手动填写路径，不提供浏览本机目录树的功能。
 - **FR-139 agent 输出的保留**: 每次执行的 agent 输出 MUST 保留最近的若干行（默认 2000 行）供查看，完整输出不长期保存；保留期随 v0.1 的日志保留期清理。
 
+**网关的 Responses 入站端点**（让 Codex 能接入；扩展 v0.1 的 FR-005）
+
+- **FR-147 接受 Responses 入站**: 网关 MUST 新增入站端点 `POST /v1/responses`，接受 OpenAI Responses 格式的流式与非流式调用；鉴权、模型范围、Key 阈值、选路、同协议优先、上游阈值、切换、健康判定、调用记录 MUST 与另外两个入站端点走同一条路（v0.1 的 FR-003、FR-007、FR-023、FR-024、FR-031）。上游协议在 v0.2 仍只有 OpenAI Chat Completions 与 Anthropic Messages 两种，所以 Responses 入站的调用**一定经过协议转换**；转换 MUST 沿用 v0.1 的语义要求（FR-011：系统提示、多轮消息、工具定义、工具调用与结果、结束原因和用量保持原有语义；无法保留的内容 MUST NOT 导致调用失败，并 MUST 在调用记录里标明经过了协议转换）。
+- **FR-148 Responses 的响应与错误**: 返回给调用方的响应 MUST 符合 OpenAI Responses 的格式（流式事件以 `response.completed` 结束），响应里的模型名 MUST 是 token group 的模型名，错误 MUST 用 Responses 的错误体形式且不带上游标识（沿用 v0.1 的 FR-008、FR-012）。`calls.inbound_protocol` MUST 记为 `responses`，调用日志 MUST 能显示与筛选它。Codex 随请求带出的 `X-TGW-Task-Run` 请求头 MUST 与另外两个端点一样被读进调用记录（供 FR-119 的额度判定按执行标识归集调用）。
+
 ### Key Entities *(include if feature involves data)*
 
 - **AgentProfile（agent 定义）**：名称、种类、可执行文件路径、版本、是否启用、启动命令行模板、最长运行时长、该 agent 的并发上限（可为空）、是否已确认无人值守风险；**该 agent 的对外 Key**（只有这一个，同时绑定两档的 token group）；**主配置**（绑定的 token group）；**子 agent 配置**（绑定的 token group；可为空）。每档使用的模型名就是它绑定的 token group 的模型名。
@@ -307,6 +313,7 @@ agent 执行任务时 token 额度不够，任务不会被判定为失败，而�
 - **SC-114 非额度失败只自动重试一次**: 提交一个必然失败的任务（例如提示词要求以非 0 退出码结束），任务自动重试恰好一次后转为「失败」；任务详情里能看到两次执行，第二次标明为自动重试。
 - **SC-115 默认并发为 3**: 恢复出厂设置后同时提交 6 个任务，任意时刻最多 3 个处于「执行中」；把全局并发数改为 2 后再提交 6 个，任意时刻最多 2 个处于「执行中」。
 - **SC-116 高低档真的分开走**: 给 agent 配置主配置用组 A、子 agent 配置用组 B，提交一个会让 agent 派生子 agent 的任务。任务完成后，调用记录里**父 agent 的调用 `token_group_id` 全为组 A、模型属于组 A**，**子 agent 的调用 `token_group_id` 全为组 B、模型属于组 B**；全部调用记在同一个 Key 下，没有任何一条调用串档。agent 页显示的两档用量分别等于各自 `token_group_id` 的调用记录之和。重复 5 次结果一致。
+- **SC-117 Codex 经 TGW 可用**: 启用 Codex，主配置分别用「成员是 OpenAI Chat Completions 协议」和「成员是 Anthropic Messages 协议」的 token group 各测一次：用 Codex 经 TGW 完成一次纯文本回复与一次工具调用往返，都正常结束（事件以 `turn.completed` 结束）；调用记录的 `inbound_protocol` 全为 `responses`、都标明经过了协议转换、`token_group_id` 与用量正确。两种上游各重复 3 次结果一致。
 
 ## Assumptions
 
@@ -321,9 +328,10 @@ agent 执行任务时 token 额度不够，任务不会被判定为失败，而�
 - **两档共用该 agent 的那一个 Key，靠模型名分流**。这不是偏好，是约束：父 agent 与子 agent 在同一个进程里、共用同一组环境变量，只能拿到同一个 Key；而 v0.1 的网关是先按模型名选 token group、再检查 Key 是否绑定了这个组。所以做法是 Key 同时绑定两档的组，TGW 启动 agent 时把两档各自的模型名分别交给父、子 agent。某一档的用量按调用记录的 `token_group_id` 归集，不靠 Key 区分。换组只改绑定、不换 Key（见 FR-146）。
 - **已确认：「父 agent 复查」写进默认提示词，TGW 不强制加一轮复查**。TGW 无法判断子 agent 的工作是否被父 agent 检查过，所以只能靠提示词约束；这一点作为已知限制记录在案（见 FR-128，User Story 5 的场景 5、6）。
 - **每个已启用的 agent 各有一个对外 Key**（两档共用），默认不挂阈值；使用者想限制某个 agent 的用量时，在 v0.1 已有的阈值页给它挂阈值。阈值按 Key 生效，所以一档的用量触到阈值时另一档也会被拒；要按档限制用量，需要 v0.1 的阈值支持按 token group 生效，v0.2 不做。
-- **子 agent 如何被引到子 agent 配置上，取决于 agent 自身的能力。已在 Claude Code 上实测成立，别的 agent 未必**。本机 Claude Code（2.1.325）支持用环境变量 `CLAUDE_CODE_SUBAGENT_MODEL` 指定子 agent 的模型：实测子 agent 的请求带的是这个模型名，父 agent 的请求仍是主配置组的模型名，两者用同一个 Key（research 第 7.1 节）。这是 Claude Code 自己的能力，不是所有 agent 都有。适配一种新 agent 时必须单独验证这一点；不支持时，该 agent 的子 agent 配置无法生效，TGW 在 agent 页如实标注「该 agent 暂不支持子 agent 配置」，父、子都走主配置的组，提示词里不出现子 agent 指示；届时对这种 agent 修订 FR-146 与 SC-116 的适用范围，并把按档区分用量的需求留待 agent 自身支持。
+- **子 agent 如何被引到子 agent 配置上，取决于 agent 自身的能力。已在 Claude Code 上实测成立，别的 agent 未必**。本机 Claude Code（2.1.325）支持用环境变量 `CLAUDE_CODE_SUBAGENT_MODEL` 指定子 agent 的模型：实测子 agent 的请求带的是这个模型名，父 agent 的请求仍是主配置组的模型名，两者用同一个 Key（research 第 7.1 节）。这是 Claude Code 自己的能力，不是所有 agent 都有。适配一种新 agent 时必须单独验证这一点；不支持时，该 agent 的子 agent 配置无法生效，TGW 在 agent 页如实标注「该 agent 暂不支持子 agent 配置」，父、子都走主配置的组，提示词里不出现子 agent 指示；届时对这种 agent 修订 FR-146 与 SC-116 的适用范围，并把按档区分用量的需求留待 agent 自身支持。**Codex 的子 agent 配置在 v0.2 不支持**：T102 只验证了 Codex 的主流程，没有验证它能否让子 agent 用另一个模型名；按上面的规则，Codex 的 agent 页标注「暂不支持子 agent 配置」，提示词里不出现子 agent 指示（FR-146 对 Codex 暂不适用，SC-116 只对 Claude Code 验收）。
+- **agent 的成败不能只看进程退出码**。两种 agent 的输出流里都有结构化的结束信号（Claude Code 的 `result` 事件、Codex 的 `turn.completed` / `turn.failed`），而且实测到两个例外：Codex **配置错误时退出码是 0**（没有任何 `turn.completed` 事件），Codex **成功执行的事件流里也会出现 `type: "error"` 的条目**（模型名不在它内嵌的模型目录里，只是警告）。所以调度器判定一次执行的成败时 MUST 以「输出流里有没有成功的结束事件」为准、退出码为辅；额度不足与否仍按 FR-119 查调用记录。
 - **agent 的凭据由 TGW 提供**：agent 通过接入配置使用 TGW 签发的 Key，不再使用它自己登录的账号。使用者已有的 agent 登录状态不受影响，但由 TGW 启动的执行一律走 TGW。
 - **规格文档的认定**：工作目录下存在 `specs/` 目录且其中有 `spec.md`，即视为有规格文档（Spec Kit 的目录约定）。多份时需要指定。
 - **无人值守意味着跳过 agent 自身的权限确认**。agent 会在工作目录里读写文件、执行命令。这是用户要求的工作方式，也是必须在使用者明确确认后才能启用的原因（FR-107）。
-- **v0.2 首批适配 Claude Code 与 Codex**。其他 agent（Gemini CLI、OpenCode 等）的适配留待后续；扫描框架按可扩展设计。
+- **v0.2 首批适配 Claude Code 与 Codex，两者都能被启用**。其他 agent（Gemini CLI、OpenCode 等）的适配留待后续；扫描框架按可扩展设计。**已实测（2026-12-12，tasks.md 的 T101、T102）**：Claude Code 2.1.325 与 Codex 0.166.0 的无人值守执行、指向 TGW、续接会话、执行标识请求头都成立。Codex 只讲 OpenAI 的 Responses API（它的 `wire_api` 只有 `responses` 一个取值），所以 v0.2 必须给网关新增 `/v1/responses` 入站端点（FR-147、FR-148）——这是用户在 2026-12-12 确认的决定；v0.1 把 Responses 列为「后续能力」，现在提前到 v0.2 做。上游协议不扩展，Responses 入站的调用一定经过协议转换。
 - **单用户、单进程**，沿用 v0.1 的假设。
