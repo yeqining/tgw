@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,6 +109,21 @@ func TestAPIErrorFormats(t *testing.T) {
 			!strings.Contains(rec.Body.String(), `"request_id":"req1"`) {
 			t.Errorf("%s Anthropic：status=%d body=%s", c.name, rec.Code, rec.Body.String())
 		}
+		// Responses（T169）：形状与 OpenAI 方向相同——type、code、message、param 四个键，没有 request_id
+		rec = httptest.NewRecorder()
+		WriteError(rec, model.ProtocolResponses, c.err, "req1", now)
+		body := rec.Body.String()
+		var env struct {
+			Error map[string]json.RawMessage `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(body), &env); err != nil || len(env.Error) != 4 {
+			t.Errorf("%s Responses：响应体应是只含 error 且 error 恰好四个键的对象：%s（%v）", c.name, body, err)
+		}
+		if rec.Code != c.status || !strings.Contains(body, `"code":"`+c.oai+`"`) ||
+			!strings.Contains(body, `"message":`) || !strings.Contains(body, `"param":null`) ||
+			strings.Contains(body, "request_id") || rec.Header().Get("X-TGW-Request-Id") != "req1" {
+			t.Errorf("%s Responses：status=%d body=%s", c.name, rec.Code, body)
+		}
 		// 可重试提示与不可重试提示
 		h := rec.Header()
 		switch c.status {
@@ -141,6 +157,36 @@ func TestStreamError(t *testing.T) {
 	got := rec.Body.String()
 	if !strings.HasPrefix(got, "data: {") || !strings.Contains(got, `"upstream_disconnected"`) || strings.Contains(got, "[DONE]") {
 		t.Errorf("OpenAI 流内错误格式不对，且不能发 [DONE]：%q", got)
+	}
+	// Responses（T169，contracts/gateway-responses.md 4.3）：一帧 event: error，type 是 error，不带 response.completed
+	rec = httptest.NewRecorder()
+	WriteStreamError(rec, model.ProtocolResponses, "上游中断")
+	got = rec.Body.String()
+	if !strings.HasPrefix(got, "event: error\ndata: {") || !strings.Contains(got, `"type":"error"`) ||
+		!strings.Contains(got, `"code":"server_error"`) || !strings.Contains(got, "上游中断") ||
+		!strings.Contains(got, `"param":null`) || strings.Contains(got, "response.completed") ||
+		!strings.HasSuffix(got, "\n\n") {
+		t.Errorf("Responses 流内错误格式不对：%q", got)
+	}
+}
+
+// TestProtocolValidity（T169）：responses 只能作入站协议；Valid 的语义是「可作上游协议」。
+func TestProtocolValidity(t *testing.T) {
+	for _, p := range []model.Protocol{model.ProtocolOpenAI, model.ProtocolAnthropic} {
+		if !p.Valid() || !p.InboundValid() {
+			t.Errorf("%q 应当既能作上游协议也能作入站协议", p)
+		}
+	}
+	if model.ProtocolResponses.Valid() {
+		t.Errorf("responses 不能作上游协议：网关没有这种协议的上游")
+	}
+	if !model.ProtocolResponses.InboundValid() {
+		t.Errorf("responses 是受支持的入站协议")
+	}
+	for _, p := range []model.Protocol{"", "gemini", "Responses"} {
+		if p.Valid() || p.InboundValid() {
+			t.Errorf("%q 不应是受支持的协议", p)
+		}
 	}
 }
 

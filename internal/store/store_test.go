@@ -93,6 +93,10 @@ func TestUpstreamCredentialLifecycle(t *testing.T) {
 	if _, err := s.CreateUpstream(ctx, UpstreamInput{Name: "C", BaseURL: "ftp://x", Protocol: model.ProtocolOpenAI, Credential: "x", HasCredential: true}); !model.IsValidation(err) {
 		t.Errorf("非法地址应当是校验错误，得到 %v", err)
 	}
+	// T169：responses 只用于入站，不能建这种协议的上游（否则看板上能建出一个没法调用的上游）。
+	if _, err := s.CreateUpstream(ctx, UpstreamInput{Name: "R", BaseURL: "http://x", Protocol: model.ProtocolResponses, Credential: "x", HasCredential: true}); !model.IsValidation(err) {
+		t.Errorf("上游协议为 responses 应当是校验错误，得到 %v", err)
+	}
 	// 不带凭据的修改不改变凭据
 	in := UpstreamInput{Name: "A", BaseURL: "http://127.0.0.1:9902", Protocol: model.ProtocolAnthropic, Models: []string{"m1", "m2"}}
 	if _, err := s.UpdateUpstream(ctx, u.ID, in); err != nil {
