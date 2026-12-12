@@ -186,9 +186,9 @@
   "cmdTemplate": "", "maxRunMs": null, "maxConcurrent": null,
   "baseUrl": "http://127.0.0.1:8787",
   "key": {"id": 3, "name": "agent:claude-code", "hint": "sk-tgw-…a1b2", "status": "active"},
-  "main":     {"groupId": 1, "groupName": "高档", "modelName": "claude-opus-4-6",
+  "main":     {"groupId": 1, "groupLabel": "claude-opus-4-6", "modelName": "claude-opus-4-6",
                "usage": {"requests": 120, "inputTokens": 0, "outputTokens": 0}},
-  "subagent": {"groupId": 2, "groupName": "低档", "modelName": "claude-haiku-4-5",
+  "subagent": {"groupId": 2, "groupLabel": "claude-haiku-4-5", "modelName": "claude-haiku-4-5",
                "usage": {"requests": 830, "inputTokens": 0, "outputTokens": 0}},
   "runningCount": 1,
   "createdAt": 0, "updatedAt": 0
@@ -197,6 +197,8 @@
 
 - **一个 agent 只有一个 `key`**（未启用的 agent 为 `null`）。`key.hint` 是掩码；接口没有任何途径读出 Key 明文（唯一例外是 `enable` 的响应，见 2.3）。
 - `main` 是主配置（父 agent 用），已启用的 agent 总是有。`subagent` 是子 agent 配置，没有配置时为 `null`。
+- token group 没有独立的名称（v0.1 起就只有 `modelName` 与备注，看板也一直用 `modelName` 当它的显示名）。`groupLabel` 是看板显示这一档用的标签，
+  取值为该组的 `modelName`（全局唯一），所以它与 `modelName` 总是相等；单独给一个字段是为了让看板不必区分「组叫什么」和「这档用哪个模型」。
 - `kind` 是 agent 的种类（`claude-code`、`codex`），`supportsSubagent` 由种类决定：不是每种 agent 都支持子 agent 配置。v0.2 只有 `claude-code` 支持，
   `codex` 的 `subagent` 恒为 `null`，对它调用 `PUT /api/agents/{id}/subagent` 返回 `422`，`code = subagent_unsupported`（见 2.4）。
 - 每一档的 `groupId` 是它使用的 token group；`modelName` 是那个组的模型名——**父、子 agent 就是靠模型名不同而走到不同的组**（data-model.md 2.2b）。
@@ -213,7 +215,7 @@
 ```
 
 - `ackUnattended` 不为 `true` → `422`，`code = unattended_ack_required`（规格 FR-107）。
-- `mainGroupId` 缺省、不存在 → `422`，`code = group_invalid`，`error.message` 附带当前可用的 token group 列表（编号、名称、模型名）。
+- `mainGroupId` 缺省、不存在 → `422`，`code = group_invalid`，`error.message` 附带当前可用的 token group 列表（`error.groups`：编号 `id`、标签 `label`、模型名 `modelName`）。
   数据库里一个 token group 都没有时同样返回这个错误，并提示先到 token group 页建一个。
 - 成功时创建对外 Key（名称 `agent:<name>`，**只绑 `mainGroupId` 这一个组**，复用 v0.1 的 Key 机制），把明文加密留存，
   写入 `agent_tiers` 的 `main` 行，置 `enabled = 1`。响应：
@@ -239,7 +241,7 @@ agent 的种类不支持子 agent 配置时（v0.2 只有 Claude Code 支持；C
 成功时写入 `agent_tiers` 的 `subagent` 行，并把 `groupId` 加进该 agent Key 的绑定。响应：
 
 ```json
-{"id": 1, "subagent": {"groupId": 2, "groupName": "低档", "modelName": "claude-haiku-4-5"}}
+{"id": 1, "subagent": {"groupId": 2, "groupLabel": "claude-haiku-4-5", "modelName": "claude-haiku-4-5"}}
 ```
 
 对已经有子 agent 配置的 agent 再调用一次，等于换组：更新这一行，并把 Key 绑定里的旧组换成新组（旧组若同时是主配置的组则保留）。

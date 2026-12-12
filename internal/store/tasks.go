@@ -16,6 +16,9 @@ import (
 // ErrInvalidTransition 报告一次不被允许的状态迁移（data-model.md 3.1 节的迁移表之外，或来源不对）。
 var ErrInvalidTransition = errors.New("不允许的状态迁移")
 
+// ErrRunFinished 表示这次执行已经结束过，再次结束被忽略（以第一次为准）。
+var ErrRunFinished = errors.New("这次执行已经结束")
+
 // DefaultRetryIntervalMS 是没有读到调度设置时使用的重试间隔。
 const DefaultRetryIntervalMS = 1_800_000
 
@@ -474,7 +477,7 @@ type RunFinish struct {
 }
 
 // FinishRunTx 结束一次执行：写 finished_at、end_reason、退出码、用量与输出末尾。
-// 重复调用以第一次为准（finished_at 已有值时返回 ErrUnchanged）。tx 为 nil 时自己开事务。
+// 重复调用以第一次为准（finished_at 已有值时返回 ErrRunFinished）。tx 为 nil 时自己开事务。
 func (s *Store) FinishRunTx(ctx context.Context, tx *sql.Tx, runID string, f *RunFinish) error {
 	tx, finish, err := s.beginOrReuse(ctx, tx)
 	if err != nil {
@@ -510,7 +513,7 @@ func finishRunTx(ctx context.Context, tx *sql.Tx, runID string, f *RunFinish, no
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrUnchanged
+		return ErrRunFinished
 	}
 	return nil
 }

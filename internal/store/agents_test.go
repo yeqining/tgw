@@ -258,8 +258,8 @@ func TestSetTierTxRules(t *testing.T) {
 	if _, err := s.SetTierTx(ctx, nil, a.ID, model.TierSubagent, 999); !model.IsValidation(err) {
 		t.Errorf("组不存在应是校验错误，得到 %v", err)
 	}
-	if _, err := s.SetTierTx(ctx, nil, a.ID, model.TierSubagent, g1.ID); !errors.Is(err, ErrUnchanged) {
-		t.Errorf("与主配置相同应是 ErrUnchanged，得到 %v", err)
+	if _, err := s.SetTierTx(ctx, nil, a.ID, model.TierSubagent, g1.ID); !errors.Is(err, ErrTierConflict) {
+		t.Errorf("与主配置相同应是 ErrTierConflict，得到 %v", err)
 	}
 	if _, err := s.SetTierTx(ctx, nil, a.ID, model.TierMain, g1.ID); !errors.Is(err, ErrUnchanged) {
 		t.Errorf("主配置换成相同的组应是 ErrUnchanged，得到 %v", err)

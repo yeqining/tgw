@@ -40,6 +40,8 @@ type API struct {
 	// 设置页里的监听地址不作用于本次运行，看板上会说明。
 	ListenOverride *model.ListenSettings
 	Version        string
+	// Scheduler 是调度器的钩子（停用 agent 前暂停它的任务）；为 nil 时调度器未运行。
+	Scheduler Scheduler
 
 	guard *guard
 	hub   *hub
@@ -101,6 +103,18 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/events", a.listEvents)
 	mux.HandleFunc("GET /api/settings", a.getSettings)
 	mux.HandleFunc("PUT /api/settings", a.putSettings)
+
+	mux.HandleFunc("POST /api/agents/scan", a.scanAgents)
+	mux.HandleFunc("GET /api/agents", a.listAgents)
+	mux.HandleFunc("POST /api/agents", a.createAgent)
+	mux.HandleFunc("GET /api/agents/{id}", a.getAgent)
+	mux.HandleFunc("PATCH /api/agents/{id}", a.patchAgent)
+	mux.HandleFunc("POST /api/agents/{id}/enable", a.enableAgent)
+	mux.HandleFunc("POST /api/agents/{id}/disable", a.disableAgent)
+	mux.HandleFunc("PUT /api/agents/{id}/subagent", a.putSubagent)
+	mux.HandleFunc("DELETE /api/agents/{id}/subagent", a.deleteSubagent)
+	mux.HandleFunc("PUT /api/agents/{id}/main-group", a.putMainGroup)
+	mux.HandleFunc("DELETE /api/agents/{id}", a.deleteAgent)
 	return a.guard.wrap(mux)
 }
 
@@ -150,6 +164,11 @@ func (a *API) NotifyHealth(changes []health.Change) {
 
 // mutate 串行执行一次写操作：数据库 → 刷新快照 → 推送配置变更。
 func (a *API) mutate(w http.ResponseWriter, fn func(ctx context.Context) error) bool {
+	return a.mutateAs(w, "", fn)
+}
+
+// mutateAs 同 mutate，并给 config.changed 带上对象类型（契约第 6 节：agent 的操作 type = "agent"）。
+func (a *API) mutateAs(w http.ResponseWriter, objectType string, fn func(ctx context.Context) error) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ctx := context.Background()
@@ -161,7 +180,11 @@ func (a *API) mutate(w http.ResponseWriter, fn func(ctx context.Context) error) 
 		fail(w, err)
 		return false
 	}
-	a.hub.publish("config.changed", "{}")
+	data := "{}"
+	if objectType != "" {
+		data = `{"type":"` + objectType + `"}`
+	}
+	a.hub.publish("config.changed", data)
 	return true
 }
 

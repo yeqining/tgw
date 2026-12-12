@@ -14,8 +14,10 @@ import (
 // 永远在同一个事务里完成，保证不变式「Key 绑定的组恰好等于各档 token_group_id 的集合」。
 
 var (
-	// ErrUnchanged 表示指定的组与当前相同，或两档指定了同一个组（contracts 2.4 节，group_unchanged）。
-	ErrUnchanged = errors.New("两档不能相同，或与当前的组相同")
+	// ErrUnchanged 表示指定的组与这一档当前使用的组相同，没有变化（contracts 2.4 节，group_unchanged）。
+	ErrUnchanged = errors.New("这一档已经使用这个 token group")
+	// ErrTierConflict 表示两档指定了同一个组（contracts 2.4 节，group_unchanged 的另一种情形，消息不同）。
+	ErrTierConflict = errors.New("两档不能相同，请先清除或修改子 agent 配置")
 	// ErrSubagentUnsupported 表示这种 agent 不支持子 agent 配置（contracts 2.4 节）。
 	ErrSubagentUnsupported = errors.New("这种 agent 不支持子 agent 配置")
 	// ErrAgentDisabled 表示对未启用的 agent 做只有启用后才能做的操作（contracts 2.4 节）。
@@ -464,7 +466,7 @@ func setTierTx(ctx context.Context, tx *sql.Tx, s *Store, agentID int64, tier mo
 		return nil, err
 	}
 	if otherGroup.Valid && otherGroup.Int64 == groupID {
-		return nil, ErrUnchanged
+		return nil, ErrTierConflict
 	}
 	// 与当前相同 → 没有变化
 	var cur sql.NullInt64
@@ -513,4 +515,35 @@ func deleteTierTx(ctx context.Context, tx *sql.Tx, agentID int64, tier model.Age
 		return ErrNotFound
 	}
 	return syncKeyGroupsTx(ctx, tx, agentID)
+}
+
+// TierUsage 是一档配置的累计用量：该 agent 的 Key 下、token_group_id 等于这一档 groupId 的调用记录之和
+// （contracts/dashboard-api.md 2.2；父、子分开计，规格 SC-116）。
+type TierUsage struct {
+	Requests     int64 `json:"requests"`
+	InputTokens  int64 `json:"inputTokens"`
+	OutputTokens int64 `json:"outputTokens"`
+}
+
+// TierUsage 汇总某一档的用量。
+func (s *Store) TierUsage(ctx context.Context, keyID, groupID int64) (TierUsage, error) {
+	var u TierUsage
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+		FROM calls WHERE key_id = ? AND token_group_id = ?`, keyID, groupID).Scan(&u.Requests, &u.InputTokens, &u.OutputTokens)
+	return u, err
+}
+
+// RunningCount 返回某个 agent 当前执行中的任务数（规格 FR-133，agent 页显示并发占用）。
+func (s *Store) RunningCount(ctx context.Context, agentID *int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE state = 'running' AND agent_id IS ?", agentID).Scan(&n)
+	return n, err
+}
+
+// ActiveTasksForAgent 返回指定某个 agent 的非终态任务数（删除登记前的检查：仍有非终态任务指定它时拒绝）。
+func (s *Store) ActiveTasksForAgent(ctx context.Context, agentID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE agent_id = ?
+		AND state NOT IN ('done', 'failed', 'cancelled')`, agentID).Scan(&n)
+	return n, err
 }

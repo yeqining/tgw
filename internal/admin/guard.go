@@ -91,9 +91,37 @@ func writeError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": msg}})
 }
 
+// writeErrorExtra 同 writeError，并在 error 对象里附加字段。
+func writeErrorExtra(w http.ResponseWriter, status int, code, msg string, extra map[string]any) {
+	e := map[string]any{"code": code, "message": msg}
+	for k, v := range extra {
+		e[k] = v
+	}
+	writeJSON(w, status, map[string]any{"error": e})
+}
+
+// codedErr 是带接口错误码的错误（v0.2 的语义错误：unattended_ack_required、agent_in_use、group_unchanged 等）。
+type codedErr struct {
+	status int
+	code   string
+	msg    string
+	// extra 是附加在 error 对象里的字段（如 group_invalid 的可用 token group 列表）。
+	extra map[string]any
+}
+
+func (e *codedErr) Error() string { return e.msg }
+
+// coded 构造一个带错误码的错误。
+func coded(status int, code, msg string) error {
+	return &codedErr{status: status, code: code, msg: msg}
+}
+
 // fail 把内部错误翻译成接口错误。
 func fail(w http.ResponseWriter, err error) {
+	var ce *codedErr
 	switch {
+	case errors.As(err, &ce):
+		writeErrorExtra(w, ce.status, ce.code, ce.msg, ce.extra)
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "记录不存在")
 	case errors.Is(err, store.ErrConflict):

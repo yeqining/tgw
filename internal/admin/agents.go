@@ -1,0 +1,479 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"tgw/internal/agent"
+	"tgw/internal/crypto"
+	"tgw/internal/model"
+	"tgw/internal/store"
+)
+
+// Scheduler 是调度器暴露给接口层的钩子：停用 agent 前先暂停它正在执行的任务（规格 FR-104）。
+// 调度器在启动时把它注入；为 nil 时（调度器未运行）停用只吊销 Key。
+type Scheduler interface {
+	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为 queued（保留会话标识）。
+	PauseAgentFor(ctx context.Context, agentID int64) error
+}
+
+// agentView 是 agent 对象（contracts/dashboard-api.md 2.2）。
+type agentView struct {
+	ID               int64        `json:"id"`
+	Kind             string       `json:"kind"`
+	Name             string       `json:"name"`
+	SupportsSubagent bool         `json:"supportsSubagent"`
+	ExePath          string       `json:"exePath"`
+	Version          string       `json:"version"`
+	Enabled          bool         `json:"enabled"`
+	UnattendedAck    bool         `json:"unattendedAck"`
+	CmdTemplate      string       `json:"cmdTemplate"`
+	MaxRunMS         *int64       `json:"maxRunMs"`
+	MaxConcurrent    *int         `json:"maxConcurrent"`
+	BaseURL          string       `json:"baseUrl"`
+	Key              *agentKeyRef `json:"key"`
+	Main             *tierView    `json:"main"`
+	Subagent         *tierView    `json:"subagent"`
+	RunningCount     int          `json:"runningCount"`
+	CreatedAt        int64        `json:"createdAt"`
+	UpdatedAt        int64        `json:"updatedAt"`
+}
+
+type agentKeyRef struct {
+	ID     int64  `json:"id"`
+	Name   string `json:"name"`
+	Hint   string `json:"hint"`
+	Status string `json:"status"`
+}
+
+type tierView struct {
+	GroupID    int64           `json:"groupId"`
+	GroupLabel string          `json:"groupLabel"`
+	ModelName  string          `json:"modelName"`
+	Usage      store.TierUsage `json:"usage"`
+}
+
+// groupInfo 是 group_invalid 错误里附带的可用 token group（contracts 2.3）。
+// token group 没有独立的名称，Label 取它的模型名（全局唯一）。
+type groupInfo struct {
+	ID        int64  `json:"id"`
+	Label     string `json:"label"`
+	ModelName string `json:"modelName"`
+}
+
+func (a *API) agentView(ctx context.Context, snap *model.Snapshot, p *model.AgentProfile) *agentView {
+	v := &agentView{
+		ID: p.ID, Kind: string(p.Kind), Name: p.Name, SupportsSubagent: p.SupportsSubagent(),
+		ExePath: p.ExePath, Version: p.Version, Enabled: p.Enabled, UnattendedAck: p.UnattendedAck,
+		CmdTemplate: p.CmdTemplate, MaxRunMS: p.MaxRunMS, MaxConcurrent: p.MaxConcurrent, BaseURL: p.BaseURL,
+		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+		Main: &tierView{},
+	}
+	if p.KeyID != nil {
+		if k := snap.Keys[*p.KeyID]; k != nil {
+			v.Key = &agentKeyRef{ID: k.ID, Name: k.Name, Hint: k.KeyHint, Status: string(k.Status)}
+		}
+	}
+	tiers, _ := a.Store.TiersOf(ctx, p.ID)
+	for _, tr := range tiers {
+		tv := a.tierView(ctx, p, tr)
+		if tr.Tier == model.TierMain {
+			v.Main = tv
+		} else {
+			v.Subagent = tv
+		}
+	}
+	v.RunningCount, _ = a.Store.RunningCount(ctx, &p.ID)
+	return v
+}
+
+func (a *API) tierView(ctx context.Context, p *model.AgentProfile, tr model.AgentTier) *tierView {
+	tv := &tierView{GroupID: tr.TokenGroupID}
+	if g := a.Snap.Load().Groups[tr.TokenGroupID]; g != nil {
+		tv.GroupLabel, tv.ModelName = g.ModelName, g.ModelName
+	}
+	if p.KeyID != nil {
+		tv.Usage, _ = a.Store.TierUsage(ctx, *p.KeyID, tr.TokenGroupID)
+	}
+	return tv
+}
+
+// groupInvalid 构造 group_invalid 错误，附带当前可用的 token group 列表。
+func (a *API) groupInvalid(msg string) error {
+	snap := a.Snap.Load()
+	ids := make([]int64, 0, len(snap.Groups))
+	for id := range snap.Groups {
+		ids = append(ids, id)
+	}
+	sortInts(ids)
+	list := make([]groupInfo, 0, len(ids))
+	for _, id := range ids {
+		g := snap.Groups[id]
+		list = append(list, groupInfo{ID: g.ID, Label: g.ModelName, ModelName: g.ModelName})
+	}
+	if len(list) == 0 {
+		msg += "（数据库里还没有 token group，请先到 token group 页建一个）"
+	}
+	return &codedErr{status: http.StatusUnprocessableEntity, code: "group_invalid", msg: msg, extra: map[string]any{"groups": list}}
+}
+
+// scanAgents 扫描本机（contracts 2.1）。请求可带 paths 覆盖本次扫描范围；默认用设置里的 scanPaths 加 PATH。
+func (a *API) scanAgents(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[struct {
+		Paths []string `json:"paths"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	// 默认范围：PATH + 设置里的 scanPaths + 登记表的候选位置；请求带 paths 时覆盖（只扫给出的目录）
+	paths := req.Paths
+	if len(paths) == 0 {
+		paths = pathList()
+		paths = append(paths, a.Snap.Load().Settings.Schedule.ScanPaths...)
+		for _, ki := range agent.Kinds() {
+			paths = append(paths, ki.Candidates()...)
+		}
+	}
+	found := agent.Scan(r.Context(), agent.ScanOptions{Paths: paths})
+	list, _ := a.Store.ListAgents(r.Context())
+	registered := []int64{}
+	for _, p := range list {
+		registered = append(registered, p.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"found": found, "registered": registered})
+}
+
+// pathList 返回 PATH 里的目录（按顺序）。
+func pathList() []string { return filepath.SplitList(os.Getenv("PATH")) }
+
+func (a *API) listAgents(w http.ResponseWriter, r *http.Request) {
+	snap := a.Snap.Load()
+	list, err := a.Store.ListAgents(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := []*agentView{}
+	for _, p := range list {
+		out = append(out, a.agentView(r.Context(), snap, p))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *API) getAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	p, err := a.Store.GetAgent(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.agentView(r.Context(), a.Snap.Load(), p))
+}
+
+// agentReq 是登记与修改的请求体。
+type agentReq struct {
+	Kind          *string `json:"kind"`
+	Name          *string `json:"name"`
+	ExePath       *string `json:"exePath"`
+	Version       *string `json:"version"`
+	CmdTemplate   *string `json:"cmdTemplate"`
+	MaxRunMS      *int64  `json:"maxRunMs"`
+	MaxConcurrent *int    `json:"maxConcurrent"`
+}
+
+func (a *API) createAgent(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[agentReq](w, r)
+	if !ok {
+		return
+	}
+	if req.Kind == nil || req.Name == nil || req.ExePath == nil {
+		writeError(w, http.StatusBadRequest, "missing_fields", "登记 agent 需要 kind、name 与 exePath")
+		return
+	}
+	if !model.AgentKind(*req.Kind).Valid() {
+		writeError(w, http.StatusBadRequest, "unknown_kind", "未知的 agent 种类")
+		return
+	}
+	var created *model.AgentProfile
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		p, err := a.Store.CreateAgent(ctx, store.AgentInput{Kind: model.AgentKind(*req.Kind), Name: *req.Name,
+			ExePath: *req.ExePath, Version: deref(req.Version), CmdTemplate: deref(req.CmdTemplate),
+			MaxRunMS: req.MaxRunMS, MaxConcurrent: req.MaxConcurrent})
+		if err != nil {
+			return err
+		}
+		created = p
+		configEvent(ctx, a.Store, a.Clock.Now(), "created", "agent", p.ID, p.Name)
+		return nil
+	}) {
+		return
+	}
+	writeJSON(w, http.StatusCreated, a.agentView(r.Context(), a.Snap.Load(), created))
+}
+
+func (a *API) patchAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	req, ok := decode[agentReq](w, r)
+	if !ok {
+		return
+	}
+	var updated *model.AgentProfile
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		cur, err := a.Store.GetAgent(ctx, id)
+		if err != nil {
+			return err
+		}
+		p, err := a.Store.UpdateAgent(ctx, id, store.AgentInput{Name: derefOr(req.Name, cur.Name),
+			CmdTemplate: derefOr(req.CmdTemplate, cur.CmdTemplate), MaxRunMS: derefOrPtr(req.MaxRunMS, cur.MaxRunMS),
+			MaxConcurrent: derefOrIntPtr(req.MaxConcurrent, cur.MaxConcurrent)})
+		if err != nil {
+			return err
+		}
+		updated = p
+		configEvent(ctx, a.Store, a.Clock.Now(), "updated", "agent", p.ID, p.Name)
+		return nil
+	}) {
+		return
+	}
+	writeJSON(w, http.StatusOK, a.agentView(r.Context(), a.Snap.Load(), updated))
+}
+
+func derefOr(s *string, def string) string {
+	if s == nil {
+		return def
+	}
+	return *s
+}
+
+func derefOrPtr(v *int64, def *int64) *int64 {
+	if v == nil {
+		return def
+	}
+	return v
+}
+
+func derefOrIntPtr(v *int, def *int) *int {
+	if v == nil {
+		return def
+	}
+	return v
+}
+
+// enableAgent 启用 agent（contracts 2.3）：必须带 ackUnattended 与 mainGroupId。成功时响应含 Key 明文——仅此一次。
+func (a *API) enableAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	req, ok := decode[struct {
+		AckUnattended bool   `json:"ackUnattended"`
+		MainGroupID   *int64 `json:"mainGroupId"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if !req.AckUnattended {
+		writeError(w, http.StatusUnprocessableEntity, "unattended_ack_required", "启用 agent 前必须确认无人值守的风险（agent 将跳过它自身的权限确认运行）")
+		return
+	}
+	if req.MainGroupID == nil || !a.groupExists(*req.MainGroupID) {
+		fail(w, a.groupInvalid("主配置的 token group 缺省或不存在"))
+		return
+	}
+	var (
+		updated *model.AgentProfile
+		plain   string
+	)
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		// 接入地址由 TGW 自己决定（本进程的监听地址），不接受请求体里的值：agent 在本机运行，
+		// 把它指向别的网关等于把 Key 交给别人。
+		p, plaintext, err := a.Store.EnableAgent(ctx, id, store.EnableAgentInput{AckUnattended: true,
+			MainGroupID: *req.MainGroupID, BaseURL: a.gatewayBaseURL()})
+		if err != nil {
+			return err
+		}
+		updated, plain = p, plaintext
+		configEvent(ctx, a.Store, a.Clock.Now(), "enabled", "agent", p.ID, p.Name)
+		return nil
+	}) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": updated.ID, "enabled": true, "baseUrl": updated.BaseURL,
+		"keyPlaintext": plain, "keyHint": crypto.Hint(plain),
+	})
+}
+
+// gatewayBaseURL 返回交给 agent 的接入地址：本进程实际监听的地址与端口。监听在通配地址上时
+// 用回环地址（agent 与 TGW 在同一台机器上运行，与启动时打印的看板地址同一规则）。
+func (a *API) gatewayBaseURL() string {
+	addr, port, _ := a.Listen()
+	if addr == "" || addr == "0.0.0.0" || addr == "::" || addr == "[::]" {
+		addr = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(addr, strconv.Itoa(port))
+}
+
+// disableAgent 停用 agent：先让调度器暂停它正在执行的任务（FR-104），再吊销 Key。
+func (a *API) disableAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		if a.Scheduler != nil {
+			if err := a.Scheduler.PauseAgentFor(ctx, id); err != nil {
+				return err
+			}
+		}
+		if err := a.Store.DisableAgent(ctx, id); err != nil {
+			return err
+		}
+		configEvent(ctx, a.Store, a.Clock.Now(), "disabled", "agent", id, "")
+		return nil
+	}) {
+		return
+	}
+	updated, err := a.Store.GetAgent(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.agentView(r.Context(), a.Snap.Load(), updated))
+}
+
+// groupExists 报告某个 token group 是否存在。
+func (a *API) groupExists(id int64) bool { return a.Snap.Load().Groups[id] != nil }
+
+// setTier 设置某一档的 token group（contracts 2.4 的两个 PUT）。
+func (a *API) setTier(w http.ResponseWriter, r *http.Request, id int64, tier model.AgentTierName, groupID int64) {
+	if !a.groupExists(groupID) {
+		fail(w, a.groupInvalid("token group 不存在"))
+		return
+	}
+	var updated *model.AgentProfile
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		p, err := a.Store.SetTierTx(ctx, nil, id, tier, groupID)
+		if err != nil {
+			return a.translateAgentErr(err)
+		}
+		updated = p
+		configEvent(ctx, a.Store, a.Clock.Now(), "tier_set", "agent", p.ID, p.Name)
+		return nil
+	}) {
+		return
+	}
+	writeJSON(w, http.StatusOK, a.agentView(r.Context(), a.Snap.Load(), updated))
+}
+
+// translateAgentErr 把存储层的语义错误翻译成接口错误码（contracts 2.4、第 5 节）。
+func (a *API) translateAgentErr(err error) error {
+	switch {
+	case errors.Is(err, store.ErrTierConflict):
+		return coded(http.StatusConflict, "group_unchanged", "两档不能相同，请先清除或修改子 agent 配置")
+	case errors.Is(err, store.ErrUnchanged):
+		return coded(http.StatusConflict, "group_unchanged", "这一档已经使用这个 token group，没有变化")
+	case errors.Is(err, store.ErrAgentDisabled):
+		return coded(http.StatusConflict, "agent_disabled", "只能对已启用的 agent 操作，请先启用它")
+	case errors.Is(err, store.ErrSubagentUnsupported):
+		return coded(http.StatusUnprocessableEntity, "subagent_unsupported", "这种 agent 不支持子 agent 配置")
+	}
+	return err
+}
+
+func (a *API) putSubagent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	req, ok := decode[struct {
+		GroupID *int64 `json:"groupId"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if req.GroupID == nil {
+		fail(w, a.groupInvalid("请指定子 agent 配置的 token group"))
+		return
+	}
+	a.setTier(w, r, id, model.TierSubagent, *req.GroupID)
+}
+
+func (a *API) putMainGroup(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	req, ok := decode[struct {
+		GroupID *int64 `json:"groupId"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if req.GroupID == nil {
+		fail(w, a.groupInvalid("请指定主配置的 token group"))
+		return
+	}
+	a.setTier(w, r, id, model.TierMain, *req.GroupID)
+}
+
+func (a *API) deleteSubagent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		if err := a.Store.DeleteTierTx(ctx, nil, id, model.TierSubagent); err != nil {
+			return err
+		}
+		configEvent(ctx, a.Store, a.Clock.Now(), "subagent_cleared", "agent", id, "")
+		return nil
+	}) {
+		return
+	}
+	updated, err := a.Store.GetAgent(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.agentView(r.Context(), a.Snap.Load(), updated))
+}
+
+// deleteAgent 删除登记：已启用的需先停用；仍有非终态任务指定它时拒绝（agent_in_use）。
+func (a *API) deleteAgent(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
+		n, err := a.Store.ActiveTasksForAgent(ctx, id)
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return coded(http.StatusConflict, "agent_in_use", "仍有未结束的任务指定了这个 agent，请先取消或等待它们结束")
+		}
+		if err := a.Store.DeleteAgent(ctx, id); err != nil {
+			if errors.Is(err, store.ErrAgentEnabled) {
+				return coded(http.StatusConflict, "agent_enabled", "已启用的 agent 不能删除，请先停用")
+			}
+			return err
+		}
+		configEvent(ctx, a.Store, a.Clock.Now(), "deleted", "agent", id, "")
+		return nil
+	}) {
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
