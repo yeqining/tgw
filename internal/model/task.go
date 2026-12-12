@@ -135,10 +135,12 @@ func (k QuotaKind) Valid() bool {
 	return k == QuotaKeyThreshold || k == QuotaNoUpstream || k == QuotaUpstreamQuota
 }
 
-// 任务事件的来源（data-model.md 2.5 节）。
+// 任务事件的来源（data-model.md 2.5 节）。SourceRestart 是系统自己的一种：进程重启后把执行中的任务
+// 放回排队——它不是重试，不消耗自动重试机会（FR-126）。
 const (
-	SourceAuto = "auto"
-	SourceUser = "user"
+	SourceAuto    = "auto"
+	SourceUser    = "user"
+	SourceRestart = "restart"
 )
 
 // AgentTier 是 agent 的一档配置：这一档用哪个 token group（data-model.md 2.2b）。

@@ -183,12 +183,18 @@ func New(o Options) *Scheduler {
 	}
 }
 
-// Start 启动事件循环。重复调用无事。
+// Start 启动事件循环，并立刻跑第一轮调度。重复调用无事。
+//
+// 第一轮必须由 Start 自己发起：循环起来后只是阻塞在 select 上等事件。启动恢复（Recover）把被打断的
+// 任务放回了排队、上次进程留下的等待额度任务也可能已经到了重试时刻——这些都不会产生事件。
+// 不主动跑一轮的话，它们要等到下一件不相关的事（新的提交、使用者的操作）才会被处理；
+// 队列里只有它们时就一直躺在库里。
 func (s *Scheduler) Start() {
 	s.startOnce.Do(func() {
 		s.monoBase = s.clock.Mono()
 		s.wg.Add(1)
 		go s.loop()
+		s.kickNow()
 	})
 }
 

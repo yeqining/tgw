@@ -38,12 +38,8 @@ func (s *Scheduler) finish(taskID int64) {
 	} else if rt.stop == stopTimeout {
 		timedOut = true
 	}
-	// 会话标识：适配器从输出流里取到的优先；取不到时沿用任务上已有的
-	if sid := rt.parser.SessionID(); sid != "" {
-		_ = s.store.SetSessionTx(ctx, nil, taskID, &sid)
-		rt.task.SessionID = &sid
-	}
-
+	// 会话标识由 conclude 在同一个事务里写（见 sessionLost）
+	sid := rt.parser.SessionID()
 	v := classify(classifyInput{
 		Stop:     rt.stop,
 		TimedOut: timedOut,
@@ -56,6 +52,8 @@ func (s *Scheduler) finish(taskID int64) {
 		exit:       exit,
 		tail:       tail,
 		wasBlocked: rt.wasBlocked,
+		sessionID:  sid,
+		stopped:    rt.stop != "",
 	})
 	s.busyDone()
 	s.maybeFinishShutdown()
@@ -68,6 +66,10 @@ type finishExtra struct {
 	tail   string
 	// wasBlocked 表示这次执行启动前任务在阻塞集合里（启动时 quota_blocked 被置 0，所以要事先记下）。
 	wasBlocked bool
+	// sessionID 是适配器从这次执行的输出流里取到的会话标识；空串表示没取到。
+	sessionID string
+	// stopped 为真表示进程是被调度器终止的（暂停、让路、重启、超时），不是自己退出的。
+	stopped bool
 }
 
 // conclude 按判定结果迁移任务并写完执行记录。无论进程有没有起来都走这里。
@@ -82,10 +84,9 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	ctx := context.Background()
 
 	reason := v.Reason
-	if v.Failed && reason != "" && ex.tail != "" {
-		reason += "；输出末尾：" + tailExcerpt(ex.tail)
-	}
 	var next model.TaskState
+	// source 是这次迁移的来源：默认 auto；进程重启后的回排队标 restart（存储层据此不把它当自动重试）
+	source := model.SourceAuto
 	switch {
 	case v.EndReason == model.RunSuccess:
 		next = model.TaskDone
@@ -100,7 +101,9 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	case v.EndReason == model.RunYielded:
 		next = model.TaskYielding
 	case v.EndReason == model.RunRestart:
+		// 正常关闭：执行中的任务回排队，不是重试，不消耗自动重试机会（FR-126）
 		next = model.TaskQueued
+		source = model.SourceRestart
 	default: // agent_failed、timeout
 		// 回排队还是转失败由 auto_retry_count 决定（FR-144）；读不到任务时按「转失败」处理，
 		// 执行记录仍然要结束（下面的事务不依赖这次读取）
@@ -115,8 +118,13 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		}
 		reason = v.Reason
 	}
+	// 其他失败的原因附上输出末尾（规格边界情况：原因记录退出码与输出末尾）。
+	// 放在 switch 之后：上面各分支会给 reason 重新赋值，先拼会被覆盖掉。
+	if v.Failed && reason != "" && ex.tail != "" {
+		reason += "；输出末尾：" + tailExcerpt(ex.tail)
+	}
 
-	// 一次事务：结束执行记录 + 迁移任务 + 累计用量（data-model.md 第 5 节：迁移与字段修改、事件插入同一个事务）
+	// 一次事务：结束执行记录 + 迁移任务 + 累计用量 + 会话标识（data-model.md 第 5 节：迁移与字段修改、事件插入同一个事务）
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{
 			EndReason:    v.EndReason,
@@ -128,10 +136,13 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		}); err != nil && !errors.Is(err, store.ErrRunFinished) {
 			return err
 		}
-		if _, err := s.store.TransitionTx(ctx, tx, t.ID, next, reason, model.SourceAuto); err != nil {
+		if _, err := s.store.TransitionTx(ctx, tx, t.ID, next, reason, source); err != nil {
 			return fmt.Errorf("迁移 %d 到 %s：%w", t.ID, next, err)
 		}
-		return s.store.AddTaskTokensTx(ctx, tx, t.ID, ex.tokens)
+		if err := s.store.AddTaskTokensTx(ctx, tx, t.ID, ex.tokens); err != nil {
+			return err
+		}
+		return s.writeSessionTx(ctx, tx, t, run, ex)
 	})
 	if err != nil {
 		slogErr("结束执行失败", "task", t.ID, "run", run.RunID, "err", err)
@@ -147,6 +158,27 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 			s.pauseForBlocker(t.ID)
 		}
 	}
+}
+
+// writeSessionTx 记录这次执行后的会话标识（FR-123）：
+//
+//   - agent 在输出流里报了会话标识 → 以它为准（续接成功时可能已变）。
+//   - 没报：这次执行是带着旧会话标识续接的（run.Resumed），且进程是自己退出的 → 续接失败，会话已丢失。
+//     清空任务上的会话标识，下一次执行从头开始，并写事件「会话已丢失，重新开始」。
+//   - 没报，且进程是被调度器终止的（暂停、让路、重启、超时）→ 不算丢失：输出流可能没来得及报会话标识，
+//     旧会话仍然有效，保留它以便之后续接。
+//   - 没报，且这次执行本来就不是续接 → 什么都没有，保持为空。
+func (s *Scheduler) writeSessionTx(ctx context.Context, tx *sql.Tx, t *model.Task, run *model.TaskRun, ex finishExtra) error {
+	if ex.sessionID != "" {
+		return s.store.SetSessionTx(ctx, tx, t.ID, &ex.sessionID)
+	}
+	if !run.Resumed || t.SessionID == nil || ex.stopped {
+		return nil
+	}
+	if err := s.store.SetSessionTx(ctx, tx, t.ID, nil); err != nil {
+		return err
+	}
+	return s.store.AddTaskEventTx(ctx, tx, t.ID, "会话已丢失，重新开始")
 }
 
 // tailExcerpt 取输出末尾的最后几行，写进失败原因（规格边界情况：原因记录退出码与输出末尾）。

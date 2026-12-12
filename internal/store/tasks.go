@@ -183,6 +183,8 @@ var allowedTransitions = map[model.TaskState][]model.TaskState{
 //   - failed → queued 只能由使用者触发（手动重试）；
 //   - running → queued（自动重试）要求 auto_retry_count = 0；running → failed（其他失败）要求 auto_retry_count = 1。
 //
+// running → queued 还有第二种来源：进程重启后的启动恢复（data-model 第 5 节）。它不是重试，不受
+// auto_retry_count 约束（FR-126：重启不消耗自动重试机会），也不改计数——调用方用 SourceRestart 标明。
 // 其余行自动与使用者都可触发。
 func transitionAllowed(cur *model.Task, to model.TaskState, source string) bool {
 	from := cur.State
@@ -191,6 +193,9 @@ func transitionAllowed(cur *model.Task, to model.TaskState, source string) bool 
 	}
 	if from == model.TaskFailed && source != model.SourceUser {
 		return false
+	}
+	if from == model.TaskRunning && to == model.TaskQueued && source == model.SourceRestart {
+		return true
 	}
 	if from == model.TaskRunning && (to == model.TaskQueued || to == model.TaskFailed) {
 		return cur.AutoRetryCount == map[model.TaskState]int{model.TaskQueued: 0, model.TaskFailed: 1}[to]
@@ -234,7 +239,7 @@ func transitionTx(ctx context.Context, tx *sql.Tx, id int64, to model.TaskState,
 		return nil, fmt.Errorf("%w：%s → %s", ErrInvalidTransition, cur.State, to)
 	}
 	next := *cur
-	applyTransition(cur, &next, to, reason, now, retryMS)
+	applyTransition(cur, &next, to, reason, source, now, retryMS)
 	if err := writeTransition(ctx, tx, &next); err != nil {
 		return nil, err
 	}
@@ -256,7 +261,8 @@ func (s *Store) retryIntervalMS(ctx context.Context) int64 {
 
 // applyTransition 按 3.1 节的表修改字段。cur 是迁移前的任务，next 是迁移后的（已复制），now 是迁移时刻。
 // retryMS 是调度设置里的 retryIntervalMs，只在进入 waiting_quota 时用到。
-func applyTransition(cur, next *model.Task, to model.TaskState, reason string, now, retryMS int64) {
+// source 用来区分 running → queued 的两种来源：自动重试改 auto_retry_count，进程重启（SourceRestart）不改。
+func applyTransition(cur, next *model.Task, to model.TaskState, reason, source string, now, retryMS int64) {
 	from := cur.State
 	// 离开某个状态：把「现在 − state_since」加到该状态的累计字段上
 	switch from {
@@ -280,8 +286,11 @@ func applyTransition(cur, next *model.Task, to model.TaskState, reason string, n
 			// 重试时刻已到 / 使用者点立即重试：next_retry_at 清空
 			next.NextRetryAt = nil
 		case model.TaskRunning:
-			// 其他失败的自动重试：auto_retry_count 0 → 1（第二次失败直接转 failed，不走这里）
-			next.AutoRetryCount = 1
+			// 其他失败的自动重试：auto_retry_count 0 → 1（第二次失败直接转 failed，不走这里）。
+			// 进程重启后的回排队（SourceRestart）不是重试：计数保持不变，next_retry_at 本来就为空
+			if source != model.SourceRestart {
+				next.AutoRetryCount = 1
+			}
 		case model.TaskFailed:
 			// 使用者点重试：auto_retry_count = 0；manual_retry_count 加 1；queued_at = 现在
 			next.AutoRetryCount = 0
@@ -680,6 +689,26 @@ func (s *Store) DeleteTaskEventsBefore(ctx context.Context, before int64) (int64
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// AddTaskEventTx 只追加一条事件，不改任务的状态（记录执行期间发生的事实，例如「会话已丢失，重新开始」）。
+// from_state 与 to_state 都填任务当前的状态。tx 为 nil 时自己开事务。
+func (s *Store) AddTaskEventTx(ctx context.Context, tx *sql.Tx, id int64, reason string) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(addTaskEventTx(ctx, tx, id, reason, s.Now()))
+}
+
+func addTaskEventTx(ctx context.Context, tx *sql.Tx, id int64, reason string, now int64) error {
+	var state model.TaskState
+	if err := tx.QueryRowContext(ctx, "SELECT state FROM tasks WHERE id = ?", id).Scan(&state); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
+		VALUES (?, ?, ?, ?, ?, ?)`, id, now, state, state, reason, model.SourceAuto)
+	return err
 }
 
 // writeTransition 把迁移后的全部可变字段写回。

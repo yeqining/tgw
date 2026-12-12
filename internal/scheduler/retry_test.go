@@ -45,7 +45,7 @@ func TestRetryEntersWaiting(t *testing.T) {
 	}
 	ts.Drain()
 	for _, n := range []string{"b", "c", "d"} {
-		if ts.log.proc(n) == nil {
+		if ts.log.lastOf("full:"+n) == nil {
 			t.Errorf("等待额度的任务不应占用执行位：%q 没被启动", n)
 		}
 	}
@@ -98,7 +98,7 @@ func TestRetryDueResumesSession(t *testing.T) {
 	task := ts.submit("a", model.TaskMedium)
 	ts.Drain()
 	// 第一次执行报告过会话标识，然后额度不足中断
-	ts.log.proc("a").say(`{"type":"system","subtype":"init","session_id":"sess-a"}`)
+	ts.lastProc("a").say(`{"type":"system","subtype":"init","session_id":"sess-a"}`)
 	ts.quotaExit("a")
 	due := *ts.task(task.ID).NextRetryAt
 
@@ -334,7 +334,7 @@ func TestRetrySurvivesRestart(t *testing.T) {
 	ts.Start()
 	task := ts.submit("a", model.TaskMedium)
 	ts.Drain()
-	ts.log.proc("a").say(`{"type":"system","subtype":"init","session_id":"sess-a"}`)
+	ts.lastProc("a").say(`{"type":"system","subtype":"init","session_id":"sess-a"}`)
 	ts.quotaExit("a")
 	before := ts.task(task.ID)
 	if before.State != model.TaskWaitingQuota || before.NextRetryAt == nil {
@@ -373,6 +373,63 @@ func (ts *testSched) restart() {
 	}
 	ts.sched.Start()
 	ts.t.Cleanup(func() { _ = ts.sched.Close() })
+}
+
+// waitStartsAfterRestart 等任务在重启后被调度器启动，**中途不递交任何事件**。
+// Start 只「请求」跑第一轮，不保证测试读到状态时它已经跑完，所以要等；而「等」本身不能是 Tick/Drain
+// ——那等于测试替调度器跑了第一轮，就测不出「启动后没人触发调度」这类缺陷（见 TestRestartRunsFirstPass）。
+func (ts *testSched) waitRunning(prompt string) *model.Task {
+	ts.t.Helper()
+	return ts.waitTask(prompt, func(got *model.Task) bool { return got.State == model.TaskRunning }, "进入 running")
+}
+
+// TestRestartRunsFirstPass：进程重启后，恢复到排队的任务由调度器自己启动，不需要任何外部事件。
+// 这是 SC-103「重启后一切恢复」的前提。循环起来后只是阻塞在 select 上等事件，而启动恢复
+// （Recover）把任务放回排队这件事不产生事件——Start 必须自己跑第一轮，否则任务要等到下一件
+// 不相关的事（新的提交、使用者的操作）才会被处理，队列里只有它时就一直躺在库里。
+func TestRestartRunsFirstPass(t *testing.T) {
+	ts := newTestSched(t)
+	ts.Start()
+	task := ts.submit("a", model.TaskMedium)
+	ts.Drain()
+	// 正常关闭：执行中的任务回到排队
+	if err := ts.sched.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ts.restart()
+	// 中途不递交任何事件（不 Tick、不 Drain），只等调度器自己的推送
+	if got := ts.waitRunning("a"); got.State != model.TaskRunning {
+		t.Fatalf("重启后恢复的任务应由调度器自己启动，得到 %s", got.State)
+	}
+	if n := len(ts.runs(task.ID)); n != 2 {
+		t.Errorf("重启后应新建一条执行记录（共 2 条），得到 %d", n)
+	}
+}
+
+// TestRestartRunsDueRetry：重启时已经过了重试时刻的等待额度任务，同样由第一轮调度启动（不需要外部事件）。
+func TestRestartRunsDueRetry(t *testing.T) {
+	ts := newTestSched(t)
+	if err := ts.setSchedule(shortIntervals); err != nil {
+		t.Fatal(err)
+	}
+	ts.Start()
+	ts.submit("a", model.TaskMedium)
+	ts.Drain()
+	ts.saySession("a", "sess-a")
+	ts.quotaExit("a")
+	// 关机期间时间过去了，早已过了重试时刻
+	if err := ts.sched.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ts.advance(30 * time.Minute)
+	ts.restart()
+	// 中途不递交任何事件
+	if got := ts.waitRunning("a"); got.State != model.TaskRunning {
+		t.Fatalf("重启后已到期的重试应由调度器自己启动，得到 %s", got.State)
+	}
+	if args := ts.log.args(1); !hasArgPair(args, "--resume", "sess-a") {
+		t.Errorf("重启后的重试应续接会话，得到 %v", args)
+	}
 }
 
 // TestRetryAfterQuotaRestored 覆盖场景 11：等待期间额度补足 → 下一次重试推进到完成。

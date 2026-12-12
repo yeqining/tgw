@@ -110,28 +110,32 @@ func (p *fakeProc) terminated() bool {
 
 // procLog 记录调度器每次启动进程时的 Spec 与对应的假进程。
 // Options.Start 的签名里没有任务编号，所以按提示词（Args 的最后一个位置参数）对应任务。
+// procs 记每个完整提示词按启动先后排列的假进程：同一个任务被重试时会启动多次。
 type procLog struct {
 	mu    sync.Mutex
 	specs []taskexec.Spec
-	procs map[string]*fakeProc
-	// failNext 非空时下一次启动返回这个错误（模拟进程起不来）。
-	failNext error
+	procs map[string][]*fakeProc
+	// failures 记「完整提示词 → 还要失败的启动次数」：某个任务接下来这几次启动返回 errStartFailed
+	// （模拟进程起不来），每次失败减 1，减到 0 删除。按任务定向，见 failStarts。
+	failures map[string]int
 }
-
-func newProcLog() *procLog { return &procLog{procs: map[string]*fakeProc{}} }
 
 // start 是 Options.Start 的假实现。
 func (l *procLog) start(_ context.Context, spec taskexec.Spec) (taskexec.Process, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.failNext != nil {
-		err := l.failNext
-		l.failNext = nil
-		return nil, err
+	key := promptOf(spec)
+	if n := l.failures[key]; n > 0 {
+		if n <= 1 {
+			delete(l.failures, key)
+		} else {
+			l.failures[key] = n - 1
+		}
+		return nil, errStartFailed
 	}
 	p := newFakeProc()
 	l.specs = append(l.specs, spec)
-	l.procs[promptOf(spec)] = p
+	l.procs[key] = append(l.procs[key], p)
 	return p, nil
 }
 
@@ -143,43 +147,54 @@ func promptOf(spec taskexec.Spec) string {
 	return ""
 }
 
-// starts 返回启动次数。
+// starts 返回成功的启动次数（启动失败的不算）。
 func (l *procLog) starts() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.specs)
 }
 
-// args 返回第 i 次启动的命令行参数（从 0 数）。
+// args 返回第 i 次成功启动的命令行参数（从 0 数）。
 func (l *procLog) args(i int) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.specs[i].Args...)
 }
 
-// env 返回第 i 次启动的环境变量（从 0 数）。
+// env 返回第 i 次成功启动的环境变量（从 0 数）。
 func (l *procLog) env(i int) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.specs[i].Env...)
 }
 
-// proc 返回某个任务（按提交时的 prompt）对应的假进程；还没启动过则 nil。
-// 适配器把完整提示词放在最后一个位置参数，而 submit 把完整提示词定为 "full:"+prompt。
-func (l *procLog) proc(prompt string) *fakeProc {
+// proc 返回某个键最近一次启动的假进程；还没启动过则 nil。
+func (l *procLog) proc(key string) *fakeProc {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.procs["full:"+prompt]
-}
-
-// last 返回最近一次启动的假进程。
-func (l *procLog) last() *fakeProc {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.specs) == 0 {
+	ps := l.procs[key]
+	if len(ps) == 0 {
 		return nil
 	}
-	return l.procs[promptOf(l.specs[len(l.specs)-1])]
+	return ps[len(ps)-1]
+}
+
+// procN 返回某个键第 n 次启动的假进程（从 0 数）；没有则 nil。
+func (l *procLog) procN(key string, n int) *fakeProc {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ps := l.procs[key]
+	if n < 0 || n >= len(ps) {
+		return nil
+	}
+	return ps[n]
+}
+
+// lastOf 与 proc 相同（按上下文读起来更清楚时用它）。
+func (l *procLog) lastOf(key string) *fakeProc { return l.proc(key) }
+
+func newProcLog() *procLog {
+	return &procLog{procs: map[string][]*fakeProc{}, failures: map[string]int{}}
 }
 
 // ---- 夹具 ----
@@ -424,18 +439,92 @@ func (ts *testSched) okExit(prompt string) {
 	ts.exitWith(prompt, 0)
 }
 
-// crashExit 让任务的进程「崩溃」：报告会话标识后以 2 退出，没有任何调用记录（其他失败），并等退出报告处理完。
+// crashExit 让任务的进程「崩溃」：以 2 退出，没有任何调用记录（其他失败），并等退出报告处理完。
+// 不输出会话标识——要不要报、报什么由测试自己 say。
 func (ts *testSched) crashExit(prompt string) {
 	ts.t.Helper()
-	p := ts.proc(prompt)
-	p.say(`{"type":"system","subtype":"init","session_id":"sess-` + prompt + `"}`)
 	ts.exitWith(prompt, 2)
 }
 
-// proc 取任务的假进程；还没启动则终止测试。
+// failStarts 让某个任务（按提交时的 prompt 找）接下来 n 次启动都失败（进程起不来）。
+// 按任务定向而不是按「接下来第几次启动」：同一轮里别的任务也可能在启动，按次数数会数到别人头上。
+func (ts *testSched) failStarts(prompt string, n int) {
+	ts.t.Helper()
+	ts.log.mu.Lock()
+	ts.log.failures["full:"+prompt] = n
+	ts.log.mu.Unlock()
+}
+
+// waitState 等任务进入状态 st（按状态推送同步，最多 5 秒）。调度器的迁移都伴随一次推送，
+// 所以「状态已是 st」是一个确定的同步点，不依赖调度轮次的时序。
+func (ts *testSched) waitState(prompt string, st model.TaskState) *model.Task {
+	ts.t.Helper()
+	return ts.waitTask(prompt, func(got *model.Task) bool { return got.State == st }, "进入 "+string(st))
+}
+
+// waitTask 等任务满足条件 cond（每收到一次状态推送就重新读库判断，最多 5 秒）。
+// 调度器的异步动作（启动失败后的自动重试、进程退出报告的处理…）都伴随状态推送，
+// 所以这是测试里等待它们的确定性做法；desc 用在超时时的报错里。
+func (ts *testSched) waitTask(prompt string, cond func(*model.Task) bool, desc string) *model.Task {
+	ts.t.Helper()
+	id := ts.idOf(prompt)
+	deadline := time.After(5 * time.Second)
+	for {
+		got := ts.task(id)
+		if cond(got) {
+			return got
+		}
+		select {
+		case <-ts.notes:
+		case <-deadline:
+			ts.t.Fatalf("等任务 %d「%s」超时，当前 %s（%v）", id, desc, got.State, got.FailureReason)
+			return got
+		}
+	}
+}
+
+// waitRunCount 等任务的执行记录达到 n 条（每次新建执行记录都伴随一次状态推送）。
+func (ts *testSched) waitRunCount(prompt string, n int) {
+	ts.t.Helper()
+	id := ts.idOf(prompt)
+	deadline := time.After(5 * time.Second)
+	for len(ts.runs(id)) < n {
+		select {
+		case <-ts.notes:
+		case <-deadline:
+			ts.t.Fatalf("等任务 %d 的第 %d 条执行记录超时，已有 %d 条", id, n, len(ts.runs(id)))
+			return
+		}
+	}
+}
+
+// saySession 让任务的进程在输出流里报告一个会话标识（Claude Code 的 system/init 事件）。
+func (ts *testSched) saySession(prompt, session string) {
+	ts.t.Helper()
+	ts.proc(prompt).say(`{"type":"system","subtype":"init","session_id":"` + session + `"}`)
+}
+
+// proc 取任务最近一次启动的假进程；还没启动则终止测试。
 func (ts *testSched) proc(prompt string) *fakeProc {
 	ts.t.Helper()
-	p := ts.log.proc(prompt)
+	return ts.lastProc(prompt)
+}
+
+// procN 取任务第 n 次启动的假进程（从 0 数）。自动重试、到点重试会用同一个提示词再启动一次，
+// proc 只能拿到最近的那一个；要检查「上一次执行」的进程就用这个。
+func (ts *testSched) procN(prompt string, n int) *fakeProc {
+	ts.t.Helper()
+	p := ts.log.procN("full:"+prompt, n)
+	if p == nil {
+		ts.t.Fatalf("进程 %q 的第 %d 次启动还没发生", prompt, n)
+	}
+	return p
+}
+
+// lastProc 取任务最近一次启动的假进程（按启动的先后，不看键）。
+func (ts *testSched) lastProc(prompt string) *fakeProc {
+	ts.t.Helper()
+	p := ts.log.lastOf("full:" + prompt)
 	if p == nil {
 		ts.t.Fatalf("进程 %q 还没启动", prompt)
 	}

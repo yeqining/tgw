@@ -244,6 +244,10 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	if err != nil {
 		// 进程没起来：任务已是 running、执行记录已建，这里按「agent 无法启动」结束这次执行
 		s.conclude(t, run, classify(classifyInput{StartError: err.Error()}), finishExtra{})
+		// 任务已回到排队（还有自动重试机会时），但本轮挑选用的是启动前的排队列表、不会重来，
+		// 也没有别的事件会唤醒循环：请求再跑一轮，由它决定是否重试。
+		// 如果本轮已经为同一个任务失败过（连续起不来），conclude 已把它转为失败，再跑一轮也无事发生。
+		s.kickNow()
 		return err
 	}
 	s.notify(t.ID)

@@ -107,7 +107,8 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 			if t.State != model.TaskRunning {
 				return nil
 			}
-			_, err = s.store.TransitionTx(ctx, tx, run.TaskID, model.TaskQueued, "进程重启", model.SourceAuto)
+			// 回排队不是重试：不消耗自动重试机会（FR-126），所以来源标 restart
+			_, err = s.store.TransitionTx(ctx, tx, run.TaskID, model.TaskQueued, "进程重启", model.SourceRestart)
 			return err
 		})
 		if err != nil {
