@@ -131,6 +131,11 @@
 `outputTail` 默认 200 行，用 `?tailLines=N` 调整（上限 2000）。`fullPrompt` 里的 Key 已掩码。
 详情不包含 agent 与模型之间的完整请求与响应正文（规格 US4 场景 10）。
 
+`events[].source` 三个取值：`user`（人工）、`restart`（进程重启）、`auto`（自动），显示为「人工」「重启」「自动」
+（data-model 2.5 节）。`restart` 的迁移不是重试，看板不要把它算进「自动重试」。
+`fromState` 与 `toState` 相同的事件不改状态，只记录执行期间发生的事实（例如「会话已丢失，重新开始」），
+同样出现在这个列表里。`runs[].endReason = restart` 表示这次执行被进程重启打断。
+
 ### 1.5 操作
 
 | 操作 | 允许的当前状态 | 被拒绝时 |
