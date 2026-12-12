@@ -46,6 +46,11 @@ type Options struct {
 	BaseURL string
 	// Start 覆盖进程启动（测试里换成不真正起进程的实现）。
 	Start func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	// AdapterFor 覆盖「按种类选适配器」：返回 ok 为真时用它，否则回落到登记表（agent.NewAdapter）。
+	// 集成测试与演练用它给 kind = claude-code 的 agent 换上假 agent 的适配器（agent.Fake）——
+	// 假 agent 不是第三种种类（规格 data-model 2.2 节的 kind 只有 claude-code 与 codex），
+	// 它是「可执行文件换成 fakeagent 的 Claude Code」，差别只在命令行怎么拼。生产代码不设它。
+	AdapterFor func(kind model.AgentKind) (agent.Adapter, bool)
 	// Notify 在任务状态变化后被调用（看板推送 tasks.changed）。在循环 goroutine 里调用，不要阻塞。
 	Notify func(taskID int64)
 	// TailLines 是输出末尾保留的行数；0 表示默认 2000。
@@ -57,11 +62,12 @@ type SubmitInput = store.TaskInput
 
 // Scheduler 是调度器。
 type Scheduler struct {
-	opts     Options
-	store    *store.Store
-	clock    model.Clock
-	startFn  func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
-	tailLine int
+	opts      Options
+	store     *store.Store
+	clock     model.Clock
+	startFn   func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	adapterFn func(kind model.AgentKind) (agent.Adapter, bool)
+	tailLine  int
 
 	events    chan event
 	done      chan struct{}
@@ -171,6 +177,7 @@ func New(o Options) *Scheduler {
 		store:        o.Store,
 		clock:        o.Clock,
 		startFn:      o.Start,
+		adapterFn:    o.AdapterFor,
 		tailLine:     o.TailLines,
 		events:       make(chan event, 256),
 		done:         make(chan struct{}),

@@ -165,6 +165,16 @@ func (s *Scheduler) slot(profs []*model.AgentProfile) Slot {
 	}
 }
 
+// pickAdapter 按种类选适配器：Options.AdapterFor 命中时用它的，否则查登记表。
+func (s *Scheduler) pickAdapter(kind model.AgentKind) (agent.Adapter, bool) {
+	if s.adapterFn != nil {
+		if ad, ok := s.adapterFn(kind); ok {
+			return ad, true
+		}
+	}
+	return agent.NewAdapter(kind)
+}
+
 // buildRun 为一次执行准备适配器的输入：agent 定义、两档的模型名、Key 明文。
 func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run, error) {
 	ctx := context.Background()
@@ -225,7 +235,7 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	if err != nil {
 		return err
 	}
-	ad, ok := agent.NewAdapter(prof.Kind)
+	ad, ok := s.pickAdapter(prof.Kind)
 	if !ok {
 		return ErrNoAgent
 	}
