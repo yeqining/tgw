@@ -35,6 +35,9 @@ type outcome struct {
 	converted   bool
 	// final 为真表示响应已经写给调用方，不能再切换成员。
 	final bool
+	// held 为真表示上游以调用方请求错误拒绝，且响应**还没有**写：调用方（forward）先决定要不要去掉
+	// stream_options 重发，不重发时由它把错误写给调用方。
+	held bool
 	// midstream 为真表示流式响应输出到一半后失败。
 	midstream bool
 }
@@ -107,23 +110,45 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, snap *model.Sn
 		return outcome{res: signals.Result{Kind: signals.KindFailure, Hint: "无法构造发往上游的请求"}}
 	}
 
-	// 上游不支持 stream_options 时，去掉注入的选项再发一次（contracts/gateway-api.md 第 5 节）。
+	// 第一次尝试可能需要去掉 stream_options 重发，见 retryable。
 	for try := 0; ; try++ {
-		out := h.exchange(ctx, w, r, wd, snap, u, upstreamModel, inbound, m, body, sent, injected, converted, t, cred, requestID)
+		out := h.exchange(ctx, w, r, wd, snap, u, upstreamModel, inbound, m, body, sent, injected, converted, t, cred, requestID,
+			try == 0 && retryable(injected, converted))
 		// 有些厂商会在错误文案里回显 Key：把它从摘要里去掉，摘要会出现在看板上。
 		out.res.Hint = redactHint(out.res.Hint, cred)
-		if out.final || try > 0 || !injected || out.res.Kind != signals.KindCallerError ||
-			!bytes.Contains(bytes.ToLower(out.res.Body), []byte("stream_options")) {
+		if !out.held {
+			return out
+		}
+		// 走到这里：上游以调用方请求错误拒绝了这次请求，响应还没有写给调用方（exchange 在等这里的决定）。
+		if !bytes.Contains(bytes.ToLower(out.res.Body), []byte("stream_options")) {
+			// 不是 stream_options 引起的：按跨协议的约定改写成 400 返回（contracts/gateway-responses.md 4.2）。
+			writeCallerError(w, inbound, out.res.Hint, requestID, h.now())
+			out.held, out.final = false, true
 			return out
 		}
 		// 对**已经发出去的请求**删键，而不是用入站请求体重新构造：跨协议时入站的形状与发出去的不同
 		// （Responses 入站的 input 在转换后已经是 messages），拿入站体重建会丢掉转换结果。
 		if sent, err = stripStreamOptions(sent); err != nil {
+			writeCallerError(w, inbound, out.res.Hint, requestID, h.now())
+			out.held, out.final = false, true
 			return out
 		}
 		injected = false
 	}
 }
+
+// writeCallerError 把上游因调用方请求返回的错误改写成入站协议的错误体（规格 FR-012）。
+func writeCallerError(w http.ResponseWriter, inbound model.Protocol, hint, requestID string, now int64) {
+	protocol.WriteError(w, inbound, protocol.ErrBadRequest(orDefault(hint, "上游拒绝了这次请求")), requestID, now)
+}
+
+// retryable 报告：上游因调用方请求拒绝时，是否有必要去掉 TGW 注入的 stream_options 再发一次。
+//
+// 只在跨协议时发生。stream_options 是 TGW 为了统计用量自己加的，调用方并没有要它；跨协议时上游收到的请求
+// 整个是 TGW 构造的，因为一个调用方没要的字段而失败，对调用方说不过去，所以去掉它重发
+// （contracts/gateway-responses.md 2.3）。同协议直通时不重发：v0.1 契约（gateway-api.md 第 5 节）约定
+// 「上游不支持该选项（返回 400）时，TGW 不再重试，用量记为空」，请求体是调用方自己的，400 原样返回。
+func retryable(injected, converted bool) bool { return injected && converted }
 
 // stripStreamOptions 从请求体里去掉 stream_options，其余字段原样保留。
 func stripStreamOptions(body []byte) ([]byte, error) {
@@ -141,10 +166,11 @@ func stripStreamOptions(body []byte) ([]byte, error) {
 	return json.Marshal(m)
 }
 
-// exchange 向上游发请求并处理响应。
+// exchange 向上游发请求并处理响应。hold 为真时，上游以调用方请求错误拒绝的响应先不写给调用方
+// （outcome.held 置真），由 forward 决定重发还是返回。
 func (h *Handler) exchange(ctx context.Context, w http.ResponseWriter, r *http.Request, wd *watchdog,
 	snap *model.Snapshot, u *model.Upstream, upstreamModel string, inbound model.Protocol, m meta,
-	origBody, sent []byte, injected, converted bool, t timeouts, cred string, requestID string) outcome {
+	origBody, sent []byte, injected, converted bool, t timeouts, cred string, requestID string, hold bool) outcome {
 
 	startMono := h.Clock.Mono()
 	firstMS := func() *int64 {
@@ -184,10 +210,13 @@ func (h *Handler) exchange(ctx context.Context, w http.ResponseWriter, r *http.R
 		res.HTTPStatus = resp.StatusCode
 		out.res = res
 		if res.Kind == signals.KindCallerError {
+			if hold {
+				out.held = true
+				return out
+			}
 			if converted {
 				// 跨协议时上游的错误体是另一种协议的格式：改写成入站协议的格式，保留上游的错误文案（规格 FR-012）。
-				protocol.WriteError(w, inbound, protocol.ErrBadRequest(orDefault(res.Hint, "上游拒绝了这次请求")),
-					requestID, h.now())
+				writeCallerError(w, inbound, res.Hint, requestID, h.now())
 			} else {
 				copyHeaders(w.Header(), protocol.PassthroughResponseHeaders(resp.Header))
 				w.Header().Set("Content-Type", orDefault(resp.Header.Get("Content-Type"), "application/json"))
@@ -627,7 +656,7 @@ func (h *Handler) ProbeUpstream(ctx context.Context, snap *model.Snapshot, u *mo
 	r, _ := http.NewRequestWithContext(pctx, http.MethodPost, "http://tgw.invalid/probe", bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	out := h.exchange(pctx, &discardWriter{}, r, wd, snap, u, name, u.Protocol, meta{Model: name},
-		body, body, false, false, t, cred, "probe")
+		body, body, false, false, t, cred, "probe", false)
 	return out.httpStatus, out.usage, out.res
 }
 
