@@ -32,10 +32,10 @@
 
 **⚠ CRITICAL**: 这两项没有结论之前不要开始 Phase 3 及之后的实现。结论写回 research/2026-12-11-probe.md。
 
-- [ ] T101 验证 Claude Code 的自定义请求头与事件结构：按 research/2026-12-11-probe.md 第 7 节记录的步骤，用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端（不触碰真实上游）运行 `claude -p … --output-format stream-json --verbose --dangerously-skip-permissions`，确认 (a) 设置 `ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <值>"` 后每个请求都带这个请求头；(b) 该变量多行写法（同时带多个请求头）是否被接受；(c) 首个 `system/init` 事件里会话标识的字段名；(d) 子 agent（Task 工具）发起的请求是否也带这个请求头。把结果写进 research 第 7 节。(a) 不成立时在 plan.md 第 5 节把降级方案改为主方案，再继续
+- [ ] T101 验证 Claude Code 的自定义请求头、事件结构与子 agent 模型：按 research/2026-12-11-probe.md 第 7 节记录的步骤，用隔离的 `CLAUDE_CONFIG_DIR` 加一个只记录请求头的本地假接收端（不触碰真实上游）运行 `claude -p … --output-format stream-json --verbose --dangerously-skip-permissions`，确认 (a) 设置 `ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <值>"` 后每个请求都带这个请求头；(b) 该变量多行写法（同时带多个请求头）是否被接受；(c) 首个 `system/init` 事件里会话标识的字段名；(d) 子 agent（Task 工具）发起的请求是否也带这个请求头；(e) 设置 `CLAUDE_CODE_SUBAGENT_MODEL=<名 B>`、`ANTHROPIC_MODEL=<名 A>` 后，子 agent 的请求 `body.model` 是名 B、父 agent 的是名 A；(f) 父、子 agent 的请求带的是不是同一个 `Authorization`（同一个 Key）。把结果写进 research 第 7 节。(a) 不成立时在 plan.md 第 5 节把降级方案改为主方案，再继续；(e) 不成立时按 spec.md Assumptions 的降级方案修订 FR-146 与 SC-116（agent 页标注不支持子 agent 配置），再继续
 - [ ] T102 验证 Codex 的非交互模式：确认 `codex exec`（或等价子命令）的无人值守执行方式、如何指向自定义接口地址与 Key、如何续接会话、如何附加自定义请求头、结构化输出里会话标识的位置。能确认的写进 research 第 2、4 节；确认不了的，在 spec.md 的 Assumptions 把 v0.2 首批适配范围改为只有 Claude Code，并把 FR-103 的「至少认识两种」改为「认识 Claude Code，Codex 能扫到但标为暂不可启用」
 
-**Checkpoint**: research 第 7 节有 T101 的四个结论；plan.md 第 5、8 节与实现一致（要么请求头方案，要么降级方案）
+**Checkpoint**: research 第 7 节有 T101 的六个结论；plan.md 第 5、8 节与实现一致（要么请求头方案，要么降级方案）；子 agent 模型变量的结论已反映到 spec.md 的 FR-146（成立则不变，不成立则按降级方案修订）
 
 ---
 
@@ -45,16 +45,16 @@
 
 **⚠ CRITICAL**: 这个阶段完成之前不能开始任何用户故事
 
-- [ ] T103 [P] 领域模型：`internal/model/task.go`（`TaskState`、`TaskPriority`、`RunEndReason`、`QuotaKind` 的枚举常量；`Task`、`TaskRun`、`TaskEvent`、`AgentProfile`、`ScheduleSettings` 结构体，字段逐个来自 data-model.md 第 2 节）与 `internal/model/task_validate.go`（校验规则逐条来自 data-model.md 第 6 节）及 `task_test.go`、`task_validate_test.go`
+- [ ] T103 [P] 领域模型：`internal/model/task.go`（`TaskState`、`TaskPriority`、`RunEndReason`、`QuotaKind` 的枚举常量；`Task`、`TaskRun`、`TaskEvent`、`AgentProfile`、`AgentTier`（`tier = main | subagent`、`token_group_id`，data-model.md 2.2b）、`ScheduleSettings` 结构体，字段逐个来自 data-model.md 第 2 节）与 `internal/model/task_validate.go`（校验规则逐条来自 data-model.md 第 6 节，含「两档的 `token_group_id` 不能相同」与「Key 绑定的组恰好等于各档 `token_group_id` 的集合」）及 `task_test.go`、`task_validate_test.go`
 - [ ] T104 [P] 调度设置的默认值：`internal/model/schedule_defaults.go`（`maxConcurrent = 3`、`retryIntervalMs = 1 800 000`、`quotaWaitMaxMs = 43 200 000`、`lowMaxWaitMs = 3 600 000`、`workdirExclusive = true`、`pauseAll = false`、默认提示词模板全文来自 data-model.md 第 9 节、`scanPaths` 的内置常见安装位置）及测试（默认模板包含 spec FR-128 的六个要件）
-- [ ] T105 迁移 `internal/store/migrations/004_tasks.sql`：`agent_profiles`（含 `key_secret_ct`、`key_secret_nonce`）、`tasks`、`task_runs`、`task_events` 四张表与索引（data-model.md 第 2 节逐列）；`ALTER TABLE calls ADD COLUMN task_run_id TEXT` 与索引 `idx_calls_task_run`；扩展 `internal/store/migrate003_test.go` 的做法写 `migrate004_test.go`（从 003 升级后旧数据完整、`calls` 旧行的 `task_run_id` 为 NULL）
-- [ ] T106 实体的读写：`internal/store/agents.go`（agent 定义的增删改查；`key_secret` 用 `internal/crypto` 的 `Seal`/`Open`，AAD 为 `"agent-key:" + id`）、`internal/store/tasks.go`（任务的增删改查；**`TransitionTx`：状态迁移、对应字段修改、`task_events` 插入在同一个事务里**；`task_runs` 的创建与结束）、`internal/store/tasks_list.go`（列表筛选与排序，终态超过 24 小时的默认排除）及各自的 `_test.go`（每个状态迁移行至少一个用例，时长累加的断言精确到毫秒）
+- [ ] T105 迁移 `internal/store/migrations/004_tasks.sql`：`agent_profiles`（含 `key_secret_ct`、`key_secret_nonce`）、`agent_tiers`（主键 `agent_id + tier`，`tier` 限 `main`/`subagent`，`token_group_id` 外键，data-model.md 2.2b）、`tasks`、`task_runs`、`task_events` 五张表与索引（data-model.md 第 2 节逐列）；`ALTER TABLE calls ADD COLUMN task_run_id TEXT` 与索引 `idx_calls_task_run`；扩展 `internal/store/migrate003_test.go` 的做法写 `migrate004_test.go`（从 003 升级后旧数据完整、`calls` 旧行的 `task_run_id` 为 NULL）
+- [ ] T106 实体的读写：`internal/store/agents.go`（agent 定义的增删改查；`key_secret` 用 `internal/crypto` 的 `Seal`/`Open`，AAD 为 `"agent-key:" + id`；**`agent_tiers` 的读写**：`TiersOf(agent)`、`SetTierTx`、`DeleteTierTx`，与 `key_groups` 的增删在同一个事务里）、`internal/store/tasks.go`（任务的增删改查；**`TransitionTx`：状态迁移、对应字段修改、`task_events` 插入在同一个事务里**；`task_runs` 的创建与结束）、`internal/store/tasks_list.go`（列表筛选与排序，终态超过 24 小时的默认排除）及各自的 `_test.go`（每个状态迁移行至少一个用例，时长累加的断言精确到毫秒）
 - [ ] T107 调度设置的存取：扩展 `internal/store/settings.go`（新增键 `schedule`，`GetSettings` 读出、`setSettingsTx` 写入）与 `internal/model/settings.go`（`Settings` 结构体加 `Schedule` 字段）；校验「`quotaWaitMaxMs ≥ retryIntervalMs × 2`」；及测试
-- [ ] T108 agent 的 Key 留存：扩展 `internal/store/keys.go`（创建对外 Key 的函数增加一个「同时返回明文」的内部变体，仅供 agent 启用时调用）与 `internal/store/agents.go` 的 `SetKeySecret`/`ClearKeySecret`；测试「停用后密文被清除」「密文不能被挪到另一个 agent 上解密」（AAD 绑定）
-- [ ] T109 [P] 假 agent `tools/fakeagent/main.go`：一个按脚本行动的命令行程序。参数 `--script <json>`；脚本的每一步是 `{"call": N, "exit": 0, "sleepMs": 0, "print": "…", "session": "…"}` 之一：`call` 表示用环境变量里的接入地址与 Key 调用网关 N 次（带 `X-TGW-Task-Run` 请求头，值取自 `ANTHROPIC_CUSTOM_HEADERS` 或参数）、`exit` 表示以该退出码结束、`sleepMs` 表示等待、`print` 表示向标准输出打印一行（可用来模拟 Claude Code 的 `system/init` 事件以输出会话标识）、`session` 表示把会话标识写进输出。另支持 `--resume-check <file>`：文件存在就打印「resumed」。配套单元测试
+- [ ] T108 agent 的 Key 留存与换组：扩展 `internal/store/keys.go`（创建对外 Key 的函数增加一个「同时返回明文」的内部变体，仅供 agent 启用时调用；**`ReplaceKeyGroupsTx`：整体替换一个 Key 绑定的 token group 集合**）与 `internal/store/agents.go` 的 `SetKeySecret`/`ClearKeySecret`。测试：「停用后密文被清除」「密文不能被挪到另一个 agent 上解密」（AAD 绑定）；**换组不换 Key**：`SetTierTx` 之后 `issued_keys` 的行不变、`key_groups` 恰好等于各档 `token_group_id` 的集合（不多不少）——覆盖启用（只绑主配置）、设置子 agent 配置（加一个组）、换子 agent 配置的组（一减一加）、清除子 agent 配置（减一个组）、换主配置的组（旧组若仍是子 agent 配置的组则保留）五种情形
+- [ ] T109 [P] 假 agent `tools/fakeagent/main.go`：一个按脚本行动的命令行程序。参数 `--script <json>`；脚本的每一步是 `{"call": N, "exit": 0, "sleepMs": 0, "print": "…", "session": "…"}` 之一：`call` 表示用环境变量里的接入地址与 Key 调用网关 N 次（带 `X-TGW-Task-Run` 请求头，值取自 `ANTHROPIC_CUSTOM_HEADERS` 或参数；模型名取自 `ANTHROPIC_MODEL`，或用 `"model"` 字段指定，便于模拟子 agent 用另一个模型名——T137 的 SC-116 演练用）、`exit` 表示以该退出码结束、`sleepMs` 表示等待、`print` 表示向标准输出打印一行（可用来模拟 Claude Code 的 `system/init` 事件以输出会话标识）、`session` 表示把会话标识写进输出。另支持 `--resume-check <file>`：文件存在就打印「resumed」。配套单元测试
 - [ ] T110 [P] 进程启动与终止的平台实现：`internal/taskexec/proc_windows.go`（`CreateProcess` 挂进 Job Object，终止时结束整个 Job）与 `internal/taskexec/proc_other.go`（进程组，终止时 `kill(-pgid)`）；统一接口 `Start(ctx, spec) (Process, error)`，`spec` 含可执行文件、参数、工作目录、环境变量；`Process` 提供 `Wait() (exitCode int, err error)`、`Terminate()`、标准输出管道。测试：假 agent 启动一个长 sleep 的子进程，终止后子进程不残留
 
-**Checkpoint**: `go test ./...` 通过；`004_tasks.sql` 能从 v0.1 的数据库升级；假 agent 能按脚本调用网关并以指定退出码结束
+**Checkpoint**: `go test ./...` 通过；`004_tasks.sql` 能从 v0.1 的数据库升级；假 agent 能按脚本调用网关并以指定退出码结束；换组五种情形后 Key 绑定的不变式都成立
 
 ---
 
@@ -68,18 +68,18 @@
 
 - [ ] T111 [P] [US1] agent 种类登记表的单元测试 `internal/agent/kinds_test.go`：Claude Code 与 Codex 各自的版本命令、候选位置正确；位置列表含 PATH 与至少一个该 agent 的常见安装目录（Windows 与 Unix 各一）
 - [ ] T112 [P] [US1] 扫描逻辑的单元测试 `internal/agent/scan_test.go`，用一个临时目录放假的可执行文件，覆盖 spec US1 的场景 1 到 4 与 FR-102：能运行的被列出并带版本；运行失败的（退出码非 0）不列出；超时的（5 秒）不列出；只有配置目录、没有可执行文件的不列出；同名的多个候选只列 PATH 顺序里第一个能运行的；Windows 上 npm 的 `.cmd`、无扩展名脚本、`.ps1` 三个文件算同一个安装（去重）
-- [ ] T113 [P] [US1] Claude Code 适配器的单元测试 `internal/agent/claudecode_test.go`：把一次执行翻译成参数与环境变量，逐项核对 plan.md 第 8 节的表格（`-p`、`--output-format stream-json --verbose`、有会话标识时才带 `--resume`、`--dangerously-skip-permissions`、`CLAUDE_CONFIG_DIR`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`）；**Key 不出现在命令行参数里，只出现在环境变量里**；工作目录正确。从一段样例输出流里取会话标识（样例来自 T101 的实测）
-- [ ] T114 [P] [US1] 集成测试 `tests/integration/v2_agents_test.go`：`POST /api/agents/scan` 的响应结构；登记、`PATCH` 启动参数；`POST /api/agents/{id}/enable` 不带 `ackUnattended` 时 422 且 agent 不被启用（FR-107）；带确认时启用成功，响应含一次 Key 明文与掩码，此后任何接口都读不到明文（FR-105）；停用后 Key 密文被清除；再次启用得到新的 Key，旧的已吊销
+- [ ] T113 [P] [US1] Claude Code 适配器的单元测试 `internal/agent/claudecode_test.go`：把一次执行翻译成参数与环境变量，逐项核对 plan.md 第 8 节的表格（`-p`、`--output-format stream-json --verbose`、有会话标识时才带 `--resume`、`--dangerously-skip-permissions`、`CLAUDE_CONFIG_DIR`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`）；**父、子两档的模型名**：有子 agent 配置时 `ANTHROPIC_MODEL` 等于主配置组的模型名、`CLAUDE_CODE_SUBAGENT_MODEL` 等于子 agent 配置组的模型名；没有子 agent 配置时**不设** `CLAUDE_CODE_SUBAGENT_MODEL`（否则 agent 会徒劳地尝试派生）；**Key 不出现在命令行参数里，只出现在环境变量里**；工作目录正确。从一段样例输出流里取会话标识（样例来自 T101 的实测）
+- [ ] T114 [P] [US1] 集成测试 `tests/integration/v2_agents_test.go`：`POST /api/agents/scan` 的响应结构；登记、`PATCH` 启动参数；`POST /api/agents/{id}/enable` 不带 `ackUnattended` 时 422 且 agent 不被启用（FR-107）；**不带 `mainGroupId` 或组不存在时 422 且 `code = group_invalid`**；带确认与组时启用成功，响应含一次 Key 明文与掩码，此后任何接口都读不到明文（FR-105）；停用后 Key 密文被清除；再次启用得到新的 Key，旧的已吊销。**两档配置**（FR-146，US1 场景 8 到 11）：`PUT /api/agents/{id}/subagent` 后 agent 对象含 `main` 与 `subagent` 两档、各自的 `groupId`/`modelName`，**`key.id` 不变**；对未启用的 agent 调用 → 409 `agent_disabled`；`groupId` 不存在 → 422 `group_invalid`；与主配置相同 → 409 `group_unchanged`；`PUT /api/agents/{id}/main-group` 后 `main.groupId` 改变、`subagent` 不变、`key.id` 不变、与当前相同或与子 agent 配置相同 → 409 `group_unchanged`；`DELETE /api/agents/{id}/subagent` 后 `subagent` 为 `null`、`key.id` 不变，没有子 agent 配置时 404。**每个操作后查数据库：Key 绑定的组恰好等于各档 `token_group_id` 的集合**
 
 ### Implementation for US1
 
 - [ ] T115 [P] [US1] agent 种类登记表 `internal/agent/kinds.go`：每种 agent 一行——种类标识、显示名、版本命令、候选安装位置（按平台）、适配器构造函数。首批登记 `claude-code` 与 `codex`（Codex 的适配器在 T102 结论出来之前只登记、不启用）
 - [ ] T116 [P] [US1] 扫描 `internal/agent/scan.go`：按 PATH 顺序与候选位置查找；对每个候选做最小调用取版本（超时 5 秒）；结果去重。扫描范围可被设置里的 `scanPaths` 扩展（FR-103）。使用 Go 标准库 `os/exec`，不依赖 shell
 - [ ] T117 [P] [US1] Claude Code 适配器 `internal/agent/claudecode.go`：实现 `Adapter` 接口（`Build(run) → 参数、环境变量`；`ParseSession(outputLine) → 会话标识`）。输出流按行解析 JSON 事件，取会话标识；解析失败不报错，只是取不到会话标识（FR-123：续接时从头开始并记录）。Key 只经环境变量传入（plan.md 第 8 节）
-- [ ] T118 [US1] agent 的接口 `internal/admin/agents.go`：`POST /api/agents/scan`、`GET /api/agents`、`POST /api/agents`、`GET /api/agents/{id}`、`PATCH /api/agents/{id}`、`POST /api/agents/{id}/enable`、`/disable`、`DELETE /api/agents/{id}`，请求与响应逐项见 contracts/dashboard-api.md 第 2 节。启用时创建名为 `agent:<name>` 的对外 Key（至少绑定一个 token group：绑到第一个可用的组；没有任何组时拒绝启用并提示先建 token group）、加密留存明文、置 `enabled`；推送 `config.changed`（`type = "agent"`）。错误码 `unattended_ack_required`、`agent_in_use`、`agent_enabled`
-- [ ] T119 [P] [US1] 看板的 agent 配置页 `web/src/pages/Agents.tsx`、`web/src/api/agents.ts`：扫描按钮与进度、扫描结果列表（名称、版本、路径、是否已登记）、登记、启用（弹出无人值守风险的确认对话框，明确写「agent 将跳过它自身的权限确认，在你的工作目录里读写文件、执行命令」，确认后展示一次 Key 明文并提供复制）、停用、启动参数（最长运行时长、并发上限、命令行模板）、接入地址与 Key 掩码、当前占用的并发数。组件测试 `web/src/pages/__tests__/agents.test.tsx`（未勾选确认时启用按钮不可用；Key 明文只在启用成功后的对话框里出现一次）
+- [ ] T118 [US1] agent 的接口 `internal/admin/agents.go`：`POST /api/agents/scan`、`GET /api/agents`、`POST /api/agents`、`GET /api/agents/{id}`、`PATCH /api/agents/{id}`、`POST /api/agents/{id}/enable`、`/disable`、`PUT`/`DELETE /api/agents/{id}/subagent`、`PUT /api/agents/{id}/main-group`、`DELETE /api/agents/{id}`，请求与响应逐项见 contracts/dashboard-api.md 第 2 节。启用时**必须带 `mainGroupId`**，创建名为 `agent:<name>` 的对外 Key（只绑这一个组）、加密留存明文、写 `agent_tiers` 的 `main` 行、置 `enabled`；没有任何 token group 时拒绝启用并提示先建 token group。**三个配置操作只改 Key 的绑定、不换 Key**，每个操作在同一个事务里改 `agent_tiers` 与 `key_groups`。停用时先让调度器暂停该 agent 正在执行的任务（FR-104），再吊销 Key。推送 `config.changed`（`type = "agent"`）。错误码 `unattended_ack_required`、`agent_in_use`、`agent_enabled`、`group_invalid`、`agent_disabled`、`group_unchanged`
+- [ ] T119 [P] [US1] 看板的 agent 配置页 `web/src/pages/Agents.tsx`、`web/src/api/agents.ts`：扫描按钮与进度、扫描结果列表（名称、版本、路径、是否已登记）、登记、启用（**先选主配置的 token group**，再弹出无人值守风险的确认对话框，明确写「agent 将跳过它自身的权限确认，在你的工作目录里读写文件、执行命令」，确认后展示一次 Key 明文并提供复制）、停用、启动参数（最长运行时长、并发上限、命令行模板）、接入地址与 Key 掩码、当前占用的并发数。**两档配置**（FR-133、FR-146）：主配置一档固定显示（token group、模型名、累计用量），带「更换」按钮（下拉选组）；「子 agent 配置」一档可设置、更换、清除（选 token group；与主配置相同或组不存在时显示服务端的 `error.message`），未配置时显示「未配置，子 agent 与父 agent 用同一个组」；两档并排显示，上方写明「两档共用同一个 Key，靠模型名分流」。组件测试 `web/src/pages/__tests__/agents.test.tsx`（未勾选确认时启用按钮不可用；未选组时启用按钮不可用；Key 明文只在启用成功后的对话框里出现一次；设置子 agent 配置后 `key.hint` 不变）
 
-**Checkpoint**: T111 到 T114 通过；在本机点扫描能找到 Claude Code；启用后 agent 页显示接入地址与 Key 掩码
+**Checkpoint**: T111 到 T114 通过；在本机点扫描能找到 Claude Code；启用后 agent 页显示接入地址与 Key 掩码；设置子 agent 配置后 Key 不变、两档各自显示模型名与用量
 
 ---
 
@@ -135,7 +135,7 @@
 
 - [ ] T135 [P] [US3b] 让路判断的表驱动单元测试 `internal/scheduler/yield_test.go`：让路判断是纯函数（data-model.md 第 3.3 节），每个用例给出「一组任务的状态与优先级」并断言「输出」。逐条覆盖 spec US3b 的 16 个验收场景与 Edge Cases：没有阻塞任务时无人让路（场景 1）；阻塞任务出现时 `queued` 与 `waiting_quota` 的低优先级任务转 `yielding`，`running` 的不动（场景 2）；只有不比它低的任务可被调度（场景 3）；阻塞任务重试仍受阻时暂停 `running` 的低优先级任务（场景 4），且这一步至多做一次；无可暂停对象时什么都不做（场景 5）；阻塞任务到达终态或被取消后解除，续接原会话（场景 6）；多个阻塞任务并存时任一完成不解除（场景 7）；`yielding_to` 与让路开始时刻可查（场景 8）；让路时长不计入等待额度累计（场景 9）；可取消（场景 10）；手动继续后若仍被阻塞则再次转 `yielding` 并记原因（场景 11）；中优先级给高优先级让路、触发者是中优先级时只暂停低优先级（场景 13）；改阻塞任务的优先级后重判（场景 14、16）；一个任务既在等待额度又给更高优先级让路，解除后回到等待额度且 `next_retry_at` 不变（场景 15）；优先级相同互不让路；`paused` 的任务不被让路规则改动
 - [ ] T136 [US3b] 重启恢复的集成测试 `tests/integration/v2_restart_test.go`：对应 spec SC-103 与 US3b 场景 12、Edge Cases：任务等待额度时重启 → 状态、下次重试时刻、重试次数不变且仍能续接会话；`yielding` 的任务重启后仍有更高优先级阻塞任务则保持，否则回到排队；执行中时重启 → 任务回到排队、执行记录的结束原因为「进程重启」、不消耗自动重试机会；非正常退出（不走关闭流程）后启动同样恢复
-- [ ] T137 [US3b] 让路的端到端演练 `tests/drill/v2_yield_test.go`：对应 spec SC-111（高、低优先级任务共用一个额度很小的 Key；高优先级受阻后低优先级让路；高优先级完成后低优先级自动恢复并续接会话；重复 5 次无需人工介入）、SC-112（没有额度压力时没有任何任务进入让路中）、SC-110（中途制造一次额度耗尽，无人工介入到达已完成）、SC-113（让路 13 小时后恢复的任务不被判为额度不足失败——用假时钟或直接改数据库里的累计时长来构造）
+- [ ] T137 [US3b] 让路的端到端演练 `tests/drill/v2_yield_test.go`：对应 spec SC-111（高、低优先级任务共用一个额度很小的 Key；高优先级受阻后低优先级让路；高优先级完成后低优先级自动恢复并续接会话；重复 5 次无需人工介入）、SC-112（没有额度压力时没有任何任务进入让路中）、SC-110（中途制造一次额度耗尽，无人工介入到达已完成）、SC-113（让路 13 小时后恢复的任务不被判为额度不足失败——用假时钟或直接改数据库里的累计时长来构造）。**另加 SC-116（高低档真的分开走）**：建两个 token group（模型名各不同），给假 agent 配主配置用组 A、子 agent 配置用组 B；假 agent 的脚本按 `CLAUDE_CODE_SUBAGENT_MODEL` 是否设置来决定——设置了就先用 `ANTHROPIC_MODEL` 的模型名调用一次、再用 `CLAUDE_CODE_SUBAGENT_MODEL` 的模型名调用一次，否则只按 `ANTHROPIC_MODEL` 调用一次。断言：调用记录里前者的 `token_group_id` 为 A、后者为 B，全部记在同一个 `key_id` 下；agent 接口里 `main.usage.requests` 与 `subagent.usage.requests` 分别等于各自的调用数。这一项验证的是网关按模型名分流与按组归集用量，**不验证真实 Claude Code 的子 agent 是否换模型**（那是 T101 的 (e)）
 
 **非额度失败自动重试一次**
 
@@ -190,15 +190,15 @@
 
 ### Tests for US5 ⚠ 先写测试，确认失败后再实现
 
-- [ ] T157 [P] [US5] 提示词生成的单元测试 `internal/scheduler/prompt_test.go`，覆盖 spec US5 的场景 4 到 6 与 FR-128 到 FR-130：最终提示词由三部分按序组成（模板、任务、规格文档路径）；默认模板包含六个要件（使用者已休息不会再回复、自主决策、严格按规格文档、不提问不等待确认、操作仔细小心、任务非常重要）；`--no-spec` 时没有第三段；修改模板后新受理的任务用新模板、**已受理的任务保持受理时的提示词不变**；提示词里 `sk-tgw-` 开头的串被掩码。对应 spec SC-108
+- [ ] T157 [P] [US5] 提示词生成的单元测试 `internal/scheduler/prompt_test.go`，覆盖 spec US5 的场景 4 到 7 与 FR-128 到 FR-130：最终提示词由三部分按序组成（模板、任务、规格文档路径）；默认模板包含六个要件（使用者已休息不会再回复、自主决策、严格按规格文档、不提问不等待确认、操作仔细小心、任务非常重要）；**agent 没有子 agent 配置时提示词里不出现任何关于子 agent 的指示、`{{subagent}}` 占位符展开为空**（场景 5）；**有子 agent 配置时展开为子 agent 指示：简单机械的工作交给子 agent、子 agent 做完后父 agent 必须自己检查结果再继续**（场景 6）；模板里没有 `{{subagent}}` 占位符时原样使用、不强行插入（场景 7）；`--no-spec` 时没有第三段；修改模板后新受理的任务用新模板、**已受理的任务保持受理时的提示词不变**；提示词里 `sk-tgw-` 开头的串被掩码。对应 spec SC-108
 - [ ] T158 [US5] 规格引导文案的单元测试 `internal/cli/guide_test.go`：没有规格文档时输出包含 spec kit 的生成命令与 `--no-spec` 的说明（contracts/cli.md 第 4.1.1 节）；有多份时列出候选
 
 ### Implementation for US5
 
-- [ ] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec bool) string`（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
+- [ ] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec, hasSubagent bool) string`——`template` 里的 `{{subagent}}` 按 `hasSubagent` 展开为子 agent 指示或空串（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
 - [ ] T160 [P] [US5] 规格文档的认定与引导 `internal/scheduler/spec.go`：`FindSpec(cwd string) (path string, err error)`，返回「没有」「恰好一份」「多份」三种结果；`internal/cli/guide.go` 按当前 agent 的种类给出对应的生成指引
-- [ ] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 8）
-- [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 7）。并入 T152、T153
+- [ ] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 9）
+- [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 8）。并入 T152、T153
 
 **Checkpoint**: T157、T158 通过；`tgw task submit` 在没有规格文档的目录下给出引导；任务详情里能核对实际发送的提示词
 
@@ -209,7 +209,7 @@
 **Purpose**: 用真实的 agent 验证、补文档、更新版本
 
 - [ ] T163 真实环境验证（对应 spec SC-107 与 SC-108 的真实部分；需要真实上游可用，且使用者已同意消耗少量额度）：(a) **扫描准确**：在本机点扫描，找到的每个 agent 的版本号与直接运行 `<可执行文件> --version` 的输出一致；本机只有配置目录、没有可执行文件的 agent（`.gemini`、`.kiro`、`.config/opencode` 等）不出现在结果里。(b) **真实 Claude Code 冒烟**：启用真实的 Claude Code，提交一个最小任务（例如「在工作目录下创建 hello.txt，内容为 done」），确认它被执行并完成、任务详情里实际发送的提示词包含无人值守说明；再提交一个会失败的任务，确认自动重试一次后转「失败」。把结果写进 quickstart.md 的验证记录。无法进行时如实记录原因，不伪造
-- [ ] T164 版本号与文档：`cmd/tgw/main.go` 的 `Version` 改为 `0.2.0`；`README.md` 增加「长任务调度」一节（扫描与启用 agent、命令行提交任务、无人值守的含义与风险、让路与重试的规则）与「从 v0.1 升级」（数据库自动迁移、旧数据保留）；更新 AGENTS.md 的包结构说明（新增 `scheduler`、`agent`、`taskstore`、`taskexec`、`cli`、`tools/fakeagent`）
+- [ ] T164 版本号与文档：`cmd/tgw/main.go` 的 `Version` 改为 `0.2.0`；`README.md` 增加「长任务调度」一节（扫描与启用 agent、命令行提交任务、无人值守的含义与风险、让路与重试的规则）与「从 v0.1 升级」（数据库自动迁移、旧数据保留）；更新 AGENTS.md 的包结构说明（新增 `scheduler`、`agent`、`taskexec`、`cli`、`tools/fakeagent`；任务读写在 `store` 里，不另拆包）
 - [ ] T165 质量清单：按 spec.md 的 FR 与成功标准写 `specs/002-task-scheduler/checklists/requirements.md`，按宪章写 `checklists/architecture.md`；逐项标注通过或说明
 - [ ] T166 全量检查与打包：`scripts/check.ps1` 的显式包列表加上新包（`internal/scheduler`、`internal/agent`、`internal/taskexec`、`internal/cli`、`tools/fakeagent`）；`scripts/build.ps1` 产出 `tgw.exe`；记录可执行文件体积并与 v0.1 比较；`go test ./...`、`npm --prefix web run lint`、`npm --prefix web run test`、端到端全部通过
 
