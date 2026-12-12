@@ -73,9 +73,11 @@ type classifyInput struct {
 //
 //	顺序：被调度器终止 → 超时 → 退出码 0 且报告完成 → 退出码非 0 且最后一条模型调用是额度信号 → 其余
 func classify(in classifyInput) verdict {
-	// 1. 被调度器终止
+	// 1. 被调度器终止。超时终止按「其他失败」处理（自动重试一次），其余终止不是失败
 	if in.Stop != "" {
-		return verdict{EndReason: stopToEndReason(in.Stop), Reason: stopToReason(in.Stop)}
+		v := verdict{EndReason: stopToEndReason(in.Stop), Reason: stopToReason(in.Stop)}
+		v.Failed = in.Stop == stopTimeout
+		return v
 	}
 	// 启动失败：规格边界情况「agent 进程启动失败」，按其他失败
 	if in.StartError != "" {
