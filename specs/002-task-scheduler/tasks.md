@@ -170,7 +170,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 - [x] T131 [P] [US3] 执行结果判定的单元测试 `internal/scheduler/classify_test.go`：data-model.md 第 4 节的表格每一行一个用例。构造带 `task_run_id` 的调用记录（路径三种都要出现：`/v1/messages`、`/v1/chat/completions`、`/v1/responses`——最后一条模型调用的认定对三种一视同仁），覆盖：最后一条调用是 `rejected_threshold` / `unavailable` / `failed`（全部 attempt 为 `rate_limited` 或 `quota_exhausted`）→ 额度不足及对应的 `quota_kind`；`failed` 含 `failure` → 其他失败；含 `credential_fail` → 其他失败；最后一条成功但退出码非 0 → 其他失败；没有任何调用记录且退出码非 0 → 其他失败（agent 启动失败）；退出码 0 且适配器报告 `Completed` → 成功；**退出码 0 但适配器报告 `Failed` 或 `Unknown` → 其他失败，`failure_reason` 含「agent 没有报告完成」（Codex 配置错误的情形，research 第 8.3 节）**；先有 `caller_error` 后有 `rejected_threshold` → 额度不足（以最后一条为准）
 - [x] T132 [P] [US3] 等待与重试的单元测试 `internal/scheduler/retry_test.go`，覆盖 spec US3 的场景 1 到 5、7 到 11 与 FR-121 到 FR-126：进入等待时 `next_retry_at = 现在 + 间隔`；不占用执行位；间隔从 30 分钟改为 10 分钟后已在等待的任务按新间隔重算（以进入等待的时刻为起点）；重试时刻到了之后按优先级与其他任务一起排序、不插队；「立即重试」清空 `next_retry_at`；累计等待达到上限后转「失败」且原因含「额度不足，已等待」；等待期间使用者取消 → 「已取消」；修改间隔为 0 或负数被拒绝
-- [ ] T133 [US3] 续接会话的单元测试 `internal/scheduler/session_test.go`：第一次执行后任务记下会话标识；重试时执行记录 `resumed = 1` 且启动参数含 `--resume`；会话标识丢失时从头开始并写事件「会话已丢失，重新开始」（FR-123）
+- [x] T133 [US3] 续接会话的单元测试 `internal/scheduler/session_test.go`：第一次执行后任务记下会话标识；重试时执行记录 `resumed = 1` 且启动参数含 `--resume`；会话标识丢失时从头开始并写事件「会话已丢失，重新开始」（FR-123）
+  **已完成（2026-12-12）**：五个用例——记下并续接、丢失后从头开始、新标识覆盖旧的、从未报过标识、被调度器终止时保留。写测试时定下两条规格没写到边的规则并实现：① 「丢失」的认定是**带着旧标识续接、进程自己退出、输出里却没有再报标识**；进程是被调度器终止的（暂停、让路、重启、超时）不算——输出流可能没来得及报，旧会话仍然有效，保留它以便之后续接。② 会话标识与迁移、执行记录的结束写在**同一个事务**里（原先先单独写标识，迁移失败时会留下一个与新状态不符的标识）。事件「会话已丢失，重新开始」不改状态，用新增的 `AddTaskEventTx` 写
 - [ ] T134 [US3] 集成测试 `tests/integration/v2_quota_test.go`：对应 spec SC-102（额度耗尽 → 等待额度 → 进入等待的时刻 + 间隔后的 5 秒内重新开始执行并续接同一个会话；用假 agent 的 `--resume-check` 证明续接）与 SC-104（额度不足、代码问题、进程崩溃各 10 次，分类全部正确）
 
 **让路规则**
@@ -181,7 +182,15 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 **非额度失败自动重试一次**
 
-- [ ] T138 [P] [US3] 自动重试的单元测试 `internal/scheduler/autoretry_test.go`，覆盖 spec US3 场景 13、14 与 FR-144：其他失败后自动重试一次、不必等重试间隔、续接会话、执行记录标明 `is_auto_retry`；第二次仍失败转「失败」；已用过自动重试的任务再次失败直接转「失败」；自动重试的那一次赶上额度不足时不消耗机会（`auto_retry_count` 不变，任务进等待额度）；手动重试失败的任务后计数清零（US4 场景 6）；重启不消耗；超时（超过 `max_run_ms`）按其他失败处理，连续两次超时转「失败」
+- [x] T138 [P] [US3] 自动重试的单元测试 `internal/scheduler/autoretry_test.go`，覆盖 spec US3 场景 13、14 与 FR-144：其他失败后自动重试一次、不必等重试间隔、续接会话、执行记录标明 `is_auto_retry`；第二次仍失败转「失败」；已用过自动重试的任务再次失败直接转「失败」；自动重试的那一次赶上额度不足时不消耗机会（`auto_retry_count` 不变，任务进等待额度）；手动重试失败的任务后计数清零（US4 场景 6）；重启不消耗；超时（超过 `max_run_ms`）按其他失败处理，连续两次超时转「失败」
+  **已完成（2026-12-12）**：十个用例，另加两条「不依赖外部事件」的回归用例（见下）。写测试抓到并修掉四处缺口，都是**真实运行里会出问题、而先前的测试靠自己的 `Drain()` 兜底才没暴露**的：
+  ① **失败原因丢了输出末尾**（`finish.go`）：`conclude` 先把「输出末尾」拼进原因、随后各分支又用 `reason = v.Reason` 覆盖掉，事件与 `failure_reason` 里只剩「agent 以退出码 1 结束」。改为在 `switch` 之后拼接。
+  ② **启动失败后没有再调度**（`pick.go`）：进程起不来时任务回到排队，但本轮挑选用的是启动前的排队列表、不会重来，也没有事件唤醒循环——队列里只有它时就一直躺在排队里。`launch` 失败后 `kickNow()`。
+  ③ **进程重启后没有跑第一轮调度**（`scheduler.go`，属 T144 的范围，因根因与 ② 相同一并修）：`Start` 只起了循环，循环阻塞在 `select` 上等事件，而启动恢复把任务放回排队、等待额度的任务到了重试时刻，这些都不产生事件。重启后已排队或已到期的任务要等到下一次提交或使用者的操作才被启动。`Start` 起循环后 `kickNow()`。
+  ④ **重启回排队被当成自动重试**（`store/tasks.go`、`model/task.go`）：`running → queued` 原先一律把 `auto_retry_count` 置 1，于是「重启不消耗自动重试机会」（FR-126）不成立。新增事件来源 `restart`，这种迁移不改计数、不受 `auto_retry_count` 约束。
+  **回归用例**：`TestAutoRetryStartFailedWithoutExternalKick`、`TestRestartRunsFirstPass`、`TestRestartRunsDueRetry`——提交或重启之后**不递交任何事件**，只等调度器自己的推送。它们各自做过变异检查：去掉对应的 `kickNow()` 后 6 到 8 遍全部失败，报的正是「任务停在排队 / 等待额度不动」。
+  **测试夹具的两条经验**（之后写调度器的测试照此）：(a) 退出报告是读 goroutine 读到 EOF 后异步入队的，`Drain()`/`Tick()` 返回时不保证已处理完——等它们要用按状态推送同步的 `waitState`/`waitRunCount`/`waitTask`，**不要用 `settle()`**：自动重试启动后本来就有进程在跑，「等到空闲」永远等不到（`TestAutoRetryTwiceTimeoutFails` 原先就这么写，多核下靠竞态通过，单核下偶发卡死）。(b) 同一个任务会被重试多次，`ts.proc(prompt)` 取到的是**最近一次**启动的进程；要检查上一次执行用 `ts.procN(prompt, n)`。启动失败用 `ts.failStarts(prompt, n)` 按任务定向模拟。
+  **验证的局限**：本机没有 C 编译器，`go test -race` 用不了。改用 `GOMAXPROCS=1` 反复压测（单核更容易暴露时序假设）：调度器与存储两个包 30 轮、每轮 5 遍，全部通过；修 ② ③ 之前同样的压测在第 3 轮就复现了卡死
 
 ### Implementation for US3/US3b
 
@@ -191,6 +200,7 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 - [ ] T142 [US3b] 让路规则 `internal/scheduler/yield.go`：纯函数 `EvaluateYield(tasks []TaskView, now) []YieldDecision`（输入输出见 data-model.md 第 3.3 节），以及事件驱动的「暂停」一步（阻塞任务重试仍受阻时触发，至多一次）。调度器在每次状态或优先级变化后调用它并应用结果
 - [ ] T143 [US3] 执行结果的判定与后续 `internal/scheduler/classify.go`（data-model.md 第 4 节：先看是否被调度器终止与是否超时，再按退出码 + 适配器报告的完成标志 + 调用记录判定）与 `internal/scheduler/finish.go`（进程退出后：取调用记录 → 判定 → 按状态机迁移 → 累计时长 → 触发让路重算或自动重试 → 汇总本次执行的 token 用量写到任务上）。时钟回拨的保守处理：比较重试时刻时同时看墙钟与单调时钟经过的时长（spec Edge Cases 最后一条；复用 v0.1 的 `Clock.Mono`）
 - [ ] T144 [US3b] 启动恢复 `internal/scheduler/recover.go`：按 data-model.md 第 5 节（补写被打断的执行、`running` 转回 `queued`、重建阻塞状态、让路重算）；正常关闭时终止全部 agent 进程并把 `running` 转为 `queued`。接入 `cmd/tgw/main.go` 的启动与关闭流程
+  **进展（2026-12-12，做 T138 时顺带）**：主体已在 `internal/scheduler/exec.go` 的 `Recover`/`beginShutdown`（不在 `recover.go`，不必另起文件）。回排队用事件来源 `restart`，不消耗自动重试机会（data-model 3.1 新增的一行、2.5 节的三个取值）；`Start` 起循环后自己跑第一轮调度（data-model 第 5 节「启动后必须由调度器自己跑第一轮调度」），回归用例是 `TestRestartRunsFirstPass`、`TestRestartRunsDueRetry`。**本任务剩下的**：非正常退出的情形只在单元层面用「关闭后重启」模拟过（`ts.restart()`），还没有在真实进程上验证——关掉 TGW 进程（不走关闭流程）、留下 `finished_at IS NULL` 的执行记录、再启动；以及 T136 要求的「`yielding` 的任务重启后保持或解除」。这两项属于 T136 的集成测试，接入 `cmd/tgw/main.go` 也还没做
 - [ ] T145 [US3] 任务状态变化的推送：调度器每次迁移后调用通知回调，`internal/admin` 推送 `tasks.changed`（带任务编号，每秒合并，contracts/dashboard-api.md 第 6 节）
 
 **Checkpoint**: T128 到 T138 全部通过；`tests/drill/v2_yield_test.go` 的 SC-110 到 SC-113 通过；在真实 TGW 上用假 agent 演示一次完整的「额度耗尽 → 等待 → 让路 → 恢复 → 完成」
@@ -215,7 +225,7 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 - [ ] T150 [P] [US4] 调度设置并入设置接口：`internal/admin/settings.go` 的 `GET`/`PUT /api/settings` 增加 `schedule`（第 3 节）；校验失败 422 且 `error.code = schedule_invalid`；修改后调用 `scheduler.Reconfigure`；推送 `config.changed`（`type = "settings"`）
 - [ ] T151 [P] [US4] 前端接口层 `web/src/api/tasks.ts`、`web/src/api/agents.ts`、`web/src/api/index.ts` 订阅 `tasks.changed`；`web/src/lib/labels.ts` 增加任务状态与优先级的中文名；`web/src/lib/format.ts` 增加时长格式（已运行、已等待、已让路）
 - [ ] T152 [P] [US4] 任务看板页 `web/src/pages/Tasks.tsx`：八列（排队中、执行中、等待额度、让路中、已暂停、已完成、失败、已取消），每张卡片显示标题、优先级、agent、已运行或已等待的时长、token 用量、自动与手动重试次数；卡片上的操作按钮（暂停、继续、重试、取消）与优先级下拉；筛选栏与「显示已完成」开关；「全部暂停」开关放在页面顶部。组件测试 `web/src/pages/__tests__/tasks.test.tsx`（按状态分到正确的列；`effectivePriority` 的显示；让路中的卡片显示「在给任务 #N 让路」；「全部暂停」的开关调用接口）
-- [ ] T153 [P] [US4] 任务详情抽屉 `web/src/components/TaskDetail.tsx`：任务描述、优先级、agent、规格文档路径（及执行期间是否被修改）、状态变化历史（时间、从什么变成什么、原因、自动或人工）、每次执行的起止时间与结果（标明是否自动重试）、累计 token 用量、发给 agent 的完整提示词（掩码后）、最近一次执行的输出（可刷新）。组件测试 `web/src/components/__tests__/taskDetail.test.tsx`
+- [ ] T153 [P] [US4] 任务详情抽屉 `web/src/components/TaskDetail.tsx`：任务描述、优先级、agent、规格文档路径（及执行期间是否被修改）、状态变化历史（时间、从什么变成什么、原因、自动或人工）、每次执行的起止时间与结果（标明是否自动重试）、累计 token 用量、发给 agent 的完整提示词（掩码后）、最近一次执行的输出（可刷新）。**事件来源有三类**：自动、人工、重启（`source = restart`，data-model 2.5 节）——重启导致的回排队不要显示成「自动重试」；`fromState` 与 `toState` 相同的事件（如「会话已丢失，重新开始」）照常列出。组件测试 `web/src/components/__tests__/taskDetail.test.tsx`（含：来源为 `restart` 的事件显示「重启」）
 - [ ] T154 [P] [US4] 看板里创建任务的入口 `web/src/components/TaskSubmitDrawer.tsx`：工作目录只能从 `GET /api/tasks/cwds` 返回的列表里选或手填路径，**不提供目录树浏览**（FR-138）；优先级、agent、规格文档路径、「跳过规格文档」复选框（勾选后出现醒目提示）；提交后打开该任务的详情。组件测试
 - [ ] T155 [P] [US4] 设置页加「调度」分组 `web/src/pages/Settings.tsx`：全局并发数（默认 3，最小 1）、重试间隔（分钟）、等待额度上限（小时）、低优先级最长等待（分钟，0 表示关闭）、同一工作目录互斥、默认提示词模板（多行文本，带「恢复默认」）、扫描范围。校验失败的提示来自服务端的 `error.message`。不另开页面（FR-136）。扩展现有的 `web/src/pages/__tests__/settings.test.tsx`
 - [ ] T156 [P] [US4] 看板端到端冒烟 `web/e2e/tasks.spec.ts`：提交任务 → 看板上出现 → 状态在 5 秒内变为执行中（对应 spec SC-106）→ 点暂停 → 状态变为已暂停 → 点继续 → 最终完成；agent 页点扫描并启用
