@@ -44,6 +44,30 @@ describe('调用日志页', () => {
     expect(screen.getAllByText('探测').length).toBeGreaterThanOrEqual(2);
   });
 
+  it('Responses 入站的调用显示「OpenAI Responses」，并标明经过了协议转换', async () => {
+    // v0.2 的 /v1/responses 入站端点：每次调用都经协议转换（没有 Responses 协议的上游）。
+    vi.spyOn(api, 'listCalls').mockResolvedValue({
+      items: [call({ inboundProtocol: 'responses' })],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+    });
+    vi.spyOn(api, 'getCall').mockResolvedValue(call({ inboundProtocol: 'responses' }));
+
+    renderWith('/calls', <Calls />);
+
+    expect(await screen.findByText('req_01HZX8K3V7')).toBeInTheDocument();
+    // 列表里用简称：Responses 与 Chat Completions 都是 OpenAI 的协议，只写「OpenAI」分不清。
+    expect(screen.getByText('OpenAI Responses')).toBeInTheDocument();
+    expect(screen.getByText('转换')).toBeInTheDocument();
+    expect(screen.queryByText('OpenAI')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('req_01HZX8K3V7'));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('OpenAI Responses')).toBeInTheDocument();
+    expect(within(dialog).getByText('经过协议转换')).toBeInTheDocument();
+  });
+
   it('被阈值拒绝的请求没有发起尝试，如实说明', async () => {
     vi.spyOn(api, 'listCalls').mockResolvedValue({
       items: [

@@ -23,7 +23,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
-import type { ProbeResult, Protocol, QuotaRuleInput, Upstream, UpstreamInput } from '../api/types';
+import type { ProbeResult, QuotaRuleInput, Upstream, UpstreamInput, UpstreamProtocol } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { StateTag } from '../components/StateTag';
 import { ThresholdBar } from '../components/ThresholdBar';
@@ -36,7 +36,7 @@ import { ATTEMPT_COLOR, ATTEMPT_LABEL, PROTOCOL_LABEL, PROTOCOL_SHORT, STATE_LAB
 interface FormValues {
   name: string;
   baseUrl: string;
-  protocol: Protocol;
+  protocol: UpstreamProtocol;
   credential?: string;
   isSubscription: boolean;
   models: string[];
@@ -147,7 +147,7 @@ function UpstreamDrawer({ upstream, onClose, onSaved }: DrawerProps) {
         </Form.Item>
         <Form.Item name="protocol" label="协议" rules={[{ required: true }]}>
           <Select
-            options={(Object.keys(PROTOCOL_LABEL) as Protocol[]).map((value) => ({
+            options={(Object.keys(PROTOCOL_LABEL) as UpstreamProtocol[]).map((value) => ({
               value,
               label: PROTOCOL_LABEL[value],
             }))}

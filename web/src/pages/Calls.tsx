@@ -17,11 +17,11 @@ import { fmtDuration, fmtNumber, fmtTime } from '../lib/format';
 import {
   ATTEMPT_COLOR,
   ATTEMPT_LABEL,
+  INBOUND_PROTOCOL_LABEL,
+  INBOUND_PROTOCOL_SHORT,
   OUTCOME_COLOR,
   OUTCOME_LABEL,
   OUTCOME_OPTIONS,
-  PROTOCOL_LABEL,
-  PROTOCOL_SHORT,
 } from '../lib/labels';
 
 type Range = RangeKind | 'all';
@@ -185,7 +185,7 @@ function CallDetail({ call }: { call: Call }) {
       label: '入站协议',
       children: (
         <Space size={4} wrap>
-          <span>{PROTOCOL_LABEL[call.inboundProtocol]}</span>
+          <span>{INBOUND_PROTOCOL_LABEL[call.inboundProtocol]}</span>
           {call.converted && <Tag color="blue">经过协议转换</Tag>}
         </Space>
       ),
@@ -354,7 +354,7 @@ export default function Calls() {
       width: 100,
       render: (_, row) => (
         <Space size={4} wrap>
-          <span>{PROTOCOL_SHORT[row.inboundProtocol]}</span>
+          <span>{INBOUND_PROTOCOL_SHORT[row.inboundProtocol]}</span>
           {row.converted && <Tag color="blue">转换</Tag>}
         </Space>
       ),

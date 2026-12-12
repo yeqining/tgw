@@ -1,14 +1,39 @@
 // 界面上各种枚举值的中文名称。术语与规格一致：
 // token group 叫「Token组」，上游叫「上游」，签发给 agent 的凭据叫「对外 Key」。
 
-import type { CallOutcome, EffectiveState, EventType, Protocol, WindowKind } from '../api/types';
+import type {
+  CallOutcome,
+  EffectiveState,
+  EventType,
+  InboundProtocol,
+  UpstreamProtocol,
+  WindowKind,
+} from '../api/types';
 
-export const PROTOCOL_LABEL: Record<Protocol, string> = {
+/** 上游协议的全称。上游页的协议下拉框用它的键生成选项，所以这里不能有 responses（没有这种协议的上游）。 */
+export const PROTOCOL_LABEL: Record<UpstreamProtocol, string> = {
   openai: 'OpenAI Chat Completions',
   anthropic: 'Anthropic Messages',
 };
 
-export const PROTOCOL_SHORT: Record<Protocol, string> = { openai: 'OpenAI', anthropic: 'Anthropic' };
+export const PROTOCOL_SHORT: Record<UpstreamProtocol, string> = { openai: 'OpenAI', anthropic: 'Anthropic' };
+
+/**
+ * 入站协议的全称，用在调用日志里。
+ * responses 与 openai 都是 OpenAI 的协议，所以全称里带上「Responses」，与「OpenAI Chat Completions」区分。
+ */
+export const INBOUND_PROTOCOL_LABEL: Record<InboundProtocol, string> = {
+  openai: PROTOCOL_LABEL.openai,
+  anthropic: PROTOCOL_LABEL.anthropic,
+  responses: 'OpenAI Responses',
+};
+
+/** 入站协议的简称（列表里用）。Responses 单独一个名字，不能只写「OpenAI」——那样与 Chat Completions 分不清。 */
+export const INBOUND_PROTOCOL_SHORT: Record<InboundProtocol, string> = {
+  openai: PROTOCOL_SHORT.openai,
+  anthropic: PROTOCOL_SHORT.anthropic,
+  responses: 'OpenAI Responses',
+};
 
 export const STATE_LABEL: Record<EffectiveState, string> = {
   serving: '在架',

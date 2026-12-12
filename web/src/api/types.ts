@@ -1,7 +1,14 @@
 // 看板接口的类型定义，与 specs/001-token-gateway/contracts/dashboard-api.md 一一对应。
 // 字段含义见 specs/001-token-gateway/data-model.md；时间一律是 Unix 毫秒。
 
-export type Protocol = 'openai' | 'anthropic';
+/** 入站协议：调用方对网关讲的三种协议之一（看板接口类型 dashboard-api.md 的 call.inboundProtocol）。 */
+export type InboundProtocol = 'openai' | 'anthropic' | 'responses';
+
+/**
+ * 上游协议：上游能讲的两协议。没有 Responses 协议的上游——responses 只用于入站，
+ * 经 /v1/responses 进来的调用一定经过协议转换（specs/002-task-scheduler/contracts/gateway-responses.md 第 2 节）。
+ */
+export type UpstreamProtocol = 'openai' | 'anthropic';
 
 /** 上游对外可见的服务状态。 */
 export type EffectiveState = 'serving' | 'ejected' | 'pinned_off';
@@ -187,7 +194,7 @@ export interface Upstream {
   id: number;
   name: string;
   baseUrl: string;
-  protocol: Protocol;
+  protocol: UpstreamProtocol;
   /** 掩码片段，只保留末 4 位。 */
   credentialHint: string;
   isSubscription: boolean;
@@ -215,7 +222,7 @@ export interface QuotaRuleInput {
 export interface UpstreamInput {
   name: string;
   baseUrl: string;
-  protocol: Protocol;
+  protocol: UpstreamProtocol;
   credential?: string;
   isSubscription?: boolean;
   models: string[];
@@ -374,7 +381,7 @@ export interface Call {
   keyId: number | null;
   keyName: string;
   modelName: string;
-  inboundProtocol: Protocol;
+  inboundProtocol: InboundProtocol;
   converted: boolean;
   switched: boolean;
   outcome: CallOutcome;

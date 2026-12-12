@@ -179,7 +179,7 @@ calls：
 | key_id | INTEGER | 可空；鉴权失败时可能没有 |
 | key_name | TEXT | 快照 |
 | token_group_id / model_name | TEXT | 快照；被鉴权或阈值拒绝的调用可能没有 token group |
-| inbound_protocol | TEXT | `openai` 或 `anthropic` |
+| inbound_protocol | TEXT | `openai`、`anthropic`；v0.2 起还有 `responses`（`/v1/responses` 入站，见 `specs/002-task-scheduler/contracts/gateway-responses.md` 第 5 节） |
 | converted | INTEGER | 是否经过协议转换 |
 | switched | INTEGER | 是否发生过切换 |
 | outcome | TEXT | 见 3.3 |

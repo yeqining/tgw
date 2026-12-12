@@ -98,6 +98,22 @@ describe('上游页', () => {
     await waitFor(() => expect(api.unpinUpstream).toHaveBeenCalledWith(1));
   });
 
+  it('协议下拉框只有 OpenAI 与 Anthropic 两项：没有 Responses 协议的上游', async () => {
+    // 上游协议的选项由 PROTOCOL_LABEL 的键生成。v0.2 加了 Responses 入站后，它的标签表是单独的一张，
+    // 这里守住上游页不会把 responses 列出来。
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: '新增上游' }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.mouseDown(within(dialog).getByLabelText('协议'));
+    const options = await screen.findByRole('listbox');
+    const items = within(options).getAllByRole('option');
+    // antd 的无障碍列表里每个 option 以 value 作文本、把显示名写在 aria-label 上；两者都核对。
+    expect(items.map((o) => o.textContent)).toEqual(['openai', 'anthropic']);
+    expect(items.map((o) => o.getAttribute('aria-label'))).toEqual(['OpenAI Chat Completions', 'Anthropic Messages']);
+    expect(within(options).queryByText(/Responses/)).not.toBeInTheDocument();
+  });
+
   it('新增上游：提交名称、地址、凭据与模型列表', async () => {
     vi.spyOn(api, 'createUpstream').mockResolvedValue(upstream());
 
