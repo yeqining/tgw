@@ -84,24 +84,32 @@ func (h *Handler) noteCall() {
 	}
 }
 
+// inboundOf 返回一个 /v1 路径对应的入站协议；不是推理端点时返回空串。
+func inboundOf(path string) model.Protocol {
+	switch path {
+	case "/v1/chat/completions":
+		return model.ProtocolOpenAI
+	case "/v1/messages":
+		return model.ProtocolAnthropic
+	case "/v1/responses":
+		return model.ProtocolResponses
+	}
+	return ""
+}
+
 // ServeHTTP 是 /v1 端点的入口。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
-		h.serve(w, r, model.ProtocolOpenAI)
-	case r.Method == http.MethodPost && r.URL.Path == "/v1/messages":
-		h.serve(w, r, model.ProtocolAnthropic)
+	case r.Method == http.MethodPost && inboundOf(r.URL.Path) != "":
+		h.serve(w, r, inboundOf(r.URL.Path))
 	case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
 		h.models(w, r)
 	case r.URL.Path == "/v1/messages/count_tokens":
 		// 首版不提供；Claude Code 把它当作可选能力。
 		protocol.WriteError(w, model.ProtocolAnthropic, protocol.ErrNotFound(), model.NewRequestID(), h.now())
-	case r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/messages":
-		p := model.ProtocolOpenAI
-		if r.URL.Path == "/v1/messages" {
-			p = model.ProtocolAnthropic
-		}
-		protocol.WriteError(w, p, protocol.ErrMethodNotAllowed(), model.NewRequestID(), h.now())
+	case inboundOf(r.URL.Path) != "":
+		// 推理端点只接受 POST；错误体按这个端点的入站协议写（contracts/gateway-responses.md 4.1）。
+		protocol.WriteError(w, inboundOf(r.URL.Path), protocol.ErrMethodNotAllowed(), model.NewRequestID(), h.now())
 	default:
 		protocol.WriteError(w, protocol.ModelsResponseFormat(r.Header), protocol.ErrNotFound(), model.NewRequestID(), h.now())
 	}
@@ -165,12 +173,18 @@ type meta struct {
 }
 
 // parseMeta 读取 model、stream 与会话标识。TGW 不校验请求体的其他字段，那是上游的事。
-func parseMeta(body []byte, header http.Header) (meta, error) {
+// 会话标识的取法按入站协议分两种（contracts/gateway-responses.md 第 3 节）：
+//
+//   - OpenAI 与 Anthropic 入站：请求头 x-session-id → Anthropic 请求体 metadata.user_id 里 _session_ 之后的部分 → user 字段；
+//   - Responses 入站：请求头 session-id → 请求体的 prompt_cache_key。**不读 user 字段**——它在 Responses 里
+//     不是会话标识，拿它做粘滞会把不相干的请求粘在一起。
+func parseMeta(proto model.Protocol, body []byte, header http.Header) (meta, error) {
 	var m struct {
-		Model    string            `json:"model"`
-		Stream   bool              `json:"stream"`
-		User     string            `json:"user"`
-		Metadata map[string]string `json:"metadata"`
+		Model          string            `json:"model"`
+		Stream         bool              `json:"stream"`
+		User           string            `json:"user"`
+		Metadata       map[string]string `json:"metadata"`
+		PromptCacheKey string            `json:"prompt_cache_key"`
 	}
 	if err := json.Unmarshal(body, &m); err != nil {
 		return meta{}, errBadRequest("请求体不是合法的 JSON")
@@ -178,6 +192,13 @@ func parseMeta(body []byte, header http.Header) (meta, error) {
 	mm := meta{Model: strings.TrimSpace(m.Model), Stream: m.Stream}
 	if mm.Model == "" {
 		return mm, errBadRequest("请求体缺少 model 字段")
+	}
+	if proto == model.ProtocolResponses {
+		mm.Session = strings.TrimSpace(header.Get("session-id"))
+		if mm.Session == "" {
+			mm.Session = strings.TrimSpace(m.PromptCacheKey)
+		}
+		return mm, nil
 	}
 	// 会话标识依次取：请求头 x-session-id、Anthropic 请求体 metadata.user_id 里 _session_ 之后的部分、user 字段。
 	mm.Session = strings.TrimSpace(header.Get("x-session-id"))
@@ -231,7 +252,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto model.Prot
 		reject(model.OutcomeRejectedBadRequest, protocol.ErrBadRequest("无法读取请求体"))
 		return
 	}
-	m, err := parseMeta(body, r.Header)
+	m, err := parseMeta(proto, body, r.Header)
 	if err != nil {
 		reject(model.OutcomeRejectedBadRequest, protocol.ErrBadRequest(err.Error()))
 		return

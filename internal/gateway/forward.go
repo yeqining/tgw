@@ -116,10 +116,29 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, snap *model.Sn
 			!bytes.Contains(bytes.ToLower(out.res.Body), []byte("stream_options")) {
 			return out
 		}
-		if sent, injected, err = rewriteBody(body, upstreamModel, m.Stream, false); err != nil {
+		// 对**已经发出去的请求**删键，而不是用入站请求体重新构造：跨协议时入站的形状与发出去的不同
+		// （Responses 入站的 input 在转换后已经是 messages），拿入站体重建会丢掉转换结果。
+		if sent, err = stripStreamOptions(sent); err != nil {
 			return out
 		}
+		injected = false
 	}
+}
+
+// stripStreamOptions 从请求体里去掉 stream_options，其余字段原样保留。
+func stripStreamOptions(body []byte) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return body, nil
+	}
+	if _, present := m["stream_options"]; !present {
+		return body, nil
+	}
+	delete(m, "stream_options")
+	return json.Marshal(m)
 }
 
 // exchange 向上游发请求并处理响应。
@@ -349,13 +368,22 @@ func (rl *relay) write(b []byte) {
 	if f, ok := rl.w.(http.Flusher); ok {
 		f.Flush()
 	}
-	marker := `"message_stop"`
-	if rl.inbound == model.ProtocolOpenAI {
-		marker = "[DONE]"
-	}
-	if bytes.Contains(b, []byte(marker)) {
+	if bytes.Contains(b, []byte(endMarker(rl.inbound))) {
 		rl.sawEnd = true
 	}
+}
+
+// endMarker 返回入站协议的流结束标记，出现在写给调用方的字节里就说明流正常结束。
+// 三种入站协议各看各的：把 [DONE] 或 message_stop 误认成 Responses 的结束，
+// 就会在上游的流不完整时漏报（契约 4.4）。
+func endMarker(inbound model.Protocol) string {
+	switch inbound {
+	case model.ProtocolAnthropic:
+		return `"message_stop"`
+	case model.ProtocolResponses:
+		return `"response.completed"`
+	}
+	return "[DONE]"
 }
 
 // finish 在上游的流结束时收尾：补齐入站协议的结束事件，判断流是否完整。
@@ -377,8 +405,13 @@ func (rl *relay) finish() outcome {
 }
 
 // ensureEnd 在流缺少入站协议的结束事件时补上。
+//
+// Responses 入站不补（contracts/gateway-responses.md 4.4）：response.completed 要带完整的输出与用量，
+// 上游的流不完整时造不出来，造一个假的等于告诉调用方这次响应正常结束。走到这里说明上游的流
+// 已经带了结束标志（finish 先判断过），只是转换器没有产出 completed——这种情况目前没有观察到，
+// 真出现了调用方会看到流在最后一个事件之后直接关闭。
 func (rl *relay) ensureEnd() {
-	if rl.sawEnd {
+	if rl.sawEnd || rl.inbound == model.ProtocolResponses {
 		return
 	}
 	if rl.inbound == model.ProtocolAnthropic {
