@@ -93,7 +93,7 @@ func resetSuffix(verb string, resetAt *int64) string {
 func (e *APIError) Code() string { return e.OpenAI[1] }
 
 // WriteError 按入站协议写出错误响应，并带上可重试提示（contracts/gateway-api.md 第 4.3 节）。
-// Responses 入站的错误体与 OpenAI 方向形状相同（contracts/gateway-responses.md 第 6 节）。
+// Responses 入站的错误体与 OpenAI 方向形状相同（contracts/gateway-responses.md 4.1 节）。
 func WriteError(w http.ResponseWriter, p model.Protocol, e *APIError, requestID string, now int64) {
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
@@ -127,7 +127,7 @@ func WriteError(w http.ResponseWriter, p model.Protocol, e *APIError, requestID 
 
 // WriteStreamError 在流已经开始之后以协议约定的方式结束响应（contracts/gateway-api.md 第 4.4 节）。
 // 此时响应头已经发出，不能再切换上游。
-// Responses 入站的帧见 contracts/gateway-responses.md 第 6 节：一帧 event: error，之后不再发 response.completed——
+// Responses 入站的帧见 contracts/gateway-responses.md 4.3 节：一帧 event: error，之后不再发 response.completed——
 // 发了就等于告诉调用方这次响应正常结束。
 func WriteStreamError(w http.ResponseWriter, p model.Protocol, msg string) {
 	switch p {

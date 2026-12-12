@@ -109,7 +109,7 @@ func TestAPIErrorFormats(t *testing.T) {
 			!strings.Contains(rec.Body.String(), `"request_id":"req1"`) {
 			t.Errorf("%s Anthropic：status=%d body=%s", c.name, rec.Code, rec.Body.String())
 		}
-		// Responses（T169）：形状与 OpenAI 方向相同——type、code、message、param 四个键，没有 request_id
+		// Responses（T169，contracts/gateway-responses.md 4.1）：形状与 OpenAI 方向相同——type、code、message、param 四个键，没有 request_id
 		rec = httptest.NewRecorder()
 		WriteError(rec, model.ProtocolResponses, c.err, "req1", now)
 		body := rec.Body.String()
