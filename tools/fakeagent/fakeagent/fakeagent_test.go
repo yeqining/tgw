@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -215,4 +217,57 @@ func TestCallGatewayFailure(t *testing.T) {
 	if _, code, err := runTry(t, KindClaudeCode, `[{"call":1}]`, Env{}, nil); code != 1 || err == nil {
 		t.Errorf("没有接入条件应以 1 退出并报错，得到 code=%d err=%v", code, err)
 	}
+}
+
+// TestSessionMemory：假 agent 用文件模拟「会话」——记住的话只属于那个会话，带着同一个标识续接才能答出来，
+// 换一个标识（或首次执行）答不出来。这是 SC-102「续接同一个会话」在假 agent 上的依据。
+func TestSessionMemory(t *testing.T) {
+	dir := t.TempDir()
+	env := Env{SessionDir: dir}
+	script := `[{"session":"sess-A"},{"remember":"暗号：石榴"},{"recall":true},{"exit":0}]`
+
+	// 首次执行：报出会话标识、记住一句话；recall 在它之后，所以这一次就把这句话答出来
+	out, code := run(t, KindClaudeCode, script, env, nil)
+	if code != 0 || !strings.Contains(out, `"session_id":"sess-A"`) || !strings.Contains(out, "暗号：石榴") {
+		t.Fatalf("首次执行应报出会话标识并记住：code=%d\n%s", code, out)
+	}
+	// 记录以会话标识命名，在给定的目录下
+	if _, err := os.Stat(filepath.Join(dir, "sess-A")); err != nil {
+		t.Fatalf("会话记录应写在 <目录>/sess-A：%v", err)
+	}
+
+	// 带着同一个标识续接：脚本不再写 session，也能答出之前记下的话
+	r := New(Options{
+		Script: mustScript(t, `[{"recall":true},{"exit":0}]`), Kind: KindClaudeCode, Env: env, Resume: "sess-A",
+	})
+	var buf bytes.Buffer
+	r.Out = &buf
+	if code, err := r.Run(context.Background()); code != 0 || err != nil || !strings.Contains(buf.String(), "暗号：石榴") {
+		t.Fatalf("续接同一会话应能答出之前记下的话：code=%d err=%v\n%s", code, err, buf.String())
+	}
+
+	// 换一个标识续接：那个会话什么都没记过，答不出来
+	r = New(Options{
+		Script: mustScript(t, `[{"recall":true},{"exit":0}]`), Kind: KindClaudeCode, Env: env, Resume: "sess-B",
+	})
+	buf.Reset()
+	r.Out = &buf
+	if code, err := r.Run(context.Background()); code != 0 || err != nil || strings.Contains(buf.String(), "暗号") {
+		t.Fatalf("别的会话不应答出这句话：code=%d err=%v\n%s", code, err, buf.String())
+	}
+
+	// 没有给会话目录：remember / recall 什么都不做，也不报错
+	out, code = run(t, KindClaudeCode, `[{"remember":"x"},{"recall":true},{"exit":0}]`, Env{}, nil)
+	if code != 0 || strings.Contains(out, "x\n") {
+		t.Errorf("没有会话目录时 remember / recall 应什么都不做：code=%d\n%s", code, out)
+	}
+}
+
+func mustScript(t *testing.T, s string) Script {
+	t.Helper()
+	parsed, err := ParseScript([]byte(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
 }

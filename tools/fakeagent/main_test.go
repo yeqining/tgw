@@ -18,14 +18,14 @@ func runArgs(args []string) (string, int, error) {
 }
 
 func TestParseFlags(t *testing.T) {
-	script, kind, resume, err := parseFlags([]string{
+	script, kind, resumeCheck, _, err := parseFlags([]string{
 		"-script", `[{"call":1},{"exit":0}]`, "-kind", "codex", "-resume-check", "r.flag",
 	})
-	if err != nil || len(script) != 2 || kind != fakeagent.KindCodex || resume != "r.flag" {
-		t.Fatalf("解析不对：%+v %s %q err=%v", script, kind, resume, err)
+	if err != nil || len(script) != 2 || kind != fakeagent.KindCodex || resumeCheck != "r.flag" {
+		t.Fatalf("解析不对：%+v %s %q err=%v", script, kind, resumeCheck, err)
 	}
 	// 默认 kind
-	_, kind, _, err = parseFlags([]string{"-script", `[]`})
+	_, kind, _, _, err = parseFlags([]string{"-script", `[]`})
 	if err != nil || kind != fakeagent.KindClaudeCode {
 		t.Errorf("默认 kind 应为 claude-code：%s err=%v", kind, err)
 	}
@@ -50,7 +50,7 @@ func TestParseFlags(t *testing.T) {
 	if err := os.WriteFile(f, []byte(`{"steps":[{"exit":0}]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := parseFlags([]string{"-script", "@" + f}); err != nil {
+	if _, _, _, _, err := parseFlags([]string{"-script", "@" + f}); err != nil {
 		t.Errorf("@文件 应能解析：%v", err)
 	}
 	// 错误：没有脚本、文件不存在、kind 非法、脚本非法
@@ -60,8 +60,21 @@ func TestParseFlags(t *testing.T) {
 		{"-script", `[]`, "-kind", "gemini"},
 		{"-script", `{`},
 	} {
-		if _, _, _, err := parseFlags(args); err == nil {
+		if _, _, _, _, err := parseFlags(args); err == nil {
 			t.Errorf("%v 应报错", args)
 		}
+	}
+}
+
+// TestParseFlagsResume：--resume 与 Claude Code 的参数同名同义，解析出来交给执行者。
+func TestParseFlagsResume(t *testing.T) {
+	script, _, _, resume, err := parseFlags([]string{
+		"-script", `[{"recall":true},{"exit":0}]`, "--resume", "sess-1",
+	})
+	if err != nil || len(script) != 2 || resume != "sess-1" {
+		t.Fatalf("--resume 应被解析：%+v resume=%q err=%v", script, resume, err)
+	}
+	if _, _, _, resume, _ := parseFlags([]string{"-script", `[{"exit":0}]`}); resume != "" {
+		t.Errorf("没有 --resume 时应为空串，得到 %q", resume)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -30,7 +31,8 @@ const (
 func (k Kind) Valid() bool { return k == KindClaudeCode || k == KindCodex }
 
 // Step 是脚本的一步。每一步只做一件事，按下面的顺序判断哪个字段被设置：
-// Call（调用网关）、Exit（结束）、SleepMS（等待）、Print（打印一行）、Session（写会话标识）、Report（完成标志）。
+// Call（调用网关）、Exit（结束）、SleepMS（等待）、Print（打印一行）、Session（写会话标识）、
+// Remember（往会话里记一段话）、Recall（把会话里记过的话打印出来）、Report（完成标志）。
 type Step struct {
 	// Call 表示用环境变量里的接入地址与 Key 调用网关 N 次。
 	Call int `json:"call,omitempty"`
@@ -44,6 +46,11 @@ type Step struct {
 	Print string `json:"print,omitempty"`
 	// Session 表示把这个会话标识按 agent 自己的格式写进输出（system/init 或 thread.started）。
 	Session string `json:"session,omitempty"`
+	// Remember 表示把这段话记进「本次执行的会话」：真实 agent 的上下文由它自己保存，假 agent 用文件模拟
+	// （见 Env.SessionDir）。这次执行若是续接（--resume），记进被续接的那个会话；否则记进脚本随后报的会话。
+	Remember string `json:"remember,omitempty"`
+	// Recall 表示把「本次执行的会话」记过的话原样打印出来，一行一条；这个会话什么都没记过时什么都不打印。
+	Recall bool `json:"recall,omitempty"`
 	// Report 取 done、none 或 failed：done 打印完成标志，none 什么都不打印，failed 打印失败标志。空表示 done。
 	Report string `json:"report,omitempty"`
 }
@@ -88,11 +95,16 @@ type Env struct {
 	Model string
 	// Protocol 决定调用哪个端点：anthropic（默认）或 openai。TGW_FAKE_PROTOCOL。
 	Protocol string
+	// SessionDir 是会话记录的目录（TGW_FAKE_SESSION_DIR）；为空时 remember / recall 什么都不做。
+	// 真实 agent 的会话由它自己保存（research 第 4 节：记录在配置目录下、以 session_id 命名的文件里），
+	// 假 agent 用这个目录下的 <session_id> 文件模拟同一件事。
+	SessionDir string
 }
 
 // ReadEnv 从环境变量里读出运行条件。
 func ReadEnv(getenv func(string) string) Env {
 	e := Env{Protocol: strings.ToLower(getenv("TGW_FAKE_PROTOCOL"))}
+	e.SessionDir = getenv("TGW_FAKE_SESSION_DIR")
 	e.BaseURL = firstNonEmpty(getenv("ANTHROPIC_BASE_URL"), getenv("OPENAI_BASE_URL"), getenv("TGW_BASE_URL"))
 	e.Key = firstNonEmpty(getenv("ANTHROPIC_AUTH_TOKEN"), getenv("ANTHROPIC_API_KEY"), getenv("TGW_AGENT_KEY"), getenv("OPENAI_API_KEY"))
 	e.Model = getenv("ANTHROPIC_MODEL")
@@ -124,6 +136,8 @@ type Runner struct {
 	Script Script
 	Kind   Kind
 	Env    Env
+	// Resume 是这次执行要续接的会话标识（--resume）；为空表示首次执行。
+	Resume string
 	// Out 是标准输出，Err 是标准错误；为 nil 时用进程的。
 	Out io.Writer
 	Err io.Writer
@@ -131,6 +145,8 @@ type Runner struct {
 	Client *http.Client
 	// Sleep 为 nil 时用 time.Sleep。
 	Sleep func(time.Duration)
+	// session 是本次执行的会话标识：New 时取 Resume（续接），否则由脚本里第一个 session 步骤定下。
+	session string
 }
 
 // Options 是 New 的参数。
@@ -138,6 +154,7 @@ type Options struct {
 	Script Script
 	Kind   Kind
 	Env    Env
+	Resume string
 	Out    io.Writer
 	Err    io.Writer
 	Client *http.Client
@@ -145,7 +162,7 @@ type Options struct {
 
 // New 创建一个执行者。
 func New(o Options) *Runner {
-	r := &Runner{Script: o.Script, Kind: o.Kind, Env: o.Env, Out: o.Out, Err: o.Err, Client: o.Client}
+	r := &Runner{Script: o.Script, Kind: o.Kind, Env: o.Env, Resume: o.Resume, Out: o.Out, Err: o.Err, Client: o.Client}
 	if r.Kind == "" {
 		r.Kind = KindClaudeCode
 	}
@@ -158,6 +175,7 @@ func New(o Options) *Runner {
 	if r.Client == nil {
 		r.Client = &http.Client{}
 	}
+	r.session = r.Resume
 	return r
 }
 
@@ -166,6 +184,9 @@ func New(o Options) *Runner {
 // 完成标志：脚本里显式写了 report 的那一步按它打印；整个脚本都没写 report 时，在进程结束前
 // 打印默认的完成标志——「退出码 0 且报告完成」是常态。"report":"none" 加 exit 0 用来模拟
 // 「退出码 0 却没做成」（Codex 配置错误的那种）。
+//
+// 会话：这次执行的会话标识是 --resume 传入的（续接时真实 agent 报的仍是同一个标识），否则是脚本里
+// 第一个 session 步骤报的。remember / recall 都作用在它上面，所以在 session 步骤之前也能用。
 func (r *Runner) Run(ctx context.Context) (int, error) {
 	reported := false
 	emit := func(report string) {
@@ -197,10 +218,23 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 				}
 			}
 		}
+		if st.Remember != "" {
+			if err := r.remember(st.Remember); err != nil {
+				return 1, err
+			}
+		}
+		if st.Recall {
+			for _, line := range r.recalled() {
+				fmt.Fprintln(r.Out, line)
+			}
+		}
 		if st.Print != "" {
 			fmt.Fprintln(r.Out, st.Print)
 		}
 		if st.Session != "" {
+			if r.session == "" {
+				r.session = st.Session
+			}
 			fmt.Fprintln(r.Out, r.sessionLine(st.Session))
 		}
 		emit(st.Report)
@@ -215,6 +249,47 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 		emit("done")
 	}
 	return 0, nil
+}
+
+// sessionFile 返回本次会话的记录文件路径；没有会话标识或没给目录时返回空串。
+// 「本次会话」在脚本开始前就定了：续接时是被续接的标识，否则由第一个 session 步骤定下（之后不再变）。
+func (r *Runner) sessionFile() string {
+	if r.Env.SessionDir == "" || r.session == "" {
+		return ""
+	}
+	return filepath.Join(r.Env.SessionDir, r.session)
+}
+
+// remember 往本次会话里追加一行。真实 agent 的上下文由它自己保存，这里用文件模拟：
+// 续接（--resume）时 r.session 一开始就是被续接的那个标识，所以「记住的话」跟着会话走。
+func (r *Runner) remember(text string) error {
+	f := r.sessionFile()
+	if f == "" {
+		return nil
+	}
+	if err := os.MkdirAll(r.Env.SessionDir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(f, []byte(text+"\n"), 0o644)
+}
+
+// recalled 返回本次会话记过的全部行；没记过（或没有会话）时为空。
+func (r *Runner) recalled() []string {
+	f := r.sessionFile()
+	if f == "" {
+		return nil
+	}
+	b, err := os.ReadFile(f)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // sessionLine 按 agent 自己的格式写出会话标识事件（适配器从这里取 session_id / thread_id）。

@@ -5,7 +5,8 @@
 //	fakeagent --script '[{"call":1},{"session":"s-1"},{"exit":0}]' --kind claude-code
 //
 // 环境变量：ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN、ANTHROPIC_MODEL、
-// ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <runID>"（或 TGW_AGENT_RUN_ID）。
+// ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <runID>"（或 TGW_AGENT_RUN_ID）、
+// TGW_FAKE_SESSION_DIR（会话记录的目录，remember / recall 用）。
 package main
 
 import (
@@ -25,42 +26,45 @@ var usageText = `fakeagent 是按脚本行动的假 agent（模仿 Claude Code �
   fakeagent --script '[{"call":2},{"session":"abc"},{"exit":0}]' --kind claude-code
   fakeagent --script @script.json --kind codex --resume-check resume.flag
 
-脚本的每一步是 {"call":N,"exit":N,"sleepMs":N,"print":"…","session":"…","report":"done|none|failed","model":"…"} 之一。
+脚本的每一步是 {"call":N,"exit":N,"sleepMs":N,"print":"…","session":"…","remember":"…","recall":true,
+"report":"done|none|failed","model":"…"} 之一。
 `
 
 // parseFlags 解析参数。--script 的值是 JSON 本身，或 @文件路径。
 // 每次调用新建 FlagSet（不在包级复用 flag.CommandLine：同一进程里多次解析会报 flag 重复定义）。
-func parseFlags(args []string) (script fakeagent.Script, kind fakeagent.Kind, resumeCheck string, err error) {
+func parseFlags(args []string) (script fakeagent.Script, kind fakeagent.Kind, resumeCheck, resume string, err error) {
 	fs := flag.NewFlagSet("fakeagent", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var scriptArg, kindArg string
 	fs.StringVar(&scriptArg, "script", "", "脚本：JSON 数组，或 @文件路径")
 	fs.StringVar(&kindArg, "kind", string(fakeagent.KindClaudeCode), "模仿的 agent：claude-code 或 codex")
 	fs.StringVar(&resumeCheck, "resume-check", "", "文件存在就打印 resumed")
+	// --resume 与 Claude Code 的参数同名同义：续接指定的会话。假 agent 据此决定 remember / recall 作用于哪个会话
+	fs.StringVar(&resume, "resume", "", "续接的会话标识")
 	if err := fs.Parse(args); err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	if scriptArg == "" {
-		return nil, "", "", fmt.Errorf("必须用 --script 给出脚本")
+		return nil, "", "", "", fmt.Errorf("必须用 --script 给出脚本")
 	}
 	var data []byte
 	if scriptArg[0] == '@' {
 		data, err = os.ReadFile(scriptArg[1:])
 		if err != nil {
-			return nil, "", "", fmt.Errorf("读脚本文件失败：%w", err)
+			return nil, "", "", "", fmt.Errorf("读脚本文件失败：%w", err)
 		}
 	} else {
 		data = []byte(scriptArg)
 	}
 	script, err = fakeagent.ParseScript(data)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", "", err
 	}
 	kind = fakeagent.Kind(kindArg)
 	if !kind.Valid() {
-		return nil, "", "", fmt.Errorf("--kind 只能是 claude-code 或 codex，得到 %q", kindArg)
+		return nil, "", "", "", fmt.Errorf("--kind 只能是 claude-code 或 codex，得到 %q", kindArg)
 	}
-	return script, kind, resumeCheck, nil
+	return script, kind, resumeCheck, resume, nil
 }
 
 // Version 是假 agent 报告的版本号。本机扫描靠 `--version` 这一次最小调用判断候选能不能运行
@@ -93,7 +97,7 @@ func run(stdout, stderr io.Writer, args []string) (int, error) {
 		fmt.Fprintf(stdout, "fakeagent %s %s\n", kind, Version)
 		return 0, nil
 	}
-	script, kind, resumeCheck, err := parseFlags(args)
+	script, kind, resumeCheck, resume, err := parseFlags(args)
 	if err != nil {
 		return 2, err
 	}
@@ -106,6 +110,7 @@ func run(stdout, stderr io.Writer, args []string) (int, error) {
 		Script: script,
 		Kind:   kind,
 		Env:    fakeagent.ReadEnv(os.Getenv),
+		Resume: resume,
 	})
 	code, err := r.Run(context.Background())
 	if err != nil {
