@@ -1,0 +1,673 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"tgw/internal/model"
+)
+
+// ErrInvalidTransition 报告一次不被允许的状态迁移（data-model.md 3.1 节的迁移表之外，或来源不对）。
+var ErrInvalidTransition = errors.New("不允许的状态迁移")
+
+// DefaultRetryIntervalMS 是没有读到调度设置时使用的重试间隔。
+const DefaultRetryIntervalMS = 1_800_000
+
+// TaskInput 是受理一个任务时的输入。FullPrompt 由接口层用 model.BuildFullPrompt 生成并固定。
+type TaskInput struct {
+	Cwd        string
+	Priority   model.TaskPriority
+	AgentID    *int64
+	UserPrompt string
+	FullPrompt string
+	SpecPath   *string
+	NoSpec     bool
+}
+
+// CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
+// 标题取提示词的第一行。full_prompt 已经在接口层生成，这里只固定下来。
+func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, error) {
+	cwd, err := model.NormalizeCwd(in.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	priority := in.Priority
+	if priority == "" {
+		priority = model.DefaultTaskPriority
+	}
+	if !priority.Valid() {
+		return nil, model.Invalid("优先级只能是 high、medium 或 low")
+	}
+	if strings.TrimSpace(in.UserPrompt) == "" {
+		return nil, model.Invalid("任务描述不能为空")
+	}
+	if strings.TrimSpace(in.FullPrompt) == "" {
+		return nil, model.Invalid("完整提示词不能为空")
+	}
+	if _, err := os.Stat(cwd); err != nil {
+		return nil, model.Invalid("工作目录不存在或不可访问")
+	}
+	now := s.Now()
+	task := &model.Task{
+		Title:      firstLine(in.UserPrompt),
+		Cwd:        cwd,
+		Priority:   priority,
+		AgentID:    in.AgentID,
+		UserPrompt: in.UserPrompt,
+		FullPrompt: in.FullPrompt,
+		SpecPath:   in.SpecPath,
+		NoSpec:     in.NoSpec,
+		State:      model.TaskQueued,
+		QueuedAt:   now,
+		StateSince: now,
+		CreatedAt:  now,
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
+		spec_path, spec_no_spec, state, queued_at, state_since, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		task.Title, task.Cwd, task.Priority, nullInt64(task.AgentID), task.UserPrompt, task.FullPrompt,
+		nullStr(task.SpecPath), task.NoSpec, task.State, task.QueuedAt, task.StateSince, task.CreatedAt)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	task.ID, _ = res.LastInsertId()
+	// 迁移表第一行「（新提交）→ queued」也记一条事件：from_state 留空，状态历史有起点
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
+		VALUES (?, ?, '', ?, ?, ?)`, task.ID, now, model.TaskQueued, "受理", model.SourceUser); err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
+// firstLine 取提示词的第一行作为标题，最长 80 个字符。
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	line = strings.TrimSpace(line)
+	r := []rune(line)
+	if len(r) > 80 {
+		r = r[:80]
+	}
+	return string(r)
+}
+
+const taskColumns = `id, title, cwd, priority, agent_id, user_prompt, full_prompt, spec_path, spec_no_spec,
+	spec_modified_at, state, session_id, queued_at, state_since, next_retry_at, wait_quota_ms, yield_ms,
+	yielding_to, yield_since, yield_pause_done, quota_blocked, resume_state, yield_ms_since_queue,
+	auto_retry_count, manual_retry_count, failure_reason, input_tokens, output_tokens, created_at`
+
+func scanTask(sc rowScanner, t *model.Task) error {
+	var agentID, specModified, nextRetry, yieldingTo, yieldSince sql.NullInt64
+	var specPath, sessionID, resume, failure sql.NullString
+	var noSpec, pauseDone, blocked int64
+	if err := sc.Scan(&t.ID, &t.Title, &t.Cwd, &t.Priority, &agentID, &t.UserPrompt, &t.FullPrompt, &specPath, &noSpec,
+		&specModified, &t.State, &sessionID, &t.QueuedAt, &t.StateSince, &nextRetry, &t.WaitQuotaMS, &t.YieldMS,
+		&yieldingTo, &yieldSince, &pauseDone, &blocked, &resume, &t.YieldMSinceQueue,
+		&t.AutoRetryCount, &t.ManualRetryCount, &failure, &t.InputTokens, &t.OutputTokens, &t.CreatedAt); err != nil {
+		return mapErr(err)
+	}
+	t.AgentID = ptrI64(agentID)
+	t.SpecModifiedAt = ptrI64(specModified)
+	t.NextRetryAt = ptrI64(nextRetry)
+	t.YieldingTo = ptrI64(yieldingTo)
+	t.YieldSince = ptrI64(yieldSince)
+	t.NoSpec = noSpec != 0
+	t.YieldPauseDone = pauseDone != 0
+	t.QuotaBlocked = blocked != 0
+	t.ResumeState = model.TaskState(resume.String)
+	if specPath.Valid {
+		v := specPath.String
+		t.SpecPath = &v
+	}
+	if sessionID.Valid {
+		v := sessionID.String
+		t.SessionID = &v
+	}
+	if failure.Valid {
+		v := failure.String
+		t.FailureReason = &v
+	}
+	return nil
+}
+
+// GetTask 返回一个任务。
+func (s *Store) GetTask(ctx context.Context, id int64) (*model.Task, error) {
+	t := &model.Task{}
+	if err := scanTask(s.db.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id), t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// nullStr 把可空字符串转成 SQL 参数。
+func nullStr(p *string) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func intPtr(v int) *int       { return &v }
+func int64Ptr(v int64) *int64 { return &v }
+func strPtr(v string) *string { return &v }
+
+// ptrStrNull 把可空的文本列转成指针。
+func ptrStrNull(n sql.NullString) *string {
+	if !n.Valid {
+		return nil
+	}
+	v := n.String
+	return &v
+}
+
+// allowedTransitions 是 data-model.md 3.1 节的迁移表：from → 允许到达的 to。
+// 「done / cancelled 点重试」被拒绝，所以这两行不出现在表里。
+var allowedTransitions = map[model.TaskState][]model.TaskState{
+	model.TaskQueued:       {model.TaskRunning, model.TaskYielding, model.TaskCancelled},
+	model.TaskRunning:      {model.TaskDone, model.TaskFailed, model.TaskWaitingQuota, model.TaskQueued, model.TaskPaused, model.TaskCancelled, model.TaskYielding},
+	model.TaskWaitingQuota: {model.TaskQueued, model.TaskYielding, model.TaskFailed, model.TaskCancelled},
+	model.TaskYielding:     {model.TaskQueued, model.TaskWaitingQuota, model.TaskCancelled},
+	model.TaskPaused:       {model.TaskQueued, model.TaskCancelled},
+	model.TaskFailed:       {model.TaskQueued},
+}
+
+// transitionAllowed 报告 from → to 是否在迁移表里，且附带条件满足：
+//   - failed → queued 只能由使用者触发（手动重试）；
+//   - running → queued（自动重试）要求 auto_retry_count = 0；running → failed（其他失败）要求 auto_retry_count = 1。
+//
+// 其余行自动与使用者都可触发。
+func transitionAllowed(cur *model.Task, to model.TaskState, source string) bool {
+	from := cur.State
+	if from.Terminal() && from != model.TaskFailed {
+		return false
+	}
+	if from == model.TaskFailed && source != model.SourceUser {
+		return false
+	}
+	if from == model.TaskRunning && (to == model.TaskQueued || to == model.TaskFailed) {
+		return cur.AutoRetryCount == map[model.TaskState]int{model.TaskQueued: 0, model.TaskFailed: 1}[to]
+	}
+	for _, t := range allowedTransitions[from] {
+		if t == to {
+			return true
+		}
+	}
+	return false
+}
+
+// TransitionTx 把任务迁到 to：状态、对应字段、task_events 的插入在同一个事务里完成（data-model.md 第 5 节）。
+// 每一行迁移的附带效果见 3.1 节的表，实现在 applyTransition 里。reason 写进事件；source 是 auto 或 user。
+// 进入 waiting_quota 时的 next_retry_at 用调度设置里的 retryIntervalMs 计算。
+// tx 为 nil 时自己开事务；否则沿用调用方的事务（不提交）。返回更新后的任务。
+func (s *Store) TransitionTx(ctx context.Context, tx *sql.Tx, id int64, to model.TaskState, reason, source string) (*model.Task, error) {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	task, err := transitionTx(ctx, tx, id, to, reason, source, s.Now(), s.retryIntervalMS(ctx))
+	return task, finish(err)
+}
+
+func transitionTx(ctx context.Context, tx *sql.Tx, id int64, to model.TaskState, reason, source string, now, retryMS int64) (*model.Task, error) {
+	if !to.Valid() {
+		return nil, model.Invalid("未知的任务状态：%s", to)
+	}
+	if source == "" {
+		source = model.SourceAuto
+	}
+	cur := &model.Task{}
+	if err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id), cur); err != nil {
+		return nil, err
+	}
+	if cur.State == to {
+		return cur, nil
+	}
+	if !transitionAllowed(cur, to, source) {
+		return nil, fmt.Errorf("%w：%s → %s", ErrInvalidTransition, cur.State, to)
+	}
+	next := *cur
+	applyTransition(cur, &next, to, reason, now, retryMS)
+	if err := writeTransition(ctx, tx, &next); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
+		VALUES (?, ?, ?, ?, ?, ?)`, id, now, cur.State, to, reason, source); err != nil {
+		return nil, err
+	}
+	return &next, nil
+}
+
+// retryIntervalMS 读调度设置里的重试间隔；读不到时用默认值。
+func (s *Store) retryIntervalMS(ctx context.Context) int64 {
+	st, err := s.GetSettings(ctx)
+	if err != nil || st.Schedule.RetryIntervalMS <= 0 {
+		return DefaultRetryIntervalMS
+	}
+	return st.Schedule.RetryIntervalMS
+}
+
+// applyTransition 按 3.1 节的表修改字段。cur 是迁移前的任务，next 是迁移后的（已复制），now 是迁移时刻。
+// retryMS 是调度设置里的 retryIntervalMs，只在进入 waiting_quota 时用到。
+func applyTransition(cur, next *model.Task, to model.TaskState, reason string, now, retryMS int64) {
+	from := cur.State
+	// 离开某个状态：把「现在 − state_since」加到该状态的累计字段上
+	switch from {
+	case model.TaskWaitingQuota:
+		next.WaitQuotaMS += now - cur.StateSince
+	case model.TaskYielding:
+		d := now - cur.YieldSinceOr(cur.StateSince)
+		next.YieldMS += d
+		next.YieldMSinceQueue += d
+		next.YieldSince = nil
+		next.YieldingTo = nil
+	}
+	next.State = to
+	next.StateSince = now
+	next.ResumeState = ""
+
+	switch to {
+	case model.TaskQueued:
+		switch from {
+		case model.TaskWaitingQuota:
+			// 重试时刻已到 / 使用者点立即重试：next_retry_at 清空
+			next.NextRetryAt = nil
+		case model.TaskRunning:
+			// 其他失败的自动重试：auto_retry_count 0 → 1（第二次失败直接转 failed，不走这里）
+			next.AutoRetryCount = 1
+		case model.TaskFailed:
+			// 使用者点重试：auto_retry_count = 0；manual_retry_count 加 1；queued_at = 现在
+			next.AutoRetryCount = 0
+			next.ManualRetryCount++
+			next.QueuedAt = now
+			next.YieldMSinceQueue = 0
+			next.FailureReason = nil
+		case model.TaskPaused:
+			// queued_at 保持不变（不算新的尝试）
+		case model.TaskYielding:
+			// 让路解除（原本是 queued，next_retry_at 本来就为空）或使用者点继续（原本是 waiting_quota）：一律清空，
+			// 立即参与调度
+			next.NextRetryAt = nil
+		}
+
+	case model.TaskRunning:
+		// 被调度器启动：quota_blocked 置 0
+		next.QuotaBlocked = false
+
+	case model.TaskWaitingQuota:
+		next.QuotaBlocked = true
+		if from == model.TaskYielding {
+			// 让路解除回 waiting_quota：next_retry_at 不变（已经抄在 next 里）
+			next.NextRetryAt = cur.NextRetryAt
+		} else {
+			next.NextRetryAt = int64Ptr(now + retryMS)
+		}
+
+	case model.TaskYielding:
+		// resume_state 记下让路前的状态；next_retry_at 与 quota_blocked 保持
+		next.ResumeState = from
+		next.YieldSince = int64Ptr(now)
+
+	case model.TaskFailed:
+		next.FailureReason = &reason
+		next.QuotaBlocked = false
+		next.NextRetryAt = nil
+
+	case model.TaskDone:
+		next.QuotaBlocked = false
+		next.NextRetryAt = nil
+
+	case model.TaskCancelled:
+		next.QuotaBlocked = false
+		next.NextRetryAt = nil
+		next.FailureReason = nil
+	}
+}
+
+// SetSessionTx 记录 agent 的会话标识，供续接。tx 为 nil 时自己开事务。
+func (s *Store) SetSessionTx(ctx context.Context, tx *sql.Tx, id int64, sessionID *string) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(setSessionTx(ctx, tx, id, sessionID, s.Now()))
+}
+
+func setSessionTx(ctx context.Context, tx *sql.Tx, id int64, sessionID *string, now int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE tasks SET session_id = ? WHERE id = ?", nullStr(sessionID), id)
+	return err
+}
+
+// SetSpecModifiedTx 记录执行期间发现规格文档被修改的时刻（US5 场景 9）。
+func (s *Store) SetSpecModifiedTx(ctx context.Context, tx *sql.Tx, id int64, at int64) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(setSpecModifiedTx(ctx, tx, id, at))
+}
+
+func setSpecModifiedTx(ctx context.Context, tx *sql.Tx, id int64, at int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE tasks SET spec_modified_at = ? WHERE id = ?", at, id)
+	return err
+}
+
+// SetPriorityTx 修改任务的优先级（US3b 场景 14、16）。让路重算由调度器随后执行。
+func (s *Store) SetPriorityTx(ctx context.Context, tx *sql.Tx, id int64, p model.TaskPriority) (*model.Task, error) {
+	if !p.Valid() {
+		return nil, model.Invalid("优先级只能是 high、medium 或 low")
+	}
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE tasks SET priority = ? WHERE id = ?", p, id); err != nil {
+		return nil, finish(err)
+	}
+	task, err := getTaskTx(ctx, tx, id)
+	return task, finish(err)
+}
+
+func getTaskTx(ctx context.Context, q queryRower, id int64) (*model.Task, error) {
+	t := &model.Task{}
+	if err := scanTask(q.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id), t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// SetYieldingToTx 只更新 yielding_to（让路重算发现阻塞它的任务变了，只用于展示）。
+func (s *Store) SetYieldingToTx(ctx context.Context, tx *sql.Tx, id int64, to *int64) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(setYieldingToTx(ctx, tx, id, to))
+}
+
+func setYieldingToTx(ctx context.Context, tx *sql.Tx, id int64, to *int64) error {
+	_, err := tx.ExecContext(ctx, "UPDATE tasks SET yielding_to = ? WHERE id = ?", nullInt64(to), id)
+	return err
+}
+
+// SetYieldPauseDoneTx 记阻塞任务已执行过「暂停低优先级」这一步（3.3 节，至多一次）。
+func (s *Store) SetYieldPauseDoneTx(ctx context.Context, tx *sql.Tx, id int64, done bool) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(setYieldPauseDoneTx(ctx, tx, id, done))
+}
+
+func setYieldPauseDoneTx(ctx context.Context, tx *sql.Tx, id int64, done bool) error {
+	_, err := tx.ExecContext(ctx, "UPDATE tasks SET yield_pause_done = ? WHERE id = ?", done, id)
+	return err
+}
+
+// ---- 执行（task_runs）----
+
+// StartRunTx 为任务启动一次执行（迁移表 queued → running 那一行）：把任务迁到 running，并新建一条 task_runs。
+// 两者在同一个事务里。run_id 是随机 16 字节的十六进制。有 session_id 则本次执行是续接。
+// isAutoRetry 取自任务的 auto_retry_count（由调用方读出）；tx 为 nil 时自己开事务。
+func (s *Store) StartRunTx(ctx context.Context, tx *sql.Tx, taskID int64, isAutoRetry, resumed bool) (*model.TaskRun, error) {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	run, err := startRunTx(ctx, tx, taskID, isAutoRetry, resumed, s.Now())
+	return run, finish(err)
+}
+
+func startRunTx(ctx context.Context, tx *sql.Tx, taskID int64, isAutoRetry, resumed bool, now int64) (*model.TaskRun, error) {
+	cur := &model.Task{}
+	if err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", taskID), cur); err != nil {
+		return nil, err
+	}
+	if cur.State != model.TaskQueued {
+		return nil, fmt.Errorf("%w：%s → running", ErrInvalidTransition, cur.State)
+	}
+	isAuto := isAutoRetry || cur.AutoRetryCount > 0
+	res := resumed || cur.SessionID != nil
+	var seq int
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) FROM task_runs WHERE task_id = ?", taskID).Scan(&seq); err != nil {
+		return nil, err
+	}
+	run := &model.TaskRun{
+		RunID:       newRunID(),
+		TaskID:      taskID,
+		Seq:         seq + 1,
+		IsAutoRetry: isAuto,
+		Resumed:     res,
+		StartedAt:   now,
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_runs (run_id, task_id, seq, is_auto_retry, resumed, started_at)
+		VALUES (?, ?, ?, ?, ?, ?)`, run.RunID, taskID, run.Seq, run.IsAutoRetry, run.Resumed, run.StartedAt); err != nil {
+		return nil, err
+	}
+	if _, err := transitionTx(ctx, tx, taskID, model.TaskRunning, "调度器启动执行", model.SourceAuto, now, 0); err != nil {
+		return nil, err
+	}
+	return run, nil
+}
+
+// newRunID 生成执行标识：随机 16 字节的十六进制。
+func newRunID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// RunFinish 是结束一次执行时要写的字段。
+type RunFinish struct {
+	EndReason    model.RunEndReason
+	ExitCode     *int
+	QuotaKind    model.QuotaKind
+	InputTokens  *int64
+	OutputTokens *int64
+	OutputTail   string
+}
+
+// FinishRunTx 结束一次执行：写 finished_at、end_reason、退出码、用量与输出末尾。
+// 重复调用以第一次为准（finished_at 已有值时返回 ErrUnchanged）。tx 为 nil 时自己开事务。
+func (s *Store) FinishRunTx(ctx context.Context, tx *sql.Tx, runID string, f *RunFinish) error {
+	tx, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return finish(finishRunTx(ctx, tx, runID, f, s.Now()))
+}
+
+// FinishRun 结束一次执行。
+func (s *Store) FinishRun(ctx context.Context, runID string, f *RunFinish) error {
+	return s.FinishRunTx(ctx, nil, runID, f)
+}
+
+func finishRunTx(ctx context.Context, tx *sql.Tx, runID string, f *RunFinish, now int64) error {
+	if !f.EndReason.Valid() {
+		return model.Invalid("未知的执行结束原因：%s", f.EndReason)
+	}
+	var exit any
+	if f.ExitCode != nil {
+		exit = *f.ExitCode
+	}
+	var qk any
+	if f.QuotaKind != "" {
+		if !f.QuotaKind.Valid() {
+			return model.Invalid("未知的额度不足细分：%s", f.QuotaKind)
+		}
+		qk = f.QuotaKind
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE task_runs SET finished_at = ?, end_reason = ?, exit_code = ?, quota_kind = ?,
+		input_tokens = ?, output_tokens = ?, output_tail = ? WHERE run_id = ? AND finished_at IS NULL`,
+		now, f.EndReason, exit, qk, nullInt64(f.InputTokens), nullInt64(f.OutputTokens), f.OutputTail, runID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrUnchanged
+	}
+	return nil
+}
+
+// GetRun 返回一次执行。
+func (s *Store) GetRun(ctx context.Context, runID string) (*model.TaskRun, error) {
+	r := &model.TaskRun{}
+	if err := scanRun(s.db.QueryRowContext(ctx, "SELECT "+runColumns+" FROM task_runs WHERE run_id = ?", runID), r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+const runColumns = `run_id, task_id, seq, is_auto_retry, resumed, started_at, finished_at, end_reason, exit_code,
+	quota_kind, input_tokens, output_tokens, output_tail`
+
+func scanRun(sc rowScanner, r *model.TaskRun) error {
+	var finished, exit, in, out sql.NullInt64
+	var endReason, quotaKind sql.NullString
+	var isAuto, resumed int64
+	if err := sc.Scan(&r.RunID, &r.TaskID, &r.Seq, &isAuto, &resumed, &r.StartedAt, &finished, &endReason, &exit,
+		&quotaKind, &in, &out, &r.OutputTail); err != nil {
+		return mapErr(err)
+	}
+	r.IsAutoRetry = isAuto != 0
+	r.Resumed = resumed != 0
+	r.FinishedAt = ptrI64(finished)
+	r.ExitCode = ptrInt(exit)
+	r.QuotaKind = model.QuotaKind(quotaKind.String)
+	r.InputTokens = ptrI64(in)
+	r.OutputTokens = ptrI64(out)
+	r.EndReason = model.RunEndReason(endReason.String)
+	return nil
+}
+
+func ptrInt(n sql.NullInt64) *int {
+	if !n.Valid {
+		return nil
+	}
+	v := int(n.Int64)
+	return &v
+}
+
+// ListRuns 返回一个任务的全部执行，按 seq 升序。
+func (s *Store) ListRuns(ctx context.Context, taskID int64) ([]*model.TaskRun, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+runColumns+" FROM task_runs WHERE task_id = ? ORDER BY seq", taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.TaskRun
+	for rows.Next() {
+		r := &model.TaskRun{}
+		if err := scanRun(rows, r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// OpenRuns 返回尚未结束的执行（重启后据此找出被打断的执行，data-model.md 第 5 节）。
+func (s *Store) OpenRuns(ctx context.Context) ([]*model.TaskRun, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+runColumns+" FROM task_runs WHERE finished_at IS NULL ORDER BY started_at")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.TaskRun
+	for rows.Next() {
+		r := &model.TaskRun{}
+		if err := scanRun(rows, r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CallsForRun 返回某次执行发起的调用（按开始时间升序）。调用记录由网关写入 calls.task_run_id。
+func (s *Store) CallsForRun(ctx context.Context, runID string) ([]*model.Call, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+callColumns+" FROM calls c WHERE c.task_run_id = ? ORDER BY c.started_at, c.rowid", runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.Call
+	for rows.Next() {
+		c := &model.Call{}
+		if err := scanCall(rows, c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// TokenSum 是一次执行（或一个任务）的用量汇总。
+type TokenSum struct {
+	In  int64
+	Out int64
+}
+
+// RunTokens 把一次执行的调用记录的用量加总。
+func (s *Store) RunTokens(ctx context.Context, runID string) (TokenSum, error) {
+	var sum TokenSum
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+		FROM calls WHERE task_run_id = ?`, runID).Scan(&sum.In, &sum.Out)
+	return sum, err
+}
+
+// AddTaskTokensTx 把一次执行的用量累加到任务上（input_tokens、output_tokens 按执行汇总，data-model 2.3 节）。
+func (s *Store) AddTaskTokensTx(ctx context.Context, tx *sql.Tx, taskID int64, sum TokenSum) error {
+	_, err := tx.ExecContext(ctx, "UPDATE tasks SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ? WHERE id = ?",
+		sum.In, sum.Out, taskID)
+	return err
+}
+
+// ---- 事件（task_events）----
+
+// ListTaskEvents 返回一个任务的状态变化历史，按时间升序。
+func (s *Store) ListTaskEvents(ctx context.Context, taskID int64) ([]model.TaskEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, task_id, at, from_state, to_state, reason, source
+		FROM task_events WHERE task_id = ? ORDER BY at, id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.TaskEvent
+	for rows.Next() {
+		var e model.TaskEvent
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.At, &e.FromState, &e.ToState, &e.Reason, &e.Source); err != nil {
+			return nil, mapErr(err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// DeleteTaskEventsBefore 删除某时刻之前、所属任务已是终态的事件（保留期清理，data-model 第 8 节）。
+func (s *Store) DeleteTaskEventsBefore(ctx context.Context, before int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM task_events WHERE at < ?
+		AND task_id IN (SELECT id FROM tasks WHERE state IN ('done', 'failed', 'cancelled'))`, before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// writeTransition 把迁移后的全部可变字段写回。
+func writeTransition(ctx context.Context, tx *sql.Tx, t *model.Task) error {
+	_, err := tx.ExecContext(ctx, `UPDATE tasks SET state = ?, state_since = ?, next_retry_at = ?, wait_quota_ms = ?,
+		yield_ms = ?, yielding_to = ?, yield_since = ?, quota_blocked = ?, resume_state = ?, yield_ms_since_queue = ?,
+		auto_retry_count = ?, manual_retry_count = ?, queued_at = ?, failure_reason = ?
+		WHERE id = ?`,
+		t.State, t.StateSince, nullInt64(t.NextRetryAt), t.WaitQuotaMS, t.YieldMS, nullInt64(t.YieldingTo),
+		nullInt64(t.YieldSince), t.QuotaBlocked, t.ResumeState, t.YieldMSinceQueue,
+		t.AutoRetryCount, t.ManualRetryCount, t.QueuedAt, nullStr(t.FailureReason), t.ID)
+	return err
+}

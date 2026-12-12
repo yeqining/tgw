@@ -12,15 +12,16 @@ import (
 const OutcomePending = "pending"
 
 // StartCallTx 在请求被受理时写入一条结果待定的记录。它与随后的阈值扣减在同一个事务里，
-// 这样扣减记录可以引用这次调用（research.md D-8）。
+// 这样扣减记录可以引用这次调用（research.md D-8）。task_run_id 是调度器发起的调用所属的执行标识
+// （请求头 X-TGW-Task-Run，data-model.md 2.6 节）；其他调用为空。
 func StartCallTx(ctx context.Context, tx *sql.Tx, call *model.Call) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO calls
 		(request_id, started_at, finished_at, key_id, key_name, token_group_id, model_name,
-		 inbound_protocol, converted, switched, outcome, is_probe)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 inbound_protocol, converted, switched, outcome, is_probe, task_run_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		call.RequestID, call.StartedAt, call.StartedAt, nullInt64(call.KeyID), call.KeyName,
 		nullInt64(call.TokenGroupID), call.ModelName, call.InboundProtocol,
-		call.Converted, call.Switched, OutcomePending, call.IsProbe)
+		call.Converted, call.Switched, OutcomePending, call.IsProbe, nullStr(call.TaskRunID))
 	return err
 }
 
@@ -167,18 +168,20 @@ func (f *CallFilter) where() (string, []any) {
 
 const callColumns = `request_id, started_at, finished_at, key_id, key_name, token_group_id, model_name,
 	inbound_protocol, converted, switched, outcome, http_status, error_code, error_hint,
-	attempt_count, input_tokens, output_tokens, is_probe`
+	attempt_count, input_tokens, output_tokens, is_probe, task_run_id`
 
 func scanCall(sc rowScanner, c *model.Call) error {
 	var keyID, groupID, inTok, outTok sql.NullInt64
+	var taskRunID sql.NullString
 	var conv, switched, probe int64
 	if err := sc.Scan(&c.RequestID, &c.StartedAt, &c.FinishedAt, &keyID, &c.KeyName, &groupID, &c.ModelName,
 		&c.InboundProtocol, &conv, &switched, &c.Outcome, &c.HTTPStatus, &c.ErrorCode, &c.ErrorHint,
-		&c.AttemptCount, &inTok, &outTok, &probe); err != nil {
+		&c.AttemptCount, &inTok, &outTok, &probe, &taskRunID); err != nil {
 		return mapErr(err)
 	}
 	c.KeyID = ptrI64(keyID)
 	c.TokenGroupID = ptrI64(groupID)
+	c.TaskRunID = ptrStrNull(taskRunID)
 	c.InputTokens = ptrI64(inTok)
 	c.OutputTokens = ptrI64(outTok)
 	c.Converted = conv != 0

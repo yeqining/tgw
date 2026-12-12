@@ -54,6 +54,16 @@ func (s TaskState) Terminal() bool { return s == TaskDone || s == TaskFailed || 
 // Retryable 报告使用者能否对任务点「重试」。只有 failed 可以（US4 场景 7）。
 func (s TaskState) Retryable() bool { return s == TaskFailed }
 
+// Valid 报告 s 是否是八个状态之一。
+func (s TaskState) Valid() bool {
+	for _, v := range AllTaskStates {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
 // TaskPriority 是任务的优先级，序号 3、2、1（data-model.md 第 1 节）。
 type TaskPriority string
 
@@ -199,6 +209,14 @@ type Task struct {
 	InputTokens      int64   `json:"inputTokens"`
 	OutputTokens     int64   `json:"outputTokens"`
 	CreatedAt        int64   `json:"createdAt"`
+}
+
+// YieldSinceOr 返回让路开始的时刻；没有记录时退回 state_since。
+func (t *Task) YieldSinceOr(fallback int64) int64 {
+	if t.YieldSince != nil {
+		return *t.YieldSince
+	}
+	return fallback
 }
 
 // EffectivePriority 返回此刻的有效优先级（data-model.md 3.2 节）：low 且在 queued 上连续等待

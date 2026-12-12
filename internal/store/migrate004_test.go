@@ -50,10 +50,15 @@ func TestMigration004UpgradesFromV01(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 用 v0.1 的列清单直接写（v0.1 的程序不知道 task_run_id）
 	old := &model.Call{RequestID: model.NewRequestID(), StartedAt: clock.Now(), FinishedAt: clock.Now() + 5,
 		KeyID: &k.ID, KeyName: "k", TokenGroupID: &g.ID, ModelName: "g", InboundProtocol: model.ProtocolOpenAI,
 		Outcome: model.OutcomeSuccess, HTTPStatus: 200}
-	if err := s.RecordCall(ctx, old); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO calls
+		(request_id, started_at, finished_at, key_id, key_name, token_group_id, model_name,
+		 inbound_protocol, converted, switched, outcome, http_status, attempt_count)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 200, 0)`,
+		old.RequestID, old.StartedAt, old.FinishedAt, k.ID, "k", g.ID, "g", model.ProtocolOpenAI, model.OutcomeSuccess); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
