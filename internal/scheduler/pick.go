@@ -3,7 +3,6 @@ package scheduler
 import (
 	"context"
 	"errors"
-	"os"
 	"sort"
 
 	"tgw/internal/agent"
@@ -248,7 +247,8 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	}
 	in.RunID = run.RunID
 	args, env, stdin := ad.Build(in)
-	spec := taskexec.Spec{Exe: in.ExePath, Args: args, Cwd: t.Cwd, Env: append(os.Environ(), env...), Stdin: stdin}
+	// 环境变量在父进程环境的基础上追加由 taskexec.Start 负责，这里只给适配器要设置的项
+	spec := taskexec.Spec{Exe: in.ExePath, Args: args, Cwd: t.Cwd, Env: env, Stdin: stdin}
 	spec.Exe, spec.Args = agent.WrapScript(spec.Exe, spec.Args)
 	proc, err := s.startFn(ctx, spec)
 	if err != nil {

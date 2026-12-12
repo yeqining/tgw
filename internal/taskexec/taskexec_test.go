@@ -28,6 +28,9 @@ func TestMain(m *testing.M) {
 	case "echo":
 		_, _ = io.Copy(os.Stdout, os.Stdin)
 		fmt.Println("\nstdin-closed")
+	case "env":
+		// 只报三个关心的变量，顺序固定
+		fmt.Printf("PARENT=%s CHILD=%s OVERRIDE=%s\n", os.Getenv("TGW_ENV_PARENT"), os.Getenv("TGW_ENV_CHILD"), os.Getenv("TGW_ENV_OVERRIDE"))
 	default:
 		os.Exit(m.Run())
 	}
@@ -75,8 +78,44 @@ func helperSpec(t *testing.T, pidFile string) Spec {
 	}
 	return Spec{
 		Exe: self,
-		Env: append(os.Environ(), "TGW_TEST_HELPER=parent", "TGW_CHILD_PIDFILE="+pidFile),
+		// 只给要追加的项：父进程环境由 Start 负责继承（T140）
+		Env: []string{"TGW_TEST_HELPER=parent", "TGW_CHILD_PIDFILE=" + pidFile},
 		Cwd: t.TempDir(),
+	}
+}
+
+// TestEnvAppended 覆盖 T140：环境变量在父进程环境的基础上追加，不整体替换。
+// 子进程要能看到父进程的变量（PATH 等基础项丢了 agent 起不来），追加的同名项覆盖父进程的值，
+// Env 为空时原样继承。
+func TestEnvAppended(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TGW_ENV_PARENT", "from-parent")
+	t.Setenv("TGW_ENV_OVERRIDE", "from-parent")
+	for _, tc := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{name: "追加不替换", env: []string{"TGW_ENV_CHILD=from-child", "TGW_ENV_OVERRIDE=from-child"},
+			want: "PARENT=from-parent CHILD=from-child OVERRIDE=from-child"},
+		{name: "Env 为空时继承", env: nil, want: "PARENT=from-parent CHILD= OVERRIDE=from-parent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Start(nil, Spec{Exe: self, Env: append(tc.env, "TGW_TEST_HELPER=env"), Cwd: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, _ := io.ReadAll(p.Stdout())
+			if code, _ := p.Wait(); code != 0 {
+				t.Fatalf("退出码应为 0：%d", code)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Errorf("子进程看到的环境不对：得到 %q，应为 %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -113,7 +152,7 @@ func TestWaitNormalExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := Start(nil, Spec{Exe: self, Env: append(os.Environ(), "TGW_TEST_HELPER=exit3"), Cwd: t.TempDir()})
+	p, err := Start(nil, Spec{Exe: self, Env: []string{"TGW_TEST_HELPER=exit3"}, Cwd: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +180,7 @@ func TestWaitNormalExit(t *testing.T) {
 // TestStdinEOF：标准输入读完内容后关闭，子进程读到 EOF。
 func TestStdinEOF(t *testing.T) {
 	self, _ := os.Executable()
-	p, err := Start(nil, Spec{Exe: self, Env: append(os.Environ(), "TGW_TEST_HELPER=echo"), Stdin: "hello"})
+	p, err := Start(nil, Spec{Exe: self, Env: []string{"TGW_TEST_HELPER=echo"}, Stdin: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}

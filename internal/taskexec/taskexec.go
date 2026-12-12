@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -24,7 +25,10 @@ type Spec struct {
 	Args []string
 	// Cwd 是工作目录；为空时用当前目录。
 	Cwd string
-	// Env 是完整的环境变量列表（KEY=VALUE）；为 nil 时继承本进程的环境。
+	// Env 是要在本进程环境之上追加或覆盖的环境变量（KEY=VALUE），同名时以这里的为准；
+	// 为空时子进程原样继承本进程的环境。
+	// 追加由执行器负责：适配器给出的环境变量里只有 Key、模型名这类必须设置的项，没有 PATH 之类的
+	// 基础项，调用方若把它当成完整列表传给系统，agent 会因为找不到 node 等依赖而起不来。
 	Env []string
 	// Stdin 是标准输入的内容；子进程读完（或为空时立刻）读到 EOF。
 	Stdin string
@@ -57,9 +61,7 @@ func Start(_ context.Context, spec Spec) (Process, error) {
 	}
 	cmd := exec.Command(spec.Exe, spec.Args...)
 	cmd.Dir = spec.Cwd
-	if spec.Env != nil {
-		cmd.Env = spec.Env
-	}
+	cmd.Env = appendEnv(os.Environ(), spec.Env)
 	// 子进程的标准输入接一个空的输入：读一次就 EOF（Codex 不给提示词参数时会去读标准输入）
 	cmd.Stdin = strings.NewReader(spec.Stdin)
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -85,6 +87,13 @@ func Start(_ context.Context, spec Spec) (Process, error) {
 	}
 	go p.wait()
 	return p, nil
+}
+
+// appendEnv 把 extra 追加到 base 之后，同名时后者生效（Go 的 exec 只取每个名字最后一次出现的值）。
+func appendEnv(base, extra []string) []string {
+	env := make([]string, 0, len(base)+len(extra))
+	env = append(env, base...)
+	return append(env, extra...)
 }
 
 // proc 是平台无关的部分；平台相关的收尾放在 afterStart / terminateTree。
