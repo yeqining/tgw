@@ -8,6 +8,8 @@ package fakeagent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,10 +47,15 @@ type Step struct {
 	SleepMS int `json:"sleepMs,omitempty"`
 	// Print 表示向标准输出打印一行（原样）。
 	Print string `json:"print,omitempty"`
-	// Session 表示把这个会话标识按 agent 自己的格式写进输出（system/init 或 thread.started）。
+	// Session 表示把会话标识按 agent 自己的格式写进输出（system/init 或 thread.started）。
+	// 值是 "new" 时模仿真实 agent 的行为：这次执行是续接（--resume）就报被续接的那个标识，
+	// 否则生成一个新的（每次执行都不同）。这样「两次执行是不是同一个会话」在输出里如实地体现出来。
 	Session string `json:"session,omitempty"`
-	// Remember 表示把这段话记进「本次执行的会话」：真实 agent 的上下文由它自己保存，假 agent 用文件模拟
-	// （见 Env.SessionDir）。这次执行若是续接（--resume），记进被续接的那个会话；否则记进脚本随后报的会话。
+	// Remember 表示把这段话记进「本次执行的会话」——**这个会话还什么都没记过时**才记（已记过就不动）。
+	// 真实 agent 的上下文由它自己保存，假 agent 用文件模拟（见 Env.SessionDir）。这次执行若是续接（--resume），
+	// 记进被续接的那个会话；否则记进脚本随后报的会话。
+	// 「已记过就不动」让同一份脚本在两次执行里表现不同：第一次记下，续接时原样答出——于是 recall 的内容
+	// 到底来自哪一次执行，可以被外部改动会话记录来验证（见 tests/integration 的 SC-102）。
 	Remember string `json:"remember,omitempty"`
 	// Recall 表示把「本次执行的会话」记过的话原样打印出来，一行一条；这个会话什么都没记过时什么都不打印。
 	Recall bool `json:"recall,omitempty"`
@@ -234,8 +242,11 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 		if st.Session != "" {
 			if r.session == "" {
 				r.session = st.Session
+				if st.Session == sessionNew {
+					r.session = newSessionID()
+				}
 			}
-			fmt.Fprintln(r.Out, r.sessionLine(st.Session))
+			fmt.Fprintln(r.Out, r.sessionLine(r.session))
 		}
 		emit(st.Report)
 		if st.Exit != nil {
@@ -260,12 +271,15 @@ func (r *Runner) sessionFile() string {
 	return filepath.Join(r.Env.SessionDir, r.session)
 }
 
-// remember 往本次会话里追加一行。真实 agent 的上下文由它自己保存，这里用文件模拟：
+// remember 往本次会话里写下这一行（已有内容时不覆盖）。真实 agent 的上下文由它自己保存，这里用文件模拟：
 // 续接（--resume）时 r.session 一开始就是被续接的那个标识，所以「记住的话」跟着会话走。
 func (r *Runner) remember(text string) error {
 	f := r.sessionFile()
 	if f == "" {
 		return nil
+	}
+	if len(r.recalled()) > 0 {
+		return nil // 这个会话已经记过东西了：续接时沿用，不覆盖
 	}
 	if err := os.MkdirAll(r.Env.SessionDir, 0o755); err != nil {
 		return err
@@ -290,6 +304,19 @@ func (r *Runner) recalled() []string {
 		}
 	}
 	return out
+}
+
+// sessionNew 是 session 步骤的 special 值：报一个新生成的会话标识（续接时报被续接的那个）。
+const sessionNew = "new"
+
+// newSessionID 生成一个会话标识：8 字节随机数的十六进制，形如真实 agent 的标识。
+func newSessionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// 读不到随机数时退回时间戳：仍然每次执行都不同
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // sessionLine 按 agent 自己的格式写出会话标识事件（适配器从这里取 session_id / thread_id）。

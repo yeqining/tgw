@@ -256,6 +256,53 @@ func TestSessionMemory(t *testing.T) {
 		t.Fatalf("别的会话不应答出这句话：code=%d err=%v\n%s", code, err, buf.String())
 	}
 
+	// remember 对已记过的会话不覆盖：同一份脚本在续接时答出的仍是原来那句。
+	// 先把记录改掉，再带着同一个标识、用与首次执行相同的脚本跑一遍。
+	file := filepath.Join(dir, "sess-A")
+	if err := os.WriteFile(file, []byte("外部改过的话\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = New(Options{Script: mustScript(t, script), Kind: KindClaudeCode, Env: env, Resume: "sess-A"})
+	buf.Reset()
+	r.Out = &buf
+	if code, err := r.Run(context.Background()); code != 0 || err != nil {
+		t.Fatalf("续接执行应成功：code=%d err=%v", code, err)
+	}
+	if out := buf.String(); !strings.Contains(out, "外部改过的话") || strings.Contains(out, "暗号：石榴") {
+		t.Fatalf("续接时 remember 不应覆盖已有的会话内容：\n%s", out)
+	}
+	// 它报出的仍是传入的会话标识（续接的是同一个会话）
+	if !strings.Contains(buf.String(), `"session_id":"sess-A"`) {
+		t.Errorf("续接执行应报出同一个会话标识：\n%s", buf.String())
+	}
+
+	// session 步骤写 "new"：模仿真实 agent——首次执行生成新标识（每次都不同），续接时报被续接的那个。
+	// 于是「两次执行是不是同一个会话」在输出里如实体现，续接与否可以被外部观察。
+	id := func(resume string) string {
+		t.Helper()
+		r := New(Options{Script: mustScript(t, `[{"session":"new"},{"exit":0}]`), Kind: KindClaudeCode, Env: env, Resume: resume})
+		var b bytes.Buffer
+		r.Out = &b
+		if code, err := r.Run(context.Background()); code != 0 || err != nil {
+			t.Fatalf("执行应成功：code=%d err=%v", code, err)
+		}
+		var ev struct {
+			SessionID string `json:"session_id"`
+		}
+		line := strings.SplitN(b.String(), "\n", 2)[0]
+		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.SessionID == "" {
+			t.Fatalf("应报出会话标识：%s（%v）", line, err)
+		}
+		return ev.SessionID
+	}
+	a, b := id(""), id("")
+	if a == b {
+		t.Errorf("两次首次执行应各自生成不同的会话标识，得到两个 %q", a)
+	}
+	if got := id("sess-fixed"); got != "sess-fixed" {
+		t.Errorf("续接时应报被续接的标识 sess-fixed，得到 %q", got)
+	}
+
 	// 没有给会话目录：remember / recall 什么都不做，也不报错
 	out, code = run(t, KindClaudeCode, `[{"remember":"x"},{"recall":true},{"exit":0}]`, Env{}, nil)
 	if code != 0 || strings.Contains(out, "x\n") {
