@@ -13,10 +13,10 @@
 
 ## Phase 2: 数据模型与存储层（迁移 `005_workspace.sql` + FTS5）
 
-- [ ] T207 [Impl] 新增 `internal/model/project.go`（`Project`、`ProjectSpec`、`TaskDraft`、`TaskAttachment`、`RAGDocument`、`RAGSearchHit`、`StorageStatus` 及校验逻辑），并在 `internal/model/task.go` 扩展 `ProjectID`/`SpecSessionID`/`TaskKind`
-- [ ] T208 [Impl] 新增 `internal/store/migrations/005_workspace.sql`（5 张新表 + `rag_fts` FTS5 `trigram` 虚拟表 + `tasks` 新增 3 列）
-- [ ] T209 [Test] `internal/store/workspace_test.go`：先写测试覆盖 004→005 无损迁移、项目 CRUD 与唯一性约束、规范会话状态流转、草稿排序与转正、附件记录、以及 FTS5 中英文全文检索（长词与 1–2 字短词降级）
-- [ ] T210 [Impl] 实现 `internal/store/projects.go`、`specs.go`、`drafts.go`、`attachments.go`、`rag.go`，并更新 `internal/store/tasks.go` 与 `tasks_list.go` 支持 `project_id`/`spec_session_id`/`task_kind`
+- [x] T207 [Impl] 新增 `internal/model/project.go`（`Project`、`ProjectSpec`、`TaskDraft`、`TaskAttachment`、`RAGDocument`、`RAGSearchHit`、`StorageStatus` 及校验逻辑），并在 `internal/model/task.go` 扩展 `ProjectID`/`SpecSessionID`/`TaskKind`
+- [x] T208 [Impl] 新增 `internal/store/migrations/005_workspace.sql`（5 张新表 + `rag_fts` FTS5 `trigram` 虚拟表 + `tasks` 新增 3 列）
+- [x] T209 [Test] `internal/store/workspace_test.go`：先写测试覆盖 004→005 无损迁移、项目 CRUD 与唯一性约束、规范会话状态流转、草稿排序与转正、附件记录、以及 FTS5 中英文全文检索（长词与 1–2 字短词降级）
+- [x] T210 [Impl] 实现 `internal/store/projects.go`、`specs.go`、`drafts.go`、`attachments.go`、`rag.go`，并更新 `internal/store/tasks.go` 与 `tasks_list.go` 支持 `project_id`/`spec_session_id`/`task_kind`
 
 ## Phase 3: 记忆归档、RAG 文件管理与 Spec Kit 解析引擎
 
@@ -50,3 +50,4 @@
 ## 完成说明
 
 - **Phase 1（T201–T206）**：`internal/workspace` 提供布局解析（默认 `.tgw`+`.tmp`，兼容布局保住 v0.1/v0.2 的全部测试与演练）、Windows 隐藏属性、引导文件、`SafeJoin`、旧 `./data` 复制迁移、`.tmp` 统计与安全清理（跳过运行中目录）。CLI 地址解析按「--data-dir → TGW_DATA_DIR → 引导文件 → .tgw/db → 旧 ./data」只读探测。启动入口已接线：日志进 `logs/`、库与主密钥进 `db/`。提交：`0a12751`、`9c6af1f`、`8486459`。
+- **Phase 2（T207–T210）**：`internal/model/project.go`（项目、规范会话、草稿、附件、知识库文档与校验）；迁移 `005_workspace.sql`（5 张新表、`rag_fts` FTS5 trigram 虚拟表、3 个自动同步触发器、`tasks` 加 3 列）；存储层 `projects.go`/`specs.go`/`drafts.go`/`attachments.go`/`rag.go`。旧库升级后旧任务的三个新列为 NULL/NULL/normal，行为不变。全文检索：关键字 ≥ 3 字符走 FTS5（中英文子串），1–2 字符降级 LIKE。
