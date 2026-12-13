@@ -67,6 +67,11 @@ type Step struct {
 	// 用来让同一份脚本在两次执行里表现不同，模仿真实 agent「续接后不会把做过的事重做一遍」：
 	// 例如首次执行把自己挂住等着被重启打断，续接的那次直接做完。
 	UnlessResume bool `json:"unlessResume,omitempty"`
+	// OnlyResume 与 UnlessResume 相反：只在续接（--resume）时执行，用于模拟规范修订续接原会话修改文件。
+	OnlyResume bool `json:"onlyResume,omitempty"`
+	// WritePath 非空时把 WriteContent 写入指定文件（以 "$TEMP/" 开头写到环境变量 TEMP 下，否则相对当前工作目录）。
+	WritePath    string `json:"writePath,omitempty"`
+	WriteContent string `json:"writeContent,omitempty"`
 }
 
 // Script 是一份完整的脚本。
@@ -227,6 +232,9 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 		if st.UnlessResume && r.isResume() {
 			continue
 		}
+		if st.OnlyResume && !r.isResume() {
+			continue
+		}
 		callModel := st.Model
 		callCount := st.Call
 		if callModel == "$subagent" {
@@ -266,6 +274,12 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 		}
 		if st.Print != "" {
 			fmt.Fprintln(r.Out, st.Print)
+		}
+		if st.WritePath != "" {
+			if err := writeStepFile(st.WritePath, st.WriteContent); err != nil {
+				fmt.Fprintf(r.Err, "fakeagent: 第 %d 步写文件失败：%v\n", i+1, err)
+				return 1, err
+			}
 		}
 		if st.Session != "" {
 			if r.session == "" {
@@ -428,4 +442,22 @@ func (r *Runner) callGateway(ctx context.Context, model string) error {
 		return fmt.Errorf("网关返回 %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// writeStepFile 把脚本里指定的内容写入文件："$TEMP/..." 写到 TEMP 环境变量目录，其余相对当前工作目录。
+func writeStepFile(rel, content string) error {
+	var target string
+	if rest, ok := strings.CutPrefix(rel, "$TEMP/"); ok {
+		tmp := os.Getenv("TEMP")
+		if tmp == "" {
+			tmp = os.TempDir()
+		}
+		target = filepath.Join(tmp, filepath.FromSlash(rest))
+	} else {
+		target = filepath.FromSlash(rel)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, []byte(content), 0o644)
 }
