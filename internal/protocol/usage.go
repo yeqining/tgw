@@ -79,7 +79,10 @@ func (w *Watch) observeAnthropic(ev Event, data []byte) (EventClass, bool, *sign
 			} `json:"usage"`
 		} `json:"message"`
 		Usage *struct {
-			OutputTokens int64 `json:"output_tokens"`
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal(data, &env) != nil {
@@ -104,8 +107,13 @@ func (w *Watch) observeAnthropic(ev Event, data []byte) (EventClass, bool, *sign
 				env.Message.Usage.CacheReadInputTokens, 0)
 		}
 	case "message_delta":
+		// 输入用量在 message_start 与 message_delta 里都可能出现，而且两处不一定哪处准确：
+		// Anthropic 官方在 message_start 给出；有些兼容上游（2026-12-13 在内网的 glm-5.4 上实测）
+		// message_start 里是占位的 0，真实的输入用量到 message_delta 才给。
+		// 所以这里也取 input，set 取两者中更大的那个，不丢已取到的值。
 		if env.Usage != nil {
-			w.Usage.set(0, env.Usage.OutputTokens)
+			w.Usage.set(env.Usage.InputTokens+env.Usage.CacheCreationInputTokens+env.Usage.CacheReadInputTokens,
+				env.Usage.OutputTokens)
 		}
 		w.SawFinish = true
 	case "content_block_start", "content_block_delta", "content_block_stop":

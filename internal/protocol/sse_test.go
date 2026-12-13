@@ -218,6 +218,54 @@ func TestWatchAnthropicStream(t *testing.T) {
 	}
 }
 
+// TestWatchAnthropicInputTokensInDelta 覆盖一种真实的上游行为（2026-12-13 在内网上游 glm-5.4 上实测）：
+// message_start 里 input_tokens 是占位的 0，真实的输入用量到 message_delta 才给出。
+// 观察器必须取到它，否则调用记录里 Anthropic 协议的输入用量恒为 0（规格 FR-011、FR-052）。
+func TestWatchAnthropicInputTokensInDelta(t *testing.T) {
+	w := NewWatch(model.ProtocolAnthropic, false)
+	w.Observe(Event{Type: "message_start", Data: []byte(`{"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}`)})
+	w.Observe(Event{Type: "content_block_delta", Data: []byte(`{"type":"content_block_delta","delta":{"text":"Hi"}}`)})
+	w.Observe(Event{Type: "message_delta", Data: []byte(`{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":17,"output_tokens":64,"cache_read_input_tokens":0}}`)})
+	if w.Usage.Input == nil || *w.Usage.Input != 17 {
+		t.Errorf("message_delta 里给出的输入用量应被取到：in=%v out=%v", deref(w.Usage.Input), deref(w.Usage.Output))
+	}
+	if w.Usage.Output == nil || *w.Usage.Output != 64 {
+		t.Errorf("输出用量应为 64：%+v", w.Usage)
+	}
+	if !w.SawFinish {
+		t.Error("message_delta 是结束标志")
+	}
+}
+
+// TestWatchAnthropicInputTokensPreferAccurate：message_start 已给出准确的输入用量时，
+// message_delta 里的值不应把它改小（取两者中更完整的那个）；message_delta 带缓存读取时也应计入。
+func TestWatchAnthropicInputTokensPreferAccurate(t *testing.T) {
+	w := NewWatch(model.ProtocolAnthropic, false)
+	w.Observe(Event{Type: "message_start", Data: []byte(`{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_creation_input_tokens":3,"cache_read_input_tokens":7,"output_tokens":1}}}`)})
+	if *w.Usage.Input != 130 {
+		t.Fatalf("message_start 的输入用量应含缓存部分：in=%v", deref(w.Usage.Input))
+	}
+	// 有的上游在 message_delta 里只回显 output，不带回 input（或带回 0）——不能把已取到的 130 覆盖掉。
+	w.Observe(Event{Type: "message_delta", Data: []byte(`{"type":"message_delta","usage":{"output_tokens":9}}`)})
+	if *w.Usage.Input != 130 || *w.Usage.Output != 9 {
+		t.Errorf("message_delta 不带回 input 时应保留 message_start 的值：in=%v out=%v", deref(w.Usage.Input), deref(w.Usage.Output))
+	}
+	// message_delta 带回更大的 input（含缓存读取）时取更大的。
+	w2 := NewWatch(model.ProtocolAnthropic, false)
+	w2.Observe(Event{Type: "message_start", Data: []byte(`{"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":1}}}`)})
+	w2.Observe(Event{Type: "message_delta", Data: []byte(`{"type":"message_delta","usage":{"input_tokens":100,"cache_read_input_tokens":40,"output_tokens":9}}`)})
+	if *w2.Usage.Input != 140 {
+		t.Errorf("message_delta 带缓存读取时应计入：in=%v", deref(w2.Usage.Input))
+	}
+}
+
+func deref(p *int64) int64 {
+	if p == nil {
+		return -1
+	}
+	return *p
+}
+
 func TestWatchOpenAIStream(t *testing.T) {
 	// 注入了 include_usage：只含用量的数据段要去掉。
 	w := NewWatch(model.ProtocolOpenAI, true)
