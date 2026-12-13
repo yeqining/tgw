@@ -22,6 +22,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/taskexec"
+	"tgw/internal/workspace"
 )
 
 // ErrNotFound 报告任务不存在。
@@ -42,6 +43,9 @@ type Options struct {
 	Clock model.Clock
 	// DataDir 是数据目录：agent 隔离的配置目录在 data/agents/<名>/config 下。
 	DataDir string
+	// Layout 是 v0.3 的工作区布局：有它时按项目归档记忆、建运行临时目录并注入项目环境变量。
+	// 不设时调度器按 v0.2 的行为工作（兼容模式与 v0.2 的单元测试）。
+	Layout *workspace.Layout
 	// BaseURL 是交给 agent 的接入地址（http://127.0.0.1:<port>）。
 	BaseURL string
 	// Start 覆盖进程启动（测试里换成不真正起进程的实现）。

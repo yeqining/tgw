@@ -23,12 +23,16 @@ type Slot struct {
 	RunningByAgent map[int64]int
 	// BusyCwds 是有任务正在其中执行的工作目录。
 	BusyCwds map[string]bool
+	// RunningByProject 是各项目当前执行中的任务数（v0.3，FR-205）。
+	RunningByProject map[int64]int
 	// Enabled 报告一个 agent 是否已启用。
 	Enabled func(agentID int64) bool
 	// DefaultAgent 是 agent_id 为空的任务使用的 agent；没有已启用的 agent 时为 nil。
 	DefaultAgent *int64
 	// MaxOf 返回 agent 的并发上限；nil 表示只受全局上限约束。
 	MaxOf func(agentID int64) *int
+	// MaxOfProject 返回项目的并发上限（同项目串行时为 1）；返回 0 或本身为 nil 表示这个项目不受限。
+	MaxOfProject func(projectID int64) int
 }
 
 // candidate 是一个可参与挑选的排队中任务及其解析出的 agent。
@@ -43,7 +47,8 @@ type candidate struct {
 // low 在 queued 上连续等待（不含让路）超过 lowMaxWaitMs 时按 medium 计。
 //
 // 此刻可运行（全部满足）：全局未满、「全部暂停」关闭、agent 已启用且未超它的上限、同一工作目录没有
-// 正在执行的任务（互斥开着时）。
+// 正在执行的任务（互斥开着时）、所属项目的执行数未达项目并发上限（v0.3，FR-205：同一个工程目录里
+// 同时只跑一个任务，防止并发改同一批文件；没有项目的任务不受这条约束）。
 //
 // 否定行为（FR-115）：执行位占满时来了高优先级任务，正在执行的低优先级任务不会被终止——这里只决定
 // 「启动谁」，从不终止谁。
@@ -78,6 +83,10 @@ func Pick(queued []*model.Task, slot Slot, now, lowMaxWaitMS int64) []candidate 
 	for k, v := range slot.BusyCwds {
 		busy[k] = v
 	}
+	byProject := make(map[int64]int, len(slot.RunningByProject))
+	for k, v := range slot.RunningByProject {
+		byProject[k] = v
+	}
 	var out []candidate
 	for _, c := range cs {
 		if slot.PauseAll || used >= slot.MaxConcurrent {
@@ -91,8 +100,17 @@ func Pick(queued []*model.Task, slot Slot, now, lowMaxWaitMS int64) []candidate 
 				continue
 			}
 		}
+		pid := c.task.ProjectID
+		if pid != nil && slot.MaxOfProject != nil {
+			if m := slot.MaxOfProject(*pid); m > 0 && byProject[*pid] >= m {
+				continue
+			}
+		}
 		used++
 		byAgent[c.agent]++
+		if pid != nil {
+			byProject[*pid]++
+		}
 		busy[c.task.Cwd] = true
 		out = append(out, c)
 	}
@@ -145,6 +163,7 @@ func (s *Scheduler) slot(profs []*model.AgentProfile) Slot {
 	}
 	byAgent := make(map[int64]int, len(s.running))
 	busy := make(map[string]bool, len(s.running))
+	byProject := make(map[int64]int, len(s.running))
 	for _, rt := range s.running {
 		if rt.task.AgentID != nil {
 			byAgent[*rt.task.AgentID]++
@@ -152,6 +171,19 @@ func (s *Scheduler) slot(profs []*model.AgentProfile) Slot {
 			byAgent[*def]++
 		}
 		busy[rt.task.Cwd] = true
+		if rt.task.ProjectID != nil {
+			byProject[*rt.task.ProjectID]++
+		}
+	}
+	// 项目并发上限（FR-205）：读不到项目列表时不限制——宁可多跑，也不让全部任务卡住。
+	maxOfProject := make(map[int64]int)
+	projects, err := s.store.ListProjects(context.Background())
+	if err != nil {
+		slogErr("读取项目列表失败，本轮不按项目限流", "err", err)
+	} else {
+		for _, p := range projects {
+			maxOfProject[p.ID] = p.MaxConcurrent
+		}
 	}
 	return Slot{
 		MaxConcurrent:    s.schedule.MaxConcurrent,
@@ -160,9 +192,11 @@ func (s *Scheduler) slot(profs []*model.AgentProfile) Slot {
 		RunningTotal:     len(s.running),
 		RunningByAgent:   byAgent,
 		BusyCwds:         busy,
+		RunningByProject: byProject,
 		Enabled:          func(id int64) bool { return enabled[id] },
 		DefaultAgent:     def,
 		MaxOf:            func(id int64) *int { return maxOf[id] },
+		MaxOfProject:     func(id int64) int { return maxOfProject[id] },
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/taskexec"
+	"tgw/internal/workspace"
 )
 
 // ---- 假进程 ----
@@ -221,6 +222,8 @@ type testSched struct {
 	// ids 记提交时的 prompt → 任务编号。
 	idsMu sync.Mutex
 	ids   map[string]int64
+	// ws 是工作区布局（v0.3）；v0.2 的测试不设它，调度器按 v0.2 的行为工作。
+	ws *workspace.Layout
 }
 
 func newTestSched(t *testing.T) *testSched {
@@ -255,15 +258,22 @@ func newTestSched(t *testing.T) *testSched {
 
 	ts := &testSched{t: t, st: st, dir: dir, clock: clock, log: newProcLog(), agentID: a.ID,
 		notified: map[int64]int{}, notes: make(chan int64, 256), ids: map[string]int64{}}
+	ts.rebuild()
+	return ts
+}
+
+// rebuild 按夹具当前的布局造一个调度器（未启动）。v0.3 的测试先用 setLayout 换上工作区布局再调它。
+// 只能在调度器还没启动时调用。
+func (ts *testSched) rebuild() {
 	ts.sched = New(Options{
-		Store:   st,
-		Clock:   clock,
-		DataDir: dir,
+		Store:   ts.st,
+		Clock:   ts.clock,
+		DataDir: ts.dir,
+		Layout:  ts.ws,
 		BaseURL: "http://127.0.0.1:8787",
 		Start:   ts.log.start,
 		Notify:  func(id int64) { ts.notify(id) },
 	})
-	return ts
 }
 
 func (ts *testSched) notify(id int64) {
@@ -571,3 +581,15 @@ func shortIntervals(s *model.ScheduleSettings) {
 
 // errStartFailed 是假进程「起不来」时返回的错误。
 var errStartFailed = errors.New("exec: fake.exe not found")
+
+// setLayout 给夹具换上工作区布局，并重建（尚未启动的）调度器。v0.3 的测试在提交任何任务之前调用。
+func (ts *testSched) setLayout(l *workspace.Layout) {
+	if ts.sched.startOnceDone() {
+		ts.t.Fatal("setLayout 必须在调度器启动之前调用")
+	}
+	ts.ws = l
+	ts.rebuild()
+}
+
+// layout 返回夹具的工作区布局。
+func (ts *testSched) layout() *workspace.Layout { return ts.ws }
