@@ -35,6 +35,8 @@ type TaskInput struct {
 	ProjectID     *int64
 	SpecSessionID *int64
 	TaskKind      model.TaskKind
+	// SessionID 可选的初始会话标识（规范修订 spec_revise 续接原会话时使用，FR-212）。
+	SessionID *string
 }
 
 // CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
@@ -72,6 +74,11 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 	// 标题取自任务描述的第一行，full_prompt 由它拼成；在这里掩，库里的任何一列都不会留下明文，
 	// 不依赖调用方是否已经掩过（掩过的文本再掩一次不变）。标题要先掩后截：先截会把 Key 截断，
 	// 截断的后半截不再被认出是 Key，前缀与一部分明文就留在了标题里。
+	var sessionID *string
+	if in.SessionID != nil && strings.TrimSpace(*in.SessionID) != "" {
+		v := strings.TrimSpace(*in.SessionID)
+		sessionID = &v
+	}
 	task := &model.Task{
 		Title:         firstLine(model.MaskKeyInText(in.UserPrompt)),
 		Cwd:           cwd,
@@ -82,6 +89,7 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 		SpecPath:      in.SpecPath,
 		NoSpec:        in.NoSpec,
 		State:         model.TaskQueued,
+		SessionID:     sessionID,
 		QueuedAt:      now,
 		StateSince:    now,
 		ProjectID:     in.ProjectID,
@@ -90,10 +98,10 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 		CreatedAt:     now,
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
-		spec_path, spec_no_spec, state, queued_at, state_since, created_at, project_id, spec_session_id, task_kind)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		spec_path, spec_no_spec, state, session_id, queued_at, state_since, created_at, project_id, spec_session_id, task_kind)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.Title, task.Cwd, task.Priority, nullInt64(task.AgentID), task.UserPrompt, task.FullPrompt,
-		nullStr(task.SpecPath), task.NoSpec, task.State, task.QueuedAt, task.StateSince, task.CreatedAt,
+		nullStr(task.SpecPath), task.NoSpec, task.State, nullStr(task.SessionID), task.QueuedAt, task.StateSince, task.CreatedAt,
 		nullInt64(task.ProjectID), nullInt64(task.SpecSessionID), task.TaskKind)
 	if err != nil {
 		return nil, mapErr(err)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // 本文件是 v0.3 的工作区目录布局（specs/003-project-workspace/data-model.md 第 1 节）。
@@ -69,6 +70,9 @@ type Layout struct {
 	Overridden bool
 	// MigratedFrom 非空表示本次启动从该旧数据目录复制迁移过库文件。
 	MigratedFrom string
+
+	// mu 保护运行期间可能被系统配置页修改的 TmpDir（FR-223）。
+	mu sync.RWMutex
 }
 
 // Resolve 解析当前进程的工作区布局（生产入口）。
@@ -199,8 +203,56 @@ func ensureLayoutDirs(l *Layout) error {
 func (l *Layout) Hidden() map[string]bool {
 	return map[string]bool{
 		"tgw": IsHidden(l.TgwDir),
-		"tmp": IsHidden(l.TmpDir),
+		"tmp": IsHidden(l.CurrentTmpDir()),
 	}
+}
+
+// CurrentTmpDir 并发安全地返回当前生效的 .tmp 根目录。
+func (l *Layout) CurrentTmpDir() string {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.TmpDir
+}
+
+// SetTmpDir 运行时切换 .tmp 根目录并立即生效（FR-223）：确保目录与 _unassigned 存在后更新指针。
+func (l *Layout) SetTmpDir(dir string) error {
+	abs, err := filepath.Abs(strings.TrimSpace(dir))
+	if err != nil {
+		return fmt.Errorf("解析临时缓存目录失败：%w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(abs, Unassigned), 0o700); err != nil {
+		return fmt.Errorf("创建临时缓存目录失败：%w", err)
+	}
+	if !l.Overridden && strings.HasPrefix(filepath.Base(abs), ".") {
+		_ = SetHidden(abs)
+	}
+	l.mu.Lock()
+	l.TmpDir = abs
+	l.mu.Unlock()
+	return nil
+}
+
+// InitProjectDirs 初始化一个项目在工作区里的全部子目录：memory/<uuid>/、rag/<uuid>/、.tmp/<uuid>/{attachments,runs}。
+func InitProjectDirs(l *Layout, uuid string) error {
+	if l == nil {
+		return nil
+	}
+	if err := checkDirName(uuid); err != nil {
+		return err
+	}
+	tmpRoot := l.CurrentTmpDir()
+	dirs := []string{
+		filepath.Join(l.MemoryDir, uuid),
+		filepath.Join(l.RAGDir, uuid),
+		filepath.Join(tmpRoot, uuid, "attachments"),
+		filepath.Join(tmpRoot, uuid, "runs"),
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return fmt.Errorf("创建项目目录 %s 失败：%w", d, err)
+		}
+	}
+	return nil
 }
 
 // IsDefaultLayout 报告是否为默认布局（未覆盖）。

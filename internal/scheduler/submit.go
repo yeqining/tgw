@@ -204,6 +204,16 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 		return out, submitErr("prompt_empty", "任务描述不能为空")
 	}
 
+	// 规范生成/修订任务由 TGW 专用提示词驱动，不要求已有 spec.md，也不套普通开发任务的提示词模板。
+	if out.TaskKind == model.TaskKindSpecGen || out.TaskKind == model.TaskKindSpecRevise {
+		out.NoSpec = true
+		out.SpecPath = nil
+		if strings.TrimSpace(out.FullPrompt) == "" {
+			out.FullPrompt = out.UserPrompt
+		}
+		return out, nil
+	}
+
 	if out.NoSpec {
 		out.SpecPath = nil
 	} else if out.SpecPath != nil && strings.TrimSpace(*out.SpecPath) != "" {
@@ -277,7 +287,7 @@ func projectDirs(l *workspace.Layout, uuid string) (memoryDir, ragDir, tmpDir st
 	if uuid == "" {
 		uuid = workspace.Unassigned
 	}
-	return filepath.Join(l.MemoryDir, uuid), filepath.Join(l.RAGDir, uuid), filepath.Join(l.TmpDir, uuid)
+	return filepath.Join(l.MemoryDir, uuid), filepath.Join(l.RAGDir, uuid), filepath.Join(l.CurrentTmpDir(), uuid)
 }
 
 // projectContext 生成带项目任务附加的两段上下文（FR-230）：① 精简版项目记忆摘要（上限 2000 字符）；

@@ -62,7 +62,8 @@ type ProjectUsage struct {
 
 // ProjectTmpUsage 按子目录统计 .tmp 的占用，按字节数降序。没有文件的目录不出现。
 func ProjectTmpUsage(l *Layout) ([]ProjectUsage, error) {
-	entries, err := os.ReadDir(l.TmpDir)
+	tmpDir := l.CurrentTmpDir()
+	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -74,7 +75,7 @@ func ProjectTmpUsage(l *Layout) ([]ProjectUsage, error) {
 		if !e.IsDir() {
 			continue
 		}
-		u, err := DirStats(filepath.Join(l.TmpDir, e.Name()))
+		u, err := DirStats(filepath.Join(tmpDir, e.Name()))
 		if err != nil {
 			continue
 		}
@@ -121,12 +122,13 @@ func CleanTmp(l *Layout, opt CleanOptions) (*CleanResult, error) {
 			skip[strings.ToLower(filepath.ToSlash(abs))] = true
 		}
 	}
+	tmpDir := l.CurrentTmpDir()
 	if opt.All {
-		return cleanDir(l.TmpDir, skip)
+		return cleanDir(tmpDir, skip)
 	}
 	var total CleanResult
 	for _, uuid := range opt.ProjectUUIDs {
-		p, err := SafeJoin(l.TmpDir, uuid)
+		p, err := SafeJoin(tmpDir, uuid)
 		if err != nil {
 			return nil, err
 		}

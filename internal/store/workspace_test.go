@@ -467,3 +467,107 @@ func TestRAGFullTextSearch(t *testing.T) {
 		t.Errorf("项目下应已无文档：got=%+v err=%v", docs, err)
 	}
 }
+
+// TestAdminStoreHelpers 验证 Phase 5 看板接口所需的存储辅助方法：
+// CreateDraft、DispatchDraftPrepared、ImportSpec、TaskInput.SessionID、TaskFilter.ProjectID、
+// ProjectTaskCounts、DraftCountsByProject、RAGCountsByProject、ListAllRAGDocuments、SearchRAG ExcludeGlobal。
+func TestAdminStoreHelpers(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	p := mustProject(t, s, "辅助测试项目")
+	p2 := mustProject(t, s, "另一项目")
+
+	// ImportSpec 直接进入 reviewing
+	specPath := filepath.Join(p.Cwd, "specs", "001-exist", "spec.md")
+	sp, err := s.ImportSpec(ctx, p.ID, "已有规范", specPath)
+	if err != nil {
+		t.Fatalf("ImportSpec 失败：%v", err)
+	}
+	if sp.Status != model.SpecReviewing || sp.SpecDir != "specs/001-exist" || sp.SpecPath != filepath.Clean(specPath) {
+		t.Errorf("ImportSpec 结果不对：%+v", sp)
+	}
+
+	// CreateDraft 单条新增与 sortOrder 递增
+	d1, err := s.CreateDraft(ctx, p.ID, &sp.ID, DraftInput{Title: "第一条", UserPrompt: "做一", Priority: model.TaskHigh})
+	if err != nil {
+		t.Fatalf("CreateDraft 1 失败：%v", err)
+	}
+	d2, err := s.CreateDraft(ctx, p.ID, nil, DraftInput{Title: "第二条", UserPrompt: "做二"})
+	if err != nil {
+		t.Fatalf("CreateDraft 2 失败：%v", err)
+	}
+	if d1.SortOrder != 0 || d2.SortOrder != 1 {
+		t.Errorf("sortOrder 应递增：d1=%d d2=%d", d1.SortOrder, d2.SortOrder)
+	}
+	dc, err := s.DraftCountsByProject(ctx)
+	if err != nil || dc[p.ID] != 2 {
+		t.Errorf("DraftCountsByProject = %+v err=%v", dc, err)
+	}
+
+	// DispatchDraftPrepared 带上解析后的 AgentID 与 Priority
+	a, err := s.CreateAgent(ctx, AgentInput{Kind: model.KindClaudeCode, Name: "cc", ExePath: "/bin/cc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.DispatchDraftPrepared(ctx, d2.ID, TaskInput{
+		Cwd: p.Cwd, Priority: model.TaskLow, AgentID: &a.ID, FullPrompt: "完整二",
+	})
+	if err != nil {
+		t.Fatalf("DispatchDraftPrepared 失败：%v", err)
+	}
+	if task.AgentID == nil || *task.AgentID != a.ID || task.Priority != model.TaskLow {
+		t.Errorf("转正任务应采用 prepared 的 agent 与 priority：%+v", task)
+	}
+	dc, _ = s.DraftCountsByProject(ctx)
+	if dc[p.ID] != 1 {
+		t.Errorf("转正后剩余草稿应为 1，got=%d", dc[p.ID])
+	}
+
+	// TaskInput.SessionID + TaskFilter.ProjectID + ProjectTaskCounts
+	sid := "sess-revise-1"
+	t2, err := s.CreateTask(ctx, &TaskInput{
+		Cwd: p.Cwd, UserPrompt: "修订", FullPrompt: "full", ProjectID: &p.ID,
+		SpecSessionID: &sp.ID, TaskKind: model.TaskKindSpecRevise, SessionID: &sid,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if t2.SessionID == nil || *t2.SessionID != sid {
+		t.Errorf("TaskInput.SessionID 应落库：%+v", t2.SessionID)
+	}
+	if _, err := s.CreateTask(ctx, &TaskInput{Cwd: p2.Cwd, UserPrompt: "别的项目", FullPrompt: "f", ProjectID: &p2.ID}); err != nil {
+		t.Fatal(err)
+	}
+	list, total, err := s.ListTasks(ctx, TaskFilter{ProjectID: &p.ID, IncludeOld: true})
+	if err != nil || total != 2 || len(list) != 2 {
+		t.Fatalf("按 ProjectID 筛选应返回 2 条：total=%d len=%d err=%v", total, len(list), err)
+	}
+	counts, err := s.ProjectTaskCounts(ctx)
+	if err != nil || counts[p.ID].Total != 2 || counts[p.ID].Active != 2 || counts[p2.ID].Total != 1 {
+		t.Errorf("ProjectTaskCounts = %+v err=%v", counts, err)
+	}
+	act, err := s.ActiveTaskCountByProject(ctx, p.ID)
+	if err != nil || act != 2 {
+		t.Errorf("ActiveTaskCountByProject = %d err=%v", act, err)
+	}
+
+	// RAG 计数、全量列举、ExcludeGlobal
+	if _, err := s.AddRAGDocument(ctx, RAGInput{ProjectID: &p.ID, Title: "项目指南", FileName: "p.md", RelPath: p.UUID + "/p.md", Content: "项目专用关键字 alphaToken"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddRAGDocument(ctx, RAGInput{ProjectID: nil, Title: "全局指南", FileName: "g.md", RelPath: "global/g.md", Content: "全局关键字 alphaToken"}); err != nil {
+		t.Fatal(err)
+	}
+	allDocs, err := s.ListAllRAGDocuments(ctx)
+	if err != nil || len(allDocs) != 2 {
+		t.Fatalf("ListAllRAGDocuments 应返回 2 篇：len=%d err=%v", len(allDocs), err)
+	}
+	rc, err := s.RAGCountsByProject(ctx)
+	if err != nil || rc[p.ID] != 1 {
+		t.Errorf("RAGCountsByProject = %+v err=%v", rc, err)
+	}
+	hitsOnly, err := s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "alphaToken", ExcludeGlobal: true})
+	if err != nil || len(hitsOnly) != 1 || hitsOnly[0].Doc.ProjectID == nil {
+		t.Errorf("ExcludeGlobal=true 不应命中全局文档：%+v err=%v", hitsOnly, err)
+	}
+}

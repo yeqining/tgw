@@ -58,6 +58,53 @@ func (s *Store) CreateSpec(ctx context.Context, in SpecInput) (*model.ProjectSpe
 	return sp, nil
 }
 
+// ImportSpec 直接导入项目目录下已存在的 spec.md，进入 reviewing 状态（FR-208）。
+func (s *Store) ImportSpec(ctx context.Context, projectID int64, title, specPath string) (*model.ProjectSpec, error) {
+	if strings.TrimSpace(specPath) == "" {
+		return nil, model.Invalid("规范文件路径不能为空")
+	}
+	p, err := s.GetProject(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	clean := filepath.Clean(specPath)
+	rel := specRelativeDir(p.Cwd, clean)
+	t := strings.TrimSpace(title)
+	if t == "" {
+		t = filepath.Base(filepath.Dir(clean))
+	}
+	if len([]rune(t)) > 120 {
+		t = string([]rune(t)[:120])
+	}
+	now := s.Now()
+	sp := &model.ProjectSpec{
+		ProjectID:   projectID,
+		Title:       t,
+		Requirement: "导入已有规范：" + rel,
+		SpecDir:     rel,
+		SpecPath:    clean,
+		Status:      model.SpecReviewing,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO project_specs (project_id, title, requirement, spec_dir, spec_path,
+		status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sp.ProjectID, sp.Title, sp.Requirement, sp.SpecDir, sp.SpecPath, sp.Status, sp.CreatedAt, sp.UpdatedAt)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	sp.ID, _ = res.LastInsertId()
+	return sp, nil
+}
+
+// BindSpecGenTask 绑定规范生成/修订的任务编号；只在状态仍为 generating/revising 时写入，
+// 防止极快结束的回调已经把状态切到 reviewing/failed 后被晚到的绑定覆盖回去。
+func (s *Store) BindSpecGenTask(ctx context.Context, id, taskID int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE project_specs SET gen_task_id = ?, updated_at = ?
+		WHERE id = ? AND status IN ('generating', 'revising')`, taskID, s.Now(), id)
+	return err
+}
+
 // GetSpec 按主键读取规范会话。
 func (s *Store) GetSpec(ctx context.Context, id int64) (*model.ProjectSpec, error) {
 	sp := &model.ProjectSpec{}

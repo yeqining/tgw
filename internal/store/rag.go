@@ -22,10 +22,12 @@ type RAGInput struct {
 }
 
 // RAGQuery 是一次检索：Q 是关键字；ProjectID 为 nil 时只检索全局库。
+// ExcludeGlobal 为真且 ProjectID 非空时只检索该项目自身文档，不含全局库。
 type RAGQuery struct {
-	ProjectID *int64
-	Q         string
-	Limit     int
+	ProjectID     *int64
+	Q             string
+	Limit         int
+	ExcludeGlobal bool
 }
 
 // ragMetaColumns 是不含正文的列清单（列表与检索结果用，正文按需再读）。
@@ -125,6 +127,43 @@ func (s *Store) ListRAGDocuments(ctx context.Context, projectID *int64) ([]*mode
 	return out, rows.Err()
 }
 
+// ListAllRAGDocuments 返回全部知识库文档（项目库与全局库），最近更新的在前。
+func (s *Store) ListAllRAGDocuments(ctx context.Context) ([]*model.RAGDocument, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+ragMetaColumns+" FROM rag_documents ORDER BY updated_at DESC, id DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.RAGDocument
+	for rows.Next() {
+		d := &model.RAGDocument{}
+		if err := scanRAGMeta(rows, d); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// RAGCountsByProject 返回各个项目的知识库文档数（不含全局库）。
+func (s *Store) RAGCountsByProject(ctx context.Context) (map[int64]int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT project_id, COUNT(*) FROM rag_documents WHERE project_id IS NOT NULL GROUP BY project_id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int{}
+	for rows.Next() {
+		var pid int64
+		var n int
+		if err := rows.Scan(&pid, &n); err != nil {
+			return nil, err
+		}
+		out[pid] = n
+	}
+	return out, rows.Err()
+}
+
 // ftsMinRunes 是走全文索引的最短关键字长度（按字符计）。trigram 分词器至少要 3 个字符才能命中。
 const ftsMinRunes = 3
 
@@ -151,6 +190,11 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 	}
 	// project_id 为 NULL 的行是全局库；`IS ?` 对 NULL 也成立，所以无项目时只留下全局库。
 	scope := "(project_id IS ? OR project_id IS NULL)"
+	ftsScope := "(f.project_id IS ? OR f.project_id IS NULL)"
+	if q.ProjectID != nil && q.ExcludeGlobal {
+		scope = "(project_id = ?)"
+		ftsScope = "(f.project_id = ?)"
+	}
 	pid := nullInt64(q.ProjectID)
 	var rows *sql.Rows
 	var err error
@@ -160,7 +204,7 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 		rows, err = s.db.QueryContext(ctx, `SELECT d.id, d.project_id, d.title, d.file_name, d.rel_path, d.size_bytes,
 			d.created_at, d.updated_at, snippet(rag_fts, 3, '[', ']', '…', 12)
 			FROM rag_fts f JOIN rag_documents d ON d.id = f.doc_id
-			WHERE rag_fts MATCH ? AND (f.project_id IS ? OR f.project_id IS NULL)
+			WHERE rag_fts MATCH ? AND `+ftsScope+`
 			ORDER BY bm25(rag_fts), d.id LIMIT ?`, quoteFTS(kw), pid, limit)
 	} else {
 		pat := "%" + escapeLike(strings.ToLower(kw)) + "%"

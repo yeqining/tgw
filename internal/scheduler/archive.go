@@ -89,6 +89,14 @@ func (s *Scheduler) archiveMemory(t *model.Task, next model.TaskState, reason st
 func (s *Scheduler) callbackSpec(t *model.Task, run *model.TaskRun, next model.TaskState, reason string) {
 	ctx := context.Background()
 	done, err := s.store.SpecByGenTask(ctx, t.ID)
+	if errors.Is(err, store.ErrNotFound) && t.SpecSessionID != nil {
+		// 极快结束的规范任务可能在接口写入 gen_task_id 之前就触发回调：用任务自带的 spec_session_id 兜底
+		if sp, spErr := s.store.GetSpec(ctx, *t.SpecSessionID); spErr == nil {
+			if p, pErr := s.store.GetProject(ctx, sp.ProjectID); pErr == nil {
+				done, err = &store.SpecGenTaskDone{Spec: sp, Project: p}, nil
+			}
+		}
+	}
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			slogErr("读取规范会话失败", "task", t.ID, "err", err)

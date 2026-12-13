@@ -24,6 +24,8 @@ type TaskFilter struct {
 	AgentIDs   []int64
 	// Cwd 按工作目录精确匹配。
 	Cwd string
+	// ProjectID 按所属项目筛选（v0.3，FR-207）。
+	ProjectID *int64
 	// Q 对标题与工作目录做子串匹配（大小写不敏感，按英文ASCII比较）。
 	Q string
 	// Active 只看非终态的任务。
@@ -81,6 +83,10 @@ func (f *TaskFilter) where(now int64) (string, []any) {
 	if f.Cwd != "" {
 		conds = append(conds, "cwd = ?")
 		args = append(args, f.Cwd)
+	}
+	if f.ProjectID != nil {
+		conds = append(conds, "project_id = ?")
+		args = append(args, *f.ProjectID)
 	}
 	if f.Q != "" {
 		// LIKE 的通配符按字面处理：使用者的关键字里可能有 % 或 _
@@ -305,4 +311,43 @@ func (s *Store) QuotaWaitExpired(ctx context.Context, maxMS, now int64) ([]*mode
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ProjectCounts 是一个项目下任务的聚合计数（供项目列表与删除保护用）。
+type ProjectCounts struct {
+	Total   int
+	Active  int
+	Running int
+}
+
+// ProjectTaskCounts 返回各个项目的任务总数、未终态数、运行中数。
+func (s *Store) ProjectTaskCounts(ctx context.Context) (map[int64]ProjectCounts, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT project_id,
+		COUNT(*),
+		SUM(CASE WHEN state NOT IN ('done', 'failed', 'cancelled') THEN 1 ELSE 0 END),
+		SUM(CASE WHEN state = 'running' THEN 1 ELSE 0 END)
+		FROM tasks WHERE project_id IS NOT NULL GROUP BY project_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]ProjectCounts{}
+	for rows.Next() {
+		var pid int64
+		var c ProjectCounts
+		if err := rows.Scan(&pid, &c.Total, &c.Active, &c.Running); err != nil {
+			return nil, err
+		}
+		out[pid] = c
+	}
+	return out, rows.Err()
+}
+
+// ActiveTaskCountByProject 返回指定项目当前未终态的任务数量（FR-206 删除保护）。
+func (s *Store) ActiveTaskCountByProject(ctx context.Context, projectID int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM tasks WHERE project_id = ? AND state NOT IN ('done', 'failed', 'cancelled')",
+		projectID).Scan(&n)
+	return n, err
 }

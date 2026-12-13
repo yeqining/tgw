@@ -102,6 +102,73 @@ func (s *Store) ReplaceDrafts(ctx context.Context, specSessionID int64, items []
 	return out, nil
 }
 
+// CreateDraft 在项目下新增单条草稿，sort_order 排到该项目当前最大值的后面（FR-215）。
+func (s *Store) CreateDraft(ctx context.Context, projectID int64, specSessionID *int64, in DraftInput) (*model.TaskDraft, error) {
+	if strings.TrimSpace(in.UserPrompt) == "" {
+		return nil, model.Invalid("任务描述不能为空")
+	}
+	priority := in.Priority
+	if priority == "" {
+		priority = model.DefaultTaskPriority
+	}
+	if !priority.Valid() {
+		return nil, model.Invalid("优先级只能是 high、medium 或 low")
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = firstLine(in.UserPrompt)
+	}
+	var nextOrder int
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM task_drafts WHERE project_id = ?", projectID).
+		Scan(&nextOrder); err != nil {
+		return nil, err
+	}
+	now := s.Now()
+	d := &model.TaskDraft{
+		ProjectID:     projectID,
+		SpecSessionID: specSessionID,
+		SortOrder:     nextOrder,
+		Title:         title,
+		UserPrompt:    in.UserPrompt,
+		Priority:      priority,
+		AgentID:       in.AgentID,
+		SpecPath:      in.SpecPath,
+		NoSpec:        in.NoSpec,
+		Status:        model.DraftStatusDraft,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO task_drafts (project_id, spec_session_id, sort_order, title,
+		user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		d.ProjectID, nullInt64(d.SpecSessionID), d.SortOrder, d.Title, d.UserPrompt, d.Priority, nullInt64(d.AgentID),
+		nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	d.ID, _ = res.LastInsertId()
+	return d, nil
+}
+
+// DraftCountsByProject 返回各个项目尚未转正（status='draft'）的草稿数。
+func (s *Store) DraftCountsByProject(ctx context.Context) (map[int64]int, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT project_id, COUNT(*) FROM task_drafts WHERE status = 'draft' GROUP BY project_id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int{}
+	for rows.Next() {
+		var pid int64
+		var n int
+		if err := rows.Scan(&pid, &n); err != nil {
+			return nil, err
+		}
+		out[pid] = n
+	}
+	return out, rows.Err()
+}
+
 // ListDrafts 返回一个项目下全部草稿，按 sort_order 升序。
 func (s *Store) ListDrafts(ctx context.Context, projectID int64) ([]*model.TaskDraft, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+draftColumns+
@@ -196,8 +263,37 @@ func (s *Store) DispatchDraft(ctx context.Context, draftID int64, cwd, fullPromp
 	if err != nil {
 		return nil, err
 	}
+	return s.DispatchDraftPrepared(ctx, draftID, TaskInput{
+		Cwd: cwd, Priority: d.Priority, AgentID: d.AgentID, UserPrompt: d.UserPrompt,
+		FullPrompt: fullPrompt, SpecPath: d.SpecPath, NoSpec: d.NoSpec,
+	})
+}
+
+// DispatchDraftPrepared 使用经过 PrepareSubmit 校验与补全的 TaskInput 将草稿原子转正为正式任务。
+// 保留草稿的 title/projectId/specSessionId，并把挂在草稿上的附件改挂到新任务。
+func (s *Store) DispatchDraftPrepared(ctx context.Context, draftID int64, prepared TaskInput) (*model.Task, error) {
+	d, err := s.GetDraft(ctx, draftID)
+	if err != nil {
+		return nil, err
+	}
 	if d.Status == model.DraftStatusDispatched {
 		return nil, ErrDraftDispatched
+	}
+	priority := prepared.Priority
+	if priority == "" {
+		priority = d.Priority
+	}
+	agentID := prepared.AgentID
+	if agentID == nil {
+		agentID = d.AgentID
+	}
+	specPath := prepared.SpecPath
+	if specPath == nil {
+		specPath = d.SpecPath
+	}
+	userPrompt := prepared.UserPrompt
+	if strings.TrimSpace(userPrompt) == "" {
+		userPrompt = d.UserPrompt
 	}
 	var task *model.Task
 	err = s.InTx(ctx, func(tx *sql.Tx) error {
@@ -210,7 +306,7 @@ func (s *Store) DispatchDraft(ctx context.Context, draftID int64, cwd, fullPromp
 			return ErrDraftDispatched
 		}
 		now := s.Now()
-		prompt := model.MaskKeyInText(d.UserPrompt)
+		prompt := model.MaskKeyInText(userPrompt)
 		title := firstLine(model.MaskKeyInText(d.Title + "\n" + prompt))
 		if strings.TrimSpace(d.Title) != "" {
 			title = firstLine(model.MaskKeyInText(d.Title))
@@ -218,8 +314,8 @@ func (s *Store) DispatchDraft(ctx context.Context, draftID int64, cwd, fullPromp
 		insert, err := tx.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
 			spec_path, spec_no_spec, state, queued_at, state_since, created_at, project_id, spec_session_id, task_kind)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, 'normal')`,
-			title, cwd, d.Priority, nullInt64(d.AgentID), prompt, model.MaskKeyInText(fullPrompt),
-			nullStr(d.SpecPath), d.NoSpec, now, now, now, d.ProjectID, nullInt64(d.SpecSessionID))
+			title, prepared.Cwd, priority, nullInt64(agentID), prompt, model.MaskKeyInText(prepared.FullPrompt),
+			nullStr(specPath), d.NoSpec, now, now, now, d.ProjectID, nullInt64(d.SpecSessionID))
 		if err != nil {
 			return mapErr(err)
 		}
@@ -237,8 +333,8 @@ func (s *Store) DispatchDraft(ctx context.Context, draftID int64, cwd, fullPromp
 			return err
 		}
 		task = &model.Task{
-			ID: taskID, Title: title, Cwd: cwd, Priority: d.Priority, AgentID: d.AgentID,
-			UserPrompt: prompt, FullPrompt: model.MaskKeyInText(fullPrompt), SpecPath: d.SpecPath, NoSpec: d.NoSpec,
+			ID: taskID, Title: title, Cwd: prepared.Cwd, Priority: priority, AgentID: agentID,
+			UserPrompt: prompt, FullPrompt: model.MaskKeyInText(prepared.FullPrompt), SpecPath: specPath, NoSpec: d.NoSpec,
 			State: model.TaskQueued, QueuedAt: now, StateSince: now, ProjectID: &d.ProjectID, SpecSessionID: d.SpecSessionID,
 			TaskKind: model.TaskKindNormal, CreatedAt: now,
 		}

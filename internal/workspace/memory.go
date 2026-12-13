@@ -204,6 +204,42 @@ func ListTaskMemories(l *Layout, projectUUID string) ([]string, error) {
 	return taskMemoryNames(filepath.Join(dir, "tasks")), nil
 }
 
+// MemoryFileInfo 是一份已归档任务记忆的文件摘要（供看板记忆页签列表展示）。
+type MemoryFileInfo struct {
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"sizeBytes"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// ProjectMemoryDir 返回项目记忆目录的绝对路径。
+func ProjectMemoryDir(l *Layout, projectUUID string) (string, error) {
+	return projectMemoryDir(l, projectUUID)
+}
+
+// ListTaskMemoryInfos 列出一个项目已归档任务记忆的文件信息，按任务号倒序（最近的在前）。
+func ListTaskMemoryInfos(l *Layout, projectUUID string) ([]MemoryFileInfo, error) {
+	dir, err := projectMemoryDir(l, projectUUID)
+	if err != nil {
+		return nil, err
+	}
+	tasksDir := filepath.Join(dir, "tasks")
+	names := taskMemoryNames(tasksDir)
+	sort.Slice(names, func(i, j int) bool { return taskNum(names[i]) > taskNum(names[j]) })
+	out := make([]MemoryFileInfo, 0, len(names))
+	for _, n := range names {
+		fi, err := os.Stat(filepath.Join(tasksDir, n))
+		if err != nil {
+			continue
+		}
+		out = append(out, MemoryFileInfo{
+			Name:      n,
+			SizeBytes: fi.Size(),
+			UpdatedAt: fi.ModTime().UnixMilli(),
+		})
+	}
+	return out, nil
+}
+
 // ReadTaskMemory 读取一份任务记忆的正文（已经脱敏过）。
 func ReadTaskMemory(l *Layout, projectUUID string, name string) (string, error) {
 	if err := checkDirName(name); err != nil {

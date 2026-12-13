@@ -24,13 +24,14 @@ type ProjectInput struct {
 
 // ProjectPatch 是修改项目的输入：指针为 nil 表示这一项不改。
 type ProjectPatch struct {
-	Name           *string
-	Description    *string
-	DefaultAgentID *int64
-	Priority       model.TaskPriority
-	MaxConcurrent  *int
-	DefaultPrompt  *string
-	Cwd            *string
+	Name              *string
+	Description       *string
+	DefaultAgentID    *int64
+	ClearDefaultAgent bool
+	Priority          model.TaskPriority
+	MaxConcurrent     *int
+	DefaultPrompt     *string
+	Cwd               *string
 }
 
 const projectColumns = `id, uuid, name, cwd, description, default_agent_id, default_priority, max_concurrent,
@@ -153,7 +154,9 @@ func (s *Store) UpdateProject(ctx context.Context, id int64, patch ProjectPatch)
 	if patch.Description != nil {
 		next.Description = strings.TrimSpace(*patch.Description)
 	}
-	if patch.DefaultAgentID != nil {
+	if patch.ClearDefaultAgent {
+		next.DefaultAgentID = nil
+	} else if patch.DefaultAgentID != nil {
 		next.DefaultAgentID = patch.DefaultAgentID
 	}
 	if patch.Priority != "" {
