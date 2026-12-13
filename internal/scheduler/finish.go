@@ -144,6 +144,10 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		reason += "；输出末尾：" + tailExcerpt(ex.tail)
 	}
 
+	// 执行收尾前检查规格文档是否在本次执行期间被修改过（US5 场景 9，覆盖单次执行就结束的场景）。
+	// 放在状态迁移之前，使事件记录在 running 阶段且不打断任务完成。
+	s.checkSpecModified(ctx, t)
+
 	// 一次事务：结束执行记录 + 迁移任务 + 累计用量 + 会话标识（data-model.md 第 5 节：迁移与字段修改、事件插入同一个事务）
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{
@@ -170,6 +174,9 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	}
 	s.notify(t.ID)
 
+	if next == model.TaskDone || next == model.TaskCancelled {
+		s.forgetSpecBaseline(t.ID)
+	}
 	if next == model.TaskWaitingQuota {
 		// 记下进入等待额度的单调读数（时钟回拨的保守判断用）
 		s.quotaEntered[t.ID] = s.clock.Mono()

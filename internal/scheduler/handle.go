@@ -34,13 +34,14 @@ func (s *Scheduler) handle(ev event) {
 	}
 }
 
-// submit 受理一个任务：写库（状态 queued、记受理事件），然后通知看板。
+// submit 受理一个任务：写库（状态 queued、记受理事件），记下规格文档基准修改时间，然后通知看板。
 func (s *Scheduler) submit(in SubmitInput) (*model.Task, error) {
 	ctx := context.Background()
 	task, err := s.store.CreateTask(ctx, &in)
 	if err != nil {
 		return nil, err
 	}
+	s.recordSpecBaseline(task)
 	s.notify(task.ID)
 	return task, nil
 }

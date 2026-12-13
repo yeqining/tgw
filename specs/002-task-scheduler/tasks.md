@@ -266,15 +266,18 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 ### Tests for US5 ⚠ 先写测试，确认失败后再实现
 
-- [ ] T157 [P] [US5] 提示词生成的单元测试 `internal/scheduler/prompt_test.go`，覆盖 spec US5 的场景 4 到 7 与 FR-128 到 FR-130：最终提示词由三部分按序组成（模板、任务、规格文档路径）；默认模板包含六个要件（使用者已休息不会再回复、自主决策、严格按规格文档、不提问不等待确认、操作仔细小心、任务非常重要）；**agent 没有子 agent 配置时提示词里不出现任何关于子 agent 的指示、`{{subagent}}` 占位符展开为空**（场景 5）；**有子 agent 配置时展开为子 agent 指示：简单机械的工作交给子 agent、子 agent 做完后父 agent 必须自己检查结果再继续**（场景 6）；模板里没有 `{{subagent}}` 占位符时原样使用、不强行插入（场景 7）；`--no-spec` 时没有第三段；修改模板后新受理的任务用新模板、**已受理的任务保持受理时的提示词不变**；提示词里 `sk-tgw-` 开头的串被掩码。对应 spec SC-108
+- [x] T157 [P] [US5] 提示词生成的单元测试 `internal/scheduler/prompt_test.go`，覆盖 spec US5 的场景 4 到 7 与 FR-128 到 FR-130：最终提示词由三部分按序组成（模板、任务、规格文档路径）；默认模板包含六个要件（使用者已休息不会再回复、自主决策、严格按规格文档、不提问不等待确认、操作仔细小心、任务非常重要）；**agent 没有子 agent 配置时提示词里不出现任何关于子 agent 的指示、`{{subagent}}` 占位符展开为空**（场景 5）；**有子 agent 配置时展开为子 agent 指示：简单机械的工作交给子 agent、子 agent 做完后父 agent 必须自己检查结果再继续**（场景 6）；模板里没有 `{{subagent}}` 占位符时原样使用、不强行插入（场景 7）；`--no-spec` 时没有第三段；修改模板后新受理的任务用新模板、**已受理的任务保持受理时的提示词不变**；提示词里 `sk-tgw-` 开头的串被掩码。对应 spec SC-108
+  **完成（2026-12-13）**：`internal/scheduler/prompt_test.go`（`TestBuildPromptOrderAndDefaultPoints`、`TestBuildPromptSubagentExpansion`、`TestBuildPromptNoSpecAndKeyMask`、`TestPrepareSubmitSubagentAndTemplateIsolation`）。
 - [ ] T158 [US5] 规格引导文案的单元测试 `internal/cli/guide_test.go`：没有规格文档时输出包含 spec kit 的生成命令与 `--no-spec` 的说明（contracts/cli.md 第 4.1.1 节）；有多份时列出候选
 
 ### Implementation for US5
 
-- [ ] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec, hasSubagent bool) string`——`template` 里的 `{{subagent}}` 按 `hasSubagent` 展开为子 agent 指示或空串（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
+- [x] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec, hasSubagent bool) string`——`template` 里的 `{{subagent}}` 按 `hasSubagent` 展开为子 agent 指示或空串（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
+  **完成（2026-12-13）**：`internal/scheduler/prompt.go` 导出 `BuildPrompt`（复用 `model.ExpandSubagentPlaceholder`、`model.MaskKeyInText`、`model.BuildFullPrompt`），`PrepareSubmit` 统一调用它。
 - [ ] T160 [P] [US5] 规格文档的认定与引导 `internal/scheduler/spec.go`：`FindSpec(cwd string) (path string, err error)`，返回「没有」「恰好一份」「多份」三种结果；`internal/cli/guide.go` 按当前 agent 的种类给出对应的生成指引
   **进展（2026-12-12）**：`FindSpec` 已在 `internal/scheduler/submit.go` 里（没有另起 `spec.go`），三种结果各有用例（`TestFindSpec`）。**剩下的**：`internal/cli/` 目录还不存在，`guide.go` 随命令行（T124、T125、T158）一起做；原文说「按当前 agent 的种类给出对应的生成指引」，实际指引不按 agent 区分（`scheduler.SpecGuide` 只有一种，见 T120 的出入）
-- [ ] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 9）
+- [x] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 9）
+  **完成（2026-12-13）**：受理时记下规格文档 `ModTime` 基准（`recordSpecBaseline`）；每次开始新执行（`launch`）及单次执行收尾前（`conclude`）比较修改时间，变化时同事务写 `spec_modified_at` 与「规格文档在执行期间被修改」事件并通知看板，任务继续执行不被打断；回归：`TestSpecModifiedDetectedAcrossRuns`（做过变异检查：去掉两处检测后两个子用例均精确报错）。
 - [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 8）。并入 T152、T153
 
 **Checkpoint**: T157、T158 通过；`tgw task submit` 在没有规格文档的目录下给出引导；任务详情里能核对实际发送的提示词

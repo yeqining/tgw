@@ -98,6 +98,8 @@ type Scheduler struct {
 	nextWake int64
 	// quotaEntered 记每个等待额度任务进入该状态时的单调时钟读数，供 promoteDue 做时钟回拨的保守判断。
 	quotaEntered map[int64]time.Duration
+	// specModTime 记每个带规格文档的任务上次观察到的文件修改时间，用来发现执行期间规格文档被修改（T161）。
+	specModTime map[int64]time.Time
 	// lastInterval 是上一轮调度看到的重试间隔；变化时已在等待的任务要重算下次重试时刻（FR-122）。
 	lastInterval int64
 	// shuttingDown 表示已收到关闭请求：不再启动新的执行，s.running 清空后循环退出。
@@ -193,6 +195,7 @@ func New(o Options) *Scheduler {
 		idleCh:       make(chan struct{}),
 		nextWake:     -1,
 		quotaEntered: make(map[int64]time.Duration),
+		specModTime:  make(map[int64]time.Time),
 	}
 }
 

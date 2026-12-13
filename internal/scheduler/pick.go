@@ -238,6 +238,8 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	if !ok {
 		return ErrNoAgent
 	}
+	// 开始新的执行时检查规格文档是否被修改过（tasks.md T161；US5 场景 9）。发现被修改只记录不打断。
+	s.checkSpecModified(ctx, t)
 	// 启动前记下它是否在阻塞集合里：StartRunTx 会把 quota_blocked 置 0，
 	// 而它再次受阻时要靠这个标记触发让路的第二步
 	wasBlocked := t.QuotaBlocked

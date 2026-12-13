@@ -216,14 +216,11 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 	if err != nil {
 		return out, err
 	}
-	template := model.ExpandSubagentPlaceholder(settings.Schedule.PromptTemplate, hasSub)
-	// 使用者可能在模板或任务描述里粘贴了 Key：落库前掩码（FR-130、FR-137）
-	template = model.MaskKeyInText(template)
 	specPath := ""
 	if out.SpecPath != nil {
 		specPath = *out.SpecPath
 	}
-	out.FullPrompt = model.BuildFullPrompt(template, model.MaskKeyInText(out.UserPrompt), specPath, out.NoSpec)
+	out.FullPrompt = BuildPrompt(settings.Schedule.PromptTemplate, out.UserPrompt, specPath, out.NoSpec, hasSub)
 	return out, nil
 }
 
