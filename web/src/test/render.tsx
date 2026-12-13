@@ -11,7 +11,7 @@ function LocationProbe() {
   return <div data-testid="location">{location.pathname + location.search}</div>;
 }
 
-export function renderWith(route: string, element: ReactElement) {
+export function renderWith(route: string, element: ReactElement, routePath = '*') {
   return render(
     // 关闭动画：弹层关闭后立刻卸载，测试不必等待过渡结束。
     <ConfigProvider theme={{ token: { motion: false } }}>
@@ -19,7 +19,8 @@ export function renderWith(route: string, element: ReactElement) {
         <MemoryRouter initialEntries={[route]}>
           <LocationProbe />
           <Routes>
-            <Route path="*" element={element} />
+            <Route path={routePath} element={element} />
+            {routePath !== '*' && <Route path="*" element={element} />}
           </Routes>
         </MemoryRouter>
       </AntApp>

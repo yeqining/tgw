@@ -178,7 +178,8 @@ export async function request<T>(method: string, path: string, options: RequestO
       res = await fetch(url, {
         method,
         headers,
-        body: options.body === undefined ? undefined : isForm ? (options.body as FormData) : JSON.stringify(options.body),
+        body:
+          options.body === undefined ? undefined : isForm ? (options.body as FormData) : JSON.stringify(options.body),
         signal: options.signal,
       });
     } catch (err) {

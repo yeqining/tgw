@@ -1,21 +1,7 @@
 // 本地知识库（RAG）管理与 FTS5 全文检索组件（v0.3，FR-233 到 FR-235）。
 // 复用于「项目详情 → 知识库」页签（传入 projectId）与「系统配置 → 全局知识库」（不传 projectId）。
 
-import {
-  Alert,
-  App,
-  Button,
-  Card,
-  Form,
-  Input,
-  Modal,
-  Popconfirm,
-  Space,
-  Switch,
-  Table,
-  Tag,
-  Typography,
-} from 'antd';
+import { Alert, App, Button, Card, Form, Input, Modal, Popconfirm, Space, Switch, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
@@ -279,7 +265,13 @@ export function RagManager({ projectId = null, title, hint }: Props) {
       </Space>
 
       {docsRes.error && (
-        <Alert type="error" showIcon style={{ marginBottom: 12 }} message="读取知识库失败" description={docsRes.error} />
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="读取知识库失败"
+          description={docsRes.error}
+        />
       )}
       {searchErr && (
         <Alert type="error" showIcon style={{ marginBottom: 12 }} message="检索失败" description={searchErr} />

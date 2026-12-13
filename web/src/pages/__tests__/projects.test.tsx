@@ -1,0 +1,216 @@
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { api, ApiError } from '../../api';
+import {
+  agent,
+  project,
+  projectDetail,
+  projectMemory,
+  projectSpecDetail,
+  ragDocument,
+  ragDocumentDetail,
+  task,
+  taskAttachment,
+  taskDraft,
+} from '../../test/fixtures';
+import { renderWith } from '../../test/render';
+import ProjectDetailPage from '../ProjectDetail';
+import Projects from '../Projects';
+
+const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+
+describe('项目列表页（T220 / T222）', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(api, 'list').mockResolvedValue([agent()]);
+  });
+
+  it('展示项目卡片的目录、探测徽标、并发上限与统计信息', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue({
+      items: [project({ id: 1, name: '订单中心', runningTasks: 1, totalTasks: 5, draftCount: 3, tmpBytes: 2048 })],
+    });
+
+    renderWith('/projects', <Projects />);
+
+    expect(await screen.findByText('订单中心')).toBeInTheDocument();
+    expect(screen.getByText('D:\\code\\order-hub')).toBeInTheDocument();
+    expect(screen.getByText('AGENTS.md')).toBeInTheDocument();
+    expect(screen.getByText('Spec Kit')).toBeInTheDocument();
+    expect(screen.getByText('并发上限 1')).toBeInTheDocument();
+    expect(screen.getByText('2.0 KB')).toBeInTheDocument();
+  });
+
+  it('新建项目时可先探测本地目录并自动填入建议名后提交', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue({ items: [] });
+    const inspectSpy = vi.spyOn(api, 'inspectProjectDir').mockResolvedValue({
+      exists: true,
+      isDir: true,
+      normalizedCwd: 'D:\\code\\billing-api',
+      hasAgentsMd: true,
+      agentsMdPath: 'D:\\code\\billing-api\\AGENTS.md',
+      hasSpecify: true,
+      specs: [
+        { dir: '001-init', specPath: 'D:\\code\\billing-api\\specs\\001-init\\spec.md', hasPlan: true, hasTasks: true },
+      ],
+    });
+    const createSpy = vi
+      .spyOn(api, 'createProject')
+      .mockResolvedValue(project({ id: 2, name: 'billing-api', cwd: 'D:\\code\\billing-api' }));
+
+    renderWith('/projects', <Projects />);
+
+    fireEvent.click(await screen.findByRole('button', { name: '新建项目' }));
+    const drawer = await screen.findByRole('dialog');
+
+    fireEvent.change(within(drawer).getByLabelText('本地工程目录'), { target: { value: 'D:\\code\\billing-api' } });
+    fireEvent.click(within(drawer).getByRole('button', { name: '探测目录' }));
+
+    await waitFor(() => expect(inspectSpy).toHaveBeenCalledWith('D:\\code\\billing-api'));
+    expect(await within(drawer).findByText(/已检测到 AGENTS\.md/)).toBeInTheDocument();
+    expect(within(drawer).getByLabelText('项目名称')).toHaveValue('billing-api');
+
+    fireEvent.click(within(drawer).getByRole('button', { name: '创建项目' }));
+    await waitFor(() =>
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'billing-api',
+          cwd: 'D:\\code\\billing-api',
+          maxConcurrent: 1,
+          defaultPriority: 'medium',
+        }),
+      ),
+    );
+  });
+
+  it('删除项目支持勾选清理 .tmp 缓存；有活跃任务返回 409 时展示原因', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue({ items: [project({ id: 7, name: '账单服务' })] });
+    const deleteSpy = vi
+      .spyOn(api, 'deleteProject')
+      .mockRejectedValueOnce(
+        new ApiError(409, 'project_has_active_tasks', '该项目还有未结束的任务，请先等待任务完成或取消后再删除项目'),
+      )
+      .mockResolvedValueOnce({ status: 'deleted' });
+
+    renderWith('/projects', <Projects />);
+    expect(await screen.findByText('账单服务')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: named('删除') }));
+    const modal = await screen.findByRole('dialog');
+
+    fireEvent.click(within(modal).getByRole('checkbox', { name: /同时清理该项目的 \.tmp 缓存目录/ }));
+    fireEvent.click(within(modal).getByRole('button', { name: '确认删除' }));
+
+    expect(await within(modal).findByText(/还有未结束的任务/)).toBeInTheDocument();
+    expect(deleteSpy).toHaveBeenCalledWith(7, true);
+
+    // 重试成功
+    fireEvent.click(within(modal).getByRole('button', { name: '确认删除' }));
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe('项目详情工作台（T220 / T222）', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(api, 'list').mockResolvedValue([agent()]);
+    vi.spyOn(api, 'getProject').mockResolvedValue(projectDetail());
+    vi.spyOn(api, 'getProjectSpec').mockResolvedValue(projectSpecDetail({ status: 'reviewing' }));
+    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
+      items: [
+        taskDraft({ id: 101, sortOrder: 1, title: 'Phase 1: 数据模型' }),
+        taskDraft({ id: 102, sortOrder: 2, title: 'Phase 2: 退款接口' }),
+      ],
+    });
+    vi.spyOn(api, 'listProjectAttachments').mockResolvedValue({ items: [taskAttachment({ draftId: 101 })] });
+    vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100 });
+    vi.spyOn(api, 'getProjectMemory').mockResolvedValue(projectMemory());
+    vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({ items: [ragDocument()] });
+  });
+
+  it('Spec Kit 审阅与修订：未确认前禁用生成队列，提交修订意见调用 reviseProjectSpec', async () => {
+    const reviseSpy = vi.spyOn(api, 'reviseProjectSpec').mockResolvedValue(projectSpecDetail({ status: 'revising' }));
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+
+    expect(await screen.findByText(/FR-1 幂等退款/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '生成待调度队列' })).toBeDisabled();
+
+    fireEvent.change(screen.getByPlaceholderText(/输入对规范的修订意见/), { target: { value: '增加幂等键字段' } });
+    fireEvent.click(screen.getByRole('button', { name: '提交修订' }));
+    await waitFor(() => expect(reviseSpy).toHaveBeenCalledWith(1, 10, { feedback: '增加幂等键字段' }));
+  });
+
+  it('Spec Kit 确认、生成队列、草稿调序与开始调度闭环', async () => {
+    const confirmSpy = vi
+      .spyOn(api, 'confirmProjectSpec')
+      .mockResolvedValue(projectSpecDetail({ status: 'confirmed', confirmedAt: 1_760_000_000_000 }));
+    const queueSpy = vi
+      .spyOn(api, 'generateSpecQueue')
+      .mockResolvedValue({ items: [taskDraft({ id: 101 }), taskDraft({ id: 102 })] });
+    const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
+    const dispatchSpy = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({
+      items: [task({ id: 90, title: 'Phase 1: 数据模型' })],
+    });
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+
+    expect(await screen.findByText(/FR-1 幂等退款/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '确认规范' }));
+    await waitFor(() => expect(confirmSpy).toHaveBeenCalledWith(1, 10));
+
+    const genQueueBtn = screen.getByRole('button', { name: '生成待调度队列' });
+    await waitFor(() => expect(genQueueBtn).toBeEnabled());
+    fireEvent.click(genQueueBtn);
+    await waitFor(() => expect(queueSpy).toHaveBeenCalledWith(1, 10));
+
+    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder，点「开始调度全部」调用 dispatch
+    expect(screen.getByText(/ui-mock\.png/)).toBeInTheDocument();
+    const upBtns = screen.getAllByRole('button', { name: named('上移') });
+    fireEvent.click(upBtns[1]);
+    await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [102, 101]));
+
+    fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledWith(1, []));
+  });
+
+  it('记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG', async () => {
+    const putMemSpy = vi.spyOn(api, 'putProjectMemory').mockResolvedValue({ content: '# 更新后的记忆' });
+    const getMemFileSpy = vi.spyOn(api, 'getProjectMemoryFile').mockResolvedValue({
+      name: 'task-1.md',
+      content: '# 任务 #1 归档结论\n- 已完成',
+    });
+    const searchRagSpy = vi.spyOn(api, 'searchRAG').mockResolvedValue({
+      items: [{ doc: ragDocument(), snippet: '采用 BlueGreen 双活发布', rank: 1, projectName: '订单中心' }],
+    });
+    vi.spyOn(api, 'getRAGDocument').mockResolvedValue(ragDocumentDetail());
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText('订单中心')).toBeInTheDocument();
+
+    // 切换到记忆页签
+    fireEvent.click(screen.getByText(/记忆（/));
+    const textarea = await screen.findByLabelText('MEMORY.md 内容');
+    expect(textarea).toHaveValue('# 项目记忆\n- 数据库采用 SQLite WAL');
+
+    fireEvent.change(textarea, { target: { value: '# 更新后的记忆' } });
+    fireEvent.click(screen.getByText('保存 MEMORY.md'));
+    await waitFor(() => expect(putMemSpy).toHaveBeenCalledWith(1, '# 更新后的记忆'));
+
+    fireEvent.click(await screen.findByText(named('查看')));
+    await waitFor(() => expect(getMemFileSpy).toHaveBeenCalledWith(1, 'task-1.md'));
+    expect(await screen.findByText(/任务 #1 归档结论/)).toBeInTheDocument();
+
+    // 切换到知识库页签并搜索
+    fireEvent.click(screen.getByText(/知识库（/));
+    const searchInput = await screen.findByPlaceholderText(/输入关键词全文检索/);
+    fireEvent.change(searchInput, { target: { value: 'BlueGreen' } });
+    fireEvent.click(screen.getByText(named('搜索')));
+    await waitFor(() =>
+      expect(searchRagSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ q: 'BlueGreen', projectId: 1, includeGlobal: true }),
+      ),
+    );
+    expect(await screen.findByText(/检索到 1 条命中结果/)).toBeInTheDocument();
+  });
+});

@@ -65,12 +65,7 @@ export default function ProjectDetailPage() {
 
   if (!validId) {
     return (
-      <Alert
-        type="error"
-        showIcon
-        message="无效的项目编号"
-        description={<Link to="/projects">返回项目列表</Link>}
-      />
+      <Alert type="error" showIcon message="无效的项目编号" description={<Link to="/projects">返回项目列表</Link>} />
     );
   }
 
@@ -127,19 +122,13 @@ export default function ProjectDetailPage() {
             key: 'specs',
             label: `规范与队列（${project.draftCount}）`,
             children: (
-              <ProjectSpecTab
-                project={project}
-                agents={agents}
-                onProjectChanged={() => projectRes.refresh()}
-              />
+              <ProjectSpecTab project={project} agents={agents} onProjectChanged={() => projectRes.refresh()} />
             ),
           },
           {
             key: 'tasks',
             label: `任务（${project.totalTasks}）`,
-            children: (
-              <ProjectTasksTab project={project} agents={agents} onChanged={() => projectRes.refresh()} />
-            ),
+            children: <ProjectTasksTab project={project} agents={agents} onChanged={() => projectRes.refresh()} />,
           },
           {
             key: 'memory',
@@ -339,7 +328,13 @@ function ProjectTasksTab({
       }
     >
       {tasksRes.error && (
-        <Alert type="error" showIcon style={{ marginBottom: 12 }} message="无法加载任务列表" description={tasksRes.error} />
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="无法加载任务列表"
+          description={tasksRes.error}
+        />
       )}
       <Table<Task>
         rowKey="id"
@@ -421,7 +416,13 @@ function ProjectMemoryTab({ project, onChanged }: { project: ProjectDetail; onCh
   return (
     <div>
       {memRes.error && (
-        <Alert type="error" showIcon style={{ marginBottom: 12 }} message="无法读取项目记忆" description={memRes.error} />
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="无法读取项目记忆"
+          description={memRes.error}
+        />
       )}
 
       {memRes.data?.memoryDir && (
@@ -612,12 +613,20 @@ function ProjectSettingsTab({
         <Form<SettingsFormValues> layout="vertical" form={form} onFinish={handleSave}>
           <Row gutter={16}>
             <Col xs={24} md={12}>
-              <Form.Item name="name" label="项目名称" rules={[{ required: true, whitespace: true, message: '请填写项目名称' }]}>
+              <Form.Item
+                name="name"
+                label="项目名称"
+                rules={[{ required: true, whitespace: true, message: '请填写项目名称' }]}
+              >
                 <Input maxLength={64} autoComplete="off" />
               </Form.Item>
             </Col>
             <Col xs={24} md={12}>
-              <Form.Item name="cwd" label="本地工程目录" rules={[{ required: true, whitespace: true, message: '请填写本地目录' }]}>
+              <Form.Item
+                name="cwd"
+                label="本地工程目录"
+                rules={[{ required: true, whitespace: true, message: '请填写本地目录' }]}
+              >
                 <Input className="mono" autoComplete="off" />
               </Form.Item>
             </Col>
@@ -669,7 +678,8 @@ function ProjectSettingsTab({
           <div>
             <Typography.Text strong>项目缓存目录（.tmp/{project.uuid}）</Typography.Text>
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '4px 0 8px' }}>
-              当前占用 {fmtBytes(project.tmpBytes)}。清理操作仅删除非运行中的大文件附件与临时缓存，不会影响 .tgw/memory 里的文本记忆与本地代码。
+              当前占用 {fmtBytes(project.tmpBytes)}。清理操作仅删除非运行中的大文件附件与临时缓存，不会影响 .tgw/memory
+              里的文本记忆与本地代码。
             </Typography.Paragraph>
             <Popconfirm
               title="清理本项目的 .tmp 缓存"

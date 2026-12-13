@@ -237,30 +237,33 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   };
 
   const handleSaveDraft = async (values: DraftFormValues) => {
-    await run(async () => {
-      if (editingDraft) {
-        await api.patchProjectDraft(project.id, editingDraft.id, {
-          title: values.title.trim(),
-          prompt: values.prompt.trim(),
-          priority: values.priority,
-          agentId: values.agentId ?? null,
-        });
-      } else {
-        await api.createProjectDraft(project.id, {
-          title: values.title.trim(),
-          prompt: values.prompt.trim(),
-          priority: values.priority,
-          agentId: values.agentId ?? null,
-          specSessionId: specDetail?.status === 'confirmed' ? specDetail.id : null,
-          specPath: specDetail?.specPath || null,
-          noSpec: !specDetail?.specPath,
-        });
-      }
-      setDraftModalOpen(false);
-      draftForm.resetFields();
-      draftsRes.refresh();
-      onProjectChanged();
-    }, editingDraft ? '草稿已更新' : '草稿已添加');
+    await run(
+      async () => {
+        if (editingDraft) {
+          await api.patchProjectDraft(project.id, editingDraft.id, {
+            title: values.title.trim(),
+            prompt: values.prompt.trim(),
+            priority: values.priority,
+            agentId: values.agentId ?? null,
+          });
+        } else {
+          await api.createProjectDraft(project.id, {
+            title: values.title.trim(),
+            prompt: values.prompt.trim(),
+            priority: values.priority,
+            agentId: values.agentId ?? null,
+            specSessionId: specDetail?.status === 'confirmed' ? specDetail.id : null,
+            specPath: specDetail?.specPath || null,
+            noSpec: !specDetail?.specPath,
+          });
+        }
+        setDraftModalOpen(false);
+        draftForm.resetFields();
+        draftsRes.refresh();
+        onProjectChanged();
+      },
+      editingDraft ? '草稿已更新' : '草稿已添加',
+    );
   };
 
   const handleDeleteDraft = (d: TaskDraft) =>
@@ -290,7 +293,9 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
       setSelectedDraftIds([]);
       draftsRes.refresh();
       onProjectChanged();
-      message.success(`已将 ${res.items.length} 条草稿转正入队，调度器开始按项目并发上限（${project.maxConcurrent}）执行`);
+      message.success(
+        `已将 ${res.items.length} 条草稿转正入队，调度器开始按项目并发上限（${project.maxConcurrent}）执行`,
+      );
     });
   };
 
@@ -359,10 +364,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             style={{ marginBottom: 16 }}
           >
             {project.specs.length === 0 ? (
-              <Empty
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="还没有规范会话"
-              >
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="还没有规范会话">
                 <Space>
                   <Button type="primary" size="small" onClick={() => setGenOpen(true)}>
                     生成新规范
@@ -403,7 +405,11 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                           {SPEC_STATUS_LABEL[sp.status]}
                         </Tag>
                       </Space>
-                      <Typography.Text type="secondary" className="mono" style={{ fontSize: 11, display: 'block', marginTop: 4 }}>
+                      <Typography.Text
+                        type="secondary"
+                        className="mono"
+                        style={{ fontSize: 11, display: 'block', marginTop: 4 }}
+                      >
                         {sp.specDir || '等待生成目录'}
                       </Typography.Text>
                     </div>
@@ -416,9 +422,15 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
 
         {/* 右列：规范预览、修订、确认与生成队列 */}
         <Col xs={24} lg={16}>
-          <Card size="small" title={specDetail ? `规范审阅：${specDetail.title}` : '规范审阅'} style={{ marginBottom: 16 }}>
+          <Card
+            size="small"
+            title={specDetail ? `规范审阅：${specDetail.title}` : '规范审阅'}
+            style={{ marginBottom: 16 }}
+          >
             {!specDetail ? (
-              <Typography.Text type="secondary">请先在左侧选择一条规范会话，或点击「生成规范」/「导入已有」。</Typography.Text>
+              <Typography.Text type="secondary">
+                请先在左侧选择一条规范会话，或点击「生成规范」/「导入已有」。
+              </Typography.Text>
             ) : (
               <div>
                 <Space size={8} wrap style={{ marginBottom: 12 }}>
@@ -607,7 +619,15 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                     background: isDraft ? '#fff' : '#fafafa',
                   }}
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'flex-start',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
                     <Space size={8} wrap>
                       {isDraft && (
                         <Checkbox
@@ -652,13 +672,22 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                         >
                           下移
                         </Button>
-                        <Button size="small" loading={uploadingAtt && uploadDraftId === d.id} onClick={() => triggerDraftUpload(d.id)}>
+                        <Button
+                          size="small"
+                          loading={uploadingAtt && uploadDraftId === d.id}
+                          onClick={() => triggerDraftUpload(d.id)}
+                        >
                           上传附件
                         </Button>
                         <Button size="small" onClick={() => openEditDraft(d)}>
                           编辑
                         </Button>
-                        <Popconfirm title={`删除草稿「${d.title}」`} okText="删除" okButtonProps={{ danger: true }} onConfirm={() => handleDeleteDraft(d)}>
+                        <Popconfirm
+                          title={`删除草稿「${d.title}」`}
+                          okText="删除"
+                          okButtonProps={{ danger: true }}
+                          onConfirm={() => handleDeleteDraft(d)}
+                        >
                           <Button size="small" danger disabled={busy}>
                             删除
                           </Button>
@@ -667,7 +696,10 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                     )}
                   </div>
 
-                  <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>
+                  <Typography.Paragraph
+                    type="secondary"
+                    style={{ fontSize: 12, margin: '6px 0 0', whiteSpace: 'pre-wrap' }}
+                  >
                     {d.userPrompt}
                   </Typography.Paragraph>
 
@@ -686,8 +718,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                             void handleDeleteAttachment(att);
                           }}
                         >
-                          {att.fileName}（{fmtBytes(att.sizeBytes)}）
-                          {!att.existsOnDisk && ' · 缓存已清理'}
+                          {att.fileName}（{fmtBytes(att.sizeBytes)}）{!att.existsOnDisk && ' · 缓存已清理'}
                         </Tag>
                       ))}
                     </Space>
@@ -717,7 +748,11 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
           initialValues={{ title: '', requirement: '', agentId: project.defaultAgentId ?? undefined }}
           onFinish={handleGenerateSpec}
         >
-          <Form.Item name="title" label="功能标题" rules={[{ required: true, whitespace: true, message: '请填写功能标题' }]}>
+          <Form.Item
+            name="title"
+            label="功能标题"
+            rules={[{ required: true, whitespace: true, message: '请填写功能标题' }]}
+          >
             <Input placeholder="例如：用户登录与权限控制" maxLength={120} autoComplete="off" />
           </Form.Item>
           <Form.Item
@@ -797,7 +832,11 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         destroyOnHidden
       >
         <Form<DraftFormValues> layout="vertical" form={draftForm} onFinish={handleSaveDraft}>
-          <Form.Item name="title" label="草稿标题" rules={[{ required: true, whitespace: true, message: '请填写标题' }]}>
+          <Form.Item
+            name="title"
+            label="草稿标题"
+            rules={[{ required: true, whitespace: true, message: '请填写标题' }]}
+          >
             <Input placeholder="例如：Phase 1 数据模型与迁移" autoComplete="off" />
           </Form.Item>
           <Form.Item

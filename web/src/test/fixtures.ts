@@ -9,10 +9,20 @@ import type {
   EventItem,
   IssuedKey,
   Overview,
+  Project,
+  ProjectDetail,
+  ProjectMemoryView,
+  ProjectSpec,
+  ProjectSpecDetail,
+  RAGDocument,
+  RAGDocumentDetail,
   ScheduleSettings,
   SettingsView,
+  SystemStorageView,
   Task,
+  TaskAttachment,
   TaskDetail,
+  TaskDraft,
   TaskEvent,
   TaskRun,
   Threshold,
@@ -401,6 +411,261 @@ export function taskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail {
     runs: [taskRun()],
     events: [taskEvent()],
     outputTail: 'hello from agent\ndone',
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 项目工作区、Spec Kit 与系统配置（v0.3）
+// ---------------------------------------------------------------------------
+
+export function project(overrides: Partial<Project> = {}): Project {
+  return {
+    id: 1,
+    uuid: '11111111-2222-4333-8444-555555555555',
+    name: '订单中心',
+    cwd: 'D:\\code\\order-hub',
+    description: '核心订单服务',
+    defaultAgentId: 1,
+    defaultPriority: 'medium',
+    maxConcurrent: 1,
+    defaultPrompt: '提交前务必运行单测',
+    createdAt: T0,
+    updatedAt: T0,
+    runningTasks: 0,
+    activeTasks: 0,
+    totalTasks: 2,
+    draftCount: 1,
+    memoryCount: 2,
+    ragCount: 1,
+    tmpBytes: 2048,
+    inspect: {
+      exists: true,
+      hasAgentsMd: true,
+      agentsMdPath: 'D:\\code\\order-hub\\AGENTS.md',
+      hasSpecify: true,
+      specCount: 1,
+    },
+    ...overrides,
+  };
+}
+
+export function projectSpec(overrides: Partial<ProjectSpec> = {}): ProjectSpec {
+  return {
+    id: 10,
+    projectId: 1,
+    title: '退款状态机',
+    requirement: '支持退款申请与异步对账',
+    specDir: 'specs/001-refund',
+    specPath: 'D:\\code\\order-hub\\specs\\001-refund\\spec.md',
+    status: 'reviewing',
+    sessionId: 'sess-spec-1',
+    genTaskId: 5,
+    confirmedAt: null,
+    failureReason: null,
+    createdAt: T0,
+    updatedAt: T0,
+    ...overrides,
+  };
+}
+
+export function projectSpecDetail(overrides: Partial<ProjectSpecDetail> = {}): ProjectSpecDetail {
+  return {
+    ...projectSpec(overrides),
+    files: [
+      {
+        name: 'spec.md',
+        path: 'D:\\code\\order-hub\\specs\\001-refund\\spec.md',
+        exists: true,
+        content: '# 退款状态机规范\n\n- FR-1 幂等退款',
+      },
+      {
+        name: 'plan.md',
+        path: 'D:\\code\\order-hub\\specs\\001-refund\\plan.md',
+        exists: true,
+        content: '# 技术方案\n\n采用状态机表驱动。',
+      },
+      {
+        name: 'tasks.md',
+        path: 'D:\\code\\order-hub\\specs\\001-refund\\tasks.md',
+        exists: true,
+        content: '## Phase 1: 数据模型\n- [ ] T001 建表\n## Phase 2: 接口\n- [ ] T002 实现退款 API',
+      },
+    ],
+    genTask: null,
+    ...overrides,
+  };
+}
+
+export function projectDetail(overrides: Partial<ProjectDetail> = {}): ProjectDetail {
+  const base = project(overrides);
+  return {
+    ...base,
+    inspectFull: {
+      exists: true,
+      isDir: true,
+      normalizedCwd: base.cwd,
+      hasAgentsMd: true,
+      agentsMdPath: `${base.cwd}\\AGENTS.md`,
+      hasSpecify: true,
+      specs: [
+        {
+          dir: '001-refund',
+          specPath: `${base.cwd}\\specs\\001-refund\\spec.md`,
+          hasPlan: true,
+          hasTasks: true,
+        },
+      ],
+    },
+    specs: [projectSpec()],
+    ...overrides,
+  };
+}
+
+export function taskDraft(overrides: Partial<TaskDraft> = {}): TaskDraft {
+  return {
+    id: 101,
+    projectId: 1,
+    specSessionId: 10,
+    sortOrder: 1,
+    title: 'Phase 1: 数据模型',
+    userPrompt: '完成 T001 建表与迁移',
+    priority: 'medium',
+    agentId: 1,
+    specPath: 'D:\\code\\order-hub\\specs\\001-refund\\spec.md',
+    noSpec: false,
+    status: 'draft',
+    taskId: null,
+    createdAt: T0,
+    updatedAt: T0,
+    ...overrides,
+  };
+}
+
+export function taskAttachment(overrides: Partial<TaskAttachment> = {}): TaskAttachment {
+  return {
+    id: 501,
+    projectId: 1,
+    draftId: 101,
+    taskId: null,
+    fileName: 'ui-mock.png',
+    mimeType: 'image/png',
+    sizeBytes: 4096,
+    createdAt: T0,
+    existsOnDisk: true,
+    absPath: 'D:\\tgw\\.tmp\\11111111-2222-4333-8444-555555555555\\attachments\\abcd1234-ui-mock.png',
+    ...overrides,
+  };
+}
+
+export function projectMemory(overrides: Partial<ProjectMemoryView> = {}): ProjectMemoryView {
+  return {
+    memoryDir: 'D:\\tgw\\.tgw\\memory\\11111111-2222-4333-8444-555555555555',
+    content: '# 项目记忆\n- 数据库采用 SQLite WAL',
+    files: [{ name: 'task-1.md', sizeBytes: 512, updatedAt: T0 }],
+    ...overrides,
+  };
+}
+
+export function ragDocument(overrides: Partial<RAGDocument> = {}): RAGDocument {
+  return {
+    id: 301,
+    projectId: 1,
+    title: '灰度发布手册',
+    fileName: 'gray-release.md',
+    sizeBytes: 1024,
+    createdAt: T0,
+    updatedAt: T0,
+    scope: 'project',
+    projectName: '订单中心',
+    preview: '采用 BlueGreen 双活发布，先切 10% 流量验证。',
+    ...overrides,
+  };
+}
+
+export function ragDocumentDetail(overrides: Partial<RAGDocumentDetail> = {}): RAGDocumentDetail {
+  return {
+    ...ragDocument(overrides),
+    content: '# 灰度发布手册\n\n采用 BlueGreen 双活发布，先切 10% 流量验证。',
+    ...overrides,
+  };
+}
+
+export function systemStorage(overrides: Partial<SystemStorageView> = {}): SystemStorageView {
+  return {
+    tgwDir: 'D:\\tgw\\.tgw',
+    tmpDir: 'D:\\tgw\\.tmp',
+    exeDir: 'D:\\tgw',
+    tgwHidden: true,
+    tmpHidden: true,
+    dirs: [
+      {
+        key: 'db',
+        label: '本地数据库与密钥（db）',
+        path: 'D:\\tgw\\.tgw\\db',
+        hidden: true,
+        sizeBytes: 4096,
+        fileCount: 2,
+      },
+      {
+        key: 'memory',
+        label: '项目会话记忆（memory）',
+        path: 'D:\\tgw\\.tgw\\memory',
+        hidden: true,
+        sizeBytes: 1024,
+        fileCount: 3,
+      },
+      {
+        key: 'rag',
+        label: '本地知识库（rag）',
+        path: 'D:\\tgw\\.tgw\\rag',
+        hidden: true,
+        sizeBytes: 2048,
+        fileCount: 1,
+      },
+      {
+        key: 'logs',
+        label: '运行日志（logs）',
+        path: 'D:\\tgw\\.tgw\\logs',
+        hidden: true,
+        sizeBytes: 512,
+        fileCount: 1,
+      },
+      {
+        key: 'agents',
+        label: 'Agent 隔离配置（agents）',
+        path: 'D:\\tgw\\.tgw\\agents',
+        hidden: true,
+        sizeBytes: 256,
+        fileCount: 1,
+      },
+      {
+        key: 'tmp',
+        label: '项目临时缓存与附件（.tmp）',
+        path: 'D:\\tgw\\.tmp',
+        hidden: true,
+        sizeBytes: 8192,
+        fileCount: 4,
+      },
+    ],
+    projects: [
+      {
+        projectId: 1,
+        uuid: '11111111-2222-4333-8444-555555555555',
+        name: '订单中心',
+        sizeBytes: 6144,
+        fileCount: 3,
+        activeRuns: 1,
+      },
+    ],
+    unassignedTmp: { sizeBytes: 2048, fileCount: 1, activeRuns: 0 },
+    totalTgwBytes: 7936,
+    totalTmpBytes: 8192,
+    migratedFrom: '',
+    dataDirOverridden: false,
+    pendingTgwDir: '',
+    restartRequired: false,
+    restartReasons: [],
     ...overrides,
   };
 }

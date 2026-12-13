@@ -28,7 +28,13 @@ interface Props {
 
 export function ProjectFormDrawer({ open, editing = null, agents, onClose, onSaved }: Props) {
   return (
-    <Drawer open={open} onClose={onClose} width={580} title={editing ? `编辑项目：${editing.name}` : '新建项目'} destroyOnHidden>
+    <Drawer
+      open={open}
+      onClose={onClose}
+      width={580}
+      title={editing ? `编辑项目：${editing.name}` : '新建项目'}
+      destroyOnHidden
+    >
       {open && <ProjectFormBody editing={editing} agents={agents} onClose={onClose} onSaved={onSaved} />}
     </Drawer>
   );

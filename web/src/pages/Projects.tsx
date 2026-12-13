@@ -1,20 +1,7 @@
 // 项目列表页（v0.3，tasks.md T220；FR-201 到 FR-206）。
 // 每个项目对应一个本地工程目录，提供独立记忆、本地知识库、.tmp 缓存目录与 Spec Kit 三步闭环工作台。
 
-import {
-  Alert,
-  App,
-  Button,
-  Card,
-  Checkbox,
-  Col,
-  Empty,
-  Modal,
-  Row,
-  Space,
-  Tag,
-  Typography,
-} from 'antd';
+import { Alert, App, Button, Card, Checkbox, Col, Empty, Modal, Row, Space, Tag, Typography } from 'antd';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, errorMessage } from '../api';
@@ -119,7 +106,9 @@ export default function Projects() {
       ) : (
         <Row gutter={[16, 16]}>
           {projects.map((p) => {
-            const agentLabel = p.defaultAgentId ? agentNameMap.get(p.defaultAgentId) ?? `#${p.defaultAgentId}` : '跟随全局默认';
+            const agentLabel = p.defaultAgentId
+              ? (agentNameMap.get(p.defaultAgentId) ?? `#${p.defaultAgentId}`)
+              : '跟随全局默认';
             return (
               <Col xs={24} lg={12} key={p.id}>
                 <Card
@@ -138,19 +127,33 @@ export default function Projects() {
                   }
                   extra={
                     <Space size={4}>
-                      <Button type="link" size="small" style={{ padding: '0 4px' }} onClick={() => navigate(`/projects/${p.id}`)}>
+                      <Button
+                        type="link"
+                        size="small"
+                        style={{ padding: '0 4px' }}
+                        onClick={() => navigate(`/projects/${p.id}`)}
+                      >
                         工作台
                       </Button>
                       <Button type="link" size="small" style={{ padding: '0 4px' }} onClick={() => openEdit(p)}>
                         编辑
                       </Button>
-                      <Button type="link" size="small" danger style={{ padding: '0 4px' }} onClick={() => openDelete(p)}>
+                      <Button
+                        type="link"
+                        size="small"
+                        danger
+                        style={{ padding: '0 4px' }}
+                        onClick={() => openDelete(p)}
+                      >
                         删除
                       </Button>
                     </Space>
                   }
                 >
-                  <Typography.Paragraph className="mono" style={{ fontSize: 12, marginBottom: 8, wordBreak: 'break-all' }}>
+                  <Typography.Paragraph
+                    className="mono"
+                    style={{ fontSize: 12, marginBottom: 8, wordBreak: 'break-all' }}
+                  >
                     {p.cwd}
                   </Typography.Paragraph>
 
@@ -183,7 +186,10 @@ export default function Projects() {
                     <div>
                       <Typography.Text type="secondary">任务（运行/总）</Typography.Text>
                       <div>
-                        <Typography.Text strong={p.runningTasks > 0} style={{ color: p.runningTasks > 0 ? '#1677ff' : undefined }}>
+                        <Typography.Text
+                          strong={p.runningTasks > 0}
+                          style={{ color: p.runningTasks > 0 ? '#1677ff' : undefined }}
+                        >
                           {p.runningTasks}
                         </Typography.Text>
                         {' / '}
@@ -239,7 +245,8 @@ export default function Projects() {
         {deleting && (
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
             <Typography.Text>
-              删除项目会解除该项目在 TGW 中的登记并删除其待调度草稿，不会删除你本地工程目录 <code className="mono">{deleting.cwd}</code> 中的业务代码，也不会清空已归档的历史任务记录。
+              删除项目会解除该项目在 TGW 中的登记并删除其待调度草稿，不会删除你本地工程目录{' '}
+              <code className="mono">{deleting.cwd}</code> 中的业务代码，也不会清空已归档的历史任务记录。
             </Typography.Text>
             <Checkbox checked={cleanTmp} onChange={(e) => setCleanTmp(e.target.checked)}>
               同时清理该项目的 .tmp 缓存目录（当前占用 {fmtBytes(deleting.tmpBytes)}）

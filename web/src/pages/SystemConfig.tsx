@@ -334,11 +334,18 @@ export default function SystemConfig() {
           <Card size="small" title="自定义目录路径">
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
               默认在程序同级目录创建隐藏目录 <code>.tgw</code> 与 <code>.tmp</code>。修改 <code>.tmp</code>{' '}
-              路径保存后立即对新任务与新上传附件生效；修改 <code>.tgw</code> 路径会写入引导文件，重启 TGW 后生效。两者不可相同或互相包含。
+              路径保存后立即对新任务与新上传附件生效；修改 <code>.tgw</code> 路径会写入引导文件，重启 TGW
+              后生效。两者不可相同或互相包含。
             </Typography.Paragraph>
 
             {saveErr && (
-              <Alert type="error" showIcon style={{ marginBottom: 12 }} message="保存目录配置失败" description={saveErr} />
+              <Alert
+                type="error"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message="保存目录配置失败"
+                description={saveErr}
+              />
             )}
 
             <Form<PathFormValues> layout="vertical" form={form} onFinish={handleSavePaths}>

@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../api';
-import { agent, scheduleSettings, settings, T0, task, taskDetail } from '../../test/fixtures';
+import { agent, project, scheduleSettings, settings, T0, task, taskDetail } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Tasks from '../Tasks';
 
@@ -11,6 +11,7 @@ describe('任务看板页（T152、T162）', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(api, 'list').mockResolvedValue([agent()]);
+    vi.spyOn(api, 'listProjects').mockResolvedValue({ items: [] });
     vi.spyOn(api, 'getSettings').mockResolvedValue(settings());
     vi.spyOn(api, 'listTaskCwds').mockResolvedValue({ items: ['D:\\code\\demo'] });
   });
@@ -252,5 +253,21 @@ describe('任务看板页（T152、T162）', () => {
     expect(await screen.findByRole('region', { name: '排队中' })).toBeInTheDocument();
     expect(screen.queryByText(/^任务 #/)).not.toBeInTheDocument();
     expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it('支持 URL 按 projectId 筛选任务并在卡片上展示所属项目标签（v0.3）', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue({ items: [project({ id: 9, name: '支付网关' })] });
+    const listSpy = vi.spyOn(api, 'listTasks').mockResolvedValue({
+      items: [task({ id: 30, title: '支付对账任务', projectId: 9, projectName: '支付网关', state: 'queued' })],
+      total: 1,
+      page: 1,
+      pageSize: 200,
+    });
+
+    renderWith('/tasks?projectId=9', <Tasks />);
+
+    const queuedCol = await screen.findByRole('region', { name: '排队中' });
+    expect(within(queuedCol).getByText('支付网关')).toBeInTheDocument();
+    expect(listSpy).toHaveBeenCalledWith(expect.objectContaining({ projectId: 9 }));
   });
 });
