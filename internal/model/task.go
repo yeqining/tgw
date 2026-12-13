@@ -210,7 +210,11 @@ type Task struct {
 	FailureReason    *string `json:"failureReason"`
 	InputTokens      int64   `json:"inputTokens"`
 	OutputTokens     int64   `json:"outputTokens"`
-	CreatedAt        int64   `json:"createdAt"`
+	// v0.3：任务所属的项目与规范会话（data-model 2.6 节）。无项目的任务三者为 nil / nil / normal，行为与 v0.2 相同。
+	ProjectID     *int64   `json:"projectId"`
+	SpecSessionID *int64   `json:"specSessionId"`
+	TaskKind      TaskKind `json:"taskKind"`
+	CreatedAt     int64    `json:"createdAt"`
 }
 
 // YieldSinceOr 返回让路开始的时刻；没有记录时退回 state_since。
