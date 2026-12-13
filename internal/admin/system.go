@@ -233,7 +233,22 @@ func (a *API) putSystemStorage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 先验证目标数据目录可创建，再切换运行态与写引导文件，避免半途改动内存里的 TmpDir。
+	if tgwRaw != "" {
+		// 仅确保目录可创建，不覆写该目录里已有数据库或配置
+		if err := os.MkdirAll(targetTgw, 0o700); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "invalid", "无法创建数据目录："+err.Error())
+			return
+		}
+	}
+
 	boot, _, _ := workspace.ReadBootstrap(a.Layout.ExeDir)
+	if tgwRaw == "" && boot.DataRoot == "" {
+		if p := a.getPendingTgwDir(); p != "" {
+			boot.DataRoot = p
+		}
+	}
+	prevTmp := a.Layout.CurrentTmpDir()
 	if tmpRaw != "" {
 		if err := a.Layout.SetTmpDir(targetTmp); err != nil {
 			fail(w, err)
@@ -242,22 +257,21 @@ func (a *API) putSystemStorage(w http.ResponseWriter, r *http.Request) {
 		boot.TmpRoot = targetTmp
 	}
 	if tgwRaw != "" {
-		// 仅确保目录可创建，不覆写该目录里已有数据库或配置
-		if err := os.MkdirAll(targetTgw, 0o700); err != nil {
-			writeError(w, http.StatusUnprocessableEntity, "invalid", "无法创建数据目录："+err.Error())
-			return
-		}
-		if samePath(targetTgw, a.Layout.TgwDir) {
-			a.setPendingTgwDir("")
-			boot.DataRoot = targetTgw
-		} else {
-			a.setPendingTgwDir(targetTgw)
-			boot.DataRoot = targetTgw
-		}
+		boot.DataRoot = targetTgw
 	}
 	if err := workspace.WriteBootstrap(a.Layout.ExeDir, boot); err != nil {
+		if tmpRaw != "" {
+			_ = a.Layout.SetTmpDir(prevTmp)
+		}
 		fail(w, err)
 		return
+	}
+	if tgwRaw != "" {
+		if samePath(targetTgw, a.Layout.TgwDir) {
+			a.setPendingTgwDir("")
+		} else {
+			a.setPendingTgwDir(targetTgw)
+		}
 	}
 	configEvent(r.Context(), a.Store, a.Clock.Now(), "updated", "system_storage", 0, targetTgw)
 	a.NotifySystem()

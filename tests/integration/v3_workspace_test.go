@@ -1124,3 +1124,28 @@ func TestV3RAGSameNameOverwrite(t *testing.T) {
 		t.Errorf("新内容应被 FTS5 命中：%+v", hits)
 	}
 }
+
+// TestV3PutStorageAtomicOnTgwFailure 验证同时修改 .tmp 与 .tgw 时，若 .tgw 目录无法创建，
+// 不得把已经生效的 .tmp 目录半途改掉。
+func TestV3PutStorageAtomicOnTgwFailure(t *testing.T) {
+	v := newV3Env(t)
+	origTmp := v.Layout.CurrentTmpDir()
+	// 制造一个普通文件，把 targetTgw 放在它下面，触发 MkdirAll 失败
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badTgw := filepath.Join(blocker, "nested-tgw")
+	goodTmp := filepath.Join(t.TempDir(), "good-tmp")
+
+	r := v.API(http.MethodPut, "/api/system/storage", map[string]any{
+		"tmpDir": goodTmp,
+		"tgwDir": badTgw,
+	})
+	if r.Status != http.StatusUnprocessableEntity {
+		t.Fatalf("不可创建的 .tgw 路径应返回 422，得到 %d %s", r.Status, r.Body)
+	}
+	if v.Layout.CurrentTmpDir() != origTmp {
+		t.Errorf(".tgw 创建失败时不应提前改动运行中的 TmpDir：got=%q want=%q", v.Layout.CurrentTmpDir(), origTmp)
+	}
+}
