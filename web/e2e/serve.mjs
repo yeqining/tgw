@@ -15,6 +15,7 @@ const e2eRoot = resolve(here, '../.e2e-data');
 const dataDir = resolve(e2eRoot, 'tgw');
 const fakeBinDir = resolve(e2eRoot, 'bin');
 const workdir = resolve(e2eRoot, 'workdir');
+const projectDemo = resolve(e2eRoot, 'project-demo');
 const fakeClaudeScript = resolve(here, 'fake-claude.mjs');
 const port = process.env.TGW_E2E_PORT ?? '18787';
 
@@ -30,6 +31,32 @@ rmSync(e2eRoot, { recursive: true, force: true });
 mkdirSync(dataDir, { recursive: true });
 mkdirSync(resolve(workdir, 'specs', '001-e2e'), { recursive: true });
 writeFileSync(resolve(workdir, 'specs', '001-e2e', 'spec.md'), '# E2E Task Spec\n', 'utf8');
+
+// 准备 v0.3 项目工作台 e2e 示例工程目录（含 AGENTS.md、.specify 与 specs/001-e2e-proj）。
+mkdirSync(resolve(projectDemo, '.specify'), { recursive: true });
+mkdirSync(resolve(projectDemo, 'specs', '001-e2e-proj'), { recursive: true });
+writeFileSync(resolve(projectDemo, 'AGENTS.md'), '# Project Demo Agents\n', 'utf8');
+writeFileSync(
+  resolve(projectDemo, 'specs', '001-e2e-proj', 'spec.md'),
+  '# E2E 项目规范\n\n## 功能需求\n- FR-1 支持双活灰度\n',
+  'utf8',
+);
+writeFileSync(resolve(projectDemo, 'specs', '001-e2e-proj', 'plan.md'), '# 技术方案\n\n基于网关路由切流。\n', 'utf8');
+writeFileSync(
+  resolve(projectDemo, 'specs', '001-e2e-proj', 'tasks.md'),
+  [
+    '# 任务清单',
+    '',
+    '## Phase 1: 数据模型',
+    '- [ ] T001 定义数据结构',
+    '',
+    '## Phase 2: 业务接口',
+    '- [ ] T002 实现灰度接口',
+    '',
+  ].join('\n'),
+  'utf8',
+);
+writeFileSync(resolve(e2eRoot, 'wireframe.png'), Buffer.alloc(2048, 0x42));
 
 // 准备假 agent 包装脚本并前置到子进程 PATH，确保 agent 扫描找到它而不是宿主机真实 CLI（不消耗真实额度）。
 mkdirSync(fakeBinDir, { recursive: true });
