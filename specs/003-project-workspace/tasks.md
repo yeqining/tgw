@@ -20,8 +20,8 @@
 
 ## Phase 3: 记忆归档、RAG 文件管理与 Spec Kit 解析引擎
 
-- [ ] T211 [Test] `internal/workspace/memory_test.go` & `specparse_test.go`：先写测试覆盖脱敏记忆归档（`sk-tgw-...` 掩码）、`MEMORY.md` 索引更新与精简抽取、项目目录探测（`AGENTS.md`/`.specify`/`specs`）、Spec Kit 提示词模板、以及 `tasks.md` 按 Phase/User Story 自动拆解草稿
-- [ ] T212 [Impl] 实现 `internal/workspace/memory.go`、`rag.go`、`specparse.go`
+- [x] T211 [Test] `internal/workspace/memory_test.go` & `specparse_test.go`：先写测试覆盖脱敏记忆归档（`sk-tgw-...` 掩码）、`MEMORY.md` 索引更新与精简抽取、项目目录探测（`AGENTS.md`/`.specify`/`specs`）、Spec Kit 提示词模板、以及 `tasks.md` 按 Phase/User Story 自动拆解草稿
+- [x] T212 [Impl] 实现 `internal/workspace/memory.go`、`rag.go`、`specparse.go`
 
 ## Phase 4: 调度器、agent 适配器与 CLI 扩展
 
@@ -51,3 +51,4 @@
 
 - **Phase 1（T201–T206）**：`internal/workspace` 提供布局解析（默认 `.tgw`+`.tmp`，兼容布局保住 v0.1/v0.2 的全部测试与演练）、Windows 隐藏属性、引导文件、`SafeJoin`、旧 `./data` 复制迁移、`.tmp` 统计与安全清理（跳过运行中目录）。CLI 地址解析按「--data-dir → TGW_DATA_DIR → 引导文件 → .tgw/db → 旧 ./data」只读探测。启动入口已接线：日志进 `logs/`、库与主密钥进 `db/`。提交：`0a12751`、`9c6af1f`、`8486459`。
 - **Phase 2（T207–T210）**：`internal/model/project.go`（项目、规范会话、草稿、附件、知识库文档与校验）；迁移 `005_workspace.sql`（5 张新表、`rag_fts` FTS5 trigram 虚拟表、3 个自动同步触发器、`tasks` 加 3 列）；存储层 `projects.go`/`specs.go`/`drafts.go`/`attachments.go`/`rag.go`。旧库升级后旧任务的三个新列为 NULL/NULL/normal，行为不变。全文检索：关键字 ≥ 3 字符走 FTS5（中英文子串），1–2 字符降级 LIKE。
+- **Phase 3（T211–T212）**：`internal/workspace/memory.go`（任务终态归档到 `memory/<uuid>/tasks/task-<id>.md`、`MEMORY.md` 索引只追加不改写、全文脱敏、2000 字符精简摘要按任务号倒序取最近 8 条）；`specparse.go`（目录探测 `AGENTS.md`/`.specify`/`specs`、规范生成与修订提示词内置 Spec Kit 模板并禁止改业务代码、`tasks.md` 按 Phase/功能块拆解、无 `tasks.md` 时退化为单条草稿、新规范目录接着最大编号命名）；`rag.go`（知识库文件落盘 `rag/<uuid>/` 与 `rag/global/`、单文件 5MB 上限、拒绝带路径分隔符的文件名）。
