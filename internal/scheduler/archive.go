@@ -26,7 +26,7 @@ func (s *Scheduler) afterRun(t *model.Task, run *model.TaskRun, next model.TaskS
 		s.archiveMemory(t, next, reason, ex)
 	}
 	if t.TaskKind == model.TaskKindSpecGen || t.TaskKind == model.TaskKindSpecRevise {
-		s.callbackSpec(t, run, next, reason)
+		s.callbackSpec(t, run, next, reason, ex.sessionID)
 	}
 }
 
@@ -86,7 +86,7 @@ func (s *Scheduler) archiveMemory(t *model.Task, next model.TaskState, reason st
 //   - done → 找到这次写出的 spec.md，规范会话进入 reviewing，记录规范目录与会话标识；
 //   - failed / cancelled → 规范会话标记 failed 并带原因（取消也标记：否则它会永远停在 generating）；
 //   - 回排队（还有自动重试机会）→ 什么也不做，等最终结果。
-func (s *Scheduler) callbackSpec(t *model.Task, run *model.TaskRun, next model.TaskState, reason string) {
+func (s *Scheduler) callbackSpec(t *model.Task, run *model.TaskRun, next model.TaskState, reason, sessionID string) {
 	ctx := context.Background()
 	done, err := s.store.SpecByGenTask(ctx, t.ID)
 	if errors.Is(err, store.ErrNotFound) && t.SpecSessionID != nil {
@@ -110,7 +110,11 @@ func (s *Scheduler) callbackSpec(t *model.Task, run *model.TaskRun, next model.T
 			s.setSpecFailed(done.Spec.ID, "任务已结束，但没有在项目的 specs/ 下找到 spec.md")
 			return
 		}
-		if err := s.store.SetSpecGenerated(ctx, done.Spec.ID, specPath, deref(t.SessionID), &t.ID); err != nil {
+		sid := sessionID
+		if sid == "" {
+			sid = deref(t.SessionID)
+		}
+		if err := s.store.SetSpecGenerated(ctx, done.Spec.ID, specPath, sid, &t.ID); err != nil {
 			slogErr("更新规范会话状态失败", "spec", done.Spec.ID, "err", err)
 		}
 	case model.TaskFailed:

@@ -182,8 +182,10 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		slogErr("结束执行失败", "task", t.ID, "run", run.RunID, "err", err)
 		return
 	}
-	s.notify(t.ID)
+	// 先完成善后（归档记忆、回调规范状态、清理空运行目录）再发通知，保证订阅方收到任务终态通知时
+	// 记忆文件与规范会话状态已同步落盘/落库，不会读到短暂的旧状态。
 	s.afterRun(t, run, next, reason, ex)
+	s.notify(t.ID)
 
 	if next == model.TaskDone || next == model.TaskCancelled {
 		s.forgetSpecBaseline(t.ID)
