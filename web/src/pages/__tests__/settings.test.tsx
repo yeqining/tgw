@@ -99,9 +99,13 @@ describe('设置页', () => {
     fireEvent.change(await screen.findByLabelText('冷却上限（秒）'), { target: { value: '20' } });
     fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
 
-    // 两个字段互相矛盾，各自都标出原因。整张表单的校验在 jsdom 里比较慢，先让它跑完。
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    expect(screen.getAllByText('冷却上限不能小于冷却起步时长')).toHaveLength(2);
+    // 两个字段互相矛盾，各自都标出原因。整张表单的校验在 jsdom 高并发下较慢，用 waitFor 等它跑完。
+    await waitFor(
+      () => {
+        expect(screen.getAllByText('冷却上限不能小于冷却起步时长')).toHaveLength(2);
+      },
+      { timeout: 10_000 },
+    );
     expect(api.putSettings).not.toHaveBeenCalled();
   });
 
