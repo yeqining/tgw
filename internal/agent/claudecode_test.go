@@ -34,12 +34,12 @@ func TestClaudeCodeBuild(t *testing.T) {
 	if !hasPrefix(args, wantPrefix) {
 		t.Errorf("默认参数不对：%v", args)
 	}
-	// 首次执行不带 --resume
+	// 首次执行不带 --resume；提示词走标准输入，不进命令行参数（避免 Windows cmd.exe 截断多行提示词）
 	if contains(args, "--resume") {
 		t.Errorf("没有会话标识时不应带 --resume：%v", args)
 	}
-	if args[len(args)-1] != run.Prompt {
-		t.Errorf("提示词应是最后一个参数：%v", args)
+	if contains(args, run.Prompt) {
+		t.Errorf("提示词不应进命令行参数：%v", args)
 	}
 	// 环境变量
 	if env["CLAUDE_CONFIG_DIR"] != run.ConfigDir {
@@ -66,8 +66,8 @@ func TestClaudeCodeBuild(t *testing.T) {
 	if env["CLAUDE_CODE_SUBAGENT_MODEL"] != "claude-haiku" {
 		t.Errorf("CLAUDE_CODE_SUBAGENT_MODEL 应是子 agent 配置组的模型名：%q", env["CLAUDE_CODE_SUBAGENT_MODEL"])
 	}
-	if stdin != "" {
-		t.Errorf("标准输入应为空：%q", stdin)
+	if stdin != run.Prompt {
+		t.Errorf("标准输入应是完整提示词：got=%q want=%q", stdin, run.Prompt)
 	}
 
 	// Key 不出现在命令行参数里，只出现在环境变量里
@@ -94,15 +94,15 @@ func TestClaudeCodeBuild(t *testing.T) {
 		t.Error("没有子 agent 配置时不应设 CLAUDE_CODE_SUBAGENT_MODEL")
 	}
 
-	// 命令行模板追加在默认参数之后、提示词之前
+	// 命令行模板追加在默认参数之后；提示词仍走标准输入
 	run = sampleRun()
 	run.CmdTemplate = `--add-dir "D:/some dir" --model x`
-	args, _, _ = a.Build(run)
+	args, _, stdin = a.Build(run)
 	if !contains(args, "--add-dir") || !contains(args, `D:/some dir`) || !contains(args, "x") {
 		t.Errorf("命令行模板应被拆成参数追加：%v", args)
 	}
-	if args[len(args)-1] != run.Prompt {
-		t.Errorf("提示词仍应是最后一个参数：%v", args)
+	if stdin != run.Prompt {
+		t.Errorf("提示词仍应经标准输入传入：got=%q want=%q", stdin, run.Prompt)
 	}
 	if !hasPrefix(args, wantPrefix) {
 		t.Errorf("模板不应去掉核心参数：%v", args)

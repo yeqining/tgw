@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"sort"
 
 	"tgw/internal/agent"
@@ -198,6 +200,13 @@ func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run
 	if err != nil {
 		return agent.Run{}, err
 	}
+	configDir := agent.ConfigDirFor(s.opts.DataDir, prof.Name)
+	if s.opts.DataDir != "" {
+		// Codex 要求 CODEX_HOME 指向的目录预先存在（不会自行创建），在启动子进程前确保目录就绪。
+		if err := os.MkdirAll(configDir, 0o700); err != nil {
+			return agent.Run{}, fmt.Errorf("创建 agent 配置目录 %s 失败：%w", configDir, err)
+		}
+	}
 	return agent.Run{
 		ExePath:       prof.ExePath,
 		Prompt:        t.FullPrompt,
@@ -207,7 +216,7 @@ func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run
 		MainModel:     mainModel,
 		SubagentModel: subModel,
 		Cwd:           t.Cwd,
-		ConfigDir:     agent.ConfigDirFor(s.opts.DataDir, prof.Name),
+		ConfigDir:     configDir,
 		CmdTemplate:   prof.CmdTemplate,
 	}, nil
 }

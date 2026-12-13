@@ -18,7 +18,9 @@ func (Codex) SupportsSubagent() bool { return false }
 
 // Build 把一次执行翻译成 Codex 的参数与环境变量。
 //
-// 提示词必须显式作为参数传入（不给时它去读标准输入，读不到就报错退出）；标准输入仍接空输入。
+// 提示词用 `-` 经标准输入传入（而非命令行位置参数）：Windows 上 npm 包装的 codex.cmd 经 cmd.exe /c 启动，
+// 多行提示词作为命令行参数会在首个换行符处被截断；走标准输入可完整保留多行无人值守提示词与规格文档路径，
+// 且执行器写完后立即关闭标准输入 EOF，不会挂起。
 // env_key 与 env_http_headers 的值是环境变量的**名字**：TGW_AGENT_KEY 放 Key，TGW_AGENT_RUN_ID 放执行标识。
 // 不让 Codex 自己重试（stream_max_retries / request_max_retries = 0）：重试由调度器按重试间隔统一掌握。
 func (Codex) Build(run Run) ([]string, []string, string) {
@@ -36,16 +38,23 @@ func (Codex) Build(run Run) ([]string, []string, string) {
 		"-c", `model_providers.tgw.stream_max_retries=0`,
 		"-c", `model_providers.tgw.request_max_retries=0`,
 	}
+	// --skip-git-repo-check、--json 与 -c 都是 exec / exec resume 子命令的选项，
+	// 必须跟在子命令之后、位置参数（sessionId / "-"）之前。
 	var args []string
+	if run.SessionID != "" {
+		args = append(args, "exec", "resume")
+	} else {
+		args = append(args, "exec")
+	}
+	args = append(args, "--skip-git-repo-check", "--json")
 	args = append(args, cfg...)
 	if run.CmdTemplate != "" {
 		args = append(args, splitCmdTemplate(run.CmdTemplate)...)
 	}
-	args = append(args, "--skip-git-repo-check", "--json")
 	if run.SessionID != "" {
-		args = append(args, "exec", "resume", run.SessionID, run.Prompt)
+		args = append(args, run.SessionID, "-")
 	} else {
-		args = append(args, "exec", run.Prompt)
+		args = append(args, "-")
 	}
 	env := []string{
 		"CODEX_HOME=" + run.ConfigDir,
@@ -54,7 +63,7 @@ func (Codex) Build(run Run) ([]string, []string, string) {
 	if run.RunID != "" {
 		env = append(env, "TGW_AGENT_RUN_ID="+run.RunID)
 	}
-	return args, env, ""
+	return args, env, run.Prompt
 }
 
 // NewOutput 返回 Codex 的输出流解析器。

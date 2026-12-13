@@ -297,7 +297,7 @@ agent 种类登记在一张表里，新增一种 agent 就是加一行（名称�
 
 | 用途 | 参数或环境变量 |
 | --- | --- |
-| 非交互单次执行 | `-p` |
+| 非交互单次执行 | `-p`，提示词经**标准输入**传入（不作为命令行位置参数，避免 Windows 下 `cmd.exe /c claude.cmd` 在首个换行符处截断多行提示词；写完后立即关闭标准输入 EOF，已实测完整保留全部内容） |
 | 输出格式 | `--output-format stream-json --verbose`（逐行 JSON 事件，便于采集工具调用与结果；已实测：首个事件是 `system/init`，顶层字段 `session_id`，research 第 7.1 节） |
 | 续接会话 | `--resume <session-id>`（首次执行不带；`-p` 下保留上下文已实测） |
 | 跳过权限确认 | `--dangerously-skip-permissions` |
@@ -330,9 +330,9 @@ agent 种类登记在一张表里，新增一种 agent 就是加一行（名称�
 
 | 用途 | 参数或环境变量 |
 | --- | --- |
-| 非交互单次执行 | `exec --json "<提示词>"`（**提示词必须显式作为参数传入**：不给时它去读标准输入，读不到就报错退出；所以子进程的标准输入要接到空输入） |
+| 非交互单次执行 | `exec --skip-git-repo-check --json -c … -`，提示词经**标准输入**传入（用 `-` 从标准输入读提示词，避免 Windows 下 `cmd.exe /c codex.cmd` 在换行符处截断多行提示词；子进程标准输入在写完后立即关闭 EOF，不会挂住） |
 | 输出格式 | `--json`（逐行 JSON 事件；第一行是 `{"type":"thread.started","thread_id":"<UUID>"}`） |
-| 续接会话 | `exec resume <thread_id> "<提示词>"`（首次执行不带 `resume`；`thread_id` 不变已实测） |
+| 续接会话 | `exec resume --skip-git-repo-check --json -c … <thread_id> -`（首次执行不带 `resume`；提示词同样经标准输入传入；`thread_id` 不变已实测） |
 | 跳过权限确认 | `-c approval_policy="never"` |
 | 不加沙箱 | `-c sandbox_mode="danger-full-access"` |
 | 允许在 Git 仓库外运行 | `--skip-git-repo-check`（任务的工作目录未必是仓库） |

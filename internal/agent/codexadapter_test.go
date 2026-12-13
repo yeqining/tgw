@@ -31,9 +31,12 @@ func TestCodexBuild(t *testing.T) {
 			t.Errorf("缺少 %q：%v", want, args)
 		}
 	}
-	// 提示词必须显式作为参数；首次执行不带 resume
-	if !strings.HasSuffix(joined, "exec "+run.Prompt) {
-		t.Errorf("首次执行应以 exec <提示词> 结尾：%v", args)
+	// 子命令在最前，选项（--skip-git-repo-check、--json、-c）在子命令之后、位置参数（"-" 表示从 stdin 读提示词）之前；首次执行不带 resume
+	if len(args) < 4 || args[0] != "exec" || args[1] != "--skip-git-repo-check" || args[2] != "--json" {
+		t.Errorf("首次执行应以 exec --skip-git-repo-check --json 开头：%v", args)
+	}
+	if args[len(args)-1] != "-" {
+		t.Errorf("首次执行末尾应是 -（从标准输入读提示词）：%v", args)
 	}
 	if contains(args, "resume") {
 		t.Errorf("没有会话标识时不应带 resume：%v", args)
@@ -62,15 +65,20 @@ func TestCodexBuild(t *testing.T) {
 			t.Errorf("Key 与执行标识不应出现在命令行里：%q", arg)
 		}
 	}
-	if stdin != "" {
-		t.Errorf("标准输入应为空：%q", stdin)
+	if stdin != run.Prompt {
+		t.Errorf("标准输入应是完整提示词：got=%q want=%q", stdin, run.Prompt)
 	}
-	// 续接：exec resume <thread_id> <提示词>
+	// 续接：exec resume --skip-git-repo-check --json -c ... <thread_id> -
 	run.SessionID = "01a26807-1111-2222-3333-444444444444"
-	args, _, _ = a.Build(run)
-	joined = strings.Join(args, " ")
-	if !strings.HasSuffix(joined, "exec resume "+run.SessionID+" "+run.Prompt) {
-		t.Errorf("续接应是 exec resume <thread_id> <提示词>：%v", args)
+	args, _, stdin = a.Build(run)
+	if len(args) < 6 || args[0] != "exec" || args[1] != "resume" || args[2] != "--skip-git-repo-check" || args[3] != "--json" {
+		t.Errorf("续接应以 exec resume --skip-git-repo-check --json 开头：%v", args)
+	}
+	if args[len(args)-2] != run.SessionID || args[len(args)-1] != "-" {
+		t.Errorf("续接末尾应是 <thread_id> -：%v", args)
+	}
+	if stdin != run.Prompt {
+		t.Errorf("续接的标准输入应是完整提示词：got=%q want=%q", stdin, run.Prompt)
 	}
 }
 
@@ -132,8 +140,8 @@ func TestAdaptersShareInterface(t *testing.T) {
 	var adapters = []Adapter{ClaudeCode{}, Codex{}, Fake{}}
 	for _, a := range adapters {
 		run := sampleRun()
-		args, env, stdin := a.Build(run)
-		if len(args) == 0 || len(env) == 0 || stdin != "" {
+		args, env, _ := a.Build(run)
+		if len(args) == 0 || len(env) == 0 {
 			t.Errorf("%v：Build 应产出参数与环境变量", a)
 		}
 		if a.NewOutput() == nil {

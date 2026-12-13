@@ -139,8 +139,11 @@ func (l *procLog) start(_ context.Context, spec taskexec.Spec) (taskexec.Process
 	return p, nil
 }
 
-// promptOf 取 spec 对应的提示词（适配器把提示词放在最后一个位置参数）。
+// promptOf 取 spec 对应的提示词（优先读标准输入，回落到最后一个位置参数）。
 func promptOf(spec taskexec.Spec) string {
+	if spec.Stdin != "" {
+		return spec.Stdin
+	}
 	if n := len(spec.Args); n > 0 {
 		return spec.Args[n-1]
 	}

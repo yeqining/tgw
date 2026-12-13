@@ -1,9 +1,11 @@
 package scheduler
 
 import (
+	"os"
 	"strconv"
 	"testing"
 
+	"tgw/internal/agent"
 	"tgw/internal/model"
 )
 
@@ -215,4 +217,24 @@ func TestPickIgnoresNonQueued(t *testing.T) {
 	if got := ids(Pick(queued, slot(3), 0, 0)); !eq(got, []int64{1}) {
 		t.Fatalf("只有 queued 参与：%v", got)
 	}
+}
+
+// 启动执行前必须确保 agent 的隔离配置目录已创建（Codex 要求 CODEX_HOME 预先存在，不自行创建）。
+func TestBuildRunCreatesConfigDir(t *testing.T) {
+	ts := newTestSched(t)
+	ts.Start()
+	wantDir := agent.ConfigDirFor(ts.dir, "fake")
+	if _, err := os.Stat(wantDir); !os.IsNotExist(err) {
+		t.Fatalf("启动前配置目录不应存在：%v", err)
+	}
+	ts.submit("检查配置目录", model.TaskHigh)
+	ts.waitState("检查配置目录", model.TaskRunning)
+	info, err := os.Stat(wantDir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("启动执行前应已创建配置目录 %s：err=%v", wantDir, err)
+	}
+	p := ts.proc("检查配置目录")
+	p.say(`{"type":"result","is_error":false}`)
+	p.finish(0)
+	ts.waitState("检查配置目录", model.TaskDone)
 }

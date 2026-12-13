@@ -29,6 +29,7 @@ type drillRunView struct {
 	StartedAt   int64  `json:"startedAt"`
 	FinishedAt  *int64 `json:"finishedAt"`
 	EndReason   string `json:"endReason"`
+	ExitCode    *int   `json:"exitCode"`
 	QuotaKind   string `json:"quotaKind"`
 	Resumed     bool   `json:"resumed"`
 	IsAutoRetry bool   `json:"isAutoRetry"`
