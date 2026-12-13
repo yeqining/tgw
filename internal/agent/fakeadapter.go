@@ -54,6 +54,7 @@ func (Fake) Build(run Run) ([]string, []string, string) {
 	if run.Cwd != "" {
 		env = append(env, fakeSessionEnv+"="+filepath.Join(run.Cwd, "sessions"))
 	}
+	env = append(env, run.ExtraEnv...)
 	return args, env, ""
 }
 

@@ -39,6 +39,9 @@ type Run struct {
 	ConfigDir string
 	// CmdTemplate 是使用者给的命令行模板（覆盖适配器的默认翻译）；为空用默认。
 	CmdTemplate string
+	// ExtraEnv 是调度器追加的环境变量（KEY=VALUE），在适配器默认的变量之后原样透传（v0.3，FR-231）：
+	// 项目工作区的 TGW_PROJECT_* 与本次执行的 TEMP/TMP。它只含目录与编号这类非敏感项。
+	ExtraEnv []string
 }
 
 // Outcome 是 agent 在输出流里报告的结果（plan.md 第 6 节）。

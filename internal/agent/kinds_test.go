@@ -146,3 +146,41 @@ func TestGroupInstalls(t *testing.T) {
 		t.Errorf(".exe 应优先于 .cmd：%+v", g)
 	}
 }
+
+// TestExtraEnvPassedThrough 覆盖 v0.3 的 Run.ExtraEnv（spec FR-231）：调度器为项目任务追加的环境变量
+// （TGW_PROJECT_*、TEMP/TMP）由三种适配器原样透传到进程环境，并且只走环境变量、不进命令行。
+func TestExtraEnvPassedThrough(t *testing.T) {
+	extra := []string{"TGW_PROJECT_ID=7", "TEMP=D:/tgw/.tmp/abc/runs/r1", "TMP=D:/tgw/.tmp/abc/runs/r1"}
+	for _, a := range []Adapter{ClaudeCode{}, Codex{}, Fake{}} {
+		run := sampleRun()
+		run.ExtraEnv = extra
+		args, envList, _ := a.Build(run)
+		env := envMap(envList)
+		for _, kv := range extra {
+			k, v, _ := strings.Cut(kv, "=")
+			if env[k] != v {
+				t.Errorf("%v：环境变量 %s 应为 %q，得到 %q（全部：%v）", a.Kind(), k, v, env[k], envList)
+			}
+		}
+		// 适配器自己要设置的变量不受影响：Codex 的接入地址走命令行配置、Key 用 TGW_AGENT_KEY，
+		// Claude Code 与假 agent 用 ANTHROPIC_AUTH_TOKEN；三者的执行标识都是只经环境变量传入
+		keyEnv := "ANTHROPIC_AUTH_TOKEN"
+		if a.Kind() == model.KindCodex {
+			keyEnv = "TGW_AGENT_KEY"
+		}
+		if env[keyEnv] != run.KeyPlaintext {
+			t.Errorf("%v：追加 ExtraEnv 不应挤掉默认变量 %s：%v", a.Kind(), keyEnv, envList)
+		}
+		for _, arg := range args {
+			if strings.Contains(arg, "TGW_PROJECT") {
+				t.Errorf("%v：项目环境变量不应进命令行：%v", a.Kind(), args)
+			}
+		}
+		// 不设 ExtraEnv 时与 v0.2 完全一致
+		run.ExtraEnv = nil
+		_, envList, _ = a.Build(run)
+		if _, ok := envMap(envList)["TGW_PROJECT_ID"]; ok {
+			t.Errorf("%v：没有 ExtraEnv 时不应凭空多出变量", a.Kind())
+		}
+	}
+}

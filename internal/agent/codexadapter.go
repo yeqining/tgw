@@ -63,6 +63,7 @@ func (Codex) Build(run Run) ([]string, []string, string) {
 	if run.RunID != "" {
 		env = append(env, "TGW_AGENT_RUN_ID="+run.RunID)
 	}
+	env = append(env, run.ExtraEnv...)
 	return args, env, run.Prompt
 }
 

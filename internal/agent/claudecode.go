@@ -50,6 +50,7 @@ func (ClaudeCode) Build(run Run) ([]string, []string, string) {
 	if run.RunID != "" {
 		env = append(env, "ANTHROPIC_CUSTOM_HEADERS=X-TGW-Task-Run: "+run.RunID)
 	}
+	env = append(env, run.ExtraEnv...)
 	// 提示词经标准输入传入：Windows 上 npm 包装的 claude.cmd 经 cmd.exe /c 启动，
 	// 多行提示词作为命令行参数会在首个换行符处被截断；claude -p 完整支持从标准输入读取多行提示词。
 	return args, env, run.Prompt
