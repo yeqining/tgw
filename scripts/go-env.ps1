@@ -18,6 +18,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $goRoot 'bin\go.exe'))) {
 $env:GOPATH = $goPath
 $env:GOCACHE = Join-Path $goPath 'cache\go-build'
 $env:GOMODCACHE = Join-Path $goPath 'pkg\mod'
+# 链接器与测试的二进制在 GOTMPDIR 里生成；不设的话用系统盘的 %TEMP%。系统盘空间紧张时
+# （本机的 C 盘只剩几十 MB）链接会报 "There is not enough space on the disk"，所以也放到 D 盘。
+$goTmp = Join-Path $goPath 'cache\go-tmp'
+if (-not (Test-Path -LiteralPath $goTmp)) { New-Item -ItemType Directory -Path $goTmp | Out-Null }
+$env:GOTMPDIR = $goTmp
 $env:GOPROXY = 'https://goproxy.cn,direct'
 $env:GOROOT = $goRoot
 
@@ -36,6 +41,7 @@ if ($Persist) {
         @{ Name = 'GOPATH'; Value = $goPath },
         @{ Name = 'GOCACHE'; Value = $env:GOCACHE },
         @{ Name = 'GOMODCACHE'; Value = $env:GOMODCACHE },
+        @{ Name = 'GOTMPDIR'; Value = $env:GOTMPDIR },
         @{ Name = 'GOPROXY'; Value = $env:GOPROXY }
     )) {
         [Environment]::SetEnvironmentVariable($kv.Name, $kv.Value, 'User')
