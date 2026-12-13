@@ -216,3 +216,59 @@ func TestResolveExeDirFallback(t *testing.T) {
 		t.Fatal("ResolveExeDir 不应返回空")
 	}
 }
+
+// TestMigrateLegacyDataRollbackOnPartialFailure 覆盖旧目录迁移中途失败时的回滚：
+// 不能把 tgw.db 留在目标目录却缺了 master.key（半迁移会导致下次启动不再迁移且密钥不匹配）。
+func TestMigrateLegacyDataRollbackOnPartialFailure(t *testing.T) {
+	base := filepath.Clean(t.TempDir())
+	legacy := filepath.Join(base, "data")
+	if err := os.MkdirAll(legacy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "tgw.db"), []byte("legacy-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacy, "master.key"), []byte("legacy-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 在目标位置预先占住同名目录 master.key，制造中途复制失败
+	dbDir := filepath.Join(base, TgwDirName, "db")
+	if err := os.MkdirAll(filepath.Join(dbDir, "master.key"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := ResolveWithBase(base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.MigratedFrom != "" {
+		t.Fatalf("迁移失败时 MigratedFrom 应为空，得到 %q", l.MigratedFrom)
+	}
+	if fileExists(filepath.Join(l.DBDir, "tgw.db")) {
+		t.Fatal("迁移中途失败时必须回滚删掉已复制的 tgw.db，不能留下半迁移状态")
+	}
+
+	// 再测第二顺位文件（tgw.db-wal）失败时，前面已复制的 master.key 也会被回滚清理
+	base2 := filepath.Clean(t.TempDir())
+	legacy2 := filepath.Join(base2, "data")
+	if err := os.MkdirAll(legacy2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"master.key", "tgw.db-wal", "tgw.db"} {
+		if err := os.WriteFile(filepath.Join(legacy2, f), []byte("data-"+f), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(base2, TgwDirName, "db", "tgw.db-wal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := ResolveWithBase(base2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l2.MigratedFrom != "" {
+		t.Fatalf("第二顺位失败时 MigratedFrom 应为空，得到 %q", l2.MigratedFrom)
+	}
+	if fileExists(filepath.Join(l2.DBDir, "master.key")) || fileExists(filepath.Join(l2.DBDir, "tgw.db")) {
+		t.Fatal("中途失败时已复制的 master.key 与 tgw.db 都应被回滚清理")
+	}
+}

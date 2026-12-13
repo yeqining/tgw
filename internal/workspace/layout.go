@@ -284,7 +284,8 @@ func WriteBootstrap(base string, b Bootstrap) error {
 }
 
 // migrateLegacyData 在默认布局首次启动时，把旧的 <base>/data 里的库文件复制到 .tgw/db。
-// 只在目标 tgw.db 不存在时执行；原目录保留不删。返回迁移来源目录（没有迁移时为空串）。
+// 只在目标 tgw.db 不存在时执行；原目录保留不删。若中途任一文件复制失败，回滚删除本次已复制的文件，
+// 避免留下只有 tgw.db 却缺 master.key 的半迁移状态。返回迁移来源目录（没有迁移时为空串）。
 func migrateLegacyData(base, dbDir string) string {
 	if fileExists(filepath.Join(dbDir, "tgw.db")) {
 		return ""
@@ -293,19 +294,24 @@ func migrateLegacyData(base, dbDir string) string {
 	if !fileExists(filepath.Join(legacy, "tgw.db")) {
 		return ""
 	}
-	copied := false
-	for _, name := range []string{"tgw.db", "tgw.db-wal", "tgw.db-shm", "master.key"} {
+	var written []string
+	// 把 tgw.db 放在最后复制：即便中途断电，未到最后一步也不会误判为迁移已完成
+	for _, name := range []string{"master.key", "tgw.db-wal", "tgw.db-shm", "tgw.db"} {
 		src := filepath.Join(legacy, name)
 		if !fileExists(src) {
 			continue
 		}
-		if err := copyFile(src, filepath.Join(dbDir, name)); err != nil {
+		dst := filepath.Join(dbDir, name)
+		if err := copyFile(src, dst); err != nil {
+			for _, p := range written {
+				_ = os.Remove(p)
+			}
 			// 迁移失败不阻塞启动：使用者仍可以用 --data-dir 指向旧目录。
 			return ""
 		}
-		copied = true
+		written = append(written, dst)
 	}
-	if copied {
+	if len(written) > 0 {
 		return legacy
 	}
 	return ""
