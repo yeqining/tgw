@@ -662,4 +662,58 @@ func TestV2AgentsNoGroup(t *testing.T) {
 	}
 }
 
+// TestV2AgentsDisablePausesRunning：agent 有任务正在执行时停用它 → 进程被终止、任务转「已暂停」、
+// 会话标识保留（规格 FR-104）。重新启用后对这些任务点「继续」，轮到它时续接原来的会话。
+// 此前 V2AgentsLifecycle 里的停用发生在没有任务执行的时候，FR-104 的这一半没有被测试执行过。
+func TestV2AgentsDisablePausesRunning(t *testing.T) {
+	se, agentID, _ := specEnv(t, script(
+		map[string]any{"session": "new"},
+		map[string]any{"sleepMs": 20_000, "unlessResume": true}, // 首次执行占住执行位，直到被暂停；续接直接往下走
+		map[string]any{"call": 1},
+	))
+
+	task := postTask(t, se, "disable-while-running", map[string]any{"agentId": agentID})
+	se.WaitState(task.ID, model.TaskRunning)
+	sid := se.WaitSession(task.ID)
+	if sid == "" {
+		t.Fatal("前置：应取到会话标识")
+	}
+
+	se.wants(se.API("POST", "/api/agents/"+itoa(agentID)+"/disable", nil), 200, "停用正在执行的 agent")
+
+	// 任务被暂停，而不是继续跑完或被判失败
+	se.WaitState(task.ID, model.TaskPaused)
+	detail := getTask(t, se.Env, task.ID, "")
+	if len(detail.Runs) != 1 {
+		t.Fatalf("应有一条执行记录，得到 %d", len(detail.Runs))
+	}
+	if r := detail.Runs[0]; r.EndReason != model.RunPaused || r.FinishedAt == nil {
+		t.Errorf("停用应终止这次执行且 end_reason = paused，得到 end_reason=%q finished=%v", r.EndReason, r.FinishedAt)
+	}
+	if detail.SessionID == nil || *detail.SessionID != sid {
+		t.Errorf("停用应保留会话标识 %q，得到 %v", sid, detail.SessionID)
+	}
+
+	// 重新启用（沿用停用前的那一档），再点继续：轮到它时续接原来的会话
+	var en struct {
+		KeyPlaintext string `json:"keyPlaintext"`
+	}
+	r := se.API("POST", "/api/agents/"+itoa(agentID)+"/enable", map[string]any{"ackUnattended": true, "mainGroupId": 1})
+	se.wants(r, 200, "重新启用")
+	se.decode(r, &en)
+
+	se.wants(se.API("POST", "/api/tasks/"+itoa(task.ID)+"/resume", nil), 202, "继续被停用暂停的任务")
+	done := se.WaitState(task.ID, model.TaskDone)
+	if done.SessionID == nil || *done.SessionID != sid {
+		t.Errorf("续接应沿用原会话标识 %q，得到 %v", sid, done.SessionID)
+	}
+	runs := getTask(t, se.Env, task.ID, "").Runs
+	if len(runs) != 2 || !runs[1].Resumed {
+		t.Errorf("应有两次执行且第二次是续接，得到 %d 次，resumed=%v", len(runs), len(runs) > 1 && runs[1].Resumed)
+	}
+	if runs[1].EndReason != model.RunSuccess {
+		t.Errorf("续接的那次应以 success 结束，得到 %q", runs[1].EndReason)
+	}
+}
+
 func itoa(id int64) string { return strconv.FormatInt(id, 10) }
