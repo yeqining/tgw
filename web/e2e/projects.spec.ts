@@ -74,6 +74,10 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配�
     const secondDraft = page.locator('[data-draft-id]').nth(1);
     await secondDraft.getByRole('button', { name: named('上移') }).click();
     await expect(page.locator('[data-draft-id]').first()).toContainText('Phase 2: 业务接口', { timeout: 10_000 });
+
+    // 再通过原生 HTML5 拖拽把第二条（Phase 1）拖回首位（FR-215）
+    await page.locator('[data-draft-id]').nth(1).dragTo(page.locator('[data-draft-id]').first());
+    await expect(page.locator('[data-draft-id]').first()).toContainText('Phase 1: 数据模型', { timeout: 10_000 });
   });
 
   await test.step('记忆页签保存 MEMORY.md 并自动脱敏敏感 Key', async () => {
@@ -102,6 +106,7 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配�
     await page.getByPlaceholder(/输入关键词全文检索/).fill('蓝绿发布');
     await page.getByRole('button', { name: named('搜索') }).click();
     await expect(page.getByText(/检索到 1 条命中结果/)).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('mark.rag-hit-mark')).toHaveText('蓝绿发布');
   });
 
   await test.step('系统配置页查看目录总览、清理项目 .tmp 缓存并管理全局知识库', async () => {
@@ -132,6 +137,7 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配�
     await page.getByPlaceholder(/输入关键词全文检索/).fill('会话令牌');
     await page.getByRole('button', { name: named('搜索') }).click();
     await expect(page.getByText(/检索到 1 条命中结果/)).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('mark.rag-hit-mark')).toHaveText('会话令牌');
   });
 
   await test.step('清理 .tmp 后返回项目工作台验证 .tgw/memory 文本记忆完好', async () => {
