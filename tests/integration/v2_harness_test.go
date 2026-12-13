@@ -350,9 +350,10 @@ func (se *SchedEnv) WaitTask(id int64, cond func(*model.Task) bool, desc string)
 
 // WaitSession 等任务记下会话标识并返回它（最多 schedWait）。
 //
-// 这是骨架里唯一按时间轮询的等待：别处都按状态推送同步，而「会话标识落库」不是状态迁移、不推送。
-// 假 agent 是真实进程，从它打印标识到调度器写库是一条异步的链（管道 → 读 goroutine → 解析器 → 事件 → 循环），
-// 期间任务一直是 running，没有推送可等。
+// 会话标识落库不是状态迁移，但调度器写完也会推送（任务对象含 sessionId），所以按推送同步。
+// 保留 5 毫秒的时间兜底：假 agent 是真实进程，从它打印标识到调度器写库是一条异步的链
+// （管道 → 读 goroutine → 解析器 → 事件 → 循环），期间别的事件（启动、让路重算）也会推送，
+// 等待方可能被那些推送唤醒而标识还没落库。
 func (se *SchedEnv) WaitSession(id int64) string {
 	se.t.Helper()
 	deadline := time.After(schedWait)

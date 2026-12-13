@@ -63,6 +63,8 @@ func (s *Scheduler) finish(taskID int64) {
 // 只在这个进程仍归调度器管时写：它的退出报告若已经处理过（任务已离开 running），这里无事可做——
 // 收尾事务里已按解析器最终的值写过。写库的同时更新执行中任务表里的副本：之后的收尾（writeSessionTx）
 // 与让路判断读的是它。
+// 写完通知看板：会话标识是任务对象的一部分（contracts/dashboard-api.md 的任务对象含 sessionId），
+// 从报出到进程退出可能相隔很久，不推送的话看板在这段时间里一直显示「没有会话标识」。
 func (s *Scheduler) recordSession(taskID int64, sessionID string) {
 	rt := s.running[taskID]
 	if rt == nil {
@@ -74,6 +76,7 @@ func (s *Scheduler) recordSession(taskID int64, sessionID string) {
 	}
 	sid := sessionID
 	rt.task.SessionID = &sid
+	s.notify(taskID)
 }
 
 // finishExtra 是 conclude 需要的、判定之外的事实。

@@ -218,7 +218,9 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
   **完成（2026-12-12 核对）**：`internal/scheduler/classify.go` 与 `finish.go`。顺序与 data-model 第 4 节一致：先看是否被调度器终止与是否超时，再按退出码、适配器报告的完成标志、调用记录判定。`finish` 在两路输出都读到 EOF 之后才处理退出报告（输出末尾与完成标志已收齐）。一次事务里完成：结束执行记录、迁移任务、累计 token 用量、写会话标识；让路的第二步与自动重试随后触发。时钟回拨的保守处理在 `promoteDue`：墙钟到了 **且** 自进入等待起单调时钟经过的时长不短于重试间隔（`Clock.Mono`）。回归：`classify_test.go`（T131）、`autoretry_test.go`（T138）、`v2_quota_test.go`（T134）
 - [ ] T144 [US3b] 启动恢复 `internal/scheduler/recover.go`：按 data-model.md 第 5 节（补写被打断的执行、`running` 转回 `queued`、重建阻塞状态、让路重算）；正常关闭时终止全部 agent 进程并把 `running` 转为 `queued`。接入 `cmd/tgw/main.go` 的启动与关闭流程
   **进展（2026-12-12，做 T138 时顺带）**：主体已在 `internal/scheduler/exec.go` 的 `Recover`/`beginShutdown`（不在 `recover.go`，不必另起文件）。回排队用事件来源 `restart`，不消耗自动重试机会（data-model 3.1 新增的一行、2.5 节的三个取值）；`Start` 起循环后自己跑第一轮调度（data-model 第 5 节「启动后必须由调度器自己跑第一轮调度」），回归用例是 `TestRestartRunsFirstPass`、`TestRestartRunsDueRetry`。**本任务剩下的**：非正常退出的情形只在单元层面用「关闭后重启」模拟过（`ts.restart()`），还没有在真实进程上验证——关掉 TGW 进程（不走关闭流程）、留下 `finished_at IS NULL` 的执行记录、再启动；以及 T136 要求的「`yielding` 的任务重启后保持或解除」。这两项属于 T136 的集成测试，接入 `cmd/tgw/main.go` 也还没做
-- [ ] T145 [US3] 任务状态变化的推送：调度器每次迁移后调用通知回调，`internal/admin` 推送 `tasks.changed`（带任务编号，每秒合并，contracts/dashboard-api.md 第 6 节）
+- [x] T145 [US3] 任务状态变化的推送：调度器每次迁移后调用通知回调，`internal/admin` 推送 `tasks.changed`（带任务编号，每秒合并，contracts/dashboard-api.md 第 6 节）
+  **完成（2026-12-13 核对）**：`internal/admin/stream.go` 的 `publishTaskChanged`（编号累积成并集、去重升序、一次最多 200 个）与 `internal/scheduler` 各迁移点之后的 `s.notify`。核对时补了一处：**执行中记下会话标识**（`recordSession`）原先不推送——会话标识是任务对象的一部分，从报出到进程退出可能相隔很久，不推送的话看板这段时间一直显示「没有会话标识」。启动恢复（`Recover`）不做推送：它在 `Start` 之前调用，恢复后的状态由看板打开时拉取，随后的第一轮调度启动任务时会推送。回归：`tests/integration/v2_stream_test.go`（编号是变化的那个任务；同一秒内多次变化合并成一条；提交、执行结束、暂停、继续之后各有一条）与 `internal/scheduler/session_test.go` 的 `TestSessionRecordedNotifiesDashboard`（按次数断言，变异检查：去掉通知后报「等第 3 次状态推送超时（已推 2 次）」）。
+  **写测试时查出的规格不一致（未在本任务里改，见 Notes）**：合同 1.5 节写 `pause` 对 `queued`、`waiting_quota`、`yielding` 也允许，调度器 `userAction` 照此实现；但 data-model 3.1 节的迁移表里 `paused` 只有 `running` 一条入边，存储层按迁移表拒绝——运行时对这三种状态点「暂停」得到 409 `invalid_state`。
 
 **Checkpoint**: T128 到 T138 全部通过；`tests/drill/v2_yield_test.go` 的 SC-110 到 SC-113 通过；在真实 TGW 上用假 agent 演示一次完整的「额度耗尽 → 等待 → 让路 → 恢复 → 完成」
 
@@ -376,3 +378,4 @@ agent 的成败不能只看退出码（T117 的 `Adapter` 接口、T131、T140�
 - **T163 需要消耗真实额度**，做之前先征得使用者同意；不同意就跳过并记录。T176 不消耗真实额度（假上游），应当先做。
 - **v0.1 遗留的 T054 已在 v0.2 上完成**（2026-12-12）：官方 SDK 解析转换后的流，`internal/convert/sdk_consume_test.go` 与 `tests/integration/us6_convert_test.go`。两个 SDK 只被 `_test.go` 引用，`go list -deps ./cmd/tgw` 的依赖图里没有它们，不进运行时二进制。T168 沿用同一做法。
 - 让路规则是整个功能里最复杂的一块。实现时先把 T135 的表驱动测试写全，再写 `yield.go`；不要先写实现再补测试。
+- **「暂停」的适用状态，合同与迁移表不一致（2026-12-13 做 T145 时发现，待定）**：contracts/dashboard-api.md 1.5 节与 FR-117 的字面是两回事——合同允许对 `queued`、`waiting_quota`、`yielding` 暂停，调度器也这样实现；data-model 3.1 节的迁移表只有 `running → paused`（FR-117、US4 场景 4 的措辞都是「暂停正在执行的任务」），存储层照迁移表拒绝。现状：对不在执行的任务点「暂停」得到 409 `invalid_state`，不会出错但功能不可用。要对齐得先定规格——按合同（迁移表补三行入边，并想清楚 `yielding → paused` 与让路规则「不替使用者改变决定」的关系），还是按迁移表（合同 1.5 与调度器收窄到 `running`）。T146 的用例按决定后的规格写。

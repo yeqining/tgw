@@ -6,6 +6,7 @@ package scheduler
 import (
 	"context"
 	"testing"
+	"time"
 
 	"tgw/internal/model"
 )
@@ -189,6 +190,42 @@ func TestSessionKeptWhenStopped(t *testing.T) {
 	ts.Drain()
 	if !hasArgPair(ts.log.args(2), "--resume", "sess-a") {
 		t.Errorf("继续后应仍带 --resume sess-a，得到 %v", ts.log.args(2))
+	}
+}
+
+// TestSessionRecordedNotifiesDashboard：会话标识一取到就落库（不是状态迁移），落库后也要推送一次——
+// 任务对象含会话标识（contracts/dashboard-api.md），从报出到进程退出可能相隔很久，不推送的话
+// 看板在这段时间里一直显示「没有会话标识」。进程此时不退出，所以计数的变化只能来自这次落库。
+// 放在调度器单测里而不是端到端用例里：推送每秒合并一次，真实进程的「启动」与「报标识」会落进同一条事件，
+// 端到端数不清；这里的假进程不退出、没有别的变化，按次数断言才站得住。
+func TestSessionRecordedNotifiesDashboard(t *testing.T) {
+	ts := newTestSched(t)
+	ts.Start()
+	task := ts.submit("a", model.TaskMedium)
+	ts.Drain()
+	if ts.task(task.ID).State != model.TaskRunning {
+		t.Fatalf("前置：应在执行，得到 %s", ts.task(task.ID).State)
+	}
+	// 到这里恰好两次推送：受理一次、启动一次。等它们都送到，后面多出来的那次才是会话标识带来的。
+	ts.waitNotified(task.ID, 2)
+	before := ts.notifyCount(task.ID)
+	if before != 2 {
+		t.Fatalf("前置：受理与启动各推一次，应已推 2 次，得到 %d", before)
+	}
+
+	ts.saySession("a", "sess-n")
+	// 等这次落库带来的推送（最多 5 秒；没有推送就是被测的缺陷）。
+	ts.waitNotified(task.ID, before+1)
+	if got := ts.task(task.ID); got.SessionID == nil || *got.SessionID != "sess-n" {
+		t.Errorf("前置：应已记下会话标识，得到 %v", got.SessionID)
+	}
+	if got := ts.task(task.ID).State; got != model.TaskRunning {
+		t.Errorf("记下会话标识不应改变状态，得到 %s", got)
+	}
+	// 假进程没有退出：此后不该再有推送（证明上面那一次不是别的变化捎带的）。
+	time.Sleep(50 * time.Millisecond)
+	if n := ts.notifyCount(task.ID); n != before+1 {
+		t.Errorf("进程未退出，不应再有推送：期望 %d 次，得到 %d", before+1, n)
 	}
 }
 
