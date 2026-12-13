@@ -176,6 +176,9 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 | `running` | 其他失败，且 `auto_retry_count = 1` | `failed` | `failure_reason` 写退出码与输出末尾 | FR-144 |
 | `running` | 正常退出时被调度器终止，或非正常退出后启动时被发现仍在执行（第 5 节） | `queued` | **不是重试**：`auto_retry_count` 保持不变、不受它的约束；`queued_at` 不变；执行记录写 `end_reason = restart`；保留 `session_id`。事件的 `source = restart` | FR-126 |
 | `running` | 使用者暂停 | `paused` | 终止进程；`end_reason = paused`；保留 `session_id` | FR-117 |
+| `queued` | 使用者暂停 | `paused` | 没有进程可终止；`queued_at`、`quota_blocked` 保持不变 | FR-117 |
+| `waiting_quota` | 使用者暂停 | `paused` | 累加 `wait_quota_ms`；**`next_retry_at` 清空**（已暂停的任务没有「下次重试」）；`quota_blocked` 保持不变 | FR-117 |
+| `yielding` | 使用者暂停 | `paused` | 累加 `yield_ms`；清空 `yielding_to`、`yield_since`；`quota_blocked` 保持不变。这是使用者压过了让路规则：之后点「继续」时让路规则仍生效的话，它再次转为 `yielding`（下一行 `paused → queued` 与 3.3 节） | FR-117、FR-143 |
 | `running` | 使用者取消 | `cancelled` | 终止进程；`end_reason = cancelled` | FR-117 |
 | `running` | 被阻塞任务暂停（让路的第二步） | `yielding` | 终止进程；`end_reason = yielded`；`yielding_to`、`yield_since` | FR-141 |
 | `waiting_quota` | 到达 `next_retry_at`，重新参与调度 | `queued` | 把这段时长累加进 `wait_quota_ms`；`next_retry_at` 清空；若仍被更高优先级阻塞则转 `yielding`（见 3.3） | FR-121 |
@@ -188,7 +191,7 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 | `yielding` | 让路解除，原本是 `waiting_quota` | `waiting_quota` | 累加 `yield_ms`；`next_retry_at` 不变；若已过时刻则下一次调度判断时转 `queued` | US3b 场景 15 |
 | `yielding` | 使用者点「继续」 | `queued` | 累加 `yield_ms`；调度前重新判断让路，仍被阻塞则再次转 `yielding` 并记原因 | FR-143 |
 | `yielding` | 使用者取消 | `cancelled` | | US3b 场景 10 |
-| `paused` | 使用者点「继续」 | `queued` | `queued_at` 保持不变（不算新的尝试） | FR-117 |
+| `paused` | 使用者点「继续」 | `queued` | `queued_at` 保持不变（不算新的尝试）；立即参与调度，**不等重试时刻**——与「立即重试」（FR-125）同一语义：使用者明确要它现在跑 | FR-117 |
 | `paused` | 使用者取消 | `cancelled` | | |
 | `failed` | 使用者点「重试」 | `queued` | `auto_retry_count = 0`；`manual_retry_count` 加 1；`queued_at = 现在` | FR-144 |
 | `queued`、`waiting_quota`、`yielding` | 使用者取消 | `cancelled` | | FR-117 |

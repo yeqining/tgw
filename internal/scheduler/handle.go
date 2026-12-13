@@ -68,6 +68,9 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 		return s.transition(id, model.TaskCancelled, "使用者取消")
 
 	case evPause:
+		// 合同 1.5 节：排队中、等待额度、让路中的任务也可以暂停（没有进程可终止）。
+		// 让路中的任务被暂停是使用者压过了让路规则；之后点「继续」时让路规则仍生效的话，
+		// 它在随后的一轮调度里再次转为 yielding 并记原因（FR-143）。
 		switch cur.State {
 		case model.TaskQueued, model.TaskWaitingQuota, model.TaskYielding:
 			return s.transition(id, model.TaskPaused, "使用者暂停")

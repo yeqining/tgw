@@ -420,6 +420,95 @@ func TestTransitionYieldPauseCancel(t *testing.T) {
 	}
 }
 
+// TestTransitionPauseFromNonRunning 覆盖 data-model.md 3.1 节「非执行中的任务被使用者暂停」的三行
+// （2026-12-13 补：合同 1.5 节一直允许，迁移表此前漏了）。附带效果各不相同：
+//   - queued → paused：没有字段要动；
+//   - waiting_quota → paused：累加 wait_quota_ms，next_retry_at 清空，quota_blocked 保持；
+//   - yielding → paused：累加 yield_ms，清空 yielding_to、yield_since，quota_blocked 保持。
+//
+// 三者「继续」后都回排队：queued_at 不变、next_retry_at 为空（立即参与调度，不等重试时刻）。
+func TestTransitionPauseFromNonRunning(t *testing.T) {
+	s, clock, _ := newTestStore(t)
+	ctx := context.Background()
+
+	// queued → paused → queued
+	a := newTask(t, s, TaskMedium, "A")
+	queuedAt := a.QueuedAt
+	clock.Advance(3 * time.Millisecond)
+	task, err := s.TransitionTx(ctx, nil, a.ID, TaskPaused, "使用者暂停", model.SourceUser)
+	if err != nil {
+		t.Fatalf("queued → paused 失败：%v", err)
+	}
+	if task.State != TaskPaused || task.QueuedAt != queuedAt || task.NextRetryAt != nil || task.QuotaBlocked {
+		t.Errorf("queued → paused 的字段不对：%+v", task)
+	}
+	task = transition(t, s, a.ID, TaskQueued, "使用者点继续")
+	if task.QueuedAt != queuedAt || task.NextRetryAt != nil {
+		t.Errorf("paused → queued 的字段不对：%+v", task)
+	}
+
+	// waiting_quota → paused：进入等待时写的 next_retry_at 要清掉，已暂停的任务没有「下次重试」
+	b := newTask(t, s, TaskMedium, "B")
+	startRun(t, s, b.ID)
+	transition(t, s, b.ID, TaskWaitingQuota, "额度不足")
+	if !getTask(t, s, b.ID).QuotaBlocked {
+		t.Fatal("前置：进入等待额度后 quota_blocked 应为 1")
+	}
+	clock.Advance(9 * time.Millisecond)
+	task, err = s.TransitionTx(ctx, nil, b.ID, TaskPaused, "使用者暂停", model.SourceUser)
+	if err != nil {
+		t.Fatalf("waiting_quota → paused 失败：%v", err)
+	}
+	if task.WaitQuotaMS != 9 || task.NextRetryAt != nil {
+		t.Errorf("waiting_quota → paused 应累加 wait_quota_ms、清空 next_retry_at：%+v", task)
+	}
+	if !task.QuotaBlocked {
+		t.Errorf("暂停不改 quota_blocked（它记的是「在阻塞集合里」，继续后让路重算要用）：%+v", task)
+	}
+	// 暂停期间重试时刻到了也不该被捞出来
+	clock.Advance(time.Hour)
+	if due, err := s.WaitingQuotaDue(ctx, s.Now()); err != nil || len(due) != 0 {
+		t.Errorf("已暂停的任务不应出现在「重试时刻已到」里：%v %v", due, err)
+	}
+	task = transition(t, s, b.ID, TaskQueued, "使用者点继续")
+	if task.NextRetryAt != nil || !task.QuotaBlocked {
+		t.Errorf("paused → queued：next_retry_at 为空、quota_blocked 保持：%+v", task)
+	}
+
+	// yielding → paused：让路的字段收尾；quota_blocked 保持
+	c := newTask(t, s, TaskLow, "C")
+	clock.Advance(1 * time.Millisecond)
+	task, err = s.TransitionTx(ctx, nil, c.ID, TaskYielding, "给高优先级任务让路", model.SourceAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(40 * time.Millisecond)
+	task, err = s.TransitionTx(ctx, nil, c.ID, TaskPaused, "使用者暂停", model.SourceUser)
+	if err != nil {
+		t.Fatalf("yielding → paused 失败：%v", err)
+	}
+	if task.YieldMS != 40 || task.YieldSince != nil || task.YieldingTo != nil || task.ResumeState != "" {
+		t.Errorf("yielding → paused 应累加 yield_ms、清空让路的字段：%+v", task)
+	}
+	if n := len(lastEvents(t, s, c.ID, 1)); n != 1 {
+		t.Errorf("应记一条事件，得到 %d", n)
+	}
+	transition(t, s, c.ID, TaskQueued, "使用者点继续")
+
+	// 从 waiting_quota 让路的任务带着 next_retry_at：暂停时同样清掉
+	d := newTask(t, s, TaskMedium, "D")
+	startRun(t, s, d.ID)
+	transition(t, s, d.ID, TaskWaitingQuota, "额度不足")
+	transition(t, s, d.ID, TaskYielding, "给高优先级任务让路")
+	task, err = s.TransitionTx(ctx, nil, d.ID, TaskPaused, "使用者暂停", model.SourceUser)
+	if err != nil {
+		t.Fatalf("waiting_quota（让路中）→ paused 失败：%v", err)
+	}
+	if task.NextRetryAt != nil || !task.QuotaBlocked {
+		t.Errorf("让路中的任务被暂停：next_retry_at 清空、quota_blocked 保持：%+v", task)
+	}
+}
+
 // TestTransitionAtomicity：迁移与事件在同一个事务里；事件写不进去时迁移也回滚。
 func TestTransitionAtomicity(t *testing.T) {
 	s, _, _ := newTestStore(t)

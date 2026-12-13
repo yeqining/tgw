@@ -174,11 +174,13 @@ func ptrStrNull(n sql.NullString) *string {
 
 // allowedTransitions 是 data-model.md 3.1 节的迁移表：from → 允许到达的 to。
 // 「done / cancelled 点重试」被拒绝，所以这两行不出现在表里。
+// paused 的入边有四个：running（终止进程）与 queued、waiting_quota、yielding（使用者按住不让它被调度）——
+// 合同 1.5 节一直允许四种，迁移表在 2026-12-13 补齐了后三行。
 var allowedTransitions = map[model.TaskState][]model.TaskState{
-	model.TaskQueued:       {model.TaskRunning, model.TaskYielding, model.TaskCancelled},
+	model.TaskQueued:       {model.TaskRunning, model.TaskYielding, model.TaskPaused, model.TaskCancelled},
 	model.TaskRunning:      {model.TaskDone, model.TaskFailed, model.TaskWaitingQuota, model.TaskQueued, model.TaskPaused, model.TaskCancelled, model.TaskYielding},
-	model.TaskWaitingQuota: {model.TaskQueued, model.TaskYielding, model.TaskFailed, model.TaskCancelled},
-	model.TaskYielding:     {model.TaskQueued, model.TaskWaitingQuota, model.TaskCancelled},
+	model.TaskWaitingQuota: {model.TaskQueued, model.TaskYielding, model.TaskPaused, model.TaskFailed, model.TaskCancelled},
+	model.TaskYielding:     {model.TaskQueued, model.TaskWaitingQuota, model.TaskPaused, model.TaskCancelled},
 	model.TaskPaused:       {model.TaskQueued, model.TaskCancelled},
 	model.TaskFailed:       {model.TaskQueued},
 }
@@ -327,6 +329,12 @@ func applyTransition(cur, next *model.Task, to model.TaskState, reason, source s
 		// resume_state 记下让路前的状态；next_retry_at 与 quota_blocked 保持
 		next.ResumeState = from
 		next.YieldSince = int64Ptr(now)
+
+	case model.TaskPaused:
+		// 从 waiting_quota（或从 waiting_quota 让路的 yielding）被暂停：已暂停的任务没有「下次重试」，
+		// 清空 next_retry_at——留着的话看板显示错误的「下次重试时刻」。继续后回排队、立即参与调度，
+		// 与「立即重试」同一语义，所以不必记下它。quota_blocked 保持（它记的是「在阻塞集合里」）。
+		next.NextRetryAt = nil
 
 	case model.TaskFailed:
 		next.FailureReason = &reason
