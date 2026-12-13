@@ -601,13 +601,30 @@ func TestRAGSearchSnippetHighlight(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. FTS5 长词路径带 [BlueGreen]
+	// 1. FTS5 长词路径带完整 [BlueGreen]，绝不被 trigram token 截断
 	hits, err := s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "BlueGreen"})
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("FTS5 检索失败：hits=%+v err=%v", hits, err)
 	}
 	if !strings.Contains(hits[0].Snippet, "[BlueGreen]") {
 		t.Errorf("FTS5 片段应包含 [BlueGreen] 标记：%q", hits[0].Snippet)
+	}
+	// 回归：中文前导词 + 10 字符英文长词（trigram 下曾因 snippet(..., 12) 被腰斩成 [CanaryF]…）
+	if _, err := s.AddRAGDocument(ctx, RAGInput{
+		ProjectID: &p.ID,
+		Title:     "灰度手册",
+		FileName:  "canary.md",
+		RelPath:   p.UUID + "/canary.md",
+		Content:   "生产发布采用 CanaryFlow 分批灰度，出现异常立即切流。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hits, err = s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "CanaryFlow"})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("CanaryFlow 检索失败：hits=%+v err=%v", hits, err)
+	}
+	if !strings.Contains(hits[0].Snippet, "[CanaryFlow]") {
+		t.Errorf("FTS5 片段不应把长词腰斩，应包含完整 [CanaryFlow]：%q", hits[0].Snippet)
 	}
 
 	// 2. 降级 2 字符中文路径带 [回滚] 且前后有省略号

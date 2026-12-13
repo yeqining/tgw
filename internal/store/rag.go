@@ -198,11 +198,11 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 	pid := nullInt64(q.ProjectID)
 	var rows *sql.Rows
 	var err error
-	var fts bool
 	if len([]rune(kw)) >= ftsMinRunes {
-		fts = true
+		// FTS5 trigram 负责倒排检索与 bm25 排序；片段统一在 Go 侧由 around() 生成，
+		// 避免 trigram 分词器把每个 3 字滑窗算作一个 token 导致 snippet(..., N) 将长查询词拦腰截断。
 		rows, err = s.db.QueryContext(ctx, `SELECT d.id, d.project_id, d.title, d.file_name, d.rel_path, d.size_bytes,
-			d.created_at, d.updated_at, snippet(rag_fts, 3, '[', ']', '…', 12)
+			d.created_at, d.updated_at, d.content
 			FROM rag_fts f JOIN rag_documents d ON d.id = f.doc_id
 			WHERE rag_fts MATCH ? AND `+ftsScope+`
 			ORDER BY bm25(rag_fts), d.id LIMIT ?`, quoteFTS(kw), pid, limit)
@@ -221,18 +221,13 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 	for rows.Next() {
 		d := &model.RAGDocument{}
 		var project sql.NullInt64
-		var tail string
+		var content string
 		if err := rows.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt,
-			&tail); err != nil {
+			&content); err != nil {
 			return nil, mapErr(err)
 		}
 		d.ProjectID = ptrI64(project)
-		snippetText := tail
-		// LIKE 降级时取到的是整篇正文：截出命中处前后一小段作为片段
-		if !fts {
-			snippetText = around(tail, kw)
-		}
-		out = append(out, &model.RAGSearchHit{Doc: d, Snippet: snippetText, Rank: rank})
+		out = append(out, &model.RAGSearchHit{Doc: d, Snippet: around(content, kw), Rank: rank})
 		rank++
 	}
 	return out, rows.Err()
