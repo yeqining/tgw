@@ -47,9 +47,10 @@ type gateway struct {
 }
 
 var (
-	tgwBin  string
-	fakeBin string
-	dataDir string
+	tgwBin       string
+	fakeBin      string
+	fakeAgentBin string
+	dataDir      string
 
 	// 演练共用的四个上游：A、B 是假上游，Dead 连不上，C 是 Anthropic 协议的假上游。
 	upA, upB, upDead, upC int64
@@ -82,8 +83,16 @@ func runAll(m *testing.M) int {
 		for i := len(procs) - 1; i >= 0; i-- {
 			stopProcess(procs[i])
 		}
-		if err := os.RemoveAll(tmp); err != nil {
-			fmt.Fprintln(os.Stderr, "演练：清理临时目录失败（"+tmp+"）：", err)
+		// Windows 下进程刚退出后的几十毫秒内，可执行文件镜像句柄可能还在内核释放中，短暂重试后再报错
+		var rmErr error
+		for range 20 {
+			if rmErr = os.RemoveAll(tmp); rmErr == nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if rmErr != nil {
+			fmt.Fprintln(os.Stderr, "演练：清理临时目录失败（"+tmp+"）：", rmErr)
 		}
 	}()
 	binDir := filepath.Join(tmp, "bin")
@@ -100,7 +109,12 @@ func runAll(m *testing.M) int {
 	}
 	tgwBin = filepath.Join(binDir, "tgw"+suffix)
 	fakeBin = filepath.Join(binDir, "fakeupstream"+suffix)
-	for _, b := range []struct{ out, pkg string }{{tgwBin, "./cmd/tgw"}, {fakeBin, "./tools/fakeupstream"}} {
+	fakeAgentBin = filepath.Join(binDir, "fakeagent"+suffix)
+	for _, b := range []struct{ out, pkg string }{
+		{tgwBin, "./cmd/tgw"},
+		{fakeBin, "./tools/fakeupstream"},
+		{fakeAgentBin, "./tools/fakeagent"},
+	} {
 		if err := build(root, b.out, b.pkg); err != nil {
 			fmt.Fprintln(os.Stderr, "演练：构建失败：", err)
 			return 1

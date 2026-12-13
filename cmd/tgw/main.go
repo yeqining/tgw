@@ -136,9 +136,10 @@ func run() int {
 	api.EffectiveListen = func() (string, int) { return listen.Address, listen.Port }
 	probeSched.Reconfigure(ctx)
 
-	// 任务调度器（v0.2）：先做启动恢复，再起事件循环。放在监听成功之后——agent 要用本进程的接入地址
-	// （BaseURL），而且监听失败时程序就要退出，不该先把调度器起来、让 agent 进程刚启动就被终止。
-	// api.GatewayBaseURL 此刻读的是 EffectiveListen（上面刚设过），即本进程实际监听的地址
+	// 任务调度器（v0.2）：先做启动恢复（此时 HTTP 尚未开始对外服务，看板第一次拉取即见恢复后的状态），
+	// 再启动 HTTP 服务，最后起调度事件循环（第一轮调度立即启动的 agent 可马上连上本进程网关）。
+	// 放在监听成功之后——agent 要用本进程的接入地址（BaseURL），且监听失败时程序就要退出。
+	// api.GatewayBaseURL 此刻读的是 EffectiveListen（上面刚设过），即本进程实际监听的地址。
 	taskSched := scheduler.New(scheduler.Options{
 		Store:   st,
 		Clock:   clock,
@@ -152,7 +153,6 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "启动恢复失败：", err)
 		return 1
 	}
-	taskSched.Start()
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
 	serveErr := make(chan error, 1)
@@ -161,6 +161,7 @@ func run() int {
 			serveErr <- err
 		}
 	}()
+	taskSched.Start()
 	go retentionLoop(ctx, st, clock)
 
 	url := dashboardURL(listen.Address, listen.Port)
