@@ -186,6 +186,14 @@ func TestExitCodesAllContracts(t *testing.T) {
 	if got, _ := sessionHeader.Load().(string); got != "tok-cli-test" {
 		t.Errorf("写操作应自动带上 X-TGW-Session=tok-cli-test，得到 %q", got)
 	}
+	// 第二行的「查看详情」是一个看板页面地址（不是接口地址），路径是 /tasks/<编号>。
+	// 看板用的是 BrowserRouter，不是 hash 路由：带 # 的地址会落到首页而不是这个任务。
+	if want := srv.URL + "/tasks/7"; !strings.Contains(out, "查看详情："+want) {
+		t.Errorf("submit 的第二行应包含可直达该任务的看板链接 %q，得到 %q", want, out)
+	}
+	if strings.Contains(out, "#/tasks") {
+		t.Errorf("看板链接不应使用 hash 路由写法（看板是 BrowserRouter，#/tasks/7 打不开任务详情），得到 %q", out)
+	}
 
 	// 退出码 0：list 正常输出中文状态名与 token
 	code, out, _ = runCLI(context.Background(), "list", "--url", srv.URL)

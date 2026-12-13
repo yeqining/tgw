@@ -155,9 +155,7 @@ describe('任务看板页（T152、T162）', () => {
       pageSize: 200,
     });
     const pauseSpy = vi.spyOn(api, 'pauseTask').mockResolvedValue(task({ id: 21, state: 'paused' }));
-    const resumeSpy = vi
-      .spyOn(api, 'resumeTask')
-      .mockResolvedValue(task({ id: 22, state: 'yielding', yieldingTo: 9 }));
+    const resumeSpy = vi.spyOn(api, 'resumeTask').mockResolvedValue(task({ id: 22, state: 'yielding', yieldingTo: 9 }));
     const retrySpy = vi.spyOn(api, 'retryTask').mockResolvedValue(task({ id: 23, state: 'queued' }));
     const cancelSpy = vi.spyOn(api, 'cancelTask').mockResolvedValue(task({ id: 21, state: 'cancelled' }));
 
@@ -201,5 +199,58 @@ describe('任务看板页（T152、T162）', () => {
 
     // 详情抽屉自动打开并显示新任务
     expect(await screen.findByText('任务 #99')).toBeInTheDocument();
+  });
+
+  it('直接打开 /tasks/<id> 时自动弹出该任务的详情抽屉（命令行提交后打印的看板链接）', async () => {
+    const getSpy = vi.spyOn(api, 'getTask').mockResolvedValue(taskDetail({ id: 7, title: '命令行提交的任务' }));
+    vi.spyOn(api, 'listTasks').mockResolvedValue({
+      items: [task({ id: 7, title: '命令行提交的任务', state: 'queued' })],
+      total: 1,
+      page: 1,
+      pageSize: 200,
+    });
+
+    renderWith('/tasks/7', <Tasks />);
+
+    // 不点任何卡片，详情抽屉自己打开，并且请求的是路径里的那一个任务
+    expect(await screen.findByText('任务 #7')).toBeInTheDocument();
+    expect(getSpy).toHaveBeenCalled();
+    expect(getSpy.mock.calls.every((call) => call[0] === 7)).toBe(true);
+    expect(screen.getByTestId('location')).toHaveTextContent(/^\/tasks\/7$/);
+  });
+
+  it('点卡片打开详情时任务编号写进地址栏，关闭抽屉后回到 /tasks', async () => {
+    vi.spyOn(api, 'getTask').mockResolvedValue(taskDetail({ id: 3, title: '要打开的任务' }));
+    vi.spyOn(api, 'listTasks').mockResolvedValue({
+      items: [task({ id: 3, title: '要打开的任务', state: 'queued' })],
+      total: 1,
+      page: 1,
+      pageSize: 200,
+    });
+
+    renderWith('/tasks', <Tasks />);
+
+    const location = screen.getByTestId('location');
+    expect(location).toHaveTextContent(/^\/tasks$/);
+
+    const queuedCol = await screen.findByRole('region', { name: '排队中' });
+    fireEvent.click(within(queuedCol).getByText(/要打开的任务/));
+    expect(await screen.findByText('任务 #3')).toBeInTheDocument();
+    expect(location).toHaveTextContent(/^\/tasks\/3$/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByText('任务 #3')).not.toBeInTheDocument());
+    expect(location).toHaveTextContent(/^\/tasks$/);
+  });
+
+  it('地址栏里的任务编号不是正整数时忽略，不打开抽屉也不请求它', async () => {
+    const getSpy = vi.spyOn(api, 'getTask');
+    vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 200 });
+
+    renderWith('/tasks/abc', <Tasks />);
+
+    expect(await screen.findByRole('region', { name: '排队中' })).toBeInTheDocument();
+    expect(screen.queryByText(/^任务 #/)).not.toBeInTheDocument();
+    expect(getSpy).not.toHaveBeenCalled();
   });
 });

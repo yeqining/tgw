@@ -5,6 +5,7 @@
 
 import { Alert, App, Button, Card, Input, Popconfirm, Select, Space, Switch, Tag, Typography } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../api';
 import type { Task, TaskListQuery, TaskPriority, TaskState } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
@@ -27,9 +28,26 @@ const PAUSABLE = new Set<TaskState>(['queued', 'running', 'waiting_quota', 'yiel
 const RESUMABLE = new Set<TaskState>(['paused', 'yielding']);
 const TERMINAL = new Set<TaskState>(['done', 'failed', 'cancelled']);
 
+/**
+ * 从地址栏里取出要打开详情的任务编号：`/tasks/7` → 7，`/tasks` 或 `/tasks/abc` → null。
+ *
+ * 任务编号放在地址栏里而不是组件状态里，这样「命令行提交后打印的看板链接」能直接打开那个任务，
+ * 刷新页面详情还在，浏览器的后退也会关掉抽屉。地址由 App.tsx 的路由 `/tasks/:id?` 送进来。
+ */
+function detailIdFromPath(pathname: string): number | null {
+  const m = /^\/tasks\/(\d+)$/.exec(pathname);
+  if (!m) {
+    return null;
+  }
+  const id = Number(m[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
 export default function Tasks() {
   const { run, busy } = useAction();
   const { message } = App.useApp();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   // 筛选条件
   const [q, setQ] = useState('');
@@ -38,8 +56,10 @@ export default function Tasks() {
   const [agentIds, setAgentIds] = useState<number[]>([]);
   const [includeFinished, setIncludeFinished] = useState(false);
 
-  // 抽屉状态
-  const [detailId, setDetailId] = useState<number | null>(null);
+  // 抽屉状态。详情抽屉打开哪个任务由地址栏决定（见 detailIdFromPath）。
+  const detailId = detailIdFromPath(location.pathname);
+  const openDetail = (id: number) => navigate(`/tasks/${id}`);
+  const closeDetail = () => navigate('/tasks');
   const [submitOpen, setSubmitOpen] = useState(false);
   const [pausingAll, setPausingAll] = useState(false);
 
@@ -58,11 +78,7 @@ export default function Tasks() {
     [q, states, priorities, agentIds, includeFinished],
   );
 
-  const tasksRes = useResource(
-    () => api.listTasks(query),
-    [query],
-    ['tasks.changed', 'reconnected'],
-  );
+  const tasksRes = useResource(() => api.listTasks(query), [query], ['tasks.changed', 'reconnected']);
   const agentsRes = useResource(() => api.list(), [], ['config.changed', 'reconnected']);
   const settingsRes = useResource(() => api.getSettings(), [], ['config.changed', 'reconnected']);
 
@@ -100,11 +116,14 @@ export default function Tasks() {
     if (!current) return;
     setPausingAll(true);
     try {
-      await run(async () => {
-        const next = await api.putSettings({ schedule: { ...current, pauseAll: checked } });
-        settingsRes.setData(next);
-        tasksRes.refresh();
-      }, checked ? '全局调度已暂停，正在执行的任务会继续跑完' : '已恢复全局调度');
+      await run(
+        async () => {
+          const next = await api.putSettings({ schedule: { ...current, pauseAll: checked } });
+          settingsRes.setData(next);
+          tasksRes.refresh();
+        },
+        checked ? '全局调度已暂停，正在执行的任务会继续跑完' : '已恢复全局调度',
+      );
     } finally {
       setPausingAll(false);
     }
@@ -128,10 +147,13 @@ export default function Tasks() {
     });
 
   const retryTask = (t: Task) =>
-    run(async () => {
-      await api.retryTask(t.id);
-      tasksRes.refresh();
-    }, t.state === 'waiting_quota' ? `任务 #${t.id} 已发起立即重试` : `任务 #${t.id} 已重新排队`);
+    run(
+      async () => {
+        await api.retryTask(t.id);
+        tasksRes.refresh();
+      },
+      t.state === 'waiting_quota' ? `任务 #${t.id} 已发起立即重试` : `任务 #${t.id} 已重新排队`,
+    );
 
   const cancelTask = (t: Task) =>
     run(async () => {
@@ -182,7 +204,13 @@ export default function Tasks() {
       )}
 
       {tasksRes.error && (
-        <Alert type="error" showIcon style={{ marginBottom: 12 }} message="无法读取任务列表" description={tasksRes.error} />
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="无法读取任务列表"
+          description={tasksRes.error}
+        />
       )}
 
       {/* 筛选栏 */}
@@ -270,7 +298,7 @@ export default function Tasks() {
                     task={t}
                     now={now}
                     busy={busy}
-                    onOpen={() => setDetailId(t.id)}
+                    onOpen={() => openDetail(t.id)}
                     onPause={() => pauseTask(t)}
                     onResume={() => resumeTask(t)}
                     onRetry={() => retryTask(t)}
@@ -284,11 +312,7 @@ export default function Tasks() {
         })}
       </div>
 
-      <TaskDetailDrawer
-        taskId={detailId}
-        onClose={() => setDetailId(null)}
-        onChanged={tasksRes.refresh}
-      />
+      <TaskDetailDrawer taskId={detailId} onClose={closeDetail} onChanged={tasksRes.refresh} />
 
       <TaskSubmitDrawer
         open={submitOpen}
@@ -297,7 +321,7 @@ export default function Tasks() {
         onCreated={(created) => {
           setSubmitOpen(false);
           tasksRes.refresh();
-          setDetailId(created.id);
+          openDetail(created.id);
         }}
       />
     </div>
@@ -360,9 +384,7 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
             无规格文档
           </Tag>
         )}
-        <Tag style={{ margin: 0 }}>
-          {task.agent ? task.agent.name : task.agentId ? `#${task.agentId}` : '默认'}
-        </Tag>
+        <Tag style={{ margin: 0 }}>{task.agent ? task.agent.name : task.agentId ? `#${task.agentId}` : '默认'}</Tag>
       </Space>
 
       {/* 让路提示 */}

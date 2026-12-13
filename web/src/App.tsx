@@ -87,6 +87,8 @@ function Shell() {
           <Routes>
             <Route path="/" element={<Overview />} />
             <Route path="/tasks" element={<Tasks />} />
+            {/* 带任务编号时页面自己弹出该任务的详情抽屉；命令行提交后打印的看板链接用的是这个地址 */}
+            <Route path="/tasks/:id" element={<Tasks />} />
             <Route path="/agents" element={<Agents />} />
             <Route path="/upstreams" element={<Upstreams />} />
             <Route path="/groups" element={<Groups />} />

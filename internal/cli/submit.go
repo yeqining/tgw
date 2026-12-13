@@ -186,7 +186,9 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if !o.JSON {
 		fmt.Fprintf(stdout, "任务 #%d 已提交（%s，优先级：%s，agent：%s）\n",
 			created.ID, stateLabel(created.State), priorityLabel(created.Priority), agentDisplayName(&created))
-		fmt.Fprintf(stdout, "  跟随进度：tgw task show %d --follow      查看详情：%s/#/tasks/%d\n",
+		// 看板链接是页面地址 /tasks/<编号>（看板是 BrowserRouter，页面打开时弹出该任务的详情抽屉）。
+		// 不能写 #/tasks/<编号>：# 之后是 fragment，浏览器请求的是首页，到不了这个任务。
+		fmt.Fprintf(stdout, "  跟随进度：tgw task show %d --follow      查看详情：%s/tasks/%d\n",
 			created.ID, client.BaseURL, created.ID)
 	}
 
