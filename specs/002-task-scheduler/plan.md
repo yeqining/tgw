@@ -119,7 +119,7 @@ web/src/pages/        新增 Tasks.tsx（任务看板）与 Agents.tsx（agent �
 `taskexec` 只负责「启动一个进程并盯着它」，不知道任务状态机；它把进程退出、输出行、超时报告给 `scheduler`。
 `gateway` 对执行标识的处理只有三行（读请求头、写进 `call`），不让网关依赖调度器。
 
-任务的读写放在现有的 `store` 包里而不是另拆一个：四张新表与 `calls`、`issued_keys`、`settings` 在同一个数据库文件里，
+任务的读写放在现有的 `store` 包里而不是另拆一个：五张新表（agent 定义、agent 两档配置、任务、执行、任务事件）与 `calls`、`issued_keys`、`settings` 在同一个数据库文件里，
 状态迁移要和事件插入在同一个事务里完成，agent 的 Key 留存要复用 `store.keys` 的创建逻辑。拆开只会带来重复的连接管理或循环依赖。
 
 ## 设计
