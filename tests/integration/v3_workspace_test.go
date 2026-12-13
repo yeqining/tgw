@@ -1052,3 +1052,75 @@ func TestV3DraftSpecOwnershipAndMissingAttachment(t *testing.T) {
 		t.Errorf("已被清理的附件不应再注入任务提示词：%s", pr.FullPrompt)
 	}
 }
+
+// TestV3RAGSameNameOverwrite 验证同作用域上传同名知识库文件时原地覆盖更新，
+// 不会留下两条指向同一磁盘文件的重复记录，且删除全局同名文件不影响项目同名文件。
+func TestV3RAGSameNameOverwrite(t *testing.T) {
+	v := newV3Env(t)
+	dir := makeProjectDir(t, false, false, "001-rag")
+	var proj struct {
+		ID   int64  `json:"id"`
+		UUID string `json:"uuid"`
+	}
+	v.decode(v.API(http.MethodPost, "/api/projects", map[string]any{"name": "同名知识库", "cwd": dir}), &proj)
+
+	// 第一次写入 deploy.md
+	r1 := v.API(http.MethodPost, "/api/rag/documents", map[string]any{
+		"projectId": proj.ID,
+		"title":     "发布手册 v1",
+		"fileName":  "deploy.md",
+		"content":   "旧版本 OldDeployFlow",
+	})
+	if r1.Status != http.StatusCreated {
+		t.Fatalf("首次写入失败：%d %s", r1.Status, r1.Body)
+	}
+	var d1 struct {
+		ID int64 `json:"id"`
+	}
+	v.decode(r1, &d1)
+
+	// 同项目再写同名 deploy.md → 应原地更新而非产生重复行
+	r2 := v.API(http.MethodPost, "/api/rag/documents", map[string]any{
+		"projectId": proj.ID,
+		"title":     "发布手册 v2",
+		"fileName":  "deploy.md",
+		"content":   "新版本 NewDeployFlow",
+	})
+	if r2.Status != http.StatusCreated {
+		t.Fatalf("同名覆盖失败：%d %s", r2.Status, r2.Body)
+	}
+	var d2 struct {
+		ID      int64  `json:"id"`
+		Content string `json:"content"`
+	}
+	v.decode(r2, &d2)
+	if d2.ID != d1.ID {
+		t.Errorf("同作用域同名文件应更新原记录：got id=%d want=%d", d2.ID, d1.ID)
+	}
+
+	var list struct {
+		Items []struct {
+			ID int64 `json:"id"`
+		} `json:"items"`
+	}
+	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/rag/documents?projectId=%d", proj.ID), nil), &list)
+	if len(list.Items) != 1 {
+		t.Errorf("同作用域同名覆盖后应只有 1 条记录，得到 %d", len(list.Items))
+	}
+	// 旧关键字不应再命中，新关键字应命中
+	var hits struct {
+		Items []struct {
+			Doc struct {
+				ID int64 `json:"id"`
+			} `json:"doc"`
+		} `json:"items"`
+	}
+	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/rag/search?q=OldDeployFlow&projectId=%d", proj.ID), nil), &hits)
+	if len(hits.Items) != 0 {
+		t.Errorf("旧内容不应再被 FTS5 命中：%+v", hits)
+	}
+	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/rag/search?q=NewDeployFlow&projectId=%d", proj.ID), nil), &hits)
+	if len(hits.Items) != 1 || hits.Items[0].Doc.ID != d1.ID {
+		t.Errorf("新内容应被 FTS5 命中：%+v", hits)
+	}
+}

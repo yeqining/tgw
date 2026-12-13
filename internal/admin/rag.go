@@ -212,7 +212,22 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	// 落盘前做 Key 脱敏，遵守宪章原则 I（FR-235）
 	content := model.MaskKeyInText(req.Content)
-	if _, err := workspace.SaveRAGFile(a.Layout, uuid, fileName, content); err != nil {
+	// 检查同作用域是否已有同名文档（Windows 下文件名大小写不敏感）：存在则原地覆盖更新，避免两条记录共用一份磁盘文件
+	var existing *model.RAGDocument
+	if docs, listErr := a.Store.ListRAGDocuments(ctx, req.ProjectID); listErr == nil {
+		for _, d := range docs {
+			if strings.EqualFold(d.FileName, fileName) {
+				existing = d
+				break
+			}
+		}
+	}
+	// 如果已存在同名文档，沿用原文件名写盘以保持大小写与 relPath 一致
+	diskName := fileName
+	if existing != nil && existing.FileName != "" {
+		diskName = existing.FileName
+	}
+	if _, err := workspace.SaveRAGFile(a.Layout, uuid, diskName, content); err != nil {
 		if errors.Is(err, workspace.ErrTooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", "知识库文档超过 5MB 上限")
 			return
@@ -220,18 +235,34 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	relPath := filepath.ToSlash(filepath.Join(uuid, fileName))
-	doc, err := a.Store.AddRAGDocument(ctx, store.RAGInput{
-		ProjectID: req.ProjectID,
-		Title:     req.Title,
-		FileName:  fileName,
-		RelPath:   relPath,
-		Content:   content,
-	})
-	if err != nil {
-		_ = workspace.DeleteRAGFile(a.Layout, uuid, fileName)
-		fail(w, err)
-		return
+	var doc *model.RAGDocument
+	var err error
+	if existing != nil {
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			title = existing.Title
+		}
+		existing.Title = title
+		existing.Content = content
+		if err = a.Store.UpdateRAGDocument(ctx, existing); err != nil {
+			fail(w, err)
+			return
+		}
+		doc = existing
+	} else {
+		relPath := filepath.ToSlash(filepath.Join(uuid, diskName))
+		doc, err = a.Store.AddRAGDocument(ctx, store.RAGInput{
+			ProjectID: req.ProjectID,
+			Title:     req.Title,
+			FileName:  diskName,
+			RelPath:   relPath,
+			Content:   content,
+		})
+		if err != nil {
+			_ = workspace.DeleteRAGFile(a.Layout, uuid, diskName)
+			fail(w, err)
+			return
+		}
 	}
 	a.NotifyProjects()
 	if req.ProjectID == nil {
@@ -269,17 +300,18 @@ func (a *API) deleteRAGDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	uuid := workspace.GlobalRAG
-	if doc.ProjectID != nil {
-		if p, err := a.Store.GetProject(ctx, *doc.ProjectID); err == nil {
-			uuid = p.UUID
+	uuid := ragFileScope(doc, func(pid int64) (string, bool) {
+		p, err := a.Store.GetProject(ctx, pid)
+		if err != nil {
+			return "", false
 		}
-	}
+		return p.UUID, true
+	})
 	if err := a.Store.DeleteRAGDocument(ctx, id); err != nil {
 		fail(w, err)
 		return
 	}
-	if a.Layout != nil && doc.FileName != "" {
+	if a.Layout != nil && uuid != "" && doc.FileName != "" {
 		_ = workspace.DeleteRAGFile(a.Layout, uuid, doc.FileName)
 	}
 	a.NotifyProjects()
@@ -348,4 +380,24 @@ func sanitizeRAGFileName(title string) string {
 		b.WriteRune(r)
 	}
 	return strings.Trim(b.String(), ". -")
+}
+
+// ragFileScope 解析知识库文档对应的磁盘目录段（global 或项目 UUID）。
+// 文档属于项目但项目记录查不到时，仅从 relPath 首段兜底提取，绝不回落到 global，避免误删全局同名文件。
+func ragFileScope(doc *model.RAGDocument, lookupProjectUUID func(int64) (string, bool)) string {
+	if doc == nil {
+		return ""
+	}
+	if doc.ProjectID == nil {
+		return workspace.GlobalRAG
+	}
+	if lookupProjectUUID != nil {
+		if u, ok := lookupProjectUUID(*doc.ProjectID); ok && u != "" {
+			return u
+		}
+	}
+	if seg, _, ok := strings.Cut(filepath.ToSlash(strings.TrimSpace(doc.RelPath)), "/"); ok && seg != "" && seg != workspace.GlobalRAG {
+		return seg
+	}
+	return ""
 }
