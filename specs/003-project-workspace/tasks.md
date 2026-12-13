@@ -5,11 +5,11 @@
 ## Phase 1: 规格与基础设施（目录布局 + 隐藏属性 + 旧数据迁移）
 
 - [x] T201 撰写 `specs/003-project-workspace/` 完整规格文档（`spec.md`、`data-model.md`、`plan.md`、`contracts/dashboard-api.md`、`tasks.md`）
-- [ ] T202 [Test] `internal/workspace/layout_test.go`：先写测试覆盖默认 `.tgw` / `.tmp` 目录生成、Windows `FILE_ATTRIBUTE_HIDDEN` 属性、引导文件 `.tgw-bootstrap.json` 读写、旧 `./data/tgw.db` 自动复制迁移（保留原目录）、`--data-dir` 兼容模式与路径穿越防护
-- [ ] T203 [Impl] 实现 `internal/workspace/layout.go`、`hidden_windows.go`、`hidden_other.go`、`migrate.go`、`safepath.go`
-- [ ] T204 [Test] `internal/workspace/cleanup_test.go`：先写测试覆盖目录磁盘占用统计、按项目清理 `.tmp`、全量清理 `.tmp`、以及跳过运行中任务目录的保护
-- [ ] T205 [Impl] 实现 `internal/workspace/cleanup.go`（`DirStats`、`ProjectTmpUsage`、`CleanTmp`）
-- [ ] T206 [Impl] 接入 `cmd/tgw/main.go` 与 `cmd/tgw/logging.go`：启动时初始化 `workspace.Layout`（默认 `.tgw` / `.tmp`，`--data-dir` 保持兼容），将日志放 `.tgw/logs/`、库与主密钥放 `.tgw/db/`
+- [x] T202 [Test] `internal/workspace/layout_test.go`：先写测试覆盖默认 `.tgw` / `.tmp` 目录生成、Windows `FILE_ATTRIBUTE_HIDDEN` 属性、引导文件 `.tgw-bootstrap.json` 读写、旧 `./data/tgw.db` 自动复制迁移（保留原目录）、`--data-dir` 兼容模式与路径穿越防护
+- [x] T203 [Impl] 实现 `internal/workspace/layout.go`、`hidden_windows.go`、`hidden_other.go`、`migrate.go`、`safepath.go`
+- [x] T204 [Test] `internal/workspace/cleanup_test.go`：先写测试覆盖目录磁盘占用统计、按项目清理 `.tmp`、全量清理 `.tmp`、以及跳过运行中任务目录的保护
+- [x] T205 [Impl] 实现 `internal/workspace/cleanup.go`（`DirStats`、`ProjectTmpUsage`、`CleanTmp`）
+- [x] T206 [Impl] 接入 `cmd/tgw/main.go` 与 `cmd/tgw/logging.go`：启动时初始化 `workspace.Layout`（默认 `.tgw` / `.tmp`，`--data-dir` 保持兼容），将日志放 `.tgw/logs/`、库与主密钥放 `.tgw/db/`
 
 ## Phase 2: 数据模型与存储层（迁移 `005_workspace.sql` + FTS5）
 
@@ -46,3 +46,7 @@
 
 - [ ] T223 版本号升级为 `0.3.0`（`cmd/tgw/main.go`），更新 `README.md`、`AGENTS.md` 与 `specs/003-project-workspace/checklists/requirements.md`
 - [ ] T224 零缓存运行全量 `scripts/check.ps1 -WithDrill`、构建 `tgw.exe`、运行 Edge Playwright e2e，确认全部通过并勾选全部任务后交付 `tgw.exe`
+
+## 完成说明
+
+- **Phase 1（T201–T206）**：`internal/workspace` 提供布局解析（默认 `.tgw`+`.tmp`，兼容布局保住 v0.1/v0.2 的全部测试与演练）、Windows 隐藏属性、引导文件、`SafeJoin`、旧 `./data` 复制迁移、`.tmp` 统计与安全清理（跳过运行中目录）。CLI 地址解析按「--data-dir → TGW_DATA_DIR → 引导文件 → .tgw/db → 旧 ./data」只读探测。启动入口已接线：日志进 `logs/`、库与主密钥进 `db/`。提交：`0a12751`、`9c6af1f`、`8486459`。
