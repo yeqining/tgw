@@ -41,6 +41,12 @@ func parseFlags(args []string) (script fakeagent.Script, kind fakeagent.Kind, re
 	fs.StringVar(&resumeCheck, "resume-check", "", "文件存在就打印 resumed")
 	// --resume 与 Claude Code 的参数同名同义：续接指定的会话。假 agent 据此决定 remember / recall 作用于哪个会话
 	fs.StringVar(&resume, "resume", "", "续接的会话标识")
+	// 接受并忽略 Claude Code 适配器默认传来的标志，使真实 TGW 进程可直接通过 ClaudeCode 适配器驱动假 agent
+	// （cmdTemplate 放 --script … 即可，生产代码无需测试后门）。
+	fs.Bool("p", false, "兼容 Claude Code 的非交互标志（忽略）")
+	fs.String("output-format", "", "兼容 Claude Code 的输出格式标志（忽略）")
+	fs.Bool("verbose", false, "兼容 Claude Code 的详细输出标志（忽略）")
+	fs.Bool("dangerously-skip-permissions", false, "兼容 Claude Code 的无人值守标志（忽略）")
 	if err := fs.Parse(args); err != nil {
 		return nil, "", "", "", err
 	}

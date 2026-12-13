@@ -78,3 +78,18 @@ func TestParseFlagsResume(t *testing.T) {
 		t.Errorf("没有 --resume 时应为空串，得到 %q", resume)
 	}
 }
+
+// TestParseFlagsClaudeCodeStyle：真实 TGW 的 ClaudeCode 适配器会把标准标志与 --resume、cmdTemplate、提示词
+// 一起传给可执行文件；假 agent 应兼容这些标志并正常解析 --resume 与 --script。
+func TestParseFlagsClaudeCodeStyle(t *testing.T) {
+	script, kind, _, resume, err := parseFlags([]string{
+		"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions",
+		"--resume", "sess-cc-1", "--script", `[{"call":1},{"exit":0}]`, "这是发给 agent 的完整提示词",
+	})
+	if err != nil {
+		t.Fatalf("应兼容 Claude Code 适配器传参：%v", err)
+	}
+	if len(script) != 2 || kind != fakeagent.KindClaudeCode || resume != "sess-cc-1" {
+		t.Fatalf("解析结果不对：steps=%d kind=%s resume=%q", len(script), kind, resume)
+	}
+}

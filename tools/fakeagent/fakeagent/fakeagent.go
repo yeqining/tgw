@@ -118,6 +118,13 @@ type Env struct {
 func ReadEnv(getenv func(string) string) Env {
 	e := Env{Protocol: strings.ToLower(getenv("TGW_FAKE_PROTOCOL"))}
 	e.SessionDir = getenv("TGW_FAKE_SESSION_DIR")
+	// 真实 TGW 走 ClaudeCode 适配器时不设 TGW_FAKE_SESSION_DIR，而是设 CLAUDE_CONFIG_DIR：
+	// 与真实 Claude Code 一样把会话记录落在隔离的配置目录下，演练进程重启时会话文件仍在。
+	if e.SessionDir == "" {
+		if cfg := getenv("CLAUDE_CONFIG_DIR"); cfg != "" {
+			e.SessionDir = filepath.Join(cfg, "sessions")
+		}
+	}
 	e.BaseURL = firstNonEmpty(getenv("ANTHROPIC_BASE_URL"), getenv("OPENAI_BASE_URL"), getenv("TGW_BASE_URL"))
 	e.Key = firstNonEmpty(getenv("ANTHROPIC_AUTH_TOKEN"), getenv("ANTHROPIC_API_KEY"), getenv("TGW_AGENT_KEY"), getenv("OPENAI_API_KEY"))
 	e.Model = getenv("ANTHROPIC_MODEL")
