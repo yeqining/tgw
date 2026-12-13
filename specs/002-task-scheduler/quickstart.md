@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | Go、Node.js、npm | 同 v0.1 | 同 v0.1 |
 | agent 命令行工具 | Claude Code 或 Codex 至少一个 | 两者都已安装：Claude Code（`claude --version` 可运行）、codex-cli 0.166.0 |
-| 看板端到端测试用的浏览器 | Playwright 支持的 Chromium 系浏览器 | 没有下载 Playwright 自带的 Chromium，用本机 Edge（见第 6 节） |
+| 看板端到端测试用的浏览器 | Playwright 支持的 Chromium 系浏览器 | 没有下载 Playwright 自带的 Chromium，用本机 Edge（见第 7 节） |
 
 没有装任何 agent 时调度功能用不了，网关部分不受影响。
 
@@ -166,4 +166,4 @@ go test -v -count=1 ./tests/drill -run TestV2DrillCodex
 | SC-116 高低档真的分开走 | 主配置用组 A、子 agent 配置用组 B，提交一个会派生子 agent 的任务，核对父、子 agent 调用的 `token_group_id` 各归各组；重复 5 次 |
 | SC-117 Codex 经 TGW 可用 | 两种上游协议各用 Codex 完成一次纯文本回复与一次工具调用往返，核对调用记录；各重复 3 次（第 5 节为假上游；第 6 节 (c) 为真实上游，2026-12-13 通过） |
 
-SC-101 到 SC-115 的自动化演练在 `tests/drill/` 下，运行方式见第 7 节；演练输出里以 `SC-` 开头的行是测量结果。
+SC-101 到 SC-116 的自动化验证分布在 `tests/drill/`、`tests/integration/` 与单元测试里，逐条对应的测试名见 [规格质量清单](checklists/requirements.md)；演练输出里以 `SC-` 开头的行是测量结果。
