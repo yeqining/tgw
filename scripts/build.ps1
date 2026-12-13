@@ -27,7 +27,7 @@ try {
     go build -ldflags '-s -w' -o $Output ./cmd/tgw
     if ($LASTEXITCODE -ne 0) { throw '编译失败' }
     $size = [math]::Round((Get-Item -LiteralPath $Output).Length / 1MB, 1)
-    Write-Output "==> 完成：$Output（$size MB）。运行：.\$Output --data-dir .\data"
+    Write-Output "==> 完成：$Output（$size MB）。默认运行：.\$Output（自动在同级生成隐藏目录 .tgw 与 .tmp；兼容旧目录可加 --data-dir .\data）"
 } finally {
     Pop-Location
 }

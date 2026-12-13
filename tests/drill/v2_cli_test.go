@@ -82,10 +82,10 @@ func TestV2DrillCLI(t *testing.T) {
 	reset(t)
 	ctx := context.Background()
 
-	// 1. tgw --version → tgw 0.2.0
+	// 1. tgw --version → tgw 0.3.0
 	code, out, errOut, _ := runTGWCLI(ctx, nil, "--version")
-	if code != 0 || strings.TrimSpace(out) != "tgw 0.2.0" {
-		t.Fatalf("tgw --version 应输出 tgw 0.2.0，得到 code=%d out=%q err=%q", code, out, errOut)
+	if code != 0 || strings.TrimSpace(out) != "tgw 0.3.0" {
+		t.Fatalf("tgw --version 应输出 tgw 0.3.0，得到 code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// 2. TGW 未运行时 → 退出码 3 且提示先启动
