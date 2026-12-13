@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/packages/ssestream"
 	"github.com/openai/openai-go/responses"
@@ -802,7 +804,224 @@ func TestV2ResponsesSessionAffinity(t *testing.T) {
 	}
 }
 
-// (h) X-TGW-Task-Run 请求头被读进调用记录——等 T139 给 model.Call 加上 TaskRunID 之后补全。
+// (h) X-TGW-Task-Run 请求头被读进调用记录：调度器靠它把一次执行里的调用归到那次执行上。
+// 三个入站端点的对照用例在 v2_taskrun_test.go 的 TestV2TaskRunHeaderRecorded；这一条只看 Responses 入站的
+// 流式调用，因为 agent 的调用几乎都是流式的，请求头要在流开始之前就被读走。
 func TestV2ResponsesTaskRunHeader(t *testing.T) {
-	t.Skip("T139 未做：model.Call 还没有 TaskRunID 字段，网关侧也还没有读这个请求头。T139 完成后把这条补全")
+	e := New(t)
+	u := e.AddUpstream("u", e.FakeUpstream("u", fakeupstream.ProtoOpenAI).URL(), model.ProtocolOpenAI, modelFake)
+	g := e.AddGroup("coding-test", Member{Upstream: u, Model: modelFake})
+	_, key := e.AddKey("k", g)
+
+	r := e.Responses(key, "coding-test", true, map[string]string{"X-TGW-Task-Run": "run-resp-1"})
+	if body := e.wants(r, http.StatusOK, "带执行标识的流式调用"); lastEvent(body) != "response.completed" {
+		t.Errorf("流应以 response.completed 结束：%s", body)
+	}
+	call := e.lastDetail()
+	if call.TaskRunID == nil || *call.TaskRunID != "run-resp-1" {
+		t.Errorf("调用记录应记下 task_run_id=run-resp-1，得到 %v", call.TaskRunID)
+	}
+	if call.InboundProtocol != model.ProtocolResponses || call.Outcome != model.OutcomeSuccess {
+		t.Errorf("调用记录不对：%+v", call)
+	}
+	// 请求头属于调用，不属于某一次尝试：换成员重试时不重复记。
+	if len(call.Attempts) == 0 {
+		t.Errorf("调用记录应带尝试记录：%+v", call)
+	}
+}
+
+// TestV2ResponsesNoCredentialLeak 对应宪章原则 I 与 FR-053～FR-056：上游凭据与对外 Key 的明文不出现在
+// /v1/responses 的响应、看板接口与落盘的数据里；可用性类错误不带上游地址与上游的错误文案。
+// v0.1 的 TestNoCredentialLeak 只走 /v1/chat/completions；Responses 入站的转换与错误体是另一份代码。
+func TestV2ResponsesNoCredentialLeak(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		proto    model.Protocol
+		upProto  fakeupstream.Proto
+		upPath   string // 假上游的推理端点，用来取它自己的错误文案
+		errField string // 该协议的错误体里文案的键
+	}{
+		{"OpenAI 上游", model.ProtocolOpenAI, fakeupstream.ProtoOpenAI, "/v1/chat/completions", `"message":"`},
+		{"Anthropic 上游", model.ProtocolAnthropic, fakeupstream.ProtoAnthropic, "/v1/messages", `"message":"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := New(t)
+			const upstreamCred = "sk-upstream-SECRET-resp-5c81e2"
+			a := e.FakeUpstream("A", tc.upProto)
+			// 凭据头记录器套在假上游外面：记下 TGW 发给上游的凭据。假上游自己不校验凭据，
+			// 不记这一笔的话，「响应里不含 upstreamCred」查的是一个可能从没出现在进程里的串。
+			credRec := &credRecorder{}
+			wrapped := e.Custom("A-wrapped", func(w http.ResponseWriter, r *http.Request) {
+				credRec.record(r.Header)
+				a.Up.ServeHTTP(w, r)
+			})
+			var created struct {
+				ID int64 `json:"id"`
+			}
+			r := e.API(http.MethodPost, "/api/upstreams", map[string]any{"name": "A", "baseUrl": wrapped.URL(),
+				"protocol": tc.proto, "credential": upstreamCred, "models": []string{modelFake}})
+			if r.Status != http.StatusCreated {
+				t.Fatalf("新增上游失败：status=%d body=%s", r.Status, r.Body)
+			}
+			e.decode(r, &created)
+			dead := e.AddUpstream("dead", e.DeadPort(), tc.proto, modelFake)
+			g := e.AddGroup("leak", Member{Upstream: created.ID, Model: modelFake}, Member{Upstream: dead, Model: modelFake})
+			kid, key := e.AddKey("k", g)
+
+			// 先取上游自己的错误文案：成员故障时可用性类错误不应把它带给调用方。
+			a.Set(fakeupstream.ModeStatus500)
+			resp, err := e.Client.Post(a.URL()+tc.upPath, "application/json", strings.NewReader(`{"model":"x","messages":[]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			vendorErr, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			vendorMsg := string(vendorErr)
+			if i := strings.Index(vendorMsg, tc.errField); i >= 0 {
+				rest := vendorMsg[i+len(tc.errField):]
+				vendorMsg = rest[:strings.Index(rest, `"`)]
+			}
+			if len(vendorMsg) < 8 || vendorMsg == string(vendorErr) {
+				t.Fatalf("没能从上游的错误体里取出文案：%s", vendorErr)
+			}
+			base := a.Requests()
+
+			type gained struct {
+				what  string
+				body  string
+				hdrs  []string
+				valid bool // 错误体是 Responses 的形状（且读到了错误码）
+			}
+			var got []gained
+			collect := func(r Resp, status int, what string) {
+				e.wants(r, status, what)
+				hs := make([]string, 0, len(r.Header))
+				for k, vs := range r.Header {
+					for _, v := range vs {
+						hs = append(hs, k+": "+v)
+					}
+				}
+				valid := true
+				if status != http.StatusOK {
+					wantResponsesError(t, r)
+					valid = errorCode(string(r.Body)) != ""
+				}
+				got = append(got, gained{what: what, body: string(r.Body), hdrs: hs, valid: valid})
+			}
+
+			// 成员全部故障：502；下架之后无可用成员：503（流式与非流式）。
+			e.until("两个成员都下架", 12, func() bool {
+				collect(e.Responses(key, "leak", false, nil), http.StatusBadGateway, "成员故障")
+				return e.Runtime(created.ID).AutoState == model.AutoEjected && e.Runtime(dead).AutoState == model.AutoEjected
+			})
+			collect(e.Responses(key, "leak", false, nil), http.StatusServiceUnavailable, "无可用成员")
+			collect(e.Responses(key, "leak", true, nil), http.StatusServiceUnavailable, "无可用成员时的流式请求")
+
+			// 冷却结束、上游恢复：额度内的两次成功，之后被阈值拒绝。
+			// 被拒绝（502/503）的调用不占额度，所以这里的两次就是全部的两次。
+			e.AddThreshold(onKey(kid, "1 小时 2 次", model.WindowFixed, model.HourMS, 2))
+			a.Set(fakeupstream.ModeOK)
+			e.Advance(40 * time.Second)
+			collect(e.Responses(key, "leak", false, nil), http.StatusOK, "额度内的调用（非流式）")
+			collect(e.Responses(key, "leak", true, nil), http.StatusOK, "额度内的调用（流式）")
+			collect(e.Responses(key, "leak", false, nil), http.StatusTooManyRequests, "阈值拒绝")
+
+			// 认证与请求本身的问题：401、404、400。
+			collect(e.Responses("sk-tgw-wrong", "leak", false, nil), http.StatusUnauthorized, "无效的 Key")
+			collect(e.Responses(key, "nope", false, nil), http.StatusNotFound, "模型不存在")
+			collect(e.Raw(http.MethodPost, "/v1/responses", key, []byte("bad"), nil), http.StatusBadRequest, "请求体不合法")
+
+			// 上游收到的凭据正是创建上游时填的那一个，而且上游从没收到过对外 Key。
+			// base 是经 TGW 到达上游的请求数的起点：在这之前的那次探测是本测试直接 POST 给假上游的，不经过 TGW。
+			sent := credRec.seen()
+			if n := a.Requests() - base; n < 2 || int64(len(sent)) != n {
+				t.Fatalf("上游收到的每个请求都应记下凭据头：经 TGW 的请求 %d 个，记录 %d 条", n, len(sent))
+			}
+			for i, c := range sent {
+				if c != upstreamCred {
+					t.Errorf("第 %d 个发往上游的请求，凭据头不是上游自己的凭据：%q", i, c)
+				}
+				if strings.Contains(c, key) {
+					t.Errorf("第 %d 个发往上游的请求带上了对外 Key", i)
+				}
+			}
+
+			if len(got) < 8 {
+				t.Fatalf("应收集到至少 8 个响应，得到 %d", len(got))
+			}
+			for _, g := range got {
+				assertNoSecret(t, g.what, g.body, upstreamCred, key)
+				for _, h := range g.hdrs {
+					assertNoSecret(t, g.what+" 的响应头", h, upstreamCred, key)
+				}
+				if strings.Contains(g.body, wrapped.URL()) || strings.Contains(g.body, "127.0.0.1:") {
+					t.Errorf("%s：响应里出现了上游地址：%s", g.what, g.body)
+				}
+				if strings.Contains(g.body, vendorMsg) {
+					t.Errorf("%s：响应里出现了上游的错误文案：%s", g.what, g.body)
+				}
+				if !g.valid {
+					t.Errorf("%s：错误体不是 Responses 的形状：%s", g.what, g.body)
+				}
+			}
+
+			// 看板接口与调用记录里没有凭据明文。
+			var adminBodies []string
+			for _, path := range []string{"/api/upstreams", "/api/keys", "/api/calls", "/api/events", "/api/overview",
+				"/api/groups", "/api/thresholds", "/api/settings", "/api/session"} {
+				adminBodies = append(adminBodies, e.wants(e.API(http.MethodGet, path, nil), http.StatusOK, path))
+			}
+			for _, c := range e.Calls() {
+				adminBodies = append(adminBodies, string(e.json(e.detail(c))))
+			}
+			for i, b := range adminBodies {
+				assertNoSecret(t, fmt.Sprintf("第 %d 个看板响应或调用记录", i), b, upstreamCred, key)
+			}
+
+			// 落盘的数据里没有凭据明文：数据库（含预写日志）与主密钥文件。
+			files, _ := filepath.Glob(filepath.Join(e.Dir, "*"))
+			if len(files) < 2 {
+				t.Fatalf("数据目录里应有数据库与主密钥文件：%v", files)
+			}
+			for _, f := range files {
+				raw, err := readFileShared(f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertNoSecret(t, "文件 "+filepath.Base(f), string(raw), upstreamCred, key)
+			}
+		})
+	}
+}
+
+// credRecorder 记录 TGW 发给上游的凭据：Anthropic 上游放在 x-api-key，其余放在 Authorization: Bearer。
+type credRecorder struct {
+	mu    sync.Mutex
+	creds []string
+}
+
+func (c *credRecorder) record(h http.Header) {
+	cred := strings.TrimSpace(strings.TrimPrefix(h.Get("Authorization"), "Bearer "))
+	if k := h.Get("x-api-key"); k != "" {
+		cred = k
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.creds = append(c.creds, cred)
+}
+
+func (c *credRecorder) seen() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.creds...)
+}
+
+// assertNoSecret 断言 text 里没有出现任何一个 secret。
+func assertNoSecret(t *testing.T, what, text string, secrets ...string) {
+	t.Helper()
+	for _, s := range secrets {
+		if strings.Contains(text, s) {
+			t.Errorf("%s 里出现了凭据明文", what)
+		}
+	}
 }
