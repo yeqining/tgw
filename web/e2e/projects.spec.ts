@@ -68,7 +68,7 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配�
       firstDraft.getByRole('button', { name: '上传附件' }).click(),
     ]);
     await fileChooser.setFiles(sampleAttachment);
-    await expect(page.getByText(/wireframe\.png/)).toBeVisible({ timeout: 10_000 });
+    await expect(firstDraft.getByText(/wireframe\.png/)).toBeVisible({ timeout: 10_000 });
 
     // 调整第二条草稿顺序（上移）
     const secondDraft = page.locator('[data-draft-id]').nth(1);
@@ -119,7 +119,7 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配�
       .locator('.ant-popover:visible')
       .getByRole('button', { name: named('清理') })
       .click();
-    await expect(page.getByText(/释放/)).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText(/完成：删除 \d+ 个文件，释放/)).toBeVisible({ timeout: 10_000 });
 
     // 全局知识库新建与检索
     await page.getByRole('button', { name: '新建文档' }).click();
