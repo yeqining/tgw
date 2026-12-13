@@ -133,7 +133,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 ### Tests for US2 ⚠ 先写测试，确认失败后再实现
 
-- [ ] T120 [P] [US2] 提交校验的单元测试 `internal/scheduler/submit_test.go`，覆盖 spec US2 的场景 1 到 7、9、10 与 FR-127：不指定优先级时为「中」；指定的 agent 不存在或未启用时拒绝；没有已启用的 agent 时拒绝；工作目录不存在时拒绝；提示词为空时拒绝；没有规格文档且未跳过时拒绝并附引导；多份规格文档未指定时拒绝；恰好一份时受理。另断言受理后 `full_prompt` 已固定且包含三段（模板、任务、规格文档路径）
+- [x] T120 [P] [US2] 提交校验的单元测试 `internal/scheduler/submit_test.go`，覆盖 spec US2 的场景 1 到 7、9、10 与 FR-127：不指定优先级时为「中」；指定的 agent 不存在或未启用时拒绝；没有已启用的 agent 时拒绝；工作目录不存在时拒绝；提示词为空时拒绝；没有规格文档且未跳过时拒绝并附引导；多份规格文档未指定时拒绝；恰好一份时受理。另断言受理后 `full_prompt` 已固定且包含三段（模板、任务、规格文档路径）
+  **完成（2026-12-12 核对）**：`internal/scheduler/submit_test.go`。场景 1、2、5、6、9、10 与 FR-127 各有用例，`TestSubmitFullPromptFixed` 断言受理后 `full_prompt` 已固定且含三段。**出入**：受理校验有三处输入（优先级、工作目录、任务描述）落在 `internal/model/task_validate.go` 的 `ValidateTaskSubmit`，规格文档的认定在同包的 `FindSpec`（在 `submit.go` 里，没有另起文件）；用例在 `submit_test.go` 里经 `Scheduler.Submit` 整体覆盖，没有拆到 `model` 包。
 - [ ] T121 [P] [US2] 命令行参数解析的单元测试 `internal/cli/args_test.go`：任务描述与 `--prompt-file` 互斥（都给或都不给 → 用法错误）；`--priority` 取值校验；`--cwd` 默认为当前目录；`--follow`、`--json` 开关；contracts/cli.md 第 5 节的每个退出码各一个用例
 - [ ] T122 [P] [US2] 地址解析的单元测试 `internal/cli/endpoint_test.go`：`--url` > `TGW_URL` > `TGW_LISTEN` > 只读打开数据库里的 `listen` > 默认 `127.0.0.1:8787`；数据库不存在时不算错误；只读打开不会创建文件
 - [ ] T123 [US2] 命令行端到端测试 `tests/drill/v2_cli_test.go`：启动真实的 TGW（`TGW_LISTEN` 固定端口）与假 agent，在测试里以子进程方式运行 `tgw task submit/list/show/cancel`，逐条核对 contracts/cli.md：提交后退出码 0 且输出含任务编号；TGW 未运行时退出码 3 并提示先启动；提交一个必然失败的任务后 `--follow` 以 1 退出；取消后以 1 退出；`list` 的表格包含状态名。**测量提交延迟（对应 spec SC-105）**：连续提交 30 次，记录从进程启动到退出的耗时，P95 不超过 2 秒；另外在调度器正忙时（队列里先压 100 个任务）再测 10 次，延迟不显著上升——证明提交接口不等待调度器
@@ -142,7 +143,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 - [ ] T124 [P] [US2] 子命令分发 `cmd/tgw/main.go`：`os.Args[1] == "task"` 时进入 `internal/cli`，否则保持 v0.1 的启动流程不变；`tgw --version` 输出 `tgw 0.2.0`；`internal/cli/root.go`（解析子命令、统一错误输出到 stderr、退出码）
 - [ ] T125 [P] [US2] 命令行实现 `internal/cli/endpoint.go`（地址解析，见 contracts/cli.md 第 2 节；只读打开 SQLite 时用 `mode=ro` 的 DSN）、`internal/cli/client.go`（`GET /api/session` 取凭证后带 `X-TGW-Session` 做写操作；连接失败与超时统一映射为退出码 3）、`internal/cli/submit.go`、`list.go`（表格输出）、`show.go`（概况、输出末尾、`--follow`）、`actions.go`（取消、重试、暂停、继续）
-- [ ] T126 [P] [US2] 提交接口 `POST /api/tasks`：`internal/admin/tasks_submit.go`，校验与请求体见 contracts/dashboard-api.md 第 1.1 节；规格文档的查找规则（`cwd/specs/**/spec.md`，恰好一份则用）写在 `internal/scheduler/submit.go` 的纯函数里便于测试；受理后递交调度器并返回 202
+- [x] T126 [P] [US2] 提交接口 `POST /api/tasks`：`internal/admin/tasks_submit.go`，校验与请求体见 contracts/dashboard-api.md 第 1.1 节；规格文档的查找规则（`cwd/specs/**/spec.md`，恰好一份则用）写在 `internal/scheduler/submit.go` 的纯函数里便于测试；受理后递交调度器并返回 202
+  **完成（2026-12-12 核对）**：提交接口在 `internal/admin/tasks_actions.go` 的 `createTask`，没有另起 `tasks_submit.go`；规格文档的认定是 `internal/scheduler/submit.go` 的 `FindSpec`（T120）。回归：`tests/integration/v2_task_views_test.go` 的 `TestV2TaskAPISubmitRejected`（六种拒绝原因各一例，核对 `error.code`、`guide`、`candidates`）、`TestV2TaskAPISubmitAccepted`。**出入**：原文说「受理后递交调度器并返回 202」——实际是等调度器给出回执后再返回：被拒（没有已启用的 agent、调度器已关闭）返回 503 `scheduler_unavailable`，成功才返回 202。不等回执的话，调度器拒绝时调用方仍会拿到 202、拿着一个不存在的任务编号。
 - [ ] T127 [P] [US2] 跟随模式 `internal/cli/follow.go`：订阅 `GET /api/stream`，收到 `tasks.changed` 且含本任务时重新拉取详情，打印新出现的输出行与状态变化行；到达终态后按结果码退出；Ctrl+C（`SIGINT`）只断开跟随、退出码 130，**不向服务端发取消**
 
 **Checkpoint**: T120 到 T123 通过；`tgw task submit` 在真实 TGW 上 2 秒内返回任务编号，看板上能看到这个任务
@@ -231,13 +233,17 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 ### Tests for US4 ⚠ 先写测试，确认失败后再实现
 
 - [ ] T146 [P] [US4] 操作接口的集成测试 `tests/integration/v2_task_actions_test.go`，覆盖 spec US4 场景 3 到 8 与 FR-117、FR-125、FR-143、FR-144：排队中的任务改优先级立即生效且让路规则重判；执行中的任务暂停 → 进程被终止、状态「已暂停」、执行位释放、会话标识保留；「已暂停」点继续 → 回到排队并在轮到时续接会话；「失败」点重试 → 回到排队、自动重试计数清零、手动重试次数加 1；「已完成」「已取消」点重试 → 409；任何非终态可取消；对不允许的状态做暂停/继续 → 409 且 `error.code = invalid_state`；写操作返回 202 且响应体是任务当前状态
-- [ ] T147 [P] [US4] 列表与详情接口的集成测试 `tests/integration/v2_task_views_test.go`：筛选（状态、优先级、agent、工作目录、关键字）可重复取值；默认不返回到达终态超过 24 小时的任务，`includeFinished = true` 时返回（US4 场景 11）；排序规则（contracts/dashboard-api.md 第 1.3 节）；详情含执行列表、事件历史、输出末尾；`outputTail` 行数受 `tailLines` 限制且上限 2000；`fullPrompt` 与 `GET /api/tasks/{id}/prompt` 里的 Key 已掩码；全部任务相关的响应里不出现 `sk-tgw-` 开头的完整 Key（对应 spec SC-109）；`GET /api/tasks/cwds` 只返回最近 20 个且不提供目录浏览
+- [x] T147 [P] [US4] 列表与详情接口的集成测试 `tests/integration/v2_task_views_test.go`：筛选（状态、优先级、agent、工作目录、关键字）可重复取值；默认不返回到达终态超过 24 小时的任务，`includeFinished = true` 时返回（US4 场景 11）；排序规则（contracts/dashboard-api.md 第 1.3 节）；详情含执行列表、事件历史、输出末尾；`outputTail` 行数受 `tailLines` 限制且上限 2000；`fullPrompt` 与 `GET /api/tasks/{id}/prompt` 里的 Key 已掩码；全部任务相关的响应里不出现 `sk-tgw-` 开头的完整 Key（对应 spec SC-109）；`GET /api/tasks/cwds` 只返回最近 20 个且不提供目录浏览
+  **完成（2026-12-12 核对）**：`tests/integration/v2_task_views_test.go`。筛选与排序 `TestV2TaskAPIList`，详情 `TestV2TaskAPIDetail`，最近目录 `TestV2TaskAPICwds`，Key 掩码 `TestV2TaskAPINoKeyLeak`（用 agent 的真实 Key，扫 13 个接口的原始响应体与库里的三列，对应 SC-109）。**出入**：(1) 按状态筛选时不隐藏 24 小时前的终态任务——合同 1.3 只对「默认列表」（不带 state）写了这条隐藏规则，带了 `state` 就按筛选结果返回，否则「查某个已完成的任务」会查不到。这条例外还没回写进合同 1.3。(2) FR-137 的「上游凭据明文」无法靠格式识别（上游 Key 没有固定形态，`MaskKeyInText` 只认 `sk-tgw-` 加 40 位十六进制），测试只覆盖对外 Key。(3) 测试过程中查出并修掉三处缺陷：`CreateTask` 的任务描述与标题原样落库（只有 `full_prompt` 掩了），接口读出时又掩一遍把库里的明文盖住了——现在落库前三列都掩，标题先掩后截；列表排序里 `queued_at` 排在 `state_since` 前面，终态任务实际按提交时间升序；`TasksInCwd` 没有先规范化路径。
 
 ### Implementation for US4
 
-- [ ] T148 [P] [US4] 任务的查看接口 `internal/admin/tasks_views.go`：`GET /api/tasks`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/prompt`、`GET /api/tasks/cwds`（contracts/dashboard-api.md 第 1.2 到 1.4 节与第 4 节）；`effectivePriority` 由服务端现算
-- [ ] T149 [P] [US4] 任务的操作接口 `internal/admin/tasks_actions.go`：`POST /api/tasks/{id}/cancel|pause|resume|retry` 与 `PATCH /api/tasks/{id}`（第 1.5 节）；全部递交调度器后返回 202；状态不允许时 409
-- [ ] T150 [P] [US4] 调度设置并入设置接口：`internal/admin/settings.go` 的 `GET`/`PUT /api/settings` 增加 `schedule`（第 3 节）；校验失败 422 且 `error.code = schedule_invalid`；修改后调用 `scheduler.Reconfigure`；推送 `config.changed`（`type = "settings"`）
+- [x] T148 [P] [US4] 任务的查看接口 `internal/admin/tasks_views.go`：`GET /api/tasks`、`GET /api/tasks/{id}`、`GET /api/tasks/{id}/prompt`、`GET /api/tasks/cwds`（contracts/dashboard-api.md 第 1.2 到 1.4 节与第 4 节）；`effectivePriority` 由服务端现算
+  **完成（2026-12-12 核对）**：`internal/admin/tasks_views.go`。`effectivePriority` 由 `taskView` 现算，它读的是看板的快照（`a.Snap`）里的调度设置，所以改了调度设置要刷新快照（`putSettings` 经 `mutateAs` 会刷新）。回归见 T147。
+- [x] T149 [P] [US4] 任务的操作接口 `internal/admin/tasks_actions.go`：`POST /api/tasks/{id}/cancel|pause|resume|retry` 与 `PATCH /api/tasks/{id}`（第 1.5 节）；全部递交调度器后返回 202；状态不允许时 409
+  **完成（2026-12-12 核对）**：`internal/admin/tasks_actions.go`。接口层不导入 `scheduler` 包，经 `admin.Scheduler` 接口递交（`PrepareSubmit`、`Submit`、`Cancel`、`Pause`、`Resume`、`Retry`、`SetPriority`）。回归见 T146。
+- [x] T150 [P] [US4] 调度设置并入设置接口：`internal/admin/settings.go` 的 `GET`/`PUT /api/settings` 增加 `schedule`（第 3 节）；校验失败 422 且 `error.code = schedule_invalid`；修改后调用 `scheduler.Reconfigure`；推送 `config.changed`（`type = "settings"`）
+  **完成（2026-12-12 核对）**：在 `internal/admin/records.go` 的 `putSettings` 里，没有另起 `settings.go`。校验失败 422 `schedule_invalid`（消息带 `schedule.` 前缀）；保存后调用 `Reconfigure`；`config.changed` 的 `type` 是 `settings`。回归：`TestV2ScheduleSettings`。**出入**：合同第 3 节写的是「给了 `schedule` 就整体替换」，第一版实现是拿旧值垫底再解码——请求体里没带的字段会悄悄留在旧值上。已改成从零值解码：只发一个字段时其余字段是零值，模板为空过不了校验，返回 422。v0.1 的五个组（`listen`、`health` 等）仍然是旧值上合并，这次没动它们——那是已发布的行为，合同也没写过组内只发一部分字段会怎样。另：字段类型不对（例如 `maxConcurrent` 给字符串）返回的是 400 `bad_settings`（v0.1 对坏请求体的统一码），不是 `schedule_invalid`。
 - [ ] T151 [P] [US4] 前端接口层 `web/src/api/tasks.ts`、`web/src/api/agents.ts`、`web/src/api/index.ts` 订阅 `tasks.changed`；`web/src/lib/labels.ts` 增加任务状态与优先级的中文名；`web/src/lib/format.ts` 增加时长格式（已运行、已等待、已让路）
 - [ ] T152 [P] [US4] 任务看板页 `web/src/pages/Tasks.tsx`：八列（排队中、执行中、等待额度、让路中、已暂停、已完成、失败、已取消），每张卡片显示标题、优先级、agent、已运行或已等待的时长、token 用量、自动与手动重试次数；卡片上的操作按钮（暂停、继续、重试、取消）与优先级下拉；筛选栏与「显示已完成」开关；「全部暂停」开关放在页面顶部。组件测试 `web/src/pages/__tests__/tasks.test.tsx`（按状态分到正确的列；`effectivePriority` 的显示；让路中的卡片显示「在给任务 #N 让路」；「全部暂停」的开关调用接口）
 - [ ] T153 [P] [US4] 任务详情抽屉 `web/src/components/TaskDetail.tsx`：任务描述、优先级、agent、规格文档路径（及执行期间是否被修改）、状态变化历史（时间、从什么变成什么、原因、自动或人工）、每次执行的起止时间与结果（标明是否自动重试）、累计 token 用量、发给 agent 的完整提示词（掩码后）、最近一次执行的输出（可刷新）。**事件来源有三类**：自动、人工、重启（`source = restart`，data-model 2.5 节）——重启导致的回排队不要显示成「自动重试」；`fromState` 与 `toState` 相同的事件（如「会话已丢失，重新开始」）照常列出。组件测试 `web/src/components/__tests__/taskDetail.test.tsx`（含：来源为 `restart` 的事件显示「重启」）
@@ -264,6 +270,7 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 - [ ] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec, hasSubagent bool) string`——`template` 里的 `{{subagent}}` 按 `hasSubagent` 展开为子 agent 指示或空串（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
 - [ ] T160 [P] [US5] 规格文档的认定与引导 `internal/scheduler/spec.go`：`FindSpec(cwd string) (path string, err error)`，返回「没有」「恰好一份」「多份」三种结果；`internal/cli/guide.go` 按当前 agent 的种类给出对应的生成指引
+  **进展（2026-12-12）**：`FindSpec` 已在 `internal/scheduler/submit.go` 里（没有另起 `spec.go`），三种结果各有用例（`TestFindSpec`）。**剩下的**：`internal/cli/` 目录还不存在，`guide.go` 随命令行（T124、T125、T158）一起做；原文说「按当前 agent 的种类给出对应的生成指引」，实际指引不按 agent 区分（`scheduler.SpecGuide` 只有一种，见 T120 的出入）
 - [ ] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 9）
 - [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 8）。并入 T152、T153
 

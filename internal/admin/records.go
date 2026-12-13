@@ -158,13 +158,23 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		key string
 		v   any
 	}{{"listen", &next.Listen}, {"health", &next.Health}, {"probe", &next.Probe},
-		{"timezone", &next.Timezone}, {"logRetentionDays", &next.LogRetentionDays},
-		// v0.2：调度设置并入同一个接口（contracts/dashboard-api.md 第 3 节），整组替换
-		{"schedule", &next.Schedule}} {
+		{"timezone", &next.Timezone}, {"logRetentionDays", &next.LogRetentionDays}} {
 		if !merge(step.key, step.v) {
 			writeError(w, http.StatusBadRequest, "bad_settings", "设置组「"+step.key+"」的格式不对")
 			return
 		}
+	}
+	// v0.2：调度设置并入同一个接口（contracts/dashboard-api.md 第 3 节）。合同写明「给了 schedule 就
+	// 整体替换它」：所以从零值解出来，不拿旧值垫底——否则请求体里没带的字段会悄悄留在旧值上
+	// （encoding/json 解码到已有值的结构体时保留没出现的字段），调用方以为已经换掉了。
+	// 上面五个组从 v0.1 起就是在旧值上合并的，这里不改它们的语义。
+	if b, ok := raw["schedule"]; ok {
+		var schedule model.ScheduleSettings
+		if err := json.Unmarshal(b, &schedule); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_settings", "设置组「schedule」的格式不对")
+			return
+		}
+		next.Schedule = schedule
 	}
 	// 调度设置的校验错误单独映射成 schedule_invalid（合同第 3 节：消息要说明是哪个字段、允许的范围）。
 	if err := model.ValidateScheduleSettings(&next.Schedule); err != nil {

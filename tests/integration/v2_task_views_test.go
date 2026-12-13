@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -375,6 +376,161 @@ func TestV2TaskAPIDetail(t *testing.T) {
 // 它不是任何真实凭据：TGW 的 Key 由加密的随机数生成，这串字符不会被签发。
 func fakeKeyPlaintext() string {
 	return "sk-tgw-" + strings.Repeat("0123456789abcdef", 2) + "01234567"
+}
+
+// TestV2TaskAPINoKeyLeak 对应 spec SC-109（tasks.md T147 的最后几条）：全部任务相关的响应里不出现
+// 对外 Key 的明文。用的是 agent 的**真实** Key（解密留存的那一把）——它由生产代码签发、形态真实，
+// 经环境变量交给 agent 进程，是被打印出来的现实风险所在。任务描述的第一行就放上它，标题也会含它。
+// 断言针对每个接口的**原始响应体**，不经过任何解码与字段挑选，免得漏掉某个字段。
+func TestV2TaskAPINoKeyLeak(t *testing.T) {
+	se, agentID, _ := specEnv(t, script(map[string]any{"exit": 0}))
+	key := se.agentKeyOf(agentID)
+	if !strings.HasPrefix(key, "sk-tgw-") || len(key) != len("sk-tgw-")+40 {
+		t.Fatalf("agent 的 Key 形态不对，测试前提不成立：%q", key)
+	}
+	v := postTask(t, se, "Key 是 "+key+" 请勿外传\n第二行", map[string]any{"priority": "high"})
+
+	// 各状态下的响应都要干净：排队中（全部暂停）→ 执行中 → 已完成
+	se.SetScheduleViaAPI(func(s *model.ScheduleSettings) { s.PauseAll = true })
+	se.Drain()
+	check := func(what string) {
+		t.Helper()
+		paths := []string{
+			"/api/tasks", "/api/tasks?includeFinished=true", "/api/tasks?state=queued&state=running&state=done",
+			"/api/tasks?state=paused", "/api/tasks?q=Key",
+			"/api/tasks/" + itoa(v.ID), "/api/tasks/" + itoa(v.ID) + "?tailLines=2000",
+			"/api/tasks/" + itoa(v.ID) + "/prompt",
+			"/api/tasks/cwds", "/api/agents", "/api/agents/" + itoa(agentID),
+			"/api/events", "/api/overview",
+		}
+		for _, p := range paths {
+			r := se.API(http.MethodGet, p, nil)
+			if r.Status != http.StatusOK {
+				t.Errorf("%s：%s 应返回 200，得到 %d %s", what, p, r.Status, r.Body)
+				continue
+			}
+			if strings.Contains(string(r.Body), key) {
+				t.Errorf("%s：%s 的响应里出现了 Key 明文", what, p)
+			}
+		}
+	}
+	check("排队中")
+	// 对它做一次操作，操作接口的响应体同样是任务对象
+	r := se.API(http.MethodPatch, "/api/tasks/"+itoa(v.ID), map[string]any{"priority": "medium"})
+	if r.Status != http.StatusAccepted || strings.Contains(string(r.Body), key) {
+		t.Errorf("改优先级应返回 202 且响应里没有 Key 明文：status=%d body=%s", r.Status, r.Body)
+	}
+	check("改优先级后")
+
+	se.SetScheduleViaAPI(func(s *model.ScheduleSettings) { s.PauseAll = false })
+	se.WaitState(v.ID, model.TaskDone)
+	check("完成后")
+
+	// 库里也没有：直接读 tasks 表的三个文本列
+	var title, userPrompt, fullPrompt string
+	if err := se.Store.DB().QueryRow("SELECT title, user_prompt, full_prompt FROM tasks WHERE id = ?", v.ID).
+		Scan(&title, &userPrompt, &fullPrompt); err != nil {
+		t.Fatal(err)
+	}
+	for col, got := range map[string]string{"title": title, "user_prompt": userPrompt, "full_prompt": fullPrompt} {
+		if strings.Contains(got, key) {
+			t.Errorf("库里的 %s 留下了 Key 明文：%q", col, got)
+		}
+	}
+	// 掩码保留了可辨认的形式（前缀、省略号、末 4 位），使用者仍能认出这里是哪一把 Key
+	if !strings.Contains(userPrompt, "sk-tgw-…"+key[len(key)-4:]) {
+		t.Errorf("掩码应保留前缀与末 4 位：%q", userPrompt)
+	}
+}
+
+// TestV2ScheduleSettings：调度设置经设置接口读写（contracts 第 3 节；tasks.md T150）。
+// 保存语义沿用 v0.1：请求体里给了 schedule 就整体替换它，没给就保持不变。
+func TestV2ScheduleSettings(t *testing.T) {
+	se, _, _ := specEnv(t, script(map[string]any{"exit": 0}))
+	get := func() model.ScheduleSettings {
+		t.Helper()
+		var sv struct {
+			Schedule model.ScheduleSettings `json:"schedule"`
+		}
+		se.decode(se.API(http.MethodGet, "/api/settings", nil), &sv)
+		return sv.Schedule
+	}
+	defaults := model.DefaultScheduleSettings()
+	if got := get(); !reflect.DeepEqual(got, defaults) {
+		t.Errorf("初始的调度设置应是默认值：\n得到 %+v\n应为 %+v", got, defaults)
+	}
+
+	// 整组保存：八个字段全部换成新的值
+	se.SetScheduleViaAPI(func(s *model.ScheduleSettings) {
+		s.MaxConcurrent = 2
+		s.RetryIntervalMS = 120_000
+		s.QuotaWaitMaxMS = 600_000
+		s.LowMaxWaitMS = 0
+		s.WorkdirExclusive = false
+		s.PromptTemplate = "自定义模板 {{subagent}}\n"
+		s.ScanPaths = []string{"D:/tools/agents"}
+		s.PauseAll = true
+	})
+	got := get()
+	// 之后的受理用新模板；暂停开关对调度器生效（任务停在排队中）
+	v := postTask(t, se, "新模板的任务")
+	se.Drain()
+	if st := se.Task(v.ID).State; st != model.TaskQueued {
+		t.Errorf("全部暂停时任务不应启动，得到 %s", st)
+	}
+	if fp := se.Task(v.ID).FullPrompt; !strings.HasPrefix(fp, "自定义模板\n\n## 任务") {
+		t.Errorf("新受理的任务应用新模板：%q", fp)
+	}
+
+	// 保存后的值，后面几处都拿它当基线
+	want := model.ScheduleSettings{MaxConcurrent: 2, RetryIntervalMS: 120_000, QuotaWaitMaxMS: 600_000,
+		LowMaxWaitMS: 0, WorkdirExclusive: false, PromptTemplate: "自定义模板 {{subagent}}\n",
+		ScanPaths: []string{"D:/tools/agents"}, PauseAll: true}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("保存后的调度设置不对：\n得到 %+v\n应为 %+v", got, want)
+	}
+
+	// 只改别的设置组、不带 schedule：调度设置保持不变
+	se.wants(se.API(http.MethodPut, "/api/settings", map[string]any{"logRetentionDays": 14}), http.StatusOK, "改保留期")
+	if got = get(); !reflect.DeepEqual(got, want) {
+		t.Errorf("不带 schedule 的保存不应改动调度设置：%+v", got)
+	}
+
+	// 整体替换：给了 schedule 就只认请求体里的字段，没给的字段不沿用旧值。
+	// 只发一个字段时其余字段被打回零值，模板为空过不了校验——所以是 422，而不是悄悄保留旧模板、
+	// 只把并发数改掉。想改一个字段，调用方要像设置页那样把整组发回来。
+	r := se.API(http.MethodPut, "/api/settings", map[string]any{"schedule": map[string]any{"maxConcurrent": 5}})
+	if e := decodeErr(t, r); r.Status != http.StatusUnprocessableEntity || e.Error.Code != "schedule_invalid" {
+		t.Errorf("只发一个字段不构成一份完整的调度设置：应返回 422 schedule_invalid，得到 %d %s", r.Status, r.Body)
+	}
+
+	// 校验失败：422 schedule_invalid，消息说明是哪个字段、允许的范围；设置保持原值
+	baseline := get()
+	for name, bad := range map[string]map[string]any{
+		"并发数为 0":     {"maxConcurrent": 0, "retryIntervalMs": 120_000, "quotaWaitMaxMs": 600_000, "promptTemplate": "x"},
+		"重试间隔太短":     {"maxConcurrent": 3, "retryIntervalMs": 30_000, "quotaWaitMaxMs": 600_000, "promptTemplate": "x"},
+		"等待上限不足两倍":   {"maxConcurrent": 3, "retryIntervalMs": 120_000, "quotaWaitMaxMs": 200_000, "promptTemplate": "x"},
+		"提示词模板为空":    {"maxConcurrent": 3, "retryIntervalMs": 120_000, "quotaWaitMaxMs": 600_000, "promptTemplate": "  "},
+		"低优先级等待上限为负": {"maxConcurrent": 3, "retryIntervalMs": 120_000, "quotaWaitMaxMs": 600_000, "promptTemplate": "x", "lowMaxWaitMs": -1},
+	} {
+		r := se.API(http.MethodPut, "/api/settings", map[string]any{"schedule": bad})
+		if r.Status != http.StatusUnprocessableEntity {
+			t.Errorf("%s：应返回 422，得到 %d %s", name, r.Status, r.Body)
+			continue
+		}
+		if e := decodeErr(t, r); e.Error.Code != "schedule_invalid" || !strings.Contains(e.Error.Message, "schedule.") {
+			t.Errorf("%s：应是 schedule_invalid 且消息带字段名：%s", name, r.Body)
+		}
+	}
+	// 类型不对是「设置组格式不对」（v0.1 对坏请求体的统一码），不归 schedule_invalid
+	se.wants(se.API(http.MethodPut, "/api/settings", map[string]any{"schedule": map[string]any{"maxConcurrent": "three"}}),
+		http.StatusBadRequest, "并发数不是整数")
+	if e := decodeErr(t, se.API(http.MethodPut, "/api/settings", map[string]any{"schedule": map[string]any{"maxConcurrent": "three"}})); e.Error.Code != "bad_settings" {
+		t.Errorf("类型不对应是 bad_settings：%+v", e)
+	}
+	if got = get(); !reflect.DeepEqual(got, baseline) {
+		t.Errorf("被拒绝的保存不应改动调度设置：\n得到 %+v\n应为 %+v", got, baseline)
+	}
 }
 
 // TestV2TaskAPIList：列表的筛选、排序、24 小时隐藏与分页（contracts 1.3 节；规格 US4 场景 11）。
