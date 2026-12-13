@@ -7,9 +7,13 @@
 v0.2 在网关之上加了**长任务调度**：把本机已装的 coding agent（Claude Code、Codex）登记进 TGW，用命令行提交任务，
 TGW 负责启动 agent、额度不足时等待并续接会话、失败时自动重试，全部过程在看板的「任务」页查看。见下文「长任务调度」。
 
+v0.3 引入**项目工作区、Spec Kit 三步闭环与系统目录配置**：把本地工程目录登记为「项目」（带默认配置、同项目默认串行防并发改文件冲突、
+先生成并确认规范再拆草稿队列调度）；新增独立「系统配置」菜单与默认隐藏目录 `.tgw`（`db` / `memory` / `rag` / `logs` / `agents`）
+与 `.tmp`（按项目 UUID 存放大文件附件与运行缓存，支持一键清理）；自动脱敏归档项目会话记忆并在后续任务中精简注入，内置文件型本地知识库（SQLite FTS5 检索）。见下文「项目工作区与系统配置（v0.3）」。
+
 ## 当前阶段
 
-两个功能目录的规格、技术计划与任务清单都已成文，程序已实现：单元测试、进程内集成测试、看板的组件测试与冒烟测试、端到端的故障演练都已通过。
+三个功能目录的规格、技术计划与任务清单都已成文，程序已实现：单元测试、进程内集成测试、看板的组件测试与冒烟测试、端到端的故障演练都已通过。
 v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项），以及 T082（把 S1 到 S12 完整走一遍并记录结果——它卡在 T079 上，
 另外 S11 里「从设置页把冷却改掉后重复 S2」当时是用接口改的设置，没有从页面操作）。
 
@@ -17,6 +21,7 @@ v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项）�
 | --- | --- | --- |
 | v0.1 网关 | [`specs/001-token-gateway/`](specs/001-token-gateway/) | 12 个演练场景里 10 个通过；S9（真实 Claude Code 接入）在 2026-12-11 人工走过一遍并通过，记录在 [gateway.md](specs/001-token-gateway/checklists/gateway.md) 的「S9 实测记录」；S11 部分通过（WSL 与容器里的可达性没有验证，任务 T079）。测量结果记在 [spec.md](specs/001-token-gateway/spec.md) 的 Success Criteria 下方（「实测记录」），完整输出在 [`research/drill-2026-12-05.txt`](specs/001-token-gateway/research/drill-2026-12-05.txt)，逐个场景的结果在[需求质量清单](specs/001-token-gateway/checklists/requirements.md)的「验证结果」 |
 | v0.2 长任务调度 | [`specs/002-task-scheduler/`](specs/002-task-scheduler/) | 真实 Codex 打假上游、真实 Claude Code 与真实 Codex 打真实上游都已通过，并写成可重复运行的演练（打真实上游的那一组会消耗额度，需要手动触发），记录在 [quickstart.md](specs/002-task-scheduler/quickstart.md) 第 5、6 节；逐条的证据在[规格质量清单](specs/002-task-scheduler/checklists/requirements.md) |
+| v0.3 项目工作区与系统配置 | [`specs/003-project-workspace/`](specs/003-project-workspace/) | 单元、集成（SC-201 至 SC-208）、看板组件测试与浏览器端到端测试覆盖完整闭环；逐条证据见[规格质量清单](specs/003-project-workspace/checklists/requirements.md) |
 
 仍有一项没有验证：在 WSL 或容器里的 agent 能否访问网关（任务 T079）。实现所用的机器上没有这两种环境。
 
@@ -40,7 +45,10 @@ v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项）�
 # 完整构建：先构建看板的静态文件，再编译出单个可执行文件 tgw.exe
 .\scripts\build.ps1
 
-# 运行。数据写到指定的数据目录（默认是 .\data）
+# 默认运行：在 tgw.exe 同级自动创建隐藏目录 .tgw 与 .tmp（若存在旧 .\data\tgw.db 会自动复制迁移并保留原目录）
+.\tgw.exe
+
+# 兼容模式：显式指定单一数据目录（适合隔离测试或沿用 v0.1/v0.2 布局）
 .\tgw.exe --data-dir .\data
 ```
 
@@ -191,6 +199,46 @@ requires_openai_auth = false
   所以要退回 v0.1 请换回升级前的备份。
 - **对外接口不变**：v0.1 的 `/v1/chat/completions`、`/v1/messages` 行为照旧，只是多了 `/v1/responses`。
 
+## 项目工作区与系统配置（v0.3）
+
+在 v0.2 长任务调度之上，v0.3 围绕「项目」与「目录分治」补齐日常多工程管理能力：
+
+### 1. 默认 `.tgw` / `.tmp` 隐藏目录与系统配置
+
+不传 `--data-dir` / `TGW_DATA_DIR` 直接运行 `tgw.exe` 时，自动在程序同级创建两个隐藏目录（Windows 下自动设置 `FILE_ATTRIBUTE_HIDDEN`）：
+
+- **`.tgw/`**（持久化数据与文本资产）：
+  - `db/`：SQLite 数据库 `tgw.db` 与主密钥 `master.key`；
+  - `memory/<项目UUID>/`：项目会话记忆（`MEMORY.md` 索引与每次任务的 `tasks/task-<id>.md` 脱敏归档）；
+  - `rag/<项目UUID>/` 与 `rag/global/`：本地知识库文本/Markdown 文档（同步写入 SQLite FTS5 `trigram` 全文索引）；
+  - `logs/`：运行日志；
+  - `agents/`：agent 持久化会话配置目录。
+- **`.tmp/`**（可随时清理的缓存与大文件）：
+  - `<项目UUID>/attachments/`：任务与草稿上传的图片、PDF、日志等大文件附件（单文件上限 50MB）；
+  - `<项目UUID>/runs/<runId>/`：每次 agent 执行的临时目录（注入为 `TEMP`/`TMP`）；
+  - `_unassigned/`：未关联项目任务的附件与临时目录。
+
+**从 v0.2 升级**：首次以默认方式启动时，若 `.tgw/db/tgw.db` 不存在且旧 `./data/tgw.db` 存在，TGW 会自动复制迁移数据库（含 `-wal`/`-shm`）与 `master.key`，**原 `./data` 保持不动**，并在看板「系统配置」页提示迁移来源。数据库自动向前应用 `005_workspace.sql`，旧任务与配置全部保留。
+
+在看板左侧「**系统配置**」菜单（`/system`）可以查看全部子目录路径、隐藏属性与磁盘占用，自定义 `.tmp`（保存后立即对新任务生效）与 `.tgw`（写入 `.tgw-bootstrap.json`，重启后生效）路径，管理全局知识库，以及按项目或一键清理 `.tmp` 缓存（自动跳过正在执行中的任务目录）。
+
+### 2. 项目工作台与 Spec Kit 三步闭环
+
+在看板左侧「**项目**」菜单（`/projects`）登记本地工程目录后，系统自动生成永久 UUID 并探测 `AGENTS.md`/`agent.md`、`.specify/` 与已有 `specs/` 规范；可配置默认 agent、默认优先级、**同项目并发上限（默认 1，防同目录并发改文件冲突）**与默认补充提示词。
+
+进入项目详情页（`/projects/:id`）可按三步推进开发：
+
+1. **生成或导入规范**：输入需求描述由 agent 按 Spec Kit 方法论（先读 `AGENTS.md`，有 `.specify/` 则遵循其模板，此阶段禁止修改业务代码）生成 `specs/<NNN-slug>/spec.md`、`plan.md`、`tasks.md`，或直接导入目录里已有的 `spec.md`。
+2. **审阅与确认**：在线预览规范原文，可提交修订意见让 agent 续接原会话修改；确认无误后点「确认规范」锁版（未确认前禁止生成待调度队列）。
+3. **草稿队列与调度**：按 `tasks.md` 的 Phase / 功能块自动拆出草稿列表，支持增删、编辑、调序与上传大文件附件到 `.tmp`，最后点「开始调度」批量转为正式任务，按项目并发上限自动执行。
+
+命令行也支持按项目提交：`tgw task submit "需求描述" --project <名称|UUID>`；省略 `--project` 时会自动按当前工作目录匹配已登记项目（支持子目录匹配）。
+
+### 3. 会话记忆沉淀与本地知识库（RAG）
+
+- **自动归档与脱敏**：普通任务结束时，TGW 自动将任务摘要与输出尾段经脱敏（掩码 `sk-tgw-...`）后归档到 `.tgw/memory/<项目UUID>/tasks/task-<id>.md` 并更新 `MEMORY.md`；同项目后续任务自动注入精简摘要（上限 2000 字符）与 `TGW_PROJECT_ID` / `TGW_PROJECT_MEMORY_DIR` / `TGW_PROJECT_RAG_DIR` / `TGW_PROJECT_TMP_DIR` 环境变量。
+- **本地知识库**：项目详情「知识库」页签与「系统配置」全局知识库支持新建/上传 UTF-8 文本与 Markdown 文档（上限 5MB），提供中英文全文检索（≥3 字符走 SQLite FTS5 `trigram`，1–2 字符降级 `LIKE`）与高亮片段预览。
+
 ## 验证
 
 | 命令 | 做什么 | 耗时 |
@@ -246,7 +294,7 @@ requires_openai_auth = false
 
 ## 文档入口
 
-两个功能目录，各自有完整的一套文档。
+三个功能目录，各自有完整的一套文档。
 
 **v0.1 网关**：`specs/001-token-gateway/`
 
@@ -272,10 +320,19 @@ requires_openai_auth = false
 - 实现后的质量清单：[规格质量清单](specs/002-task-scheduler/checklists/requirements.md)（FR 与 SC 逐条的证据在哪里、哪些没有覆盖）、
   [架构质量清单](specs/002-task-scheduler/checklists/architecture.md)（对照宪章五原则与技术计划里的结构决定）。
 
+**v0.3 项目工作区与系统配置**：`specs/003-project-workspace/`
+
+- [功能规格](specs/003-project-workspace/spec.md)：用户故事 US6–US9、功能需求 FR-201 到 FR-236、成功标准 SC-201 到 SC-210。
+- [技术计划](specs/003-project-workspace/plan.md)：`.tgw`/`.tmp` 目录布局、隐藏属性与迁移、FTS5 检索、记忆注入与 Spec Kit 三步闭环设计。
+- [数据模型](specs/003-project-workspace/data-model.md)：迁移 `005_workspace.sql`、5 张新表与 `rag_fts` 虚拟表结构及状态迁移。
+- [看板后端接口契约](specs/003-project-workspace/contracts/dashboard-api.md)：项目、规范、草稿、附件、记忆、RAG、系统配置与 SSE 事件契约。
+- [任务清单](specs/003-project-workspace/tasks.md)：T201–T224 分阶段任务与完成记录。
+- [规格质量清单](specs/003-project-workspace/checklists/requirements.md)：FR-201 至 FR-236 与 SC-201 至 SC-210 逐条验证证据。
+
 ## 继续使用 Spec Kit
 
 项目使用 Spec Kit 1.4.0 的 Claude Code 集成：技能在 `.claude/skills/speckit-*/SKILL.md`，
-脚本在 `.specify/scripts/powershell/`。两个功能目录是 `specs/001-token-gateway`（网关）与 `specs/002-task-scheduler`（长任务调度）；
+脚本在 `.specify/scripts/powershell/`。三个功能目录是 `specs/001-token-gateway`（网关）、`specs/002-task-scheduler`（长任务调度）与 `specs/003-project-workspace`（项目工作区与系统配置）；
 `.specify/feature.json` 记录的是 Spec Kit 的「当前功能」，目前仍指向 001。
 改需求时从 `/speckit-specify` 或 `/speckit-clarify` 开始，规格更新后再 `/speckit-plan`、`/speckit-tasks`、`/speckit-implement`。
 
@@ -290,7 +347,7 @@ uvx --from 'specify-cli==1.4.0' specify --version
 ## 约定
 
 - 文档默认中文，保留英文术语和配置项原名。
-- 上游凭据与对外 Key 的明文不进仓库；运行时数据目录默认是 `data/`，已在 `.gitignore` 里。
+- 上游凭据与对外 Key 的明文不进仓库；默认运行时目录 `.tgw/`、`.tmp/` 与兼容目录 `data/` 均在 `.gitignore` 里。
 - `.research-scratch/` 是调研用的只读源码副本（已忽略、约 700M），可随时删除；对应的 commit 记录在 `specs/001-token-gateway/research/_meta/clone-manifest-2026-11-28.txt`。
 
 ## 后续方向

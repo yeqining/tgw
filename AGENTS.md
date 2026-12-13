@@ -1,7 +1,7 @@
 # TGW：给代理的工作说明
 
 TGW 是本机运行、带看板的大模型 Token 网关（Go + React）。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
-目前有两个功能目录：`specs/001-token-gateway/`（网关）与 `specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）。
+目前有三个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）与 `specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）。
 
 ## 规格先于实现
 
@@ -31,29 +31,40 @@ TGW 是本机运行、带看板的大模型 Token 网关（Go + React）。这�
 | agent 在无人值守下的真实行为（命令行参数、会话续接、遇到限流的表现、事件流） | `specs/002-task-scheduler/research/2026-12-11-probe.md`，每项结论标了日期与 agent 版本；换 agent 版本前先复核 |
 | 某条需求有没有被验证、证据是哪个测试 | `specs/002-task-scheduler/checklists/requirements.md`、`architecture.md`；完成说明在 `tasks.md` 里按任务编号查 |
 
+项目工作区与系统配置（v0.3）：
+
+| 要改的东西 | 先读 |
+| --- | --- |
+| 项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 目录、记忆/附件/RAG 需求与验收目标（SC-201 到 SC-210） | `specs/003-project-workspace/spec.md` |
+| `.tgw`/`.tmp` 目录布局、隐藏属性、旧 `./data` 迁移、FTS5 检索、记忆脱敏与注入设计 | `specs/003-project-workspace/plan.md` |
+| 迁移 `005_workspace.sql`、5 张新表（项目/规范/草稿/附件/RAG）与 `rag_fts` 虚拟表 | `specs/003-project-workspace/data-model.md` |
+| 项目、规范、草稿、附件、记忆、RAG、系统配置与 SSE 新事件的接口契约 | `specs/003-project-workspace/contracts/dashboard-api.md` |
+| 某条 v0.3 需求有没有被验证、证据是哪个测试 | `specs/003-project-workspace/checklists/requirements.md`；完成说明在 `specs/003-project-workspace/tasks.md` |
+
 项目原则与流程约束在 `.specify/memory/constitution.md`，修改流程前先读它。
 
 ## 代码结构
 
 | 位置 | 职责 | 依赖哪些内部包 |
 | --- | --- | --- |
-| `cmd/tgw/` | 程序入口。无参数为启动服务，`tgw task …` 为命令行 | 装配下面各个包 |
-| `internal/scheduler/` | 调度器：任务状态机、排队与挑选、让路规则、重试计时、额度判定、重启恢复。单 goroutine 的事件循环，**唯一修改任务状态的组件** | `agent`、`model`、`store`、`taskexec` |
-| `internal/agent/` | agent 种类的登记表、本机扫描、每种 agent 的适配器（Claude Code、Codex、测试用的假 agent）。适配器把一次执行翻译成命令行参数、环境变量与提示词 | `model` |
+| `cmd/tgw/` | 程序入口。无参数为启动服务（默认 `.tgw`/`.tmp` 布局，`--data-dir` 兼容旧布局），`tgw task …` 为命令行 | 装配下面各个包 |
+| `internal/workspace/` | v0.3 工作区文件系统层：`.tgw`/`.tmp` 目录布局、Windows 隐藏属性、`.tgw-bootstrap.json` 引导文件、旧 `./data` 无损复制迁移、路径防穿越 `SafeJoin`、`.tmp` 占用统计与安全清理、脱敏记忆归档与摘要抽取、附件 50MB 落盘、RAG 文件落盘、Spec Kit 目录探测与 `tasks.md` 拆解 | `model` |
+| `internal/scheduler/` | 调度器：任务状态机、排队与挑选（含项目并发上限）、让路规则、重试计时、额度判定、重启恢复、终态记忆归档与规范会话回调、运行临时目录追踪。单 goroutine 的事件循环，**唯一修改任务状态的组件** | `agent`、`model`、`store`、`taskexec`、`workspace` |
+| `internal/agent/` | agent 种类的登记表、本机扫描、每种 agent 的适配器（Claude Code、Codex、测试用的假 agent）。适配器把一次执行翻译成命令行参数、环境变量（含 `ExtraEnv` 透传）与提示词 | `model` |
 | `internal/taskexec/` | 启动与终止 agent 进程（整棵进程树）、读它的输出、等它结束。不知道任务状态机 | 无 |
-| `internal/store/` | 存储层。v0.1 的表加上 v0.2 的任务、执行、任务事件、agent 定义——**任务的读写在这里，没有另拆包**（同一个 SQLite 文件与事务，并复用对外 Key 的创建逻辑）。任务的写操作都要求传入事务 | `crypto`、`model` |
-| `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录，加上 v0.2 的任务、agent、调度设置 | 经 `scheduler` 递交任务变更，不直接改状态 |
+| `internal/store/` | 存储层。v0.1/v0.2 的表加上 v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引——**全部共用同一个 SQLite 文件与事务**。任务的写操作都要求传入事务 | `crypto`、`model` |
+| `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录，v0.2 的任务、agent、调度设置，以及 v0.3 的项目、Spec 三步闭环、草稿、附件、记忆、RAG、系统目录与清理 | 经 `scheduler` 递交任务变更，不直接改状态；依赖 `workspace` 做文件操作 |
 | `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读出执行标识写进调用记录 | 不依赖 `scheduler` |
 | `internal/convert/` | 协议转换。v0.2 加了 Responses 与另外两种协议互转的格式映射、14 份 golden 样本（`testdata/`），以及用官方 SDK 消费转换结果的测试 | `model` |
-| `internal/cli/` | `tgw task` 子命令。它是看板接口的普通客户端：先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`scheduler` |
-| `tools/fakeagent/` | 测试与演练用的假 agent，按脚本决定退出码、打印内容与调用结果 | — |
+| `internal/cli/` | `tgw task` 子命令（含 `--project` 与按目录自动匹配项目、只读探测 `.tgw/db` 与引导文件）。它是看板接口的普通客户端：先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`scheduler`、`workspace` |
+| `tools/fakeagent/` | 测试与演练用的假 agent，按脚本决定退出码、打印内容、写文件、仅续接步骤与调用结果 | — |
 | `tools/fakeupstream/` | v0.1 的假上游，v0.2 没有改。Responses 入站的演练里它仍扮演上游 | — |
-| `tests/integration/` | 进程内的集成测试（假时钟 + 假 agent） | — |
+| `tests/integration/` | 进程内的集成测试（假时钟 + 假 agent，含 v0.3 `v3_workspace_test.go`） | — |
 | `tests/drill/` | 端到端演练（真实 TGW 进程 + 假上游 + 假 agent，真实时钟） | — |
-| `web/src/pages/` | 看板页面。v0.2 新增 `Tasks.tsx` 与 `Agents.tsx`，`Settings.tsx` 加调度设置 | — |
+| `web/src/pages/` | 看板页面。v0.2 新增 `Tasks.tsx` 与 `Agents.tsx`；v0.3 新增 `Projects.tsx`、`ProjectDetail.tsx` 与 `SystemConfig.tsx` | — |
 
-改动时守住这几条边界：`admin` 与 `cli` 不直接写任务状态；`taskexec` 不 import 调度器或存储；`gateway` 不依赖 `scheduler`；
-调度器不判断上游健康、不读写阈值，只读调用记录的结果。
+改动时守住这几条边界：`admin` 与 `cli` 不直接写任务状态；`taskexec` 不 import 调度器或存储；`workspace` 不 import `store`/`scheduler`/`admin`；`gateway` 不依赖 `scheduler`；
+调度器不判断上游健康、不读写阈值，只读调用记录的结果。`conclude` 中必须先完成善后（归档记忆 / 回调规范状态）再发出看板通知。
 
 ## 验证
 
