@@ -101,3 +101,16 @@ v0.3 在完整保留 v0.1 网关能力与 v0.2 调度能力的前提下，引入
 - **SC-208（RAG 本地全文检索）**：向项目与全局知识库写入中英文 Markdown 文档后，中英文关键词（含 2 字短词与 ≥3 字词）检索均命中正确文档并返回片段；删除文档后不再命中且磁盘文件已清理。
 - **SC-209（看板与端到端回归）**：原有 21 个 Go 测试包、14 个前端测试文件、Playwright e2e 以及新增项目/系统配置单测、集成测试、组件测试与 e2e 全部通过。
 - **SC-210（可执行文件交付）**：`tgw --version` 输出 `tgw 0.3.0`，零缓存 `scripts/check.ps1 -WithDrill` 与浏览器 e2e 全部通过。
+
+### 实测记录（2026-12-14）
+
+- **环境**：Windows（本机），Go 1.26.11（`-ldflags '-s -w'`），Node.js / Vite 7.3.8 / Vitest 3.2.7 / Playwright + 本机 Microsoft Edge。
+- **零缓存全量回归**：`go clean -testcache` 后运行 `.\scripts\check.ps1 -WithDrill`，耗时 **880.6 秒**，退出码 `0`：
+  - `gofmt`、`go vet` 通过；
+  - Go 全部测试包通过（含 `tgw/internal/workspace`、`tgw/internal/store`、`tgw/internal/scheduler`、`tgw/internal/cli`、`tgw/tests/integration` 106.9 秒、`tgw/tests/drill` 621.3 秒）；
+  - 看板 `eslint`、`prettier --check` 通过，`vitest run` 16 个测试文件 100/100 通过（207.9 秒）。
+- **构建产物与版本**：`.\scripts\build.ps1` 产出 `tgw.exe`：
+  - `.\tgw.exe --version` 输出 `tgw 0.3.0`；
+  - 文件大小 **28,608,512 字节（27.28 MB）**，SHA256 `A73FADCB848CE2C9CD431C7DA6C85AB2D5EB3AE93E8971A3BA8A0845E90B0EA1`（对比 v0.2 的 28,060,160 字节增加 548,352 字节 / 约 535.5 KB）。
+- **浏览器端到端冒烟**：`$env:TGW_E2E_CHANNEL = 'msedge'; npm --prefix web run test:e2e` 对着最终构建的 `tgw.exe` 运行，**4/4 通过（47.1 秒）**（含 `dashboard.spec.ts` 2 项、`tasks.spec.ts` 1 项与 `projects.spec.ts` 1 项）。
+- 逐条 FR-201 至 FR-236 与 SC-201 至 SC-210 证据核对见 [规格质量清单](checklists/requirements.md)。
