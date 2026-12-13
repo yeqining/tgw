@@ -350,3 +350,42 @@ func mustScript(t *testing.T, s string) Script {
 	}
 	return parsed
 }
+
+func TestSubagentModelPlaceholder(t *testing.T) {
+	var models []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		models = append(models, body.Model)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	script := `[{"call":1},{"call":1,"model":"$subagent"},{"exit":0}]`
+	// 未设 CLAUDE_CODE_SUBAGENT_MODEL → 只调主模型 1 次
+	run(t, KindClaudeCode, script, Env{Key: "sk-k", Model: "main-m"}, srv)
+	if len(models) != 1 || models[0] != "main-m" {
+		t.Fatalf("未配子 agent 模型时应只调主模型 1 次，得到 %v", models)
+	}
+	// 设置 CLAUDE_CODE_SUBAGENT_MODEL → 先主模型、再子模型
+	models = nil
+	e := ReadEnv(func(k string) string {
+		switch k {
+		case "ANTHROPIC_BASE_URL":
+			return srv.URL
+		case "ANTHROPIC_AUTH_TOKEN":
+			return "sk-k"
+		case "ANTHROPIC_MODEL":
+			return "main-m"
+		case "CLAUDE_CODE_SUBAGENT_MODEL":
+			return "sub-m"
+		}
+		return ""
+	})
+	run(t, KindClaudeCode, script, e, srv)
+	if len(models) != 2 || models[0] != "main-m" || models[1] != "sub-m" {
+		t.Fatalf("配了子 agent 模型时应先调 main-m 再调 sub-m，得到 %v", models)
+	}
+}

@@ -29,6 +29,7 @@ type drillRunView struct {
 	StartedAt   int64  `json:"startedAt"`
 	FinishedAt  *int64 `json:"finishedAt"`
 	EndReason   string `json:"endReason"`
+	QuotaKind   string `json:"quotaKind"`
 	Resumed     bool   `json:"resumed"`
 	IsAutoRetry bool   `json:"isAutoRetry"`
 }
@@ -45,6 +46,9 @@ type drillTaskView struct {
 	State            string           `json:"state"`
 	Priority         string           `json:"priority"`
 	SessionID        *string          `json:"sessionId"`
+	NextRetryAt      *int64           `json:"nextRetryAt"`
+	WaitQuotaMS      int64            `json:"waitQuotaMs"`
+	YieldMS          int64            `json:"yieldMs"`
 	YieldingTo       *int64           `json:"yieldingTo"`
 	AutoRetryCount   int              `json:"autoRetryCount"`
 	ManualRetryCount int              `json:"manualRetryCount"`

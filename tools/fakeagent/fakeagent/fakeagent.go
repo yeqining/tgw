@@ -40,7 +40,8 @@ func (k Kind) Valid() bool { return k == KindClaudeCode || k == KindCodex }
 type Step struct {
 	// Call 表示用环境变量里的接入地址与 Key 调用网关 N 次。
 	Call int `json:"call,omitempty"`
-	// Model 指定这次调用用的模型名；为空时取 ANTHROPIC_MODEL。用来模拟子 agent 用另一个模型名。
+	// Model 指定这次调用用的模型名；为空时取 ANTHROPIC_MODEL；为 "$subagent" 时取 CLAUDE_CODE_SUBAGENT_MODEL
+	// （未设置则跳过这步调用，用来按环境变量真实反映子 agent 档是否启用，见 SC-116）。
 	Model string `json:"model,omitempty"`
 	// Exit 表示以该退出码结束进程。nil 表示这步不退出。
 	Exit *int `json:"exit,omitempty"`
@@ -106,6 +107,8 @@ type Env struct {
 	RunID string
 	// Model 是父 agent 的模型名（ANTHROPIC_MODEL）。
 	Model string
+	// SubagentModel 是子 agent 的模型名（CLAUDE_CODE_SUBAGENT_MODEL），未配置时为空。
+	SubagentModel string
 	// Protocol 决定调用哪个端点：anthropic（默认）或 openai。TGW_FAKE_PROTOCOL。
 	Protocol string
 	// SessionDir 是会话记录的目录（TGW_FAKE_SESSION_DIR）；为空时 remember / recall 什么都不做。
@@ -128,6 +131,7 @@ func ReadEnv(getenv func(string) string) Env {
 	e.BaseURL = firstNonEmpty(getenv("ANTHROPIC_BASE_URL"), getenv("OPENAI_BASE_URL"), getenv("TGW_BASE_URL"))
 	e.Key = firstNonEmpty(getenv("ANTHROPIC_AUTH_TOKEN"), getenv("ANTHROPIC_API_KEY"), getenv("TGW_AGENT_KEY"), getenv("OPENAI_API_KEY"))
 	e.Model = getenv("ANTHROPIC_MODEL")
+	e.SubagentModel = getenv("CLAUDE_CODE_SUBAGENT_MODEL")
 	// Claude Code 的写法：ANTHROPIC_CUSTOM_HEADERS="X-TGW-Task-Run: <id>"（可多行、可带其他请求头）
 	for _, line := range strings.Split(getenv("ANTHROPIC_CUSTOM_HEADERS"), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
@@ -223,8 +227,17 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 		if st.UnlessResume && r.isResume() {
 			continue
 		}
-		for n := 0; n < st.Call; n++ {
-			if err := r.callGateway(ctx, st.Model); err != nil {
+		callModel := st.Model
+		callCount := st.Call
+		if callModel == "$subagent" {
+			if r.Env.SubagentModel == "" {
+				callCount = 0
+			} else {
+				callModel = r.Env.SubagentModel
+			}
+		}
+		for n := 0; n < callCount; n++ {
+			if err := r.callGateway(ctx, callModel); err != nil {
 				fmt.Fprintf(r.Err, "fakeagent: 第 %d 步调用网关失败：%v\n", i+1, err)
 				return 1, err
 			}
