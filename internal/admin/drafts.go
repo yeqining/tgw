@@ -106,7 +106,23 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 	} else if *agentID <= 0 {
 		agentID = nil
 	}
-	d, err := a.Store.CreateDraft(ctx, proj.ID, req.SpecSessionID, store.DraftInput{
+	specSessionID := req.SpecSessionID
+	if specSessionID != nil {
+		if *specSessionID <= 0 {
+			specSessionID = nil
+		} else {
+			sp, err := a.Store.GetSpec(ctx, *specSessionID)
+			if err != nil {
+				writeError(w, http.StatusUnprocessableEntity, "invalid", "指定的规范会话不存在")
+				return
+			}
+			if sp.ProjectID != proj.ID {
+				writeError(w, http.StatusUnprocessableEntity, "invalid", "指定的规范会话不属于该项目")
+				return
+			}
+		}
+	}
+	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{
 		Title:      req.Title,
 		UserPrompt: prompt,
 		Priority:   priority,
@@ -348,6 +364,9 @@ func appendAttachmentsToPrompt(prompt string, atts []*model.TaskAttachment, l *w
 	}
 	var lines []string
 	for _, att := range atts {
+		if !workspace.AttachmentExists(l, att.RelPath) {
+			continue
+		}
 		abs, err := workspace.AttachmentAbsPath(l, att.RelPath)
 		if err != nil {
 			continue

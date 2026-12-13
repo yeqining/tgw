@@ -961,3 +961,94 @@ func TestV3AttachmentTaskOwnership(t *testing.T) {
 		t.Errorf("本项目 taskId 应返回 201，得到 %d %s", rOK.Status, rOK.Body)
 	}
 }
+
+// TestV3DraftSpecOwnershipAndMissingAttachment 验证：
+// 1) 新建草稿时 specSessionId 必须属于当前项目；
+// 2) 草稿绑定的附件若已被清理消失，转正后的提示词不应引用失效的附件路径。
+func TestV3DraftSpecOwnershipAndMissingAttachment(t *testing.T) {
+	v := newV3Env(t)
+	gid := v.addBasicGroup()
+	ag := v.AddFakeAgent(gid, FakeAgentOptions{
+		Name:   "draft-check-agent",
+		Script: script(map[string]any{"exit": 0}),
+	})
+	dirA := makeProjectDir(t, false, false, "001-a")
+	dirB := makeProjectDir(t, false, false, "001-b")
+
+	var projA, projB struct {
+		ID int64 `json:"id"`
+	}
+	v.decode(v.API(http.MethodPost, "/api/projects", map[string]any{"name": "草稿A", "cwd": dirA, "defaultAgentId": ag}), &projA)
+	v.decode(v.API(http.MethodPost, "/api/projects", map[string]any{"name": "草稿B", "cwd": dirB, "defaultAgentId": ag}), &projB)
+
+	// 给项目 B 导入一个规范会话
+	var specB struct {
+		ID int64 `json:"id"`
+	}
+	rImp := v.API(http.MethodPost, fmt.Sprintf("/api/projects/%d/specs", projB.ID), map[string]any{
+		"mode":     "import",
+		"title":    "B规范",
+		"specPath": filepath.Join(dirB, "specs", "001-b", "spec.md"),
+	})
+	if rImp.Status != http.StatusCreated {
+		t.Fatalf("导入 B 规范失败：%d %s", rImp.Status, rImp.Body)
+	}
+	v.decode(rImp, &specB)
+
+	// 在项目 A 里用项目 B 的 specSessionId 建草稿 → 应返回 422
+	rBad := v.API(http.MethodPost, fmt.Sprintf("/api/projects/%d/drafts", projA.ID), map[string]any{
+		"title":         "跨项目草稿",
+		"prompt":        "测试内容",
+		"specSessionId": specB.ID,
+		"noSpec":        true,
+	})
+	if rBad.Status != http.StatusUnprocessableEntity {
+		t.Errorf("跨项目 specSessionId 应返回 422，得到 %d %s", rBad.Status, rBad.Body)
+	}
+
+	// 正常建草稿 + 上传附件 + 清理项目缓存删掉附件文件 → 转正任务提示词不应出现已删除附件
+	var dr struct {
+		ID int64 `json:"id"`
+	}
+	rDr := v.API(http.MethodPost, fmt.Sprintf("/api/projects/%d/drafts", projA.ID), map[string]any{
+		"title":  "带附件草稿",
+		"prompt": "实现某项功能",
+		"noSpec": true,
+	})
+	if rDr.Status != http.StatusCreated {
+		t.Fatalf("创建草稿失败：%d %s", rDr.Status, rDr.Body)
+	}
+	v.decode(rDr, &dr)
+
+	rAtt := v.uploadMultipart(fmt.Sprintf("/api/projects/%d/attachments", projA.ID), "file", "gone.png", []byte("PNG"),
+		map[string]string{"draftId": fmt.Sprint(dr.ID)})
+	if rAtt.Status != http.StatusCreated {
+		t.Fatalf("上传草稿附件失败：%d %s", rAtt.Status, rAtt.Body)
+	}
+	// 清空项目 A 的 .tmp，附件物理文件被删除
+	if rCl := v.API(http.MethodPost, "/api/system/cache/clean", map[string]any{"projectId": projA.ID}); rCl.Status != http.StatusOK {
+		t.Fatalf("清理缓存失败：%d %s", rCl.Status, rCl.Body)
+	}
+	// 转正调度
+	rDisp := v.API(http.MethodPost, fmt.Sprintf("/api/projects/%d/drafts/dispatch", projA.ID), map[string]any{
+		"draftIds": []int64{dr.ID},
+	})
+	if rDisp.Status != http.StatusAccepted {
+		t.Fatalf("转正失败：%d %s", rDisp.Status, rDisp.Body)
+	}
+	var disp struct {
+		Items []struct {
+			ID int64 `json:"id"`
+		} `json:"items"`
+	}
+	v.decode(rDisp, &disp)
+	v.WaitState(disp.Items[0].ID, model.TaskDone)
+
+	var pr struct {
+		FullPrompt string `json:"fullPrompt"`
+	}
+	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/tasks/%d/prompt", disp.Items[0].ID), nil), &pr)
+	if strings.Contains(pr.FullPrompt, "gone.png") {
+		t.Errorf("已被清理的附件不应再注入任务提示词：%s", pr.FullPrompt)
+	}
+}
