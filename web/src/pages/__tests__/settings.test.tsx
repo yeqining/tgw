@@ -189,8 +189,6 @@ describe('设置页', () => {
     fireEvent.change(await screen.findByLabelText('等待额度上限（小时）'), { target: { value: '1' } });
     fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
 
-    expect(
-      await screen.findByText('schedule.quotaWaitMaxMs 必须 ≥ retryIntervalMs 的 2 倍'),
-    ).toBeInTheDocument();
+    expect(await screen.findByText('schedule.quotaWaitMaxMs 必须 ≥ retryIntervalMs 的 2 倍')).toBeInTheDocument();
   });
 });

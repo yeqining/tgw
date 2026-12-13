@@ -182,12 +182,7 @@ function TaskSubmitForm({
           </Typography.Text>
           <Space size={6} wrap>
             {cwds.map((dir) => (
-              <Button
-                key={dir}
-                size="small"
-                className="mono"
-                onClick={() => form.setFieldValue('cwd', dir)}
-              >
+              <Button key={dir} size="small" className="mono" onClick={() => form.setFieldValue('cwd', dir)}>
                 {dir}
               </Button>
             ))}

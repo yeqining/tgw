@@ -41,9 +41,7 @@ async function ensureUpstreamAndGroup(page: Page) {
     .click();
   await groupDrawer.getByLabel('该上游用哪个模型', { exact: true }).first().click();
   await page
-    .locator(
-      `.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${UPSTREAM_MODEL}"]`,
-    )
+    .locator(`.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${UPSTREAM_MODEL}"]`)
     .click();
   await groupDrawer.getByRole('button', { name: named('保存') }).click();
   await expect(groupDrawer).toBeHidden();

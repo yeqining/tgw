@@ -48,12 +48,7 @@ export type EventType =
 
 /** GET /api/stream 推送的事件名（契约第 11 节；v0.2 增加 tasks.changed）。 */
 export type StreamEventName =
-  | 'runtime.changed'
-  | 'calls.changed'
-  | 'thresholds.changed'
-  | 'config.changed'
-  | 'tasks.changed'
-  | 'ping';
+  'runtime.changed' | 'calls.changed' | 'thresholds.changed' | 'config.changed' | 'tasks.changed' | 'ping';
 
 // ---------------------------------------------------------------------------
 // 会话与统计
@@ -590,28 +585,14 @@ export type SettingsInput = Partial<Settings>;
 // ---------------------------------------------------------------------------
 
 export type TaskState =
-  | 'queued'
-  | 'running'
-  | 'waiting_quota'
-  | 'yielding'
-  | 'paused'
-  | 'done'
-  | 'failed'
-  | 'cancelled';
+  'queued' | 'running' | 'waiting_quota' | 'yielding' | 'paused' | 'done' | 'failed' | 'cancelled';
 
 export type TaskPriority = 'high' | 'medium' | 'low';
 
 export type TaskEventSource = 'auto' | 'user' | 'restart';
 
 export type TaskRunEndReason =
-  | 'success'
-  | 'quota'
-  | 'agent_failed'
-  | 'timeout'
-  | 'paused'
-  | 'yielded'
-  | 'cancelled'
-  | 'restart';
+  'success' | 'quota' | 'agent_failed' | 'timeout' | 'paused' | 'yielded' | 'cancelled' | 'restart';
 
 export type TaskQuotaKind = 'key_threshold' | 'no_upstream' | 'upstream_quota';
 

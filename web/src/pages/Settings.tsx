@@ -485,7 +485,8 @@ function SettingsForm({ initial, onSaved }: FormProps) {
 
       <Card size="small" title="调度" style={{ marginBottom: 16 }}>
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
-          长任务调度器的运行参数（规格 FR-135、FR-136）。修改并发数、提示词模板等只对之后启动或受理的任务生效，不终止已在运行的执行。
+          长任务调度器的运行参数（规格
+          FR-135、FR-136）。修改并发数、提示词模板等只对之后启动或受理的任务生效，不终止已在运行的执行。
         </Typography.Paragraph>
         <Row gutter={16}>
           <Col xs={24} md={12}>
@@ -546,8 +547,8 @@ function SettingsForm({ initial, onSaved }: FormProps) {
           extra={
             <Space size={8} wrap style={{ marginTop: 4 }}>
               <span>
-                任务受理时展开并固定；修改只对之后受理的任务生效。<code>{'{{subagent}}'}</code>{' '}
-                占位符在 agent 配置了子 agent 档时展开为子 agent 指示，否则展开为空。
+                任务受理时展开并固定；修改只对之后受理的任务生效。<code>{'{{subagent}}'}</code> 占位符在 agent 配置了子
+                agent 档时展开为子 agent 指示，否则展开为空。
               </span>
               <Button
                 size="small"

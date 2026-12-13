@@ -73,11 +73,7 @@ function TaskDetailBody({ taskId, onChanged }: { taskId: number; onChanged?: () 
   const { run, busy } = useAction();
   const { message } = App.useApp();
   const [tailLines, setTailLines] = useState(200);
-  const res = useResource(
-    () => api.getTask(taskId, tailLines),
-    [taskId, tailLines],
-    ['tasks.changed', 'reconnected'],
-  );
+  const res = useResource(() => api.getTask(taskId, tailLines), [taskId, tailLines], ['tasks.changed', 'reconnected']);
 
   const detail = res.data;
 
@@ -105,10 +101,13 @@ function TaskDetailBody({ taskId, onChanged }: { taskId: number; onChanged?: () 
     });
 
   const handleRetry = (t: Task) =>
-    run(async () => {
-      await api.retryTask(t.id);
-      afterAction();
-    }, t.state === 'waiting_quota' ? '已发起立即重试' : '已重新排队');
+    run(
+      async () => {
+        await api.retryTask(t.id);
+        afterAction();
+      },
+      t.state === 'waiting_quota' ? '已发起立即重试' : '已重新排队',
+    );
 
   const handleCancel = (t: Task) =>
     run(async () => {
@@ -287,7 +286,15 @@ function TaskDetailContent({
   return (
     <Space direction="vertical" size={14} style={{ width: '100%' }}>
       {/* 标题、状态与操作 */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          gap: 12,
+          flexWrap: 'wrap',
+        }}
+      >
         <div>
           <Space size={6} wrap style={{ marginBottom: 4 }}>
             <Tag color={TASK_STATE_COLOR[detail.state]}>{TASK_STATE_LABEL[detail.state]}</Tag>
@@ -447,9 +454,7 @@ function TaskDetailContent({
                 <Typography.Text className="mono" style={{ fontSize: 12 }}>
                   {detail.specPath || '—'}
                 </Typography.Text>
-                {detail.specModifiedAt && (
-                  <Tag color="warning">执行期间被修改（{fmtTime(detail.specModifiedAt)}）</Tag>
-                )}
+                {detail.specModifiedAt && <Tag color="warning">执行期间被修改（{fmtTime(detail.specModifiedAt)}）</Tag>}
               </Space>
             ),
           },

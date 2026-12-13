@@ -61,12 +61,4 @@ export const taskCalls = {
   patchTaskPriority: (id: number, priority: TaskPriority) => apiPatch<Task>(`/tasks/${id}`, { priority }),
 };
 
-export type {
-  ScheduleSettings,
-  Task,
-  TaskDetail,
-  TaskListQuery,
-  TaskPriority,
-  TaskPromptView,
-  TaskSubmitInput,
-};
+export type { ScheduleSettings, Task, TaskDetail, TaskListQuery, TaskPriority, TaskPromptView, TaskSubmitInput };
