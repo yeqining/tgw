@@ -13,12 +13,14 @@ import Groups from './pages/Groups';
 import Keys from './pages/Keys';
 import Overview from './pages/Overview';
 import Settings from './pages/Settings';
+import Tasks from './pages/Tasks';
 import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
 import './styles.css';
 
 const MENU = [
   { key: '/', label: '总览' },
+  { key: '/tasks', label: '任务' },
   { key: '/agents', label: 'agent' },
   { key: '/groups', label: 'Token组' },
   { key: '/upstreams', label: '上游' },
@@ -84,6 +86,7 @@ function Shell() {
         >
           <Routes>
             <Route path="/" element={<Overview />} />
+            <Route path="/tasks" element={<Tasks />} />
             <Route path="/agents" element={<Agents />} />
             <Route path="/upstreams" element={<Upstreams />} />
             <Route path="/groups" element={<Groups />} />

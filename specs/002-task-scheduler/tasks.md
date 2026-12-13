@@ -256,7 +256,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
   **完成（2026-12-12 核对）**：在 `internal/admin/records.go` 的 `putSettings` 里，没有另起 `settings.go`。校验失败 422 `schedule_invalid`（消息带 `schedule.` 前缀）；保存后调用 `Reconfigure`；`config.changed` 的 `type` 是 `settings`。回归：`TestV2ScheduleSettings`。**出入**：合同第 3 节写的是「给了 `schedule` 就整体替换」，第一版实现是拿旧值垫底再解码——请求体里没带的字段会悄悄留在旧值上。已改成从零值解码：只发一个字段时其余字段是零值，模板为空过不了校验，返回 422。v0.1 的五个组（`listen`、`health` 等）仍然是旧值上合并，这次没动它们——那是已发布的行为，合同也没写过组内只发一部分字段会怎样。另：字段类型不对（例如 `maxConcurrent` 给字符串）返回的是 400 `bad_settings`（v0.1 对坏请求体的统一码），不是 `schedule_invalid`。
 - [x] T151 [P] [US4] 前端接口层 `web/src/api/tasks.ts`、`web/src/api/agents.ts`、`web/src/api/index.ts` 订阅 `tasks.changed`；`web/src/lib/labels.ts` 增加任务状态与优先级的中文名；`web/src/lib/format.ts` 增加时长格式（已运行、已等待、已让路）
   **完成（2026-12-13）**：新增 `web/src/api/tasks.ts` 并入 `api`；`types.ts` 与 `stream.ts` 加入 `tasks.changed`、`ScheduleSettings` 与任务类型；`client.ts` 的 `buildQuery` 支持同名重复参数、`ApiError` 解析 `guide`/`candidates`/`agents`；`labels.ts` 补任务状态/优先级/执行结束原因与 `SOURCE_LABEL.restart`；`format.ts` 补 `fmtElapsed` 与 `taskDurationSummary`。回归：`stream.test.tsx`、`lib/__tests__/tasks.test.ts`、`settings.test.tsx` 与 `tsc -b`/`lint` 通过。
-- [ ] T152 [P] [US4] 任务看板页 `web/src/pages/Tasks.tsx`：八列（排队中、执行中、等待额度、让路中、已暂停、已完成、失败、已取消），每张卡片显示标题、优先级、agent、已运行或已等待的时长、token 用量、自动与手动重试次数；卡片上的操作按钮（暂停、继续、重试、取消）与优先级下拉；筛选栏与「显示已完成」开关；「全部暂停」开关放在页面顶部。组件测试 `web/src/pages/__tests__/tasks.test.tsx`（按状态分到正确的列；`effectivePriority` 的显示；让路中的卡片显示「在给任务 #N 让路」；「全部暂停」的开关调用接口）
+- [x] T152 [P] [US4] 任务看板页 `web/src/pages/Tasks.tsx`：八列（排队中、执行中、等待额度、让路中、已暂停、已完成、失败、已取消），每张卡片显示标题、优先级、agent、已运行或已等待的时长、token 用量、自动与手动重试次数；卡片上的操作按钮（暂停、继续、重试、取消）与优先级下拉；筛选栏与「显示已完成」开关；「全部暂停」开关放在页面顶部。组件测试 `web/src/pages/__tests__/tasks.test.tsx`（按状态分到正确的列；`effectivePriority` 的显示；让路中的卡片显示「在给任务 #N 让路」；「全部暂停」的开关调用接口）
+  **完成（2026-12-13）**：`web/src/pages/Tasks.tsx` 并接入 `App.tsx` 菜单与 `/tasks` 路由；八列横向看板、页顶「全部暂停」开关与「提交任务」入口、筛选栏与「显示已完成」开关、每张卡片完整指标与操作、实时订阅 `tasks.changed`。回归：`web/src/pages/__tests__/tasks.test.tsx`（5/5 通过）。
 - [x] T153 [P] [US4] 任务详情抽屉 `web/src/components/TaskDetail.tsx`：任务描述、优先级、agent、规格文档路径（及执行期间是否被修改）、状态变化历史（时间、从什么变成什么、原因、自动或人工）、每次执行的起止时间与结果（标明是否自动重试）、累计 token 用量、发给 agent 的完整提示词（掩码后）、最近一次执行的输出（可刷新）。**事件来源有三类**：自动、人工、重启（`source = restart`，data-model 2.5 节）——重启导致的回排队不要显示成「自动重试」；`fromState` 与 `toState` 相同的事件（如「会话已丢失，重新开始」）照常列出。组件测试 `web/src/components/__tests__/taskDetail.test.tsx`（含：来源为 `restart` 的事件显示「重启」）
   **完成（2026-12-13）**：`web/src/components/TaskDetail.tsx`；含 `source = restart` 显示「重启」、`fromState === toState` 照常列出、让路横幅、规格修改标记、无规格警告、完整提示词与可刷新输出、抽屉内操作按钮。回归：`web/src/components/__tests__/taskDetail.test.tsx`（4/4 通过）。
 - [x] T154 [P] [US4] 看板里创建任务的入口 `web/src/components/TaskSubmitDrawer.tsx`：工作目录只能从 `GET /api/tasks/cwds` 返回的列表里选或手填路径，**不提供目录树浏览**（FR-138）；优先级、agent、规格文档路径、「跳过规格文档」复选框（勾选后出现醒目提示）；提交后打开该任务的详情。组件测试
@@ -289,7 +290,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
   **完成（2026-12-13）**：`FindSpec` 在 `internal/scheduler/submit.go`（`TestFindSpec`）；`internal/cli/guide.go` 提供 `FormatSpecMissing` 与 `FormatSpecAmbiguous`（指引不按 agent 区分，统一使用 `scheduler.SpecGuide` 的斜杠命令，见 T120 出入；回归 `internal/cli/guide_test.go`）。
 - [x] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 9）
   **完成（2026-12-13）**：受理时记下规格文档 `ModTime` 基准（`recordSpecBaseline`）；每次开始新执行（`launch`）及单次执行收尾前（`conclude`）比较修改时间，变化时同事务写 `spec_modified_at` 与「规格文档在执行期间被修改」事件并通知看板，任务继续执行不被打断；回归：`TestSpecModifiedDetectedAcrossRuns`（做过变异检查：去掉两处检测后两个子用例均精确报错）。
-- [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 8）。并入 T152、T153
+- [x] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 8）。并入 T152、T153
+  **完成（2026-12-13）**：已并入 `web/src/pages/Tasks.tsx`（任务卡片 `<Tag color="warning">无规格文档</Tag>`）与 `web/src/components/TaskDetail.tsx`（标签 + 醒目警告横幅）；回归见 `tasks.test.tsx` 与 `taskDetail.test.tsx`。
 
 **Checkpoint**: T157、T158 通过；`tgw task submit` 在没有规格文档的目录下给出引导；任务详情里能核对实际发送的提示词
 
