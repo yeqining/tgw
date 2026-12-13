@@ -49,7 +49,8 @@ func run() int {
 		return cli.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
 	}
 
-	dataDirFlag := flag.String("data-dir", "", "数据目录（也可用环境变量 "+config.EnvDataDir+"）")
+	// v0.3：未指定数据目录时用默认布局（tgw.exe 同级的 .tgw 与 .tmp），见 layout.go。
+	dataDirFlag := flag.String("data-dir", "", "兼容布局的数据目录（也可用环境变量 "+config.EnvDataDir+"）；不指定时用 tgw.exe 同级的 .tgw")
 	showVersion := flag.Bool("version", false, "打印版本后退出")
 	flag.Parse()
 	if *showVersion {
@@ -60,18 +61,21 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dataDir, err := config.ResolveDataDir(*dataDirFlag)
+	layout, err := resolveLayout(*dataDirFlag, os.Getenv(config.EnvDataDir))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	logFile := newLogger(dataDir)
+	logFile := newLogger(layout.LogsDir)
 	defer logFile.Close()
 	slog.SetDefault(logFile.logger)
-	slog.Info("TGW 启动", "version", Version, "dataDir", dataDir)
+	if layout.MigratedFrom != "" {
+		slog.Info("已把旧数据目录的库复制到新布局", "from", layout.MigratedFrom, "to", layout.DBDir)
+	}
+	slog.Info("TGW 启动", "version", Version, "dataDir", layout.TgwDir, "dbDir", layout.DBDir, "tmpDir", layout.TmpDir, "compat", layout.Overridden)
 
 	// 同一个数据目录只允许一个实例，避免两个进程同时改阈值计数与健康状态。
-	release, err := acquireInstance(dataDir)
+	release, err := acquireInstance(layout.TgwDir)
 	if err != nil {
 		slog.Error("无法启动：这个数据目录已被另一个实例使用", "err", err)
 		fmt.Fprintln(os.Stderr, "无法启动：这个数据目录已被另一个 TGW 实例使用。请先关闭那个实例。")
@@ -79,13 +83,13 @@ func run() int {
 	}
 	defer release()
 
-	masterKey, err := crypto.LoadOrCreateMasterKey(dataDir)
+	masterKey, err := crypto.LoadOrCreateMasterKey(layout.DBDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	clock := model.Real()
-	st, err := store.Open(ctx, dataDir, clock, masterKey)
+	st, err := store.Open(ctx, layout.DBDir, clock, masterKey)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -149,10 +153,11 @@ func run() int {
 	// 再启动 HTTP 服务，最后起调度事件循环（第一轮调度立即启动的 agent 可马上连上本进程网关）。
 	// 放在监听成功之后——agent 要用本进程的接入地址（BaseURL），且监听失败时程序就要退出。
 	// api.GatewayBaseURL 此刻读的是 EffectiveListen（上面刚设过），即本进程实际监听的地址。
+	// DataDir 传数据根目录：调度器按 <DataDir>/agents/<名字>/config 定位各 agent 的隔离配置目录。
 	taskSched := scheduler.New(scheduler.Options{
 		Store:   st,
 		Clock:   clock,
-		DataDir: dataDir,
+		DataDir: layout.TgwDir,
 		BaseURL: api.GatewayBaseURL(),
 		Notify:  api.NotifyTask,
 	})
