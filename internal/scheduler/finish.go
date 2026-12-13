@@ -148,6 +148,10 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	// 放在状态迁移之前，使事件记录在 running 阶段且不打断任务完成。
 	s.checkSpecModified(ctx, t)
 
+	// 在事务之前记下单调读数：事务提交本身会耗时数毫秒，若在事务提交之后才读 Mono，
+	// 就会让 quotaEntered 比事务里写的 state_since 晚几毫秒，定时器到期时墙钟已到但单调时长仍差几毫秒。
+	enterMono := s.clock.Mono()
+
 	// 一次事务：结束执行记录 + 迁移任务 + 累计用量 + 会话标识（data-model.md 第 5 节：迁移与字段修改、事件插入同一个事务）
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{
@@ -179,7 +183,7 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	}
 	if next == model.TaskWaitingQuota {
 		// 记下进入等待额度的单调读数（时钟回拨的保守判断用）
-		s.quotaEntered[t.ID] = s.clock.Mono()
+		s.quotaEntered[t.ID] = enterMono
 		// 让路的第二步（FR-141）：阻塞任务被启动后再次因额度不足被打断 → 暂停低优先级的执行，至多一次
 		if ex.wasBlocked {
 			s.pauseForBlocker(t.ID)

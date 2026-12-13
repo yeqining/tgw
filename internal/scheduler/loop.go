@@ -61,13 +61,15 @@ func (s *Scheduler) pass() {
 drained:
 	s.schedule = s.loadSchedule()
 	s.applyIntervalChange()
-	s.computeNextWake()
 	s.promoteDue()
 	s.expireQuotaWait()
 	s.applyYield(nil)
 	s.checkTimeouts()
 	s.pickAndStart()
 	s.pruneQuotaEnter()
+	// 在本轮所有状态迁移（到期推进、让路解除回 waiting_quota 等）全部落库之后再算下次唤醒时刻，
+	// 既避免为已离开的任务设定时器，也确保刚回 waiting_quota 或被单调时钟保守留下的任务都能按时醒来。
+	s.computeNextWake()
 	s.armTimer()
 }
 

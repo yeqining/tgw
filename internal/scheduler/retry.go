@@ -9,8 +9,8 @@ import (
 )
 
 // computeNextWake 算出下一次需要「因为时间到了」而醒来的墙钟时刻：等待额度任务里最早的
-// next_retry_at、以及最早一个会达到等待上限的时刻，取小者。没有等待额度的任务时为 -1。
-// 在每轮调度开始时调用（promoteDue 之前），armTimer 用它设定时器。
+// next_retry_at（若墙钟已到但单调时长未满则取单调到期时刻）、以及最早一个会达到等待上限的时刻，
+// 取小者。没有等待额度的任务时为 -1。在每轮迁移全部完成之后、armTimer 之前调用。
 func (s *Scheduler) computeNextWake() {
 	s.nextWake = -1
 	active, err := s.store.ActiveTasks(context.Background())
@@ -18,13 +18,28 @@ func (s *Scheduler) computeNextWake() {
 		return
 	}
 	now := s.clock.Now()
+	mono := s.clock.Mono()
+	interval := time.Duration(s.schedule.RetryIntervalMS) * time.Millisecond
 	for _, t := range active {
 		if t.State != model.TaskWaitingQuota {
 			continue
 		}
-		if t.NextRetryAt != nil && *t.NextRetryAt > now {
-			v := *t.NextRetryAt
-			s.nextWake = minWake(s.nextWake, v)
+		if t.NextRetryAt != nil {
+			wake := *t.NextRetryAt
+			// 墙钟到达 next_retry_at 但单调时长尚未满重试间隔时（例如系统时间微前跳），
+			// 下次唤醒按单调剩余时长向上取整到毫秒，避免错过重试直到等待上限。
+			if entered, ok := s.quotaEntered[t.ID]; ok {
+				if left := interval - (mono - entered); left > 0 {
+					monoWake := now + int64((left+time.Millisecond-1)/time.Millisecond)
+					if monoWake > wake {
+						wake = monoWake
+					}
+				}
+			}
+			if wake <= now {
+				wake = now + 1
+			}
+			s.nextWake = minWake(s.nextWake, wake)
 		}
 		// 达到等待上限的时刻：再等 (上限 − 已累计) 这么久
 		remain := s.schedule.QuotaWaitMaxMS - t.WaitQuotaMS - (now - t.StateSince)

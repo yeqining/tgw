@@ -474,6 +474,47 @@ func TestRetryIntervalRejected(t *testing.T) {
 	}
 }
 
+// TestRetryMonoSkewStillArmsTimer 回归真实进程演练暴露的定时漏洞：
+// 墙钟到达 next_retry_at 时若单调时钟还差几毫秒（例如事务耗时或系统时间微前跳），
+// promoteDue 按保守策略跳过本次重试，但下一轮定时器仍必须设在单调时钟满的那一刻，
+// 绝不能因为 next_retry_at <= now 就漏设而睡死到等待上限（12 小时）。
+func TestRetryMonoSkewStillArmsTimer(t *testing.T) {
+	ts := newTestSched(t)
+	if err := ts.setSchedule(shortIntervals); err != nil {
+		t.Fatal(err)
+	}
+	ts.Start()
+	task := ts.submit("a", model.TaskMedium)
+	ts.Drain()
+	ts.quotaExit("a")
+
+	got := ts.task(task.ID)
+	if got.State != model.TaskWaitingQuota || got.NextRetryAt == nil {
+		t.Fatalf("前置：应进入等待额度，得到 %s nextRetry=%v", got.State, got.NextRetryAt)
+	}
+	// 单调时钟只走 59.95 秒（还差 50ms），墙钟却微前跳 100ms 已越过 next_retry_at
+	ts.clock.Advance(time.Minute - 50*time.Millisecond)
+	ts.clock.SetWall(time.UnixMilli(*got.NextRetryAt + 50))
+	ts.Drain()
+
+	if st := ts.task(task.ID).State; st != model.TaskWaitingQuota {
+		t.Fatalf("单调时长还差 50ms，保守策略下应仍在 waiting_quota，得到 %s", st)
+	}
+	now := ts.clock.Now()
+	wantMax := now + 500 // 应设在约 now + 50ms，绝不是 10 分钟后的等待上限
+	if ts.sched.nextWake <= 0 || ts.sched.nextWake > wantMax {
+		t.Fatalf("墙钟已到但单调未满时，nextWake 仍应指向单调到期（约 %d），得到 %d（距今 %dms）",
+			now+50, ts.sched.nextWake, ts.sched.nextWake-now)
+	}
+
+	// 再过 50ms 单调时长满，立即启动重试
+	ts.clock.Advance(50 * time.Millisecond)
+	ts.Drain()
+	if st := ts.task(task.ID).State; st != model.TaskRunning {
+		t.Fatalf("单调时长满后应立即重试启动，得到 %s", st)
+	}
+}
+
 // hasArgPair 报告 args 里是否依次有 flag 与紧随其后的值 value。
 func hasArgPair(args []string, flag, value string) bool {
 	for i := 0; i+1 < len(args); i++ {
