@@ -168,8 +168,9 @@ export async function request<T>(method: string, path: string, options: RequestO
   const isWrite = WRITE_METHODS.has(method);
 
   for (let attempt = 1; ; attempt++) {
+    const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData;
     const headers: Record<string, string> = {};
-    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (options.body !== undefined && !isForm) headers['Content-Type'] = 'application/json';
     if (isWrite) headers[SESSION_HEADER] = (await fetchSession()).token;
 
     let res: Response;
@@ -177,7 +178,7 @@ export async function request<T>(method: string, path: string, options: RequestO
       res = await fetch(url, {
         method,
         headers,
-        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        body: options.body === undefined ? undefined : isForm ? (options.body as FormData) : JSON.stringify(options.body),
         signal: options.signal,
       });
     } catch (err) {
@@ -198,6 +199,9 @@ export async function request<T>(method: string, path: string, options: RequestO
 export const apiGet = <T>(path: string, query?: Record<string, QueryValue>) => request<T>('GET', path, { query });
 
 export const apiPost = <T>(path: string, body?: unknown, query?: Record<string, QueryValue>) =>
+  request<T>('POST', path, { body, query });
+
+export const apiPostForm = <T>(path: string, body: FormData, query?: Record<string, QueryValue>) =>
   request<T>('POST', path, { body, query });
 
 export const apiPatch = <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body });

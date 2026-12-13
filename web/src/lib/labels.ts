@@ -3,9 +3,12 @@
 
 import type {
   CallOutcome,
+  DraftStatus,
   EffectiveState,
   EventType,
   InboundProtocol,
+  SpecStatus,
+  TaskKind,
   TaskPriority,
   TaskQuotaKind,
   TaskRunEndReason,
@@ -155,6 +158,8 @@ export const OBJECT_TYPE_LABEL: Record<string, string> = {
   issued_key: '对外 Key',
   threshold: '阈值',
   settings: '设置',
+  project: '项目',
+  system_storage: '系统目录',
 };
 
 /** 配置变更事件的原因字段是动作名。 */
@@ -253,6 +258,42 @@ export const TASK_QUOTA_KIND_LABEL: Record<TaskQuotaKind, string> = {
   key_threshold: 'Key 阈值上限',
   upstream_quota: '上游配额耗尽',
   no_upstream: '暂无可用上游',
+};
+
+// ---------------------------------------------------------------------------
+// 项目工作区与 Spec Kit（v0.3）
+// ---------------------------------------------------------------------------
+
+export const SPEC_STATUS_LABEL: Record<SpecStatus, string> = {
+  generating: '生成中',
+  reviewing: '待审阅',
+  revising: '修订中',
+  confirmed: '已确认',
+  failed: '失败',
+};
+
+export const SPEC_STATUS_COLOR: Record<SpecStatus, string> = {
+  generating: 'processing',
+  reviewing: 'gold',
+  revising: 'processing',
+  confirmed: 'green',
+  failed: 'red',
+};
+
+export const DRAFT_STATUS_LABEL: Record<DraftStatus, string> = {
+  draft: '待调度',
+  dispatched: '已入队',
+};
+
+export const DRAFT_STATUS_COLOR: Record<DraftStatus, string> = {
+  draft: 'blue',
+  dispatched: 'green',
+};
+
+export const TASK_KIND_LABEL: Record<TaskKind, string> = {
+  normal: '普通任务',
+  spec_gen: '生成规范',
+  spec_revise: '修订规范',
 };
 
 /** 全部调用结果，供筛选下拉用。 */

@@ -2,6 +2,8 @@
 
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from './client';
 import { agentCalls } from './agents';
+import { projectCalls } from './projects';
+import { systemCalls } from './system';
 import { taskCalls } from './tasks';
 import type {
   Call,
@@ -29,7 +31,7 @@ import type {
   UpstreamInput,
 } from './types';
 
-export { ApiError, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
+export { ApiError, apiPostForm, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
 export type { ApiError as ApiErrorType, RequestOptions } from './client';
 export { isRegistered, sameExe } from './agents';
 export { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SCHEDULE_SETTINGS } from './tasks';
@@ -41,14 +43,45 @@ export type {
   AgentProfile,
   AgentScanResult,
   AgentTier,
+  CleanCacheInput,
+  CleanCacheResult,
+  CreateDraftInput,
+  CreateRAGInput,
+  CreateSpecInput,
+  DraftStatus,
   GroupChoice,
+  MemoryFileInfo,
+  PatchDraftInput,
+  Project,
+  ProjectDetail,
+  ProjectInput,
+  ProjectInspectResult,
+  ProjectInspectSummary,
+  ProjectMemoryView,
+  ProjectPatchInput,
+  ProjectSpec,
+  ProjectSpecDetail,
+  ProjectTmpView,
+  PutStorageInput,
+  RAGDocument,
+  RAGDocumentDetail,
+  RAGSearchHit,
+  ReviseSpecInput,
   ScheduleSettings,
+  SpecFileContent,
+  SpecFileFound,
+  SpecStatus,
+  StorageDirView,
+  SystemStorageView,
   Task,
   TaskAgentRef,
+  TaskAttachment,
   TaskDetail,
+  TaskDraft,
   TaskErrorAgentRef,
   TaskEvent,
   TaskEventSource,
+  TaskKind,
   TaskListQuery,
   TaskPriority,
   TaskPromptView,
@@ -58,6 +91,7 @@ export type {
   TaskRunRef,
   TaskState,
   TaskSubmitInput,
+  UnassignedTmpView,
 } from './types';
 
 /** 时间常量（毫秒）。 */
@@ -141,4 +175,10 @@ export const api = {
 
   // 任务（v0.2）
   ...taskCalls,
+
+  // 项目工作区、Spec Kit、记忆与知识库（v0.3）
+  ...projectCalls,
+
+  // 系统目录配置与 .tmp 清理（v0.3）
+  ...systemCalls,
 };

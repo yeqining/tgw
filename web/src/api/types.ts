@@ -46,9 +46,16 @@ export type EventType =
   | 'config_changed'
   | 'probe_finished';
 
-/** GET /api/stream 推送的事件名（契约第 11 节；v0.2 增加 tasks.changed）。 */
+/** GET /api/stream 推送的事件名（契约第 11 节；v0.2 增加 tasks.changed；v0.3 增加 projects.changed 与 system.changed）。 */
 export type StreamEventName =
-  'runtime.changed' | 'calls.changed' | 'thresholds.changed' | 'config.changed' | 'tasks.changed' | 'ping';
+  | 'runtime.changed'
+  | 'calls.changed'
+  | 'thresholds.changed'
+  | 'config.changed'
+  | 'tasks.changed'
+  | 'projects.changed'
+  | 'system.changed'
+  | 'ping';
 
 // ---------------------------------------------------------------------------
 // 会话与统计
@@ -61,6 +68,8 @@ export interface Session {
   listenPort: number;
   isLoopback: boolean;
   restartRequired: boolean;
+  /** 需要重启生效的具体原因（监听地址/端口或 .tgw 数据目录路径修改）。 */
+  restartReasons?: string[];
   /** 监听地址来自启动参数（环境变量 TGW_LISTEN），而不是设置页。 */
   listenOverridden?: boolean;
 }
@@ -596,6 +605,9 @@ export type TaskRunEndReason =
 
 export type TaskQuotaKind = 'key_threshold' | 'no_upstream' | 'upstream_quota';
 
+/** 任务种类（v0.3）：普通开发任务、规范生成任务、规范修订任务。 */
+export type TaskKind = 'normal' | 'spec_gen' | 'spec_revise';
+
 export interface TaskAgentRef {
   id: number;
   name: string;
@@ -608,7 +620,7 @@ export interface TaskRunRef {
   isAutoRetry: boolean;
 }
 
-/** 列表里的任务对象（contracts/dashboard-api.md 1.2 节）。 */
+/** 列表里的任务对象（contracts/dashboard-api.md 1.2 节；v0.3 增加项目与规范关联字段）。 */
 export interface Task {
   id: number;
   title: string;
@@ -638,6 +650,14 @@ export interface Task {
   createdAt: number;
   /** 仅在 state === 'running' 时非空。 */
   currentRun: TaskRunRef | null;
+  /** 所属项目编号（v0.3）。 */
+  projectId?: number | null;
+  /** 所属项目名称（v0.3，服务端 join 填充）。 */
+  projectName?: string;
+  /** 所属规范会话编号（v0.3）。 */
+  specSessionId?: number | null;
+  /** 任务种类（v0.3）。 */
+  taskKind?: TaskKind;
 }
 
 /** 单次执行记录（contracts/dashboard-api.md 1.4 节）。 */
@@ -684,6 +704,8 @@ export interface TaskSubmitInput {
   specPath?: string;
   noSpec?: boolean;
   title?: string;
+  projectId?: number | null;
+  attachmentIds?: number[];
 }
 
 /** 任务列表筛选（GET /api/tasks）。 */
@@ -691,6 +713,7 @@ export interface TaskListQuery {
   state?: TaskState | TaskState[];
   priority?: TaskPriority | TaskPriority[];
   agentId?: number | number[];
+  projectId?: number;
   cwd?: string;
   q?: string;
   includeFinished?: boolean;
@@ -708,4 +731,275 @@ export interface TaskErrorAgentRef {
   id: number;
   name: string;
   kind: string;
+}
+
+// ---------------------------------------------------------------------------
+// 项目工作区、Spec Kit 闭环、记忆、RAG 与系统配置（v0.3）
+// ---------------------------------------------------------------------------
+
+export type SpecStatus = 'generating' | 'reviewing' | 'revising' | 'confirmed' | 'failed';
+export type DraftStatus = 'draft' | 'dispatched';
+
+export interface SpecFileFound {
+  dir: string;
+  specPath: string;
+  hasPlan: boolean;
+  hasTasks: boolean;
+}
+
+export interface ProjectInspectResult {
+  exists: boolean;
+  isDir: boolean;
+  normalizedCwd: string;
+  hasAgentsMd: boolean;
+  agentsMdPath: string;
+  hasSpecify: boolean;
+  specs: SpecFileFound[];
+}
+
+export interface ProjectInspectSummary {
+  exists: boolean;
+  hasAgentsMd: boolean;
+  agentsMdPath: string;
+  hasSpecify: boolean;
+  specCount: number;
+}
+
+export interface Project {
+  id: number;
+  uuid: string;
+  name: string;
+  cwd: string;
+  description: string;
+  defaultAgentId: number | null;
+  defaultPriority: TaskPriority;
+  maxConcurrent: number;
+  defaultPrompt: string;
+  createdAt: number;
+  updatedAt: number;
+  runningTasks: number;
+  activeTasks: number;
+  totalTasks: number;
+  draftCount: number;
+  memoryCount: number;
+  ragCount: number;
+  tmpBytes: number;
+  inspect: ProjectInspectSummary;
+}
+
+export interface ProjectSpec {
+  id: number;
+  projectId: number;
+  title: string;
+  requirement: string;
+  specDir: string;
+  specPath: string;
+  status: SpecStatus;
+  sessionId: string | null;
+  genTaskId: number | null;
+  confirmedAt: number | null;
+  failureReason: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProjectDetail extends Project {
+  inspectFull: ProjectInspectResult;
+  specs: ProjectSpec[];
+}
+
+export interface ProjectInput {
+  name: string;
+  cwd: string;
+  description?: string;
+  defaultAgentId?: number | null;
+  defaultPriority?: TaskPriority;
+  maxConcurrent?: number;
+  defaultPrompt?: string;
+}
+
+export interface ProjectPatchInput {
+  name?: string;
+  cwd?: string;
+  description?: string;
+  defaultAgentId?: number | null;
+  defaultPriority?: TaskPriority;
+  maxConcurrent?: number;
+  defaultPrompt?: string;
+}
+
+export interface SpecFileContent {
+  name: string;
+  path: string;
+  exists: boolean;
+  content: string;
+}
+
+export interface ProjectSpecDetail extends ProjectSpec {
+  files: SpecFileContent[];
+  genTask: Task | null;
+}
+
+export interface CreateSpecInput {
+  mode: 'generate' | 'import';
+  title?: string;
+  requirement?: string;
+  agentId?: number | null;
+  specPath?: string;
+}
+
+export interface ReviseSpecInput {
+  feedback: string;
+  agentId?: number | null;
+}
+
+export interface TaskDraft {
+  id: number;
+  projectId: number;
+  specSessionId: number | null;
+  sortOrder: number;
+  title: string;
+  userPrompt: string;
+  priority: TaskPriority;
+  agentId: number | null;
+  specPath: string | null;
+  noSpec: boolean;
+  status: DraftStatus;
+  taskId: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateDraftInput {
+  title: string;
+  prompt?: string;
+  userPrompt?: string;
+  priority?: TaskPriority;
+  agentId?: number | null;
+  specSessionId?: number | null;
+  specPath?: string | null;
+  noSpec?: boolean;
+}
+
+export interface PatchDraftInput {
+  title?: string;
+  prompt?: string;
+  userPrompt?: string;
+  priority?: TaskPriority;
+  agentId?: number | null;
+}
+
+export interface TaskAttachment {
+  id: number;
+  projectId: number | null;
+  draftId: number | null;
+  taskId: number | null;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+  existsOnDisk: boolean;
+  absPath: string;
+}
+
+export interface MemoryFileInfo {
+  name: string;
+  sizeBytes: number;
+  updatedAt: number;
+}
+
+export interface ProjectMemoryView {
+  memoryDir: string;
+  content: string;
+  files: MemoryFileInfo[];
+}
+
+export interface RAGDocument {
+  id: number;
+  projectId: number | null;
+  title: string;
+  fileName: string;
+  sizeBytes: number;
+  createdAt: number;
+  updatedAt: number;
+  scope: 'global' | 'project';
+  projectName: string;
+  preview: string;
+}
+
+export interface RAGDocumentDetail extends RAGDocument {
+  content: string;
+}
+
+export interface CreateRAGInput {
+  projectId?: number | null;
+  title: string;
+  fileName?: string;
+  content: string;
+}
+
+export interface RAGSearchHit {
+  doc: RAGDocument;
+  snippet: string;
+  rank: number;
+  projectName: string;
+}
+
+export interface StorageDirView {
+  key: string;
+  label: string;
+  path: string;
+  hidden: boolean;
+  sizeBytes: number;
+  fileCount: number;
+}
+
+export interface ProjectTmpView {
+  projectId: number | null;
+  uuid: string;
+  name: string;
+  sizeBytes: number;
+  fileCount: number;
+  activeRuns: number;
+}
+
+export interface UnassignedTmpView {
+  sizeBytes: number;
+  fileCount: number;
+  activeRuns: number;
+}
+
+export interface SystemStorageView {
+  tgwDir: string;
+  tmpDir: string;
+  exeDir: string;
+  tgwHidden: boolean;
+  tmpHidden: boolean;
+  dirs: StorageDirView[];
+  projects: ProjectTmpView[];
+  unassignedTmp: UnassignedTmpView;
+  totalTgwBytes: number;
+  totalTmpBytes: number;
+  migratedFrom: string;
+  dataDirOverridden: boolean;
+  pendingTgwDir: string;
+  restartRequired: boolean;
+  restartReasons: string[];
+}
+
+export interface PutStorageInput {
+  tgwDir?: string;
+  tmpDir?: string;
+}
+
+export interface CleanCacheInput {
+  projectId?: number;
+  all?: boolean;
+  unassigned?: boolean;
+}
+
+export interface CleanCacheResult {
+  freedBytes: number;
+  deletedFiles: number;
+  skippedActive: number;
 }

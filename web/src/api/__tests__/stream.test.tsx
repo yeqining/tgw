@@ -125,11 +125,21 @@ describe('实时变更的事件流', () => {
 
   it('订阅 tasks.changed 时能收到任务变更推送，且 ALL_SIGNALS 包含它', () => {
     expect(ALL_SIGNALS).toContain('tasks.changed');
+    expect(ALL_SIGNALS).toContain('projects.changed');
+    expect(ALL_SIGNALS).toContain('system.changed');
     const payloads: unknown[] = [];
-    const off = streamBus.on(['tasks.changed'], (_sig, data) => payloads.push(data));
+    const off = streamBus.on(['tasks.changed', 'projects.changed', 'system.changed'], (sig, data) =>
+      payloads.push({ sig, data }),
+    );
     try {
       act(() => FakeEventSource.instances[0].emit('tasks.changed', '{"taskIds":[7,8]}'));
-      expect(payloads).toEqual([{ taskIds: [7, 8] }]);
+      act(() => FakeEventSource.instances[0].emit('projects.changed', '{}'));
+      act(() => FakeEventSource.instances[0].emit('system.changed', '{}'));
+      expect(payloads).toEqual([
+        { sig: 'tasks.changed', data: { taskIds: [7, 8] } },
+        { sig: 'projects.changed', data: {} },
+        { sig: 'system.changed', data: {} },
+      ]);
     } finally {
       off();
     }
