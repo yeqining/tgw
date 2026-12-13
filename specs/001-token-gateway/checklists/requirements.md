@@ -70,7 +70,8 @@
 
 ### 验证结果（2026-12-05 至 12-06，任务 T082）
 
-实现之后按 quickstart.md 走了一遍。自动化部分全部通过；两处需要真实环境的地方没有执行，所以 T082 还没有勾选。
+实现之后按 quickstart.md 走了一遍。自动化部分全部通过。当时有两处需要真实环境的地方没有执行，所以 T082 没有勾选；
+其中 S9 已在 2026-12-11 补做并通过（下表已更新）。S11 里 WSL 与容器的可达性仍未验证（任务 T079），T082 因此仍未勾选。
 测量得到的数字记在 [spec.md](../spec.md) 的 Success Criteria 下方，演练的完整输出在 `research/drill-2026-12-05.txt`。
 
 | 场景 | 结果 | 依据 |
@@ -83,7 +84,7 @@
 | S6 流式中途失败 | 通过 | 演练 `TestS6MidstreamFailure` |
 | S7 全部成员不可用 | 通过 | 演练 `TestS7AllDown` |
 | S8 阈值 | 通过 | 演练 `TestS8Threshold`、`TestSC004ConcurrentLastQuota`（20 轮）、`TestSC005WindowReset`、`TestS8RestartPersistence` |
-| S9 Claude Code 接入 | **未执行** | 需要真实的 Claude Code 与真实的上游 Key（任务 T052） |
+| S9 Claude Code 接入 | 通过（2026-12-11 补做） | 真实 Claude Code 2.1.325 + 真实上游，人工走了一遍，记录在 [gateway.md](gateway.md) 的「S9 实测记录」（任务 T052）。2026-12-05 那一轮没有执行 |
 | S10 协议转换 | 通过 | 演练 `TestS10ProtocolConversion`；固定样本 `TestGoldenSamples`（16 份） |
 | S11 看板 | 部分通过 | 冒烟测试覆盖「只通过看板完成配置」「调用日志 5 秒内自动更新」「跨站写请求被拒绝」；演练 `TestListenAddressScope` 验证了监听范围（回环地址经本机其他地址连不上，`0.0.0.0` 可以）。**WSL 与容器里的可达性没有验证**（任务 T079）。「在设置页把冷却改为 5 秒后重复 S2」是用接口改的设置，没有从页面操作 |
 | S12 凭据不泄露 | 通过 | 集成测试 `TestNoCredentialLeak`（搜索数据目录里的全部文件）；冒烟测试检查页面与接口响应 |

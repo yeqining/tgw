@@ -4,14 +4,21 @@
 打包成 token group 对外提供一个 Key 和一个模型名；上游不可用时自动下架并切换、调用方无感知，恢复后自动上架；
 支持挂在上游和对外 Key 上的窗口阈值；全部配置与调用情况都在本机浏览器的看板里查看和操作。
 
+v0.2 在网关之上加了**长任务调度**：把本机已装的 coding agent（Claude Code、Codex）登记进 TGW，用命令行提交任务，
+TGW 负责启动 agent、额度不足时等待并续接会话、失败时自动重试，全部过程在看板的「任务」页查看。见下文「长任务调度」。
+
 ## 当前阶段
 
-规格、技术计划与任务清单已完成，程序已实现：单元测试、进程内集成测试、看板的组件测试与冒烟测试、端到端的故障演练都已通过。
-验收用的测量结果记在 [spec.md](specs/001-token-gateway/spec.md) 的 Success Criteria 下方（「实测记录」），完整输出在
-[`research/drill-2026-12-05.txt`](specs/001-token-gateway/research/drill-2026-12-05.txt)。
+两个功能目录的规格、技术计划与任务清单都已成文，程序已实现：单元测试、进程内集成测试、看板的组件测试与冒烟测试、端到端的故障演练都已通过。
+v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项），以及 T082（把 S1 到 S12 完整走一遍并记录结果——它卡在 T079 上，
+另外 S11 里「从设置页把冷却改掉后重复 S2」当时是用接口改的设置，没有从页面操作）。
 
-还有两项需要真实环境的人工验证没有做：用真实的 Claude Code 走一遍 quickstart 的 S9（任务 T052），
-以及在 WSL 或容器里的 agent 能否访问网关（任务 T079）。实现所用的机器上没有这两种环境。
+| 版本 | 功能目录 | 验证情况 |
+| --- | --- | --- |
+| v0.1 网关 | [`specs/001-token-gateway/`](specs/001-token-gateway/) | 12 个演练场景里 10 个通过；S9（真实 Claude Code 接入）在 2026-12-11 人工走过一遍并通过，记录在 [gateway.md](specs/001-token-gateway/checklists/gateway.md) 的「S9 实测记录」；S11 部分通过（WSL 与容器里的可达性没有验证，任务 T079）。测量结果记在 [spec.md](specs/001-token-gateway/spec.md) 的 Success Criteria 下方（「实测记录」），完整输出在 [`research/drill-2026-12-05.txt`](specs/001-token-gateway/research/drill-2026-12-05.txt)，逐个场景的结果在[需求质量清单](specs/001-token-gateway/checklists/requirements.md)的「验证结果」 |
+| v0.2 长任务调度 | [`specs/002-task-scheduler/`](specs/002-task-scheduler/) | 真实 Codex 打假上游、真实 Claude Code 与真实 Codex 打真实上游都已通过，并写成可重复运行的演练（打真实上游的那一组会消耗额度，需要手动触发），记录在 [quickstart.md](specs/002-task-scheduler/quickstart.md) 第 5、6 节；逐条的证据在[规格质量清单](specs/002-task-scheduler/checklists/requirements.md) |
+
+仍有一项没有验证：在 WSL 或容器里的 agent 能否访问网关（任务 T079）。实现所用的机器上没有这两种环境。
 
 | 已确认事项 | 说明 |
 | --- | --- |
@@ -19,15 +26,15 @@
 | 代理对象 | 大模型推理 API；上游是各厂商的 API Key，含订阅制 Token / Coding Plan |
 | 核心能力 | token group、健康判定与自动上下架、无感切换、窗口阈值 |
 | 阈值 | 同时作用于上游与对外 Key；每条阈值可选窗口语义（首次调用起算 / 滑动 / 日历对齐） |
-| 协议 | 入站与上游都是 OpenAI Chat Completions 和 Anthropic Messages；两种协议可以互相转换；Codex 首版无法直接接入 |
-| 后端 | Go 1.26.10 或更高；SQLite 单文件存储 |
+| 协议 | 入站是 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses（v0.2 新增，Codex 用）；上游是前两种。入站与上游不同时自动转换，Codex 可以直接接入 |
+| 后端 | Go 1.26.11 或更高；SQLite 单文件存储 |
 | 看板 | React + TypeScript + Vite，静态文件嵌入可执行文件 |
 | 协议转换 | 复用 CLIProxyAPI 的公开入口 `sdk/translator`（MIT，钉死 v8.1.15） |
 | 访问范围 | 默认只监听本机回环地址；可在设置页或用环境变量改为 WSL 或容器可达的地址 |
 
 ## 构建与运行
 
-需要 Go 1.26.10 或更高、Node.js 20 或更高。
+需要 Go 1.26.11 或更高、Node.js 20 或更高。
 
 ```powershell
 # 完整构建：先构建看板的静态文件，再编译出单个可执行文件 tgw.exe
@@ -55,7 +62,7 @@
 **开发时**不用每次构建：运行 `.\scripts\dev.ps1`，或者一个终端 `go run ./cmd/tgw`、另一个终端 `npm --prefix web run dev`，
 Vite 会把 `/api` 与 `/v1` 代理到网关，改了看板代码浏览器自动刷新。
 
-### 本机现状（2026-12-05）
+### 本机现状（2026-12-13）
 
 这台机器上有几处与默认安装不同，换机器时可以忽略：
 
@@ -63,9 +70,11 @@ Vite 会把 `/api` 与 `/v1` 代理到网关，改了看板代码浏览器自动
   PowerShell 里 `. .\scripts\go-env.ps1`。它把 GOPATH 与两个缓存放到了 D 盘，并使用国内代理 `goproxy.cn`。
 - `scripts/build.ps1` 与 `scripts/check.ps1` 自己会加载这个环境；运行 PowerShell 脚本用
   `powershell -NoProfile -File scripts\<名字>.ps1`。
-- Playwright 自带的浏览器没有下载。看板的冒烟测试用本机已安装的 Chrome：`web` 下
-  `$env:TGW_E2E_CHANNEL = 'chrome'; npm run test:e2e`。要改用自带浏览器，先 `npx playwright install chromium`。
+- Playwright 自带的浏览器没有下载。看板的冒烟测试用本机已安装的 Edge：`web` 下
+  `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e`（2026-12-13 实测通过）。要改用自带浏览器，先 `npx playwright install chromium`。
 - 机器上没有 WSL，也没有容器运行时。
+- 真实上游在内网。v0.2 的真实环境演练（会消耗额度）用 `scripts/t163-real.ps1` 从本机 Claude Code 的配置里读取接入信息，不进仓库；详见
+  [验证指南](specs/002-task-scheduler/quickstart.md) 第 6 节。
 
 ## 接入 agent
 
@@ -81,6 +90,30 @@ export ANTHROPIC_MODEL=<模型名>
 
 OpenAI 兼容的客户端（Cline、OpenCode、aider 等）：接口地址填 `http://127.0.0.1:8787/v1`，API Key 填对外 Key，模型名填看板上的模型名。
 
+Codex（OpenAI Responses 协议，v0.2 起可直接接入）：走网关的 `POST /v1/responses`。**通常不需要手动配置**——把 Codex 登记进 TGW 再提交任务，TGW 启动它时会替你填好全部配置（见下文「长任务调度」）。
+要在 TGW 的调度之外手动用 Codex 连网关时，`~/.codex/config.toml` 的最小写法是：
+
+```toml
+model_provider = "tgw"
+model = "<模型名>"
+
+[model_providers.tgw]
+name = "TGW"
+base_url = "http://127.0.0.1:8787/v1"     # Codex 自己在后面接 /responses
+env_key = "TGW_AGENT_KEY"                 # 对外 Key 所在的环境变量名
+wire_api = "responses"
+requires_openai_auth = false
+```
+
+关于这个端点的三点：
+
+- **谁会用它**：只讲 OpenAI Responses API 的客户端，目前就是 Codex。另外两种协议的客户端不受影响。
+- **一定经过协议转换**：TGW 的上游只有 OpenAI Chat Completions 与 Anthropic Messages 两种，没有 Responses 协议的上游，
+  所以这个端点的每一次调用都由 TGW 把请求转成上游协议、再把响应转回来（v0.1 的转换规则同样适用）。
+- **调用日志里显示为「OpenAI Responses」**，并标明经过了协议转换，与「OpenAI Chat Completions」区分开。
+
+完整约定见 [gateway-responses.md](specs/002-task-scheduler/contracts/gateway-responses.md)。
+
 ### 让 WSL 或容器里的 agent 访问
 
 回环地址只有本机能访问。WSL 或容器里的 agent 要经过宿主机的地址访问网关，需要三步：
@@ -94,21 +127,97 @@ OpenAI 兼容的客户端（Cline、OpenCode、aider 等）：接口地址填 `h
 改成 `0.0.0.0` 后可以访问（端到端演练里的 `TestListenAddressScope`）。真实的 WSL 与容器环境没有测过，
 把结果补到任务 T079 即可。改回 `127.0.0.1` 并重启后，其他地址就又连不上了。
 
+## 长任务调度（v0.2）
+
+把一个需要跑很久的任务交给 coding agent，中途没人盯着也能跑完：额度不足时等一等再续接着跑，出了错自动重试一次。
+网关本身不需要这一节也能用。
+
+### 三步开始
+
+1. **扫描与启用 agent**：打开看板的「agent」页，点「扫描」。TGW 到 PATH 与各 agent 的默认安装位置里找可执行文件，
+   并对每个候选运行一次 `--version` 确认它能运行，所以只有配置目录、没有可执行文件的不会出现在结果里。
+   选一个点「启用」：确认无人值守的风险提示，给它选主配置用的 token group（会派生子 agent 的还要选子 agent 用的组）。
+   启用后 TGW 为它创建一个专属的对外 Key。目前支持 Claude Code 与 Codex。
+2. **准备规格文档**：在工作目录里放好 `specs/<编号-名称>/spec.md`。TGW 默认要求有它（见下文「风险」）。
+3. **提交任务**：在该目录下运行
+
+   ```powershell
+   .\tgw.exe task submit "实现规格里的功能" --priority high --follow
+   ```
+
+   `--follow` 会一直跟着打印进度直到任务结束；不加就只打印任务编号，之后到看板的「任务」页看。
+   其他子命令：`task list`、`task show <id>`、`task cancel|retry|pause|resume <id>`。TGW 必须正在运行，否则命令报「无法连接」并以退出码 3 结束，
+   不会悄悄排队。全部选项与退出码见 [cli.md](specs/002-task-scheduler/contracts/cli.md)。
+
+没有装任何 agent 时调度功能用不了，网关部分不受影响。
+
+### 无人值守的含义与风险
+
+启用后 TGW 让 agent 以**跳过权限确认**的方式运行：它在工作目录里改文件、执行命令都不会停下来问人。这是「无人值守」的前提，也是它最主要的风险。
+
+- 规格文档是 agent 唯一的行为依据。没有规格文档时提交会被拦下并给出 spec kit 的生成指引；确定不要就加 `--no-spec`，任务会被标记，看板上有醒目提示。
+- 只在工作目录可信、且其中的改动可以回退（例如有版本管理）时启用 agent。
+- 实际发给 agent 的提示词由 TGW 组装：开头是一段固定说明（不会再有人回复你、由你自主决策、不要提问、严格按规格文档执行），
+  后面拼上完整的规格文档。任务详情里可以逐字查看。
+
+### 让路与重试的规则
+
+默认值都可以在设置页修改。
+
+- **优先级与并发**：同时运行的 agent 进程数默认最多 3（可在设置页修改，单个 agent 还能另设更低的上限）。先调度高优先级，其次中，最后低；
+  同一优先级内先来先跑。低优先级任务从排队起等待超过 1 小时（让路中的时间不算）后，被当作中优先级参与排序，免得被一直插队。
+- **额度不足**：agent 的调用被网关以额度不足拒绝时，任务进入「等待额度」——不占执行位，也不算失败。到了重试时刻
+  （进入等待后 30 分钟）它重新参与调度，并**续接同一个会话**。这个判定只看网关的调用记录，不解析 agent 的输出。
+- **等待上限**：累计等待超过 12 小时仍因额度不足，任务转为「失败」，原因里写明等了多久。
+- **让路**：一个任务因额度不足等待时，优先级比它低的、排队中或等待额度中的任务转为「让路中」，不再被调度，免得有限的额度被低优先级任务用掉。
+  这一步**不终止正在执行的任务**；只有触发让路的任务重试时仍然因额度不足被打断，才会终止低优先级的执行中的任务（保留会话）。
+  触发让路的任务结束后，让路中的任务自动恢复。
+- **其他失败自动重试一次**：agent 无法启动、进程异常退出、以非 0 退出码结束、超过最长运行时长——都自动重试一次（续接会话，不必等重试间隔），
+  第二次仍失败则转为「失败」。退出码是 0 但没有报告完成（Claude Code 没有 `result` 事件、Codex 没有 `turn.completed`）同样算失败，不会被误记成「已完成」。
+- **进程重启**：重启时执行中的任务回到「排队中」，轮到它时续接原会话，不消耗自动重试机会。
+
+完整的条目见 [spec.md](specs/002-task-scheduler/spec.md) 的 FR-113 到 FR-145，逐条的白话说明见
+[验证指南](specs/002-task-scheduler/quickstart.md) 第 4 节。
+
+### 从 v0.1 升级
+
+用新版的 `tgw.exe` 指向原来的数据目录启动即可，不需要导出导入。
+
+- **数据库自动迁移**：TGW 启动时自动执行尚未应用的数据库迁移（`internal/store/migrations/`，按文件名顺序，执行过的登记在库里）。
+  v0.2 新增五张表（agent、agent 的分档配置、任务、执行、任务事件），并给调用记录加一列 `task_run_id`，把调用关联到任务的某一次执行。
+- **旧数据全部保留**：上游、token group、对外 Key、阈值、调用记录、设置都在原处。旧调用记录的 `task_run_id` 为空（它们早于 v0.2，没有对应的执行）。
+  这条升级路径有专门的测试（`internal/store/migrate004_test.go`）。
+- **升级前先备份数据目录**：迁移只在启动时向前执行，没有回退到旧结构的手段。没有验证过用 v0.1 的程序打开升级后的库会怎样，
+  所以要退回 v0.1 请换回升级前的备份。
+- **对外接口不变**：v0.1 的 `/v1/chat/completions`、`/v1/messages` 行为照旧，只是多了 `/v1/responses`。
+
 ## 验证
 
 | 命令 | 做什么 | 耗时 |
 | --- | --- | --- |
-| `.\scripts\check.ps1` | 格式、vet、Go 的单元与集成测试、看板的 lint 与组件测试 | 约 4 分钟 |
-| `.\scripts\check.ps1 -WithDrill` | 再加上端到端的故障演练：构建并启动真实的 TGW 进程，断言规格里的成功标准 | 再约 4 分钟 |
-| `web` 下 `npm run test:e2e` | 真实浏览器里的冒烟测试：从零配置、实时刷新、跨站写请求被拒绝 | 约 20 秒，先运行 `scripts/build.ps1` |
+| `.\scripts\check.ps1` | 格式、vet、Go 的单元与集成测试（含调度器）、看板的 lint 与组件测试 | 约 4 到 6 分半 |
+| `.\scripts\check.ps1 -WithDrill` | 再加上端到端演练：构建并启动真实的 TGW 进程，断言两个规格里的成功标准（网关的故障切换与阈值，调度的让路、重启与崩溃恢复、真实 Codex 打假上游） | 约 14 分 45 秒 |
+| `web` 下 `npm run test:e2e` | 真实浏览器里的冒烟测试：从零配置、实时刷新、跨站写请求被拒绝；任务页的配置流程、创建任务、查看详情、整页重新打开命令行打印的任务链接直达详情 | 约 33 秒，先运行 `scripts/build.ps1` |
 
-场景、步骤与预期结果见 [quickstart.md](specs/001-token-gateway/quickstart.md)。给代理看的工作说明（先读什么、怎么验证、
-本机环境的坑）在 [AGENTS.md](AGENTS.md)。
+演练都不消耗真实额度（用假上游与假 agent，或真实 Codex 打假上游）。唯一会消耗额度的是 v0.2 的真实环境演练
+`.\scripts\t163-real.ps1`，它需要你明确同意后再手动运行，见 [验证指南](specs/002-task-scheduler/quickstart.md) 第 6 节。
+
+场景、步骤与预期结果：网关见 [v0.1 的验证指南](specs/001-token-gateway/quickstart.md)，调度见
+[v0.2 的验证指南](specs/002-task-scheduler/quickstart.md)。给代理看的工作说明（先读什么、怎么验证、本机环境的坑）在 [AGENTS.md](AGENTS.md)。
+
+### 耗时的构成
+
+上面的数字是 2026-12-13 在这台机器上各跑一次得到的，供安排时间参考，不是验收目标。
+
+- `check.ps1`：实测 256 秒，当时 Go 测试多数命中缓存；Go 测试全部重跑时再加约 2 分钟。看板组件测试（14 个文件 87 个用例）约 3 分半。
+- `check.ps1 -WithDrill`：实测 886 秒。端到端演练约 10 分钟（让路、重启恢复、真实 Codex 打假上游等都在里面），Go 集成测试约 97 秒。
 
 ## 已知限制
 
-- **协议范围**：入站与上游只支持 OpenAI Chat Completions 和 Anthropic Messages。OpenAI Responses（Codex 专用）与 Gemini
-  协议不在首版，所以 Codex 不能直接接入。
+**网关**
+
+- **协议范围**：入站支持 OpenAI Chat Completions、Anthropic Messages、OpenAI Responses（仅 Codex 这类只讲 Responses 的客户端用）；
+  上游只支持前两种，所以 Responses 入站的调用一定经过协议转换。Gemini 协议（入站与上游）都不支持。
 - **跨协议转换有损失**：组内有同协议成员时优先选它，只有在没有时才转换。转换由第三方库完成：
   思考签名与提示缓存不保证保留，OpenAI 请求里的 `temperature` 在转成 Anthropic 请求时没有映射。
   OpenAI 请求不带 `max_tokens` 时，转出的 Anthropic 请求会用转换库的默认值 32000；上游模型的输出上限比它小时会返回 400，
@@ -123,7 +232,23 @@ OpenAI 兼容的客户端（Cline、OpenCode、aider 等）：接口地址填 `h
 - **超时与窗口有下限**：各类超时不小于 1 秒，窗口长度是整分钟数。
 - **测量数据的来源**：首字节时延、恢复间隔这些数字是在本机回环网络上测的，真实上游的网络时延比它大得多。
 
+**长任务调度**
+
+- **只适配 Claude Code 与 Codex**。其他 agent（Gemini CLI、OpenCode 等）留待后续。
+- **Codex 的子 agent 配置不支持**：只验证了 Codex 的主流程，没验证它能否让子 agent 用另一个模型名。agent 页会标注，提示词里也不出现子 agent 指示。
+- **「父 agent 复查子 agent」只靠提示词约束**。TGW 无法判断子 agent 的工作有没有被检查过，不强制加一轮复查。
+- **阈值按 Key 生效，不分档**。每个 agent 只有一个对外 Key，主配置与子 agent 配置共用，所以一档的用量触到阈值时另一档也会被拒。
+  按档限制用量需要阈值支持按 token group 生效，现在不做。
+- **额度不足时整个任务暂停**，不让 agent 自己降级（例如换更便宜的模型）。
+- **agent 以跳过权限确认的方式运行**，见上文「无人值守的含义与风险」。这是功能的前提，不是可选项。
+- **真实环境只在本机的一种上游上验证过**（内网的 `glm-5.4`，两种协议）。别的厂商的 Anthropic 实现是否在 `message_delta` 里给出输入用量、
+  Codex 在别的版本上的行为，都没有测过。
+
 ## 文档入口
+
+两个功能目录，各自有完整的一套文档。
+
+**v0.1 网关**：`specs/001-token-gateway/`
 
 - [项目宪章](.specify/memory/constitution.md)：五条原则与项目约束。
 - [功能规格](specs/001-token-gateway/spec.md)：用户场景、功能需求、验收目标与实测记录（2026-12-05 审阅通过）。
@@ -132,13 +257,26 @@ OpenAI 兼容的客户端（Cline、OpenCode、aider 等）：接口地址填 `h
 - [数据模型](specs/001-token-gateway/data-model.md)：表、约束、上游状态迁移与统计口径。
 - 接口契约：[对外网关接口](specs/001-token-gateway/contracts/gateway-api.md)、[看板后端接口](specs/001-token-gateway/contracts/dashboard-api.md)。
 - [验证指南](specs/001-token-gateway/quickstart.md)：12 个演练场景与自动化测试命令。
-- [任务清单](specs/001-token-gateway/tasks.md)：83 条任务，按用户故事分组，末尾有实施落地说明。
+- [任务清单](specs/001-token-gateway/tasks.md)：95 条任务，按用户故事分组，末尾有实施落地说明。
 - [需求质量清单](specs/001-token-gateway/checklists/requirements.md)、[领域检查清单](specs/001-token-gateway/checklists/gateway.md)。
+
+**v0.2 长任务调度**：`specs/002-task-scheduler/`
+
+- [功能规格](specs/002-task-scheduler/spec.md)：用户场景、FR-101 到 FR-148、成功标准 SC-101 到 SC-117、已确认的设计取舍。
+- [调研记录](specs/002-task-scheduler/research/2026-12-11-probe.md)：Claude Code 与 Codex 无人值守行为的实测（命令行能力、会话续接、遇到限流时的表现、执行标识如何进入网关、Codex 的事件流），每项结论都标了日期与版本。
+- [技术计划](specs/002-task-scheduler/plan.md)：调度器结构、agent 适配器、提示词组装、看板改动。
+- [数据模型](specs/002-task-scheduler/data-model.md)：任务、执行、事件、agent 的表与状态迁移。
+- 接口契约：[命令行](specs/002-task-scheduler/contracts/cli.md)、[看板后端接口](specs/002-task-scheduler/contracts/dashboard-api.md)、[网关的 Responses 入站端点](specs/002-task-scheduler/contracts/gateway-responses.md)。
+- [验证指南](specs/002-task-scheduler/quickstart.md)：首次使用、让路与重试规则、真实 Codex 与真实环境的验证记录、成功标准怎么测。
+- [任务清单](specs/002-task-scheduler/tasks.md)：76 条任务，按用户故事分组，每条已完成任务下写有完成说明与实测结果。
+- 实现后的质量清单：[规格质量清单](specs/002-task-scheduler/checklists/requirements.md)（FR 与 SC 逐条的证据在哪里、哪些没有覆盖）、
+  [架构质量清单](specs/002-task-scheduler/checklists/architecture.md)（对照宪章五原则与技术计划里的结构决定）。
 
 ## 继续使用 Spec Kit
 
 项目使用 Spec Kit 1.4.0 的 Claude Code 集成：技能在 `.claude/skills/speckit-*/SKILL.md`，
-脚本在 `.specify/scripts/powershell/`。当前功能目录是 `specs/001-token-gateway`，记录在 `.specify/feature.json`。
+脚本在 `.specify/scripts/powershell/`。两个功能目录是 `specs/001-token-gateway`（网关）与 `specs/002-task-scheduler`（长任务调度）；
+`.specify/feature.json` 记录的是 Spec Kit 的「当前功能」，目前仍指向 001。
 改需求时从 `/speckit-specify` 或 `/speckit-clarify` 开始，规格更新后再 `/speckit-plan`、`/speckit-tasks`、`/speckit-implement`。
 
 需要从终端运行 Specify CLI 时，可以用本机已有的 `uv` 隔离执行，无需全局安装：
@@ -153,9 +291,9 @@ uvx --from 'specify-cli==1.4.0' specify --version
 
 - 文档默认中文，保留英文术语和配置项原名。
 - 上游凭据与对外 Key 的明文不进仓库；运行时数据目录默认是 `data/`，已在 `.gitignore` 里。
-- `.research-scratch/` 是调研用的只读源码副本（已忽略、约 640M），可随时删除；对应的 commit 记录在 `specs/001-token-gateway/research/_meta/clone-manifest-2026-11-28.txt`。
+- `.research-scratch/` 是调研用的只读源码副本（已忽略、约 700M），可随时删除；对应的 commit 记录在 `specs/001-token-gateway/research/_meta/clone-manifest-2026-11-28.txt`。
 
 ## 后续方向
 
-OpenAI Responses 入站（让 Codex 直接接入）、Gemini 协议、按 token 或金额的阈值、多实例部署。
-这些都需要先修订或另立规格。
+Gemini 协议、按 token 或金额的阈值（也是按档限制 agent 用量的前提）、适配更多 agent、多实例部署。
+OpenAI Responses 入站原在这里，v0.2 已经做了。这些都需要先修订或另立规格。
