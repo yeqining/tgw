@@ -1,0 +1,147 @@
+// 任务看板与 agent 配置页的端到端冒烟测试（tasks.md T156；对应 spec SC-106）：
+//   1. agent 页点「扫描本机」→ 找到假 Claude Code → 登记 → 启用（选主配置组 + 确认风险 + 明文仅显一次）
+//   2. 任务看板提交任务 → 卡片出现 → 5 秒内自动变为「执行中」（SC-106）
+//   3. 点「暂停」→ 状态变为「已暂停」→ 点「继续」→ 续接会话并最终到达「已完成」
+//   4. 打开详情抽屉核对执行记录、完整提示词与输出，确认页面不泄露 Key 明文
+
+import { expect, test, type Page } from '@playwright/test';
+
+const FAKE_UPSTREAM = 'http://127.0.0.1:18902';
+const UPSTREAM_NAME = 'Fake Task Upstream';
+const UPSTREAM_MODEL = 'fake-task-model';
+const GROUP_NAME = 'e2e-task-model';
+const SECRET = 'sk-secret-e2e-task';
+
+// antd 会在两个汉字的按钮文字中间插一个空格（「保存」显示成「保 存」），所以按钮名用正则匹配。
+const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+
+async function ensureUpstreamAndGroup(page: Page) {
+  // 创建专用的上游，不与 dashboard.spec.ts 的名称冲突。
+  await page.getByRole('menuitem', { name: '上游', exact: true }).click();
+  await page.getByRole('button', { name: '新增上游' }).click();
+  const upDrawer = page.getByRole('dialog');
+  await upDrawer.getByLabel('名称', { exact: true }).fill(UPSTREAM_NAME);
+  await upDrawer.getByLabel('接口地址', { exact: true }).fill(FAKE_UPSTREAM);
+  await upDrawer.getByLabel('凭据（API Key）', { exact: true }).fill(SECRET);
+  const models = upDrawer.getByLabel('能提供的模型', { exact: true });
+  await models.fill(UPSTREAM_MODEL);
+  await models.press('Enter');
+  await upDrawer.getByRole('button', { name: named('保存') }).click();
+  await expect(upDrawer).toBeHidden();
+  await expect(page.getByText(UPSTREAM_NAME).first()).toBeVisible();
+
+  // 创建专用的 Token组。
+  await page.getByRole('menuitem', { name: 'Token组', exact: true }).click();
+  await page.getByRole('button', { name: '创建 Token组' }).click();
+  const groupDrawer = page.getByRole('dialog');
+  await groupDrawer.getByLabel('模型名', { exact: true }).fill(GROUP_NAME);
+  await groupDrawer.getByLabel('上游', { exact: true }).first().click();
+  await page
+    .locator(`.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${UPSTREAM_NAME}"]`)
+    .click();
+  await groupDrawer.getByLabel('该上游用哪个模型', { exact: true }).first().click();
+  await page
+    .locator(
+      `.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${UPSTREAM_MODEL}"]`,
+    )
+    .click();
+  await groupDrawer.getByRole('button', { name: named('保存') }).click();
+  await expect(groupDrawer).toBeHidden();
+  await expect(page.getByRole('link', { name: GROUP_NAME })).toBeVisible();
+}
+
+test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → 暂停 → 继续 → 完成（T156）', async ({ page }, testInfo) => {
+  // 由 e2e/serve.mjs 在启动 TGW 前准备好（内含 specs/001-e2e/spec.md），退出时自动清理。
+  const sep = testInfo.config.rootDir.includes('\\') ? '\\' : '/';
+  const workdir = `${testInfo.config.rootDir.replace(/[/\\]e2e[/\\]?$/, '')}${sep}.e2e-data${sep}workdir`;
+  let keyPlaintext = '';
+
+  await page.goto('/');
+
+  await test.step('准备上游与 Token组', async () => {
+    await ensureUpstreamAndGroup(page);
+  });
+
+  await test.step('agent 页点扫描本机、登记并启用假 Claude Code', async () => {
+    await page.getByRole('menuitem', { name: 'agent', exact: true }).click();
+    await page.getByRole('button', { name: '扫描本机' }).click();
+
+    // 扫描结果里列出 PATH 最前面的假 Claude Code（版本 9.9.9-e2e）。
+    const row = page.locator('tr.ant-table-row', { hasText: '9.9.9-e2e' });
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await row.getByRole('button', { name: named('登记') }).click();
+
+    // 登记后的卡片出现，点击「启用」。
+    const card = page.locator('.ant-card', { hasText: 'v9.9.9-e2e' });
+    await expect(card).toBeVisible();
+    await card.getByRole('button', { name: named('启用') }).click();
+
+    const modal = page.getByRole('dialog');
+    await expect(modal.getByText('启用 claude-code')).toBeVisible();
+    await modal.getByLabel('主配置的 Token组', { exact: true }).click();
+    await page
+      .locator(`.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${GROUP_NAME}"]`)
+      .click();
+    await modal.getByRole('checkbox', { name: /我已了解上述风险/ }).check();
+    await modal.getByRole('button', { name: '确认启用' }).click();
+
+    // 启用成功弹出一次性 Key 明文对话框。
+    await expect(modal.getByText('agent 已启用')).toBeVisible();
+    keyPlaintext = await modal.locator('input[readonly]').first().inputValue();
+    expect(keyPlaintext).toMatch(/^sk-tgw-/);
+    await modal.getByRole('button', { name: '我已保存' }).click();
+    await expect(modal).toBeHidden();
+
+    // 明文离开页面，卡片显示「已启用」。
+    await expect(page.locator('body')).not.toContainText(keyPlaintext);
+    await expect(card.getByText('已启用')).toBeVisible();
+  });
+
+  const taskTitle = 'e2e 看板冒烟任务';
+
+  await test.step('在任务看板提交任务，5 秒内自动变为执行中（SC-106）', async () => {
+    await page.getByRole('menuitem', { name: '任务', exact: true }).click();
+    await page.getByRole('button', { name: '提交任务' }).click();
+
+    const submitDrawer = page.getByRole('dialog');
+    await submitDrawer.getByLabel('工作目录').fill(workdir);
+    await submitDrawer.getByLabel('任务描述').fill(taskTitle);
+    await submitDrawer.getByRole('button', { name: '提交任务' }).click();
+
+    // 提交成功后自动打开详情抽屉；关闭抽屉回到看板观察列变化。
+    const detailDrawer = page.getByRole('dialog', { name: /任务 #/ });
+    await expect(detailDrawer.getByText(taskTitle).first()).toBeVisible({ timeout: 10_000 });
+    await detailDrawer.getByRole('button', { name: '关闭' }).click();
+    await expect(detailDrawer).toBeHidden();
+
+    const runningCol = page.getByRole('region', { name: '执行中' });
+    await expect(runningCol.getByText(taskTitle)).toBeVisible({ timeout: 5_000 });
+  });
+
+  await test.step('暂停 → 已暂停 → 继续 → 完成', async () => {
+    const runningCol = page.getByRole('region', { name: '执行中' });
+    const runningCard = runningCol.locator('.kanban-card', { hasText: taskTitle });
+    await runningCard.getByRole('button', { name: named('暂停') }).click();
+
+    const pausedCol = page.getByRole('region', { name: '已暂停' });
+    await expect(pausedCol.getByText(taskTitle)).toBeVisible({ timeout: 5_000 });
+
+    const pausedCard = pausedCol.locator('.kanban-card', { hasText: taskTitle });
+    await pausedCard.getByRole('button', { name: named('继续') }).click();
+
+    const doneCol = page.getByRole('region', { name: '已完成' });
+    await expect(doneCol.getByText(taskTitle)).toBeVisible({ timeout: 15_000 });
+  });
+
+  await test.step('任务详情包含两次执行、无人值守提示词与续接输出，且无 Key 明文', async () => {
+    const doneCol = page.getByRole('region', { name: '已完成' });
+    await doneCol.getByRole('button', { name: new RegExp(taskTitle) }).click();
+
+    const detailDrawer = page.getByRole('dialog');
+    await expect(detailDrawer.getByText('被暂停')).toBeVisible({ timeout: 5_000 });
+    await expect(detailDrawer.getByText('续接会话')).toBeVisible();
+    await expect(detailDrawer.getByText(/【无人值守说明】/)).toBeVisible();
+    await expect(detailDrawer.getByText(/resumed sess-e2e-1/)).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(keyPlaintext);
+  });
+});

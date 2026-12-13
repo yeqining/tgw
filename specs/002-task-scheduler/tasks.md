@@ -264,7 +264,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
   **完成（2026-12-13）**：`web/src/components/TaskSubmitDrawer.tsx`；拉取 `listTaskCwds` 提供点选或手填（不提供目录树），勾选「跳过规格文档」显示醒目警告并禁用规格路径输入，422 `spec_missing` 展示 spec kit 指引、422 `spec_ambiguous` 列出候选路径一键回填；提交成功后回调 `onCreated` 由看板打开详情抽屉。回归：`web/src/components/__tests__/taskSubmitDrawer.test.tsx`（4/4 通过）。
 - [x] T155 [P] [US4] 设置页加「调度」分组 `web/src/pages/Settings.tsx`：全局并发数（默认 3，最小 1）、重试间隔（分钟）、等待额度上限（小时）、低优先级最长等待（分钟，0 表示关闭）、同一工作目录互斥、默认提示词模板（多行文本，带「恢复默认」）、扫描范围。校验失败的提示来自服务端的 `error.message`。不另开页面（FR-136）。扩展现有的 `web/src/pages/__tests__/settings.test.tsx`
   **完成（2026-12-13）**：`web/src/pages/Settings.tsx` 新增「调度」卡片分组（单位按分钟/小时展示、保存换算毫秒、扫描范围按行拆数组、默认提示词带「恢复默认模板」、保留 `pauseAll` 原值、服务端 422 错误原样展示在表单内）。回归：`web/src/pages/__tests__/settings.test.tsx`（10/10 通过）。
-- [ ] T156 [P] [US4] 看板端到端冒烟 `web/e2e/tasks.spec.ts`：提交任务 → 看板上出现 → 状态在 5 秒内变为执行中（对应 spec SC-106）→ 点暂停 → 状态变为已暂停 → 点继续 → 最终完成；agent 页点扫描并启用
+- [x] T156 [P] [US4] 看板端到端冒烟 `web/e2e/tasks.spec.ts`：提交任务 → 看板上出现 → 状态在 5 秒内变为执行中（对应 spec SC-106）→ 点暂停 → 状态变为已暂停 → 点继续 → 最终完成；agent 页点扫描并启用
+  **完成（2026-12-13）**：`web/e2e/tasks.spec.ts` 对真实 `tgw.exe` 走完：建专用上游与 Token组 → agent 页「扫描本机」找到假 Claude Code → 登记 → 启用（选主配置组、勾选风险、明文仅显示一次、离开后页面上无明文）→ 任务看板提交 → 「执行中」列 5 秒内可见（SC-106）→ 暂停 → 「已暂停」→ 继续 → 「已完成」→ 详情里「被暂停」「续接会话」、无人值守提示词与续接输出齐全且无 Key 明文。**不消耗真实额度**：`web/e2e/fake-claude.mjs` 扮演 Claude Code，`serve.mjs` 把它包装成 `claude.cmd`（非 Windows 是 `claude` sh 脚本）并前置到网关子进程的 PATH，扫描按 PATH 顺序只列第一个能运行的，不会扫到本机真实的 Claude Code。`playwright.config.ts` 加 `workers: 1`（两个 spec 文件共用一个网关进程）。Playwright 自带的 Chromium 没下载，用 `TGW_E2E_CHANNEL=msedge` 走本机 Edge：3 个用例全部通过（dashboard 2 个 + tasks 1 个，共 33.1s）。
 
 **Checkpoint**: T146、T147、T152 到 T155 的组件测试与 `web/e2e/tasks.spec.ts` 通过；在看板上完成一次「提交 → 暂停 → 继续 → 完成」
 
