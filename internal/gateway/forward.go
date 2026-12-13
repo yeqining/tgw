@@ -454,6 +454,11 @@ func (rl *relay) ensureEnd() {
 // broken 处理读取上游流时的错误。
 func (rl *relay) broken(r *http.Request, wd *watchdog, err error) outcome {
 	if r.Context().Err() != nil {
+		// 调用方读到结束事件后立即关闭连接（不等上游返回 EOF，Codex CLI 稳定如此）不是取消：
+		// 流内容与用量都已送达，按正常结束处理，避免误判为 cancelled 并丢掉用量与 token 阈值扣减。
+		if rl.sawEnd && (rl.watch.SawFinish || rl.watch.SawDone) {
+			return outcome{res: signals.Success(), usage: rl.watch.Usage, httpStatus: http.StatusOK, final: true}
+		}
 		return outcome{res: signals.Cancelled(), httpStatus: http.StatusOK, final: true}
 	}
 	res := signals.Result{Kind: signals.KindFailure, Hint: "上游中断了连接"}

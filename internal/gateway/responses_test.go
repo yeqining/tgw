@@ -5,6 +5,7 @@ package gateway
 // 完整的转发链路（转换、组帧、调用记录）在 tests/integration/v2_responses_test.go（T170）。
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"tgw/internal/agent"
 	"tgw/internal/model"
 	"tgw/internal/protocol"
+	"tgw/internal/signals"
 )
 
 // TestResponsesRoute：/v1/responses 的方法与路径分派。这里没有数据库，所以只测不写调用记录的那几条分支
@@ -251,5 +253,58 @@ func TestStreamErrorFrameIsResponses(t *testing.T) {
 	}
 	if strings.Contains(got, "response.completed") || strings.Contains(got, "[DONE]") {
 		t.Errorf("错误帧之后不应有结束事件：%q", got)
+	}
+}
+
+// TestBrokenAfterEndIsSuccess 覆盖真实 Codex 的行为（2026-12-13 T163 实测）：
+// 调用方读到结束事件（response.completed / message_stop / [DONE]）后立即关闭连接，不等上游返回 EOF。
+// 此时流内容与用量已经全部送达，网关必须判为成功并保留用量，不能误判为 cancelled 或丢掉用量。
+func TestBrokenAfterEndIsSuccess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 模拟调用方已断开
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+
+	w := protocol.NewWatch(model.ProtocolOpenAI, false)
+	w.Observe(protocol.Event{Data: []byte(`{"choices":[{"delta":{},"finish_reason":"stop"}]}`)})
+	w.Observe(protocol.Event{Data: []byte(`{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":34}}`)})
+	w.Observe(protocol.Event{Data: []byte(`[DONE]`)})
+
+	rl := &relay{
+		w:         httptest.NewRecorder(),
+		inbound:   model.ProtocolResponses,
+		watch:     w,
+		committed: true,
+		sawEnd:    true,
+	}
+	wd := &watchdog{}
+	out := rl.broken(req, wd, context.Canceled)
+	if out.res.Kind != signals.KindSuccess {
+		t.Errorf("已送达结束事件后调用方断开应判为成功，得到 %v", out.res.Kind)
+	}
+	if out.usage.Input == nil || *out.usage.Input != 120 || out.usage.Output == nil || *out.usage.Output != 34 {
+		t.Errorf("应保留已观测到的用量 120/34，得到 %+v", out.usage)
+	}
+}
+
+// TestBrokenBeforeEndIsCancelled 确认没有送达结束事件时，调用方主动断开仍判为取消。
+func TestBrokenBeforeEndIsCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+
+	w := protocol.NewWatch(model.ProtocolOpenAI, false)
+	w.Observe(protocol.Event{Data: []byte(`{"choices":[{"delta":{"content":"hi"}}]}`)})
+
+	rl := &relay{
+		w:         httptest.NewRecorder(),
+		inbound:   model.ProtocolResponses,
+		watch:     w,
+		committed: true,
+		sawEnd:    false,
+	}
+	wd := &watchdog{}
+	out := rl.broken(req, wd, context.Canceled)
+	if out.res.Kind != signals.KindCancelled {
+		t.Errorf("尚未送达结束事件时调用方断开应判为取消，得到 %v", out.res.Kind)
 	}
 }
