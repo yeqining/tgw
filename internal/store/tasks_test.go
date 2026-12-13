@@ -50,6 +50,57 @@ func getTask(t *testing.T, s *Store, id int64) *model.Task {
 	return task
 }
 
+// testKey 是一个结构上合法的对外 Key（sk-tgw- 加 40 位十六进制），只用来验证掩码；不会被签发。
+const testKey = "sk-tgw-0123456789abcdef0123456789abcdef01234567"
+
+// TestCreateTaskMasksKeyOnWrite 对应 FR-137：任务描述与完整提示词里的 Key 在**落库前**掩码，
+// 标题（取自描述的第一行）也是。直接读库核对，不经过接口层的任何加工。
+func TestCreateTaskMasksKeyOnWrite(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+
+	for name, prompt := range map[string]string{
+		"Key 在第一行":  "用这个 Key：" + testKey + " 跑一下",
+		"Key 在第二行":  "跑一下\nKey 是 " + testKey,
+		"Key 被标题截断": strings.Repeat("很长的前置说明，", 6) + testKey, // 截到 80 个字符时落在 Key 中间
+	} {
+		task, err := s.CreateTask(ctx, &TaskInput{Cwd: t.TempDir(), UserPrompt: prompt,
+			FullPrompt: "完整提示词（含 " + testKey + "）\n\n## 任务\n\n" + prompt})
+		if err != nil {
+			t.Fatalf("%s：创建任务失败：%v", name, err)
+		}
+		var title, userPrompt, fullPrompt string
+		if err := s.DB().QueryRowContext(ctx,
+			"SELECT title, user_prompt, full_prompt FROM tasks WHERE id = ?", task.ID).
+			Scan(&title, &userPrompt, &fullPrompt); err != nil {
+			t.Fatal(err)
+		}
+		for col, got := range map[string]string{"title": title, "user_prompt": userPrompt, "full_prompt": fullPrompt} {
+			if strings.Contains(got, testKey) {
+				t.Errorf("%s：%s 里留下了 Key 明文：%q", name, col, got)
+			}
+		}
+		// 掩码保留了可辨认的形式：前缀、省略号与末 4 位
+		if !strings.Contains(userPrompt, "sk-tgw-…4567") || !strings.Contains(fullPrompt, "sk-tgw-…4567") {
+			t.Errorf("%s：掩码应保留前缀与末 4 位：user_prompt=%q", name, userPrompt)
+		}
+		if runeCount(task.Title) > 80 {
+			t.Errorf("%s：标题仍应不超过 80 个字符，得到 %d 个", name, runeCount(task.Title))
+		}
+	}
+
+	// 没有 Key 的描述原样落库
+	plain, err := s.CreateTask(ctx, &TaskInput{Cwd: t.TempDir(), UserPrompt: "普通的任务", FullPrompt: "完整提示词"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := getTask(t, s, plain.ID); got.UserPrompt != "普通的任务" || got.Title != "普通的任务" {
+		t.Errorf("没有 Key 的任务不应被改动：%q / %q", got.Title, got.UserPrompt)
+	}
+}
+
+func runeCount(s string) int { return len([]rune(s)) }
+
 // transition 在自开事务里做一次迁移。
 func transition(t *testing.T, s *Store, id int64, to model.TaskState, reason string) *model.Task {
 	t.Helper()
@@ -642,6 +693,86 @@ func TestListTasksMultiFilter(t *testing.T) {
 	}
 	if got := append(ids(page1), ids(page2)...); !sameInts(got, []int64{qHigh.ID, qLowA.ID, qLowB.ID, qMid.ID}) {
 		t.Errorf("分页取回后拼起来应与整体排序一致：得到 %v", got)
+	}
+}
+
+// ids 取任务列表里各任务的编号（按列表顺序）。
+func ids(list []*model.Task) []int64 {
+	out := make([]int64, 0, len(list))
+	for _, t := range list {
+		out = append(out, t.ID)
+	}
+	return out
+}
+
+// TestListTasksTerminalOrder 对应 contracts/dashboard-api.md 第 1.3 节：终态任务按**进入终态的时间**降序，
+// 与提交时间无关。提交顺序（A、B、C、D）与完成顺序（B、D、A、C）故意不一致：按完成时间降序是 C、A、D、B，
+// 按提交时间排是 A、B、C、D——两种规则给出不同的答案，排错了这里会看出来。
+func TestListTasksTerminalOrder(t *testing.T) {
+	s, clock, _ := newTestStore(t)
+	ctx := context.Background()
+	// 依次提交四个任务，每个间隔 1 分钟；A 的优先级最高（有效优先级不该影响终态任务的排序）
+	// finish 让任务在「此刻」进入终态 st，再把时钟拨快 1 分钟。到 failed 要先经过一次自动重试
+	// （running → failed 要求 auto_retry_count = 1，见 transitionAllowed）。
+	finish := func(task *model.Task, st model.TaskState) {
+		t.Helper()
+		if st == TaskFailed {
+			startRun(t, s, task.ID)
+			transition(t, s, task.ID, TaskQueued, "x")
+		}
+		startRun(t, s, task.ID)
+		transition(t, s, task.ID, st, "x")
+		clock.Advance(time.Minute)
+	}
+	a := newTask(t, s, TaskHigh, "A")
+	clock.Advance(time.Minute)
+	b := newTask(t, s, TaskMedium, "B")
+	clock.Advance(time.Minute)
+	c := newTask(t, s, TaskLow, "C")
+	clock.Advance(time.Minute)
+	d := newTask(t, s, TaskLow, "D")
+	clock.Advance(time.Minute)
+
+	// 完成顺序：B 最先，然后 D、A，C 最后
+	finish(b, TaskDone)
+	finish(d, TaskFailed)
+	finish(a, TaskDone)
+	finish(c, TaskCancelled)
+	// 期望的顺序：按进入终态的时间降序
+	termDesc := []int64{c.ID, a.ID, d.ID, b.ID}
+
+	// 全部是终态：最近到达终态的在前。A 优先级最高，但它是第三个完成的，就排第三
+	for _, low := range []int64{0, 60 * 60 * 1000} {
+		list, total, err := s.ListTasks(ctx, TaskFilter{IncludeOld: true, LowMaxWaitMS: low})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total != 4 || !sameInts(ids(list), termDesc) {
+			t.Errorf("终态任务应按进入终态的时间降序（lowMaxWaitMs=%d）：得到 %v，应为 %v", low, ids(list), termDesc)
+		}
+	}
+
+	// 非终态与终态混排：非终态在前（按有效优先级降序、queued_at 升序），其后才是终态
+	clock.Advance(time.Minute)
+	e := newTask(t, s, TaskLow, "E")
+	clock.Advance(time.Minute)
+	f := newTask(t, s, TaskHigh, "F")
+	want := append([]int64{f.ID, e.ID}, termDesc...)
+	list, _, _ := s.ListTasks(ctx, TaskFilter{IncludeOld: true})
+	if !sameInts(ids(list), want) {
+		t.Errorf("非终态在前、终态按完成时间降序：得到 %v，应为 %v", ids(list), want)
+	}
+	// 分页时排序仍在数据库里做，跨页拼起来与整体一致（每页 2 个）
+	var joined []int64
+	for page := 1; page <= 3; page++ {
+		p, total, _ := s.ListTasks(ctx, TaskFilter{IncludeOld: true, PageSize: 2, Page: page})
+		if total != 6 {
+			t.Fatalf("total 应为 6，得到 %d", total)
+		}
+		joined = append(joined, ids(p)...)
+	}
+	if !sameInts(joined, want) {
+		t.Errorf("分页取回后拼起来应与整体排序一致：得到 %v，应为 %v", joined, want)
 	}
 }
 

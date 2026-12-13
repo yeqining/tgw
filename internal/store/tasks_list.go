@@ -126,6 +126,27 @@ func effRankSQL(lowMaxWaitMS int64) string {
 	return "CASE WHEN priority = 'low' AND (? - queued_at - yield_ms_since_queue) > ? THEN 2 ELSE " + base + " END"
 }
 
+// terminalSQL 判断一行是否是终态任务。
+const terminalSQL = "state IN ('done', 'failed', 'cancelled')"
+
+// listOrderSQL 是任务列表 ORDER BY 之后的排序键（contracts/dashboard-api.md 第 1.3 节）：
+// 非终态在前，按（有效优先级降序，queued_at 升序）；其后终态任务按进入终态的时间降序。
+//
+// 两组任务各用各的键。方向相反的 queued_at（升序）与 state_since（降序）不能并成一个键，
+// 所以拆成两键，各自对另一组取中性值：非终态的 state_since 键一律是 0，终态的 queued_at 键一律是 0，
+// 两组内部比较时互不干扰。不能简单地把四个键直接串起来——queued_at 排在 state_since 前面的话，
+// 终态任务先按提交时间升序排定，「最近完成的在前」永远轮不到。
+//
+// effRankSQL 带两个占位符（now、lowMaxWaitMs），在整条 ORDER BY 里只出现这一次；
+// lowMaxWaitMS ≤ 0 时不带占位符，调用方也就不传那两个参数。
+func listOrderSQL(lowMaxWaitMS int64) string {
+	return "CASE WHEN " + terminalSQL + " THEN 1 ELSE 0 END," + // 终态在后
+		" CASE WHEN NOT (" + terminalSQL + ") THEN " + effRankSQL(lowMaxWaitMS) + " ELSE 0 END DESC," + // 非终态：有效优先级降序
+		" CASE WHEN NOT (" + terminalSQL + ") THEN queued_at ELSE 0 END," + // 非终态：queued_at 升序
+		" CASE WHEN " + terminalSQL + " THEN state_since ELSE 0 END DESC," + // 终态：进入终态的时间降序
+		" id"
+}
+
 // ListTasks 返回任务列表与总数。排序（contracts/dashboard-api.md 第 1.3 节）：非终态在前，
 // 按（有效优先级降序，queued_at 升序）；其后终态任务按进入终态的时间倒序。
 // 调度器挑选时另用 PickableTasks 现算有效优先级，不依赖这里的排序。
@@ -141,8 +162,7 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]*model.Task, int
 		orderArgs = append(orderArgs, s.Now(), f.LowMaxWaitMS)
 	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks"+where+
-		" ORDER BY CASE WHEN state IN ('done', 'failed', 'cancelled') THEN 1 ELSE 0 END, "+
-		effRankSQL(f.LowMaxWaitMS)+" DESC, queued_at, state_since DESC, id LIMIT ? OFFSET ?",
+		" ORDER BY "+listOrderSQL(f.LowMaxWaitMS)+" LIMIT ? OFFSET ?",
 		append(append(append([]any{}, args...), orderArgs...), f.PageSize, (f.Page-1)*f.PageSize)...)
 	if err != nil {
 		return nil, 0, err
@@ -224,7 +244,14 @@ func (s *Store) ActiveTasks(ctx context.Context) ([]*model.Task, error) {
 }
 
 // TasksInCwd 返回在某个工作目录下非终态的任务（workdirExclusive 时用来判断目录是否被占用）。
+// cwd 先规范化再比较：库里存的是规范化的绝对路径（CreateTask 写入时已规范化），传入的路径
+// 若分隔符混用或带多余的「.」，直接拿去等值比较会匹配不上。规范化只是统一分隔符与清理路径，
+// 不处理大小写。
 func (s *Store) TasksInCwd(ctx context.Context, cwd string) ([]*model.Task, error) {
+	cwd, err := model.NormalizeCwd(cwd)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskColumns+
 		" FROM tasks WHERE cwd = ? AND state NOT IN ('done', 'failed', 'cancelled') ORDER BY id", cwd)
 	if err != nil {

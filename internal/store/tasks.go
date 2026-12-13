@@ -57,13 +57,17 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 		return nil, model.Invalid("工作目录不存在或不可访问")
 	}
 	now := s.Now()
+	// 使用者可能在任务描述或模板里粘贴了 Key：落库前掩码（FR-137）。三处文本字段都过一遍——
+	// 标题取自任务描述的第一行，full_prompt 由它拼成；在这里掩，库里的任何一列都不会留下明文，
+	// 不依赖调用方是否已经掩过（掩过的文本再掩一次不变）。标题要先掩后截：先截会把 Key 截断，
+	// 截断的后半截不再被认出是 Key，前缀与一部分明文就留在了标题里。
 	task := &model.Task{
-		Title:      firstLine(in.UserPrompt),
+		Title:      firstLine(model.MaskKeyInText(in.UserPrompt)),
 		Cwd:        cwd,
 		Priority:   priority,
 		AgentID:    in.AgentID,
-		UserPrompt: in.UserPrompt,
-		FullPrompt: in.FullPrompt,
+		UserPrompt: model.MaskKeyInText(in.UserPrompt),
+		FullPrompt: model.MaskKeyInText(in.FullPrompt),
 		SpecPath:   in.SpecPath,
 		NoSpec:     in.NoSpec,
 		State:      model.TaskQueued,
