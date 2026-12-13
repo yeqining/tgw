@@ -1,0 +1,339 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// 退出码（contracts/cli.md 第 5 节）。
+const (
+	ExitOK          = 0
+	ExitTaskFailed  = 1
+	ExitUsage       = 2
+	ExitConnect     = 3
+	ExitNotFound    = 4
+	ExitRejected    = 5
+	ExitInterrupted = 130
+)
+
+// apiError 表示服务端返回了非 2xx 的 HTTP 响应。
+type apiError struct {
+	Status     int
+	Code       string
+	Message    string
+	Guide      string
+	Candidates []string
+	Agents     []agentRef
+	RawBody    []byte
+}
+
+func (e *apiError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return fmt.Sprintf("服务端返回 HTTP %d", e.Status)
+}
+
+// connectError 表示无法连接到 TGW（连接被拒或超时 3 秒，对应退出码 3）。
+type connectError struct {
+	BaseURL string
+	Cause   error
+}
+
+func (e *connectError) Error() string {
+	return fmt.Sprintf("无法连接 TGW（%s）。\n请先启动 TGW：tgw\n如果服务监听在别的地址，用 --url 或环境变量 TGW_URL 指定。", e.BaseURL)
+}
+
+func (e *connectError) Unwrap() error { return e.Cause }
+
+// Client 是命令行访问 TGW 看板 HTTP 接口的客户端（contracts/cli.md 第 3、6 节）。
+// 写操作自动先 GET /api/session 取会话凭证并带 X-TGW-Session 请求头，不绕过任何访问保护。
+type Client struct {
+	BaseURL string
+	HTTP    *http.Client
+	Stream  *http.Client
+	token   string
+}
+
+// NewClient 创建一个带 3 秒连接超时的客户端。
+func NewClient(baseURL string) *Client {
+	base := normalizeBaseURL(baseURL)
+	if base == "" {
+		base = DefaultURL
+	}
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	tr := &http.Transport{DialContext: dialer.DialContext}
+	return &Client{
+		BaseURL: base,
+		HTTP:    &http.Client{Transport: tr, Timeout: 15 * time.Second},
+		// Stream 不设总超时（跟随模式可能持续数小时），仅连上时受 3 秒 Dial 超时与 ResponseHeaderTimeout 约束。
+		Stream: &http.Client{Transport: &http.Transport{
+			DialContext:           dialer.DialContext,
+			ResponseHeaderTimeout: 5 * time.Second,
+		}},
+	}
+}
+
+// ensureSession 取得一次会话凭证（缓存在本次命令行执行内）。
+func (c *Client) ensureSession(ctx context.Context) (string, error) {
+	if c.token != "" {
+		return c.token, nil
+	}
+	raw, err := c.do(ctx, http.MethodGet, "/api/session", nil, false)
+	if err != nil {
+		return "", err
+	}
+	var sess struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &sess); err != nil || sess.Token == "" {
+		return "", fmt.Errorf("解析 /api/session 响应失败")
+	}
+	c.token = sess.Token
+	return c.token, nil
+}
+
+// Get 发起只读 GET 请求，返回原始响应体。
+func (c *Client) Get(ctx context.Context, path string) ([]byte, error) {
+	return c.do(ctx, http.MethodGet, path, nil, false)
+}
+
+// Post 发起带会话凭证的 POST 请求，返回原始响应体。
+func (c *Client) Post(ctx context.Context, path string, body any) ([]byte, error) {
+	return c.do(ctx, http.MethodPost, path, body, true)
+}
+
+// Patch 发起带会话凭证的 PATCH 请求，返回原始响应体。
+func (c *Client) Patch(ctx context.Context, path string, body any) ([]byte, error) {
+	return c.do(ctx, http.MethodPatch, path, body, true)
+}
+
+// OpenStream 打开 GET /api/stream SSE 响应，由调用方负责关闭 Body。
+func (c *Client) OpenStream(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/api/stream", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := c.Stream.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &connectError{BaseURL: c.BaseURL, Cause: err}
+	}
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+	return resp, nil
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body any, needSession bool) ([]byte, error) {
+	var token string
+	if needSession {
+		var err error
+		if token, err = c.ensureSession(ctx); err != nil {
+			return nil, err
+		}
+	}
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, rdr)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("X-TGW-Session", token)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, &connectError{BaseURL: c.BaseURL, Cause: err}
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+	return raw, nil
+}
+
+func parseAPIError(status int, raw []byte) *apiError {
+	ae := &apiError{Status: status, RawBody: raw}
+	var env struct {
+		Error struct {
+			Code       string     `json:"code"`
+			Message    string     `json:"message"`
+			Guide      string     `json:"guide"`
+			Candidates []string   `json:"candidates"`
+			Agents     []agentRef `json:"agents"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &env) == nil {
+		ae.Code = env.Error.Code
+		ae.Message = env.Error.Message
+		ae.Guide = env.Error.Guide
+		ae.Candidates = env.Error.Candidates
+		ae.Agents = env.Error.Agents
+	}
+	return ae
+}
+
+// isConnectErr 报告 err 是否是连接 TGW 失败。
+func isConnectErr(err error) (*connectError, bool) {
+	var ce *connectError
+	return ce, errors.As(err, &ce)
+}
+
+// asAPIErr 取出服务端错误响应。
+func asAPIErr(err error) (*apiError, bool) {
+	var ae *apiError
+	return ae, errors.As(err, &ae)
+}
+
+// ---- 看板接口响应模型（供命令行格式化输出） ----
+
+type agentRef struct {
+	ID      int64  `json:"id"`
+	Name    string `json:"name"`
+	Kind    string `json:"kind"`
+	Enabled bool   `json:"enabled"`
+}
+
+type taskRunRef struct {
+	RunID       string `json:"runId"`
+	Seq         int    `json:"seq"`
+	StartedAt   int64  `json:"startedAt"`
+	IsAutoRetry bool   `json:"isAutoRetry"`
+}
+
+type taskItem struct {
+	ID               int64       `json:"id"`
+	Title            string      `json:"title"`
+	Cwd              string      `json:"cwd"`
+	Priority         string      `json:"priority"`
+	Effective        string      `json:"effectivePriority"`
+	AgentID          *int64      `json:"agentId"`
+	Agent            *agentRef   `json:"agent"`
+	SpecPath         *string     `json:"specPath"`
+	NoSpec           bool        `json:"noSpec"`
+	SpecModifiedAt   *int64      `json:"specModifiedAt"`
+	State            string      `json:"state"`
+	SessionID        *string     `json:"sessionId"`
+	QueuedAt         int64       `json:"queuedAt"`
+	StateSince       int64       `json:"stateSince"`
+	NextRetryAt      *int64      `json:"nextRetryAt"`
+	WaitQuotaMS      int64       `json:"waitQuotaMs"`
+	YieldMS          int64       `json:"yieldMs"`
+	YieldingTo       *int64      `json:"yieldingTo"`
+	YieldSince       *int64      `json:"yieldSince"`
+	AutoRetryCount   int         `json:"autoRetryCount"`
+	ManualRetryCount int         `json:"manualRetryCount"`
+	FailureReason    *string     `json:"failureReason"`
+	InputTokens      int64       `json:"inputTokens"`
+	OutputTokens     int64       `json:"outputTokens"`
+	CreatedAt        int64       `json:"createdAt"`
+	CurrentRun       *taskRunRef `json:"currentRun"`
+}
+
+type taskRunDetail struct {
+	RunID       string `json:"runId"`
+	Seq         int    `json:"seq"`
+	StartedAt   int64  `json:"startedAt"`
+	FinishedAt  *int64 `json:"finishedAt"`
+	EndReason   string `json:"endReason"`
+	Resumed     bool   `json:"resumed"`
+	IsAutoRetry bool   `json:"isAutoRetry"`
+}
+
+type taskEventDetail struct {
+	ID        int64  `json:"id"`
+	At        int64  `json:"at"`
+	FromState string `json:"fromState"`
+	ToState   string `json:"toState"`
+	Reason    string `json:"reason"`
+	Source    string `json:"source"`
+}
+
+type taskDetail struct {
+	taskItem
+	UserPrompt string            `json:"userPrompt"`
+	FullPrompt string            `json:"fullPrompt"`
+	Runs       []taskRunDetail   `json:"runs"`
+	Events     []taskEventDetail `json:"events"`
+	OutputTail string            `json:"outputTail"`
+}
+
+// ResolveAgentID 按名字（或数字编号）查找已登记的 agent，返回它的 id。
+// 找不到时返回 *apiError（422 agent_unavailable，附带已启用的 agent 列表，对应退出码 5）。
+func (c *Client) ResolveAgentID(ctx context.Context, nameOrID string) (int64, error) {
+	raw, err := c.Get(ctx, "/api/agents")
+	if err != nil {
+		return 0, err
+	}
+	var list []agentRef
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return 0, fmt.Errorf("解析 agent 列表失败：%w", err)
+	}
+	q := strings.TrimSpace(nameOrID)
+	// 先精确按名字匹配（同时支持按 kind 匹配唯一的那一个，以及数字 id）
+	for _, a := range list {
+		if a.Name == q {
+			return a.ID, nil
+		}
+	}
+	if id, err := strconv.ParseInt(q, 10, 64); err == nil && id > 0 {
+		for _, a := range list {
+			if a.ID == id {
+				return a.ID, nil
+			}
+		}
+	}
+	// 再按 kind 匹配（如果只有唯一一个同种类的已启用 agent，如 --agent claude-code）
+	var byKind []agentRef
+	for _, a := range list {
+		if a.Kind == q && a.Enabled {
+			byKind = append(byKind, a)
+		}
+	}
+	if len(byKind) == 1 {
+		return byKind[0].ID, nil
+	}
+	var enabled []agentRef
+	for _, a := range list {
+		if a.Enabled {
+			enabled = append(enabled, a)
+		}
+	}
+	return 0, &apiError{
+		Status:  http.StatusUnprocessableEntity,
+		Code:    "agent_unavailable",
+		Message: fmt.Sprintf("找不到指定的 agent「%s」", q),
+		Agents:  enabled,
+	}
+}

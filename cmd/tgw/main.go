@@ -22,6 +22,7 @@ import (
 	_ "time/tzdata"
 
 	"tgw/internal/admin"
+	"tgw/internal/cli"
 	"tgw/internal/config"
 	"tgw/internal/crypto"
 	"tgw/internal/gateway"
@@ -40,6 +41,14 @@ const Version = "0.2.0"
 func main() { os.Exit(run()) }
 
 func run() int {
+	// v0.2 命令行子命令（contracts/cli.md 第 1 节；tasks.md T124）：
+	// `tgw task …` 进入命令行客户端，不启动服务；其余保持 v0.1 启动流程与 --version 不变。
+	if len(os.Args) > 1 && os.Args[1] == "task" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return cli.Run(ctx, os.Args[2:], os.Stdout, os.Stderr)
+	}
+
 	dataDirFlag := flag.String("data-dir", "", "数据目录（也可用环境变量 "+config.EnvDataDir+"）")
 	showVersion := flag.Bool("version", false, "打印版本后退出")
 	flag.Parse()

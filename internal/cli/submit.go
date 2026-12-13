@@ -1,0 +1,213 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// submitOpts 是 parseSubmitArgs 的解析结果（拆出来便于 T121 单测参数校验）。
+type submitOpts struct {
+	Prompt     string
+	PromptFile string
+	Cwd        string
+	Priority   string
+	Agent      string
+	Spec       string
+	NoSpec     bool
+	Title      string
+	Follow     bool
+	JSON       bool
+	URL        string
+	DataDir    string
+}
+
+var submitValueFlags = map[string]bool{
+	"cwd":         true,
+	"priority":    true,
+	"agent":       true,
+	"spec":        true,
+	"prompt-file": true,
+	"title":       true,
+	"url":         true,
+	"data-dir":    true,
+}
+
+// parseSubmitArgs 解析并校验 `tgw task submit` 的参数。用法错误返回非空 err（对应退出码 2）。
+func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, error) {
+	var o submitOpts
+	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&o.Cwd, "cwd", "", "工作目录，默认当前目录")
+	fs.StringVar(&o.Priority, "priority", "medium", "优先级：high | medium | low")
+	fs.StringVar(&o.Agent, "agent", "", "指定 agent")
+	fs.StringVar(&o.Spec, "spec", "", "指定规格文档路径")
+	fs.BoolVar(&o.NoSpec, "no-spec", false, "跳过规格文档引导")
+	fs.StringVar(&o.PromptFile, "prompt-file", "", "从文件读任务描述")
+	fs.StringVar(&o.Title, "title", "", "任务标题")
+	fs.BoolVar(&o.Follow, "follow", false, "提交后跟随直到终态")
+	fs.BoolVar(&o.JSON, "json", false, "以 JSON 输出")
+	fs.StringVar(&o.URL, "url", "", "TGW 地址")
+	fs.StringVar(&o.DataDir, "data-dir", "", "数据目录")
+
+	if err := fs.Parse(reorderFlags(args, submitValueFlags)); err != nil {
+		return o, fmt.Errorf("参数错误：%w", err)
+	}
+	pos := fs.Args()
+	if len(pos) > 1 {
+		return o, fmt.Errorf("参数过多：任务描述应作为一个参数传入（多词请用引号包裹）")
+	}
+	posPrompt := ""
+	if len(pos) == 1 {
+		posPrompt = strings.TrimSpace(pos[0])
+	}
+	hasPos := posPrompt != ""
+	hasFile := strings.TrimSpace(o.PromptFile) != ""
+	// contracts/cli.md 4.1：位置参数与 --prompt-file 必须给且只给一个
+	if hasPos == hasFile {
+		return o, fmt.Errorf("任务描述只能用位置参数或 --prompt-file 之一提供")
+	}
+	if hasFile {
+		data, err := os.ReadFile(o.PromptFile)
+		if err != nil {
+			return o, fmt.Errorf("读取 --prompt-file 失败：%w", err)
+		}
+		o.Prompt = strings.TrimSpace(string(data))
+		if o.Prompt == "" {
+			return o, fmt.Errorf("提示词文件「%s」为空", o.PromptFile)
+		}
+	} else {
+		o.Prompt = posPrompt
+	}
+
+	o.Priority = strings.ToLower(strings.TrimSpace(o.Priority))
+	switch o.Priority {
+	case "high", "medium", "low":
+	default:
+		return o, fmt.Errorf("无效的优先级「%s」：只能是 high、medium 或 low", o.Priority)
+	}
+
+	if o.NoSpec && strings.TrimSpace(o.Spec) != "" {
+		return o, fmt.Errorf("--spec 与 --no-spec 不能同时使用")
+	}
+
+	if strings.TrimSpace(o.Cwd) == "" {
+		if getwd == nil {
+			getwd = os.Getwd
+		}
+		wd, err := getwd()
+		if err != nil {
+			return o, fmt.Errorf("获取当前目录失败：%w", err)
+		}
+		o.Cwd = wd
+	} else if abs, err := filepath.Abs(o.Cwd); err == nil {
+		o.Cwd = abs
+	}
+	return o, nil
+}
+
+func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			fmt.Fprint(stdout, submitUsage)
+			return ExitOK
+		}
+	}
+	o, err := parseSubmitArgs(args, os.Getwd)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return ExitUsage
+	}
+
+	baseURL := ResolveEndpoint(EndpointOpts{FlagURL: o.URL, FlagDataDir: o.DataDir})
+	client := NewClient(baseURL)
+
+	req := map[string]any{
+		"cwd":      o.Cwd,
+		"prompt":   o.Prompt,
+		"priority": o.Priority,
+		"noSpec":   o.NoSpec,
+	}
+	if strings.TrimSpace(o.Spec) != "" {
+		req["specPath"] = o.Spec
+	}
+	if strings.TrimSpace(o.Title) != "" {
+		req["title"] = o.Title
+	}
+	if strings.TrimSpace(o.Agent) != "" {
+		aid, err := client.ResolveAgentID(ctx, o.Agent)
+		if err != nil {
+			return writeClientError(err, 0, stderr)
+		}
+		req["agentId"] = aid
+	}
+
+	raw, err := client.Post(ctx, "/api/tasks", req)
+	if err != nil {
+		if ae, ok := asAPIErr(err); ok && ae.Status == http.StatusUnprocessableEntity {
+			switch ae.Code {
+			case "spec_missing":
+				// 显式传了 --spec 但文件不存在时只打印具体消息；未传 --spec 时打印完整 spec kit 引导（4.1.1）
+				if strings.TrimSpace(o.Spec) != "" {
+					fmt.Fprintln(stderr, ae.Error())
+				} else {
+					fmt.Fprint(stderr, FormatSpecMissing(o.Cwd, ae.Guide))
+				}
+				return ExitUsage
+			case "spec_ambiguous":
+				fmt.Fprint(stderr, FormatSpecAmbiguous(o.Cwd, ae.Candidates))
+				return ExitUsage
+			case "prompt_empty":
+				fmt.Fprintln(stderr, ae.Error())
+				return ExitUsage
+			}
+		}
+		return writeClientError(err, 0, stderr)
+	}
+
+	var created taskItem
+	if err := json.Unmarshal(raw, &created); err != nil {
+		fmt.Fprintf(stderr, "解析提交响应失败：%v\n", err)
+		return ExitTaskFailed
+	}
+
+	if o.JSON && !o.Follow {
+		writeJSONLine(stdout, raw)
+		return ExitOK
+	}
+
+	// contracts/cli.md 4.1 节标准两行输出：编号在第一行 # 之后
+	if !o.JSON {
+		fmt.Fprintf(stdout, "任务 #%d 已提交（%s，优先级：%s，agent：%s）\n",
+			created.ID, stateLabel(created.State), priorityLabel(created.Priority), agentDisplayName(&created))
+		fmt.Fprintf(stdout, "  跟随进度：tgw task show %d --follow      查看详情：%s/#/tasks/%d\n",
+			created.ID, client.BaseURL, created.ID)
+	}
+
+	if !o.Follow {
+		return ExitOK
+	}
+	return followTask(ctx, client, created.ID, o.JSON, stdout, stderr)
+}
+
+const submitUsage = `用法：tgw task submit [任务描述] [选项]
+
+选项：
+  --cwd <DIR>            工作目录，默认当前目录
+  --priority <P>         high | medium | low，默认 medium
+  --agent <NAME>         指定 agent；省略为默认 agent
+  --spec <PATH>          指定规格文档
+  --no-spec              跳过规格文档引导
+  --prompt-file <PATH>   从文件读任务描述；与位置参数互斥
+  --title <TEXT>         标题；默认取任务描述的第一行
+  --follow               提交后跟随执行直到终态
+  --json                 以 JSON 输出
+  --url <URL>            指定 TGW 地址
+  --data-dir <DIR>       指定数据目录
+`

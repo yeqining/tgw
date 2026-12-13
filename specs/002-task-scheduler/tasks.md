@@ -135,17 +135,22 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 - [x] T120 [P] [US2] 提交校验的单元测试 `internal/scheduler/submit_test.go`，覆盖 spec US2 的场景 1 到 7、9、10 与 FR-127：不指定优先级时为「中」；指定的 agent 不存在或未启用时拒绝；没有已启用的 agent 时拒绝；工作目录不存在时拒绝；提示词为空时拒绝；没有规格文档且未跳过时拒绝并附引导；多份规格文档未指定时拒绝；恰好一份时受理。另断言受理后 `full_prompt` 已固定且包含三段（模板、任务、规格文档路径）
   **完成（2026-12-12 核对）**：`internal/scheduler/submit_test.go`。场景 1、2、5、6、9、10 与 FR-127 各有用例，`TestSubmitFullPromptFixed` 断言受理后 `full_prompt` 已固定且含三段。**出入**：受理校验有三处输入（优先级、工作目录、任务描述）落在 `internal/model/task_validate.go` 的 `ValidateTaskSubmit`，规格文档的认定在同包的 `FindSpec`（在 `submit.go` 里，没有另起文件）；用例在 `submit_test.go` 里经 `Scheduler.Submit` 整体覆盖，没有拆到 `model` 包。
-- [ ] T121 [P] [US2] 命令行参数解析的单元测试 `internal/cli/args_test.go`：任务描述与 `--prompt-file` 互斥（都给或都不给 → 用法错误）；`--priority` 取值校验；`--cwd` 默认为当前目录；`--follow`、`--json` 开关；contracts/cli.md 第 5 节的每个退出码各一个用例
-- [ ] T122 [P] [US2] 地址解析的单元测试 `internal/cli/endpoint_test.go`：`--url` > `TGW_URL` > `TGW_LISTEN` > 只读打开数据库里的 `listen` > 默认 `127.0.0.1:8787`；数据库不存在时不算错误；只读打开不会创建文件
+- [x] T121 [P] [US2] 命令行参数解析的单元测试 `internal/cli/args_test.go`：任务描述与 `--prompt-file` 互斥（都给或都不给 → 用法错误）；`--priority` 取值校验；`--cwd` 默认为当前目录；`--follow`、`--json` 开关；contracts/cli.md 第 5 节的每个退出码各一个用例
+  **完成（2026-12-13）**：`internal/cli/args_test.go`（`TestParseSubmitArgs`、`TestDiffNewLines`、`TestExitCodesAllContracts` 覆盖全部 7 个退出码 0/1/2/3/4/5/130，含 Ctrl+C 断开跟随不向服务端发取消请求）。
+- [x] T122 [P] [US2] 地址解析的单元测试 `internal/cli/endpoint_test.go`：`--url` > `TGW_URL` > `TGW_LISTEN` > 只读打开数据库里的 `listen` > 默认 `127.0.0.1:8787`；数据库不存在时不算错误；只读打开不会创建文件
+  **完成（2026-12-13）**：`internal/cli/endpoint_test.go`（`TestResolveEndpointPriority`、`TestResolveEndpointMissingDBDoesNotCreateFile`；做过变异检查：对调 `TGW_URL`/`TGW_LISTEN` 后精确报错）。
 - [ ] T123 [US2] 命令行端到端测试 `tests/drill/v2_cli_test.go`：启动真实的 TGW（`TGW_LISTEN` 固定端口）与假 agent，在测试里以子进程方式运行 `tgw task submit/list/show/cancel`，逐条核对 contracts/cli.md：提交后退出码 0 且输出含任务编号；TGW 未运行时退出码 3 并提示先启动；提交一个必然失败的任务后 `--follow` 以 1 退出；取消后以 1 退出；`list` 的表格包含状态名。**测量提交延迟（对应 spec SC-105）**：连续提交 30 次，记录从进程启动到退出的耗时，P95 不超过 2 秒；另外在调度器正忙时（队列里先压 100 个任务）再测 10 次，延迟不显著上升——证明提交接口不等待调度器
 
 ### Implementation for US2
 
-- [ ] T124 [P] [US2] 子命令分发 `cmd/tgw/main.go`：`os.Args[1] == "task"` 时进入 `internal/cli`，否则保持 v0.1 的启动流程不变；`tgw --version` 输出 `tgw 0.2.0`；`internal/cli/root.go`（解析子命令、统一错误输出到 stderr、退出码）
-- [ ] T125 [P] [US2] 命令行实现 `internal/cli/endpoint.go`（地址解析，见 contracts/cli.md 第 2 节；只读打开 SQLite 时用 `mode=ro` 的 DSN）、`internal/cli/client.go`（`GET /api/session` 取凭证后带 `X-TGW-Session` 做写操作；连接失败与超时统一映射为退出码 3）、`internal/cli/submit.go`、`list.go`（表格输出）、`show.go`（概况、输出末尾、`--follow`）、`actions.go`（取消、重试、暂停、继续）
+- [x] T124 [P] [US2] 子命令分发 `cmd/tgw/main.go`：`os.Args[1] == "task"` 时进入 `internal/cli`，否则保持 v0.1 的启动流程不变；`tgw --version` 输出 `tgw 0.2.0`；`internal/cli/root.go`（解析子命令、统一错误输出到 stderr、退出码）
+  **完成（2026-12-13）**：`cmd/tgw/main.go` 与 `internal/cli/root.go`（支持选项写在位置参数之后，如 `tgw task submit "描述" --priority high`）。
+- [x] T125 [P] [US2] 命令行实现 `internal/cli/endpoint.go`（地址解析，见 contracts/cli.md 第 2 节；只读打开 SQLite 时用 `mode=ro` 的 DSN）、`internal/cli/client.go`（`GET /api/session` 取凭证后带 `X-TGW-Session` 做写操作；连接失败与超时统一映射为退出码 3）、`internal/cli/submit.go`、`list.go`（表格输出）、`show.go`（概况、输出末尾、`--follow`）、`actions.go`（取消、重试、暂停、继续）
+  **完成（2026-12-13）**：`internal/cli/{endpoint,client,format,submit,list,show,actions}.go`。`--agent` 按名字、编号或唯一已启用种类解析为服务端 `agentId`；默认 `list` 只列非终态（`--all` 含终态）。
 - [x] T126 [P] [US2] 提交接口 `POST /api/tasks`：`internal/admin/tasks_submit.go`，校验与请求体见 contracts/dashboard-api.md 第 1.1 节；规格文档的查找规则（`cwd/specs/**/spec.md`，恰好一份则用）写在 `internal/scheduler/submit.go` 的纯函数里便于测试；受理后递交调度器并返回 202
   **完成（2026-12-12 核对）**：提交接口在 `internal/admin/tasks_actions.go` 的 `createTask`，没有另起 `tasks_submit.go`；规格文档的认定是 `internal/scheduler/submit.go` 的 `FindSpec`（T120）。回归：`tests/integration/v2_task_views_test.go` 的 `TestV2TaskAPISubmitRejected`（六种拒绝原因各一例，核对 `error.code`、`guide`、`candidates`）、`TestV2TaskAPISubmitAccepted`。**出入**：原文说「受理后递交调度器并返回 202」——实际是等调度器给出回执后再返回：被拒（没有已启用的 agent、调度器已关闭）返回 503 `scheduler_unavailable`，成功才返回 202。不等回执的话，调度器拒绝时调用方仍会拿到 202、拿着一个不存在的任务编号。
-- [ ] T127 [P] [US2] 跟随模式 `internal/cli/follow.go`：订阅 `GET /api/stream`，收到 `tasks.changed` 且含本任务时重新拉取详情，打印新出现的输出行与状态变化行；到达终态后按结果码退出；Ctrl+C（`SIGINT`）只断开跟随、退出码 130，**不向服务端发取消**
+- [x] T127 [P] [US2] 跟随模式 `internal/cli/follow.go`：订阅 `GET /api/stream`，收到 `tasks.changed` 且含本任务时重新拉取详情，打印新出现的输出行与状态变化行；到达终态后按结果码退出；Ctrl+C（`SIGINT`）只断开跟随、退出码 130，**不向服务端发取消**
+  **完成（2026-12-13）**：`internal/cli/follow.go`，支持 SSE 推送 + 2 秒兜底拉取、环形缓冲滑出时的增量输出去重、Ctrl+C 断开不取消。
 
 **Checkpoint**: T120 到 T123 通过；`tgw task submit` 在真实 TGW 上 2 秒内返回任务编号，看板上能看到这个任务
 
@@ -268,14 +273,15 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
 
 - [x] T157 [P] [US5] 提示词生成的单元测试 `internal/scheduler/prompt_test.go`，覆盖 spec US5 的场景 4 到 7 与 FR-128 到 FR-130：最终提示词由三部分按序组成（模板、任务、规格文档路径）；默认模板包含六个要件（使用者已休息不会再回复、自主决策、严格按规格文档、不提问不等待确认、操作仔细小心、任务非常重要）；**agent 没有子 agent 配置时提示词里不出现任何关于子 agent 的指示、`{{subagent}}` 占位符展开为空**（场景 5）；**有子 agent 配置时展开为子 agent 指示：简单机械的工作交给子 agent、子 agent 做完后父 agent 必须自己检查结果再继续**（场景 6）；模板里没有 `{{subagent}}` 占位符时原样使用、不强行插入（场景 7）；`--no-spec` 时没有第三段；修改模板后新受理的任务用新模板、**已受理的任务保持受理时的提示词不变**；提示词里 `sk-tgw-` 开头的串被掩码。对应 spec SC-108
   **完成（2026-12-13）**：`internal/scheduler/prompt_test.go`（`TestBuildPromptOrderAndDefaultPoints`、`TestBuildPromptSubagentExpansion`、`TestBuildPromptNoSpecAndKeyMask`、`TestPrepareSubmitSubagentAndTemplateIsolation`）。
-- [ ] T158 [US5] 规格引导文案的单元测试 `internal/cli/guide_test.go`：没有规格文档时输出包含 spec kit 的生成命令与 `--no-spec` 的说明（contracts/cli.md 第 4.1.1 节）；有多份时列出候选
+- [x] T158 [US5] 规格引导文案的单元测试 `internal/cli/guide_test.go`：没有规格文档时输出包含 spec kit 的生成命令与 `--no-spec` 的说明（contracts/cli.md 第 4.1.1 节）；有多份时列出候选
+  **完成（2026-12-13）**：`internal/cli/guide_test.go`。
 
 ### Implementation for US5
 
 - [x] T159 [P] [US5] 提示词组装 `internal/scheduler/prompt.go`：`BuildPrompt(template, userPrompt, specPath string, noSpec, hasSubagent bool) string`——`template` 里的 `{{subagent}}` 按 `hasSubagent` 展开为子 agent 指示或空串（data-model.md 第 9 节）；任务受理时调用一次并把结果存进 `full_prompt`
   **完成（2026-12-13）**：`internal/scheduler/prompt.go` 导出 `BuildPrompt`（复用 `model.ExpandSubagentPlaceholder`、`model.MaskKeyInText`、`model.BuildFullPrompt`），`PrepareSubmit` 统一调用它。
-- [ ] T160 [P] [US5] 规格文档的认定与引导 `internal/scheduler/spec.go`：`FindSpec(cwd string) (path string, err error)`，返回「没有」「恰好一份」「多份」三种结果；`internal/cli/guide.go` 按当前 agent 的种类给出对应的生成指引
-  **进展（2026-12-12）**：`FindSpec` 已在 `internal/scheduler/submit.go` 里（没有另起 `spec.go`），三种结果各有用例（`TestFindSpec`）。**剩下的**：`internal/cli/` 目录还不存在，`guide.go` 随命令行（T124、T125、T158）一起做；原文说「按当前 agent 的种类给出对应的生成指引」，实际指引不按 agent 区分（`scheduler.SpecGuide` 只有一种，见 T120 的出入）
+- [x] T160 [P] [US5] 规格文档的认定与引导 `internal/scheduler/spec.go`：`FindSpec(cwd string) (path string, err error)`，返回「没有」「恰好一份」「多份」三种结果；`internal/cli/guide.go` 按当前 agent 的种类给出对应的生成指引
+  **完成（2026-12-13）**：`FindSpec` 在 `internal/scheduler/submit.go`（`TestFindSpec`）；`internal/cli/guide.go` 提供 `FormatSpecMissing` 与 `FormatSpecAmbiguous`（指引不按 agent 区分，统一使用 `scheduler.SpecGuide` 的斜杠命令，见 T120 出入；回归 `internal/cli/guide_test.go`）。
 - [x] T161 [P] [US5] 规格文档被修改的记录：执行期间每次开始新的执行时比较规格文档的修改时间，变了就把时刻写进任务的 `spec_modified_at` 并写一条事件（US5 场景 9）
   **完成（2026-12-13）**：受理时记下规格文档 `ModTime` 基准（`recordSpecBaseline`）；每次开始新执行（`launch`）及单次执行收尾前（`conclude`）比较修改时间，变化时同事务写 `spec_modified_at` 与「规格文档在执行期间被修改」事件并通知看板，任务继续执行不被打断；回归：`TestSpecModifiedDetectedAcrossRuns`（做过变异检查：去掉两处检测后两个子用例均精确报错）。
 - [ ] T162 [P] [US5] 看板上「无规格文档」的醒目标识：任务卡片与详情对 `noSpec = true` 的任务显示警告标签（US5 场景 8）。并入 T152、T153
