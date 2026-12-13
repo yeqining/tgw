@@ -1,0 +1,826 @@
+// 项目详情「规范与队列」页签：Spec Kit 三步闭环（v0.3，FR-207 到 FR-218，SC-202）。
+// 第一步：生成或导入规范 → 第二步：在线预览、修订并确认规范 → 第三步：按 tasks.md 生成待调度草稿队列，调整后手动点「开始调度」。
+
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Checkbox,
+  Col,
+  Divider,
+  Empty,
+  Form,
+  Input,
+  Modal,
+  Popconfirm,
+  Row,
+  Select,
+  Space,
+  Steps,
+  Tabs,
+  Tag,
+  Typography,
+} from 'antd';
+import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { api, errorMessage } from '../api';
+import type {
+  AgentProfile,
+  ProjectDetail,
+  ProjectSpec,
+  ProjectSpecDetail,
+  TaskAttachment,
+  TaskDraft,
+  TaskPriority,
+} from '../api/types';
+import { useAction } from '../hooks/useAction';
+import { useResource } from '../hooks/useResource';
+import { fmtBytes, fmtTime } from '../lib/format';
+import {
+  DRAFT_STATUS_COLOR,
+  DRAFT_STATUS_LABEL,
+  SPEC_STATUS_COLOR,
+  SPEC_STATUS_LABEL,
+  TASK_PRIORITY_COLOR,
+  TASK_PRIORITY_LABEL,
+  TASK_PRIORITY_OPTIONS,
+} from '../lib/labels';
+
+interface Props {
+  project: ProjectDetail;
+  agents: AgentProfile[];
+  onProjectChanged: () => void;
+}
+
+interface GenSpecFormValues {
+  title: string;
+  requirement: string;
+  agentId?: number;
+}
+
+interface ImportSpecFormValues {
+  title?: string;
+  specPath: string;
+}
+
+interface DraftFormValues {
+  title: string;
+  prompt: string;
+  priority: TaskPriority;
+  agentId?: number;
+}
+
+export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
+  const { message } = App.useApp();
+  const { run, busy } = useAction();
+  const enabledAgents = agents.filter((a) => a.enabled);
+
+  // 选中哪条规范会话
+  const [selectedSpecId, setSelectedSpecId] = useState<number | null>(() => project.specs[0]?.id ?? null);
+
+  useEffect(() => {
+    if (project.specs.length === 0) {
+      setSelectedSpecId(null);
+    } else if (!selectedSpecId || !project.specs.some((s) => s.id === selectedSpecId)) {
+      setSelectedSpecId(project.specs[0].id);
+    }
+  }, [project.specs, selectedSpecId]);
+
+  const specDetailRes = useResource<ProjectSpecDetail | null>(
+    () => (selectedSpecId ? api.getProjectSpec(project.id, selectedSpecId) : Promise.resolve(null)),
+    [project.id, selectedSpecId],
+    ['projects.changed', 'tasks.changed', 'reconnected'],
+  );
+
+  const draftsRes = useResource(
+    () => api.listProjectDrafts(project.id),
+    [project.id],
+    ['projects.changed', 'tasks.changed', 'reconnected'],
+  );
+
+  const attachmentsRes = useResource(
+    () => api.listProjectAttachments(project.id),
+    [project.id],
+    ['projects.changed', 'system.changed', 'reconnected'],
+  );
+
+  // 新建/导入规范弹窗
+  const [genOpen, setGenOpen] = useState(false);
+  const [genForm] = Form.useForm<GenSpecFormValues>();
+  const [importOpen, setImportOpen] = useState(false);
+  const [importForm] = Form.useForm<ImportSpecFormValues>();
+
+  // 修订意见
+  const [feedback, setFeedback] = useState('');
+
+  // 草稿队列状态
+  const [showDispatched, setShowDispatched] = useState(false);
+  const [selectedDraftIds, setSelectedDraftIds] = useState<number[]>([]);
+  const [draftModalOpen, setDraftModalOpen] = useState(false);
+  const [editingDraft, setEditingDraft] = useState<TaskDraft | null>(null);
+  const [draftForm] = Form.useForm<DraftFormValues>();
+
+  // 附件上传：记录当前是给哪条草稿传附件
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadDraftId, setUploadDraftId] = useState<number | null>(null);
+  const [uploadingAtt, setUploadingAtt] = useState(false);
+
+  const specDetail = specDetailRes.data;
+  const allDrafts = draftsRes.data?.items ?? [];
+  const pendingDrafts = allDrafts.filter((d) => d.status === 'draft');
+  const visibleDrafts = showDispatched ? allDrafts : pendingDrafts;
+  const allAttachments = attachmentsRes.data?.items ?? [];
+
+  const attsByDraft = new Map<number, TaskAttachment[]>();
+  for (const att of allAttachments) {
+    if (att.draftId) {
+      const list = attsByDraft.get(att.draftId) ?? [];
+      list.push(att);
+      attsByDraft.set(att.draftId, list);
+    }
+  }
+
+  // 计算三步进度条当前步
+  let stepCurrent = 0;
+  if (specDetail) {
+    if (specDetail.status === 'confirmed') {
+      stepCurrent = 2;
+    } else if (specDetail.status === 'reviewing' || specDetail.status === 'revising') {
+      stepCurrent = 1;
+    }
+  }
+
+  const handleGenerateSpec = async (values: GenSpecFormValues) => {
+    await run(async () => {
+      const created = await api.createProjectSpec(project.id, {
+        mode: 'generate',
+        title: values.title.trim(),
+        requirement: values.requirement.trim(),
+        agentId: values.agentId ?? null,
+      });
+      setGenOpen(false);
+      genForm.resetFields();
+      setSelectedSpecId(created.id);
+      onProjectChanged();
+    }, '已提交规范生成任务，完成后可在此预览并确认');
+  };
+
+  const handleImportSpec = async (values: ImportSpecFormValues) => {
+    await run(async () => {
+      const created = await api.createProjectSpec(project.id, {
+        mode: 'import',
+        title: values.title?.trim() || undefined,
+        specPath: values.specPath.trim(),
+      });
+      setImportOpen(false);
+      importForm.resetFields();
+      setSelectedSpecId(created.id);
+      onProjectChanged();
+    }, '已导入已有规范，请审阅后确认');
+  };
+
+  const handleRevise = async () => {
+    if (!specDetail) return;
+    const text = feedback.trim();
+    if (!text) {
+      message.warning('请填写修订意见');
+      return;
+    }
+    await run(async () => {
+      const next = await api.reviseProjectSpec(project.id, specDetail.id, { feedback: text });
+      setFeedback('');
+      specDetailRes.setData(next);
+      onProjectChanged();
+    }, '已提交修订任务，将续接同一会话修改规范');
+  };
+
+  const handleConfirm = async () => {
+    if (!specDetail) return;
+    await run(async () => {
+      const next = await api.confirmProjectSpec(project.id, specDetail.id);
+      specDetailRes.setData(next);
+      onProjectChanged();
+    }, '规范已确认，现在可以生成待调度草稿队列');
+  };
+
+  const handleGenerateQueue = async () => {
+    if (!specDetail) return;
+    await run(async () => {
+      const res = await api.generateSpecQueue(project.id, specDetail.id);
+      draftsRes.refresh();
+      onProjectChanged();
+      message.success(`已按规范拆解生成 ${res.items.length} 条待调度草稿，请审阅后点击「开始调度」`);
+    });
+  };
+
+  const openCreateDraft = () => {
+    setEditingDraft(null);
+    draftForm.setFieldsValue({
+      title: '',
+      prompt: '',
+      priority: project.defaultPriority,
+      agentId: project.defaultAgentId ?? undefined,
+    });
+    setDraftModalOpen(true);
+  };
+
+  const openEditDraft = (d: TaskDraft) => {
+    setEditingDraft(d);
+    draftForm.setFieldsValue({
+      title: d.title,
+      prompt: d.userPrompt,
+      priority: d.priority,
+      agentId: d.agentId ?? undefined,
+    });
+    setDraftModalOpen(true);
+  };
+
+  const handleSaveDraft = async (values: DraftFormValues) => {
+    await run(async () => {
+      if (editingDraft) {
+        await api.patchProjectDraft(project.id, editingDraft.id, {
+          title: values.title.trim(),
+          prompt: values.prompt.trim(),
+          priority: values.priority,
+          agentId: values.agentId ?? null,
+        });
+      } else {
+        await api.createProjectDraft(project.id, {
+          title: values.title.trim(),
+          prompt: values.prompt.trim(),
+          priority: values.priority,
+          agentId: values.agentId ?? null,
+          specSessionId: specDetail?.status === 'confirmed' ? specDetail.id : null,
+          specPath: specDetail?.specPath || null,
+          noSpec: !specDetail?.specPath,
+        });
+      }
+      setDraftModalOpen(false);
+      draftForm.resetFields();
+      draftsRes.refresh();
+      onProjectChanged();
+    }, editingDraft ? '草稿已更新' : '草稿已添加');
+  };
+
+  const handleDeleteDraft = (d: TaskDraft) =>
+    run(async () => {
+      await api.deleteProjectDraft(project.id, d.id);
+      setSelectedDraftIds((prev) => prev.filter((id) => id !== d.id));
+      draftsRes.refresh();
+      onProjectChanged();
+    }, `已删除草稿「${d.title}」`);
+
+  const handleMoveDraft = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= pendingDrafts.length) return;
+    const ids = pendingDrafts.map((d) => d.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(target, 0, moved);
+    void run(async () => {
+      await api.reorderProjectDrafts(project.id, ids);
+      draftsRes.refresh();
+    }, '草稿顺序已调整');
+  };
+
+  const handleDispatch = () => {
+    const validSelected = selectedDraftIds.filter((id) => pendingDrafts.some((d) => d.id === id));
+    void run(async () => {
+      const res = await api.dispatchProjectDrafts(project.id, validSelected);
+      setSelectedDraftIds([]);
+      draftsRes.refresh();
+      onProjectChanged();
+      message.success(`已将 ${res.items.length} 条草稿转正入队，调度器开始按项目并发上限（${project.maxConcurrent}）执行`);
+    });
+  };
+
+  const triggerDraftUpload = (draftId: number) => {
+    setUploadDraftId(draftId);
+    fileInputRef.current?.click();
+  };
+
+  const handleUploadAttachment = async (file: File) => {
+    if (!uploadDraftId) return;
+    setUploadingAtt(true);
+    try {
+      await api.uploadProjectAttachment(project.id, file, { draftId: uploadDraftId });
+      message.success(`附件「${file.name}」已存入 .tmp 缓存目录`);
+      attachmentsRes.refresh();
+      onProjectChanged();
+    } catch (err) {
+      message.error(errorMessage(err));
+    } finally {
+      setUploadingAtt(false);
+      setUploadDraftId(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteAttachment = (att: TaskAttachment) =>
+    run(async () => {
+      await api.deleteProjectAttachment(project.id, att.id);
+      attachmentsRes.refresh();
+      onProjectChanged();
+    }, `已移除附件「${att.fileName}」`);
+
+  const isBusySpec = specDetail?.status === 'generating' || specDetail?.status === 'revising';
+  const hasSpecMd = specDetail?.files.some((f) => f.name === 'spec.md' && f.exists) ?? false;
+
+  return (
+    <div>
+      <Card size="small" style={{ marginBottom: 16 }}>
+        <Steps
+          size="small"
+          current={stepCurrent}
+          items={[
+            { title: '生成或导入规范', description: '由 agent 生成 Spec Kit 规范，或导入已有 specs/*/spec.md' },
+            { title: '审阅、修订并确认', description: '预览 spec / plan / tasks，按需修订后确认锁定' },
+            { title: '生成草稿并开始调度', description: '按阶段拆解草稿队列，调整顺序后手动开始调度' },
+          ]}
+        />
+      </Card>
+
+      <Row gutter={16} align="top">
+        {/* 左列：规范会话列表 */}
+        <Col xs={24} lg={8}>
+          <Card
+            size="small"
+            title={`规范会话（${project.specs.length}）`}
+            extra={
+              <Space size={4}>
+                <Button size="small" onClick={() => setImportOpen(true)}>
+                  导入已有
+                </Button>
+                <Button size="small" type="primary" onClick={() => setGenOpen(true)}>
+                  生成规范
+                </Button>
+              </Space>
+            }
+            style={{ marginBottom: 16 }}
+          >
+            {project.specs.length === 0 ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="还没有规范会话"
+              >
+                <Space>
+                  <Button type="primary" size="small" onClick={() => setGenOpen(true)}>
+                    生成新规范
+                  </Button>
+                  {project.inspectFull.specs.length > 0 && (
+                    <Button size="small" onClick={() => setImportOpen(true)}>
+                      导入目录已有规范
+                    </Button>
+                  )}
+                </Space>
+              </Empty>
+            ) : (
+              <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                {project.specs.map((sp: ProjectSpec) => {
+                  const active = sp.id === selectedSpecId;
+                  return (
+                    <div
+                      key={sp.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedSpecId(sp.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') setSelectedSpecId(sp.id);
+                      }}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        border: active ? '1px solid #1677ff' : '1px solid #f0f0f0',
+                        background: active ? '#e6f4ff' : '#fff',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Space size={6} style={{ width: '100%', justifyContent: 'space-between' }}>
+                        <Typography.Text strong ellipsis style={{ maxWidth: 180 }}>
+                          {sp.title}
+                        </Typography.Text>
+                        <Tag color={SPEC_STATUS_COLOR[sp.status]} style={{ margin: 0 }}>
+                          {SPEC_STATUS_LABEL[sp.status]}
+                        </Tag>
+                      </Space>
+                      <Typography.Text type="secondary" className="mono" style={{ fontSize: 11, display: 'block', marginTop: 4 }}>
+                        {sp.specDir || '等待生成目录'}
+                      </Typography.Text>
+                    </div>
+                  );
+                })}
+              </Space>
+            )}
+          </Card>
+        </Col>
+
+        {/* 右列：规范预览、修订、确认与生成队列 */}
+        <Col xs={24} lg={16}>
+          <Card size="small" title={specDetail ? `规范审阅：${specDetail.title}` : '规范审阅'} style={{ marginBottom: 16 }}>
+            {!specDetail ? (
+              <Typography.Text type="secondary">请先在左侧选择一条规范会话，或点击「生成规范」/「导入已有」。</Typography.Text>
+            ) : (
+              <div>
+                <Space size={8} wrap style={{ marginBottom: 12 }}>
+                  <Tag color={SPEC_STATUS_COLOR[specDetail.status]}>{SPEC_STATUS_LABEL[specDetail.status]}</Tag>
+                  {specDetail.specDir && (
+                    <Typography.Text type="secondary" className="mono" style={{ fontSize: 12 }}>
+                      {specDetail.specDir}
+                    </Typography.Text>
+                  )}
+                  {specDetail.genTaskId && (
+                    <Link to={`/tasks/${specDetail.genTaskId}`} style={{ fontSize: 12 }}>
+                      查看规范任务 #{specDetail.genTaskId}
+                    </Link>
+                  )}
+                  {specDetail.confirmedAt && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      确认于 {fmtTime(specDetail.confirmedAt)}
+                    </Typography.Text>
+                  )}
+                </Space>
+
+                {isBusySpec && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ marginBottom: 12 }}
+                    message="agent 正在编写规范文档，请稍候"
+                    description="本步骤只修改规范目录，不改动业务代码；完成后页面会自动刷新并进入待审阅状态。"
+                  />
+                )}
+
+                {specDetail.status === 'failed' && specDetail.failureReason && (
+                  <Alert
+                    type="error"
+                    showIcon
+                    style={{ marginBottom: 12 }}
+                    message="规范生成或修订失败"
+                    description={specDetail.failureReason}
+                  />
+                )}
+
+                <Tabs
+                  size="small"
+                  items={specDetail.files.map((f) => ({
+                    key: f.name,
+                    label: (
+                      <span>
+                        {f.name}{' '}
+                        {!f.exists && (
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                            （未生成）
+                          </Typography.Text>
+                        )}
+                      </span>
+                    ),
+                    children: f.exists ? (
+                      <pre
+                        className="mono"
+                        style={{
+                          maxHeight: 320,
+                          overflow: 'auto',
+                          background: '#fafafa',
+                          border: '1px solid #f0f0f0',
+                          borderRadius: 6,
+                          padding: 10,
+                          fontSize: 12,
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                          margin: 0,
+                        }}
+                      >
+                        {f.content}
+                      </pre>
+                    ) : (
+                      <Typography.Text type="secondary">尚未生成 {f.name}</Typography.Text>
+                    ),
+                  }))}
+                />
+
+                <Divider style={{ margin: '12px 0' }} />
+
+                {/* 修订意见与确认/生成队列操作 */}
+                <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                  {!isBusySpec && specDetail.specDir && (
+                    <Space.Compact style={{ width: '100%' }}>
+                      <Input
+                        placeholder="输入对规范的修订意见（例如：补充超时降级策略与验收标准）"
+                        value={feedback}
+                        onChange={(e) => setFeedback(e.target.value)}
+                        onPressEnter={() => void handleRevise()}
+                      />
+                      <Button loading={busy} onClick={() => void handleRevise()}>
+                        提交修订
+                      </Button>
+                    </Space.Compact>
+                  )}
+
+                  <Space size={8} wrap>
+                    {specDetail.status !== 'confirmed' && (
+                      <Button
+                        type="primary"
+                        loading={busy}
+                        disabled={isBusySpec || !hasSpecMd}
+                        onClick={() => void handleConfirm()}
+                      >
+                        确认规范
+                      </Button>
+                    )}
+
+                    <Button
+                      type={specDetail.status === 'confirmed' ? 'primary' : 'default'}
+                      loading={busy}
+                      disabled={specDetail.status !== 'confirmed'}
+                      onClick={() => void handleGenerateQueue()}
+                    >
+                      生成待调度队列
+                    </Button>
+
+                    {specDetail.status !== 'confirmed' && (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        必须先点击「确认规范」后，才能拆解生成待调度队列。
+                      </Typography.Text>
+                    )}
+                  </Space>
+                </Space>
+              </div>
+            )}
+          </Card>
+        </Col>
+      </Row>
+
+      {/* 待调度草稿队列 */}
+      <Card
+        size="small"
+        title={`待调度草稿队列（待调度 ${pendingDrafts.length} 条${allDrafts.length > pendingDrafts.length ? ` · 已入队 ${allDrafts.length - pendingDrafts.length} 条` : ''}）`}
+        extra={
+          <Space size={8} wrap>
+            <Checkbox checked={showDispatched} onChange={(e) => setShowDispatched(e.target.checked)}>
+              显示已入队
+            </Checkbox>
+            <Button size="small" onClick={openCreateDraft}>
+              新增草稿
+            </Button>
+            <Button
+              size="small"
+              type="primary"
+              loading={busy}
+              disabled={pendingDrafts.length === 0}
+              onClick={handleDispatch}
+            >
+              {selectedDraftIds.length > 0 ? `开始调度所选（${selectedDraftIds.length}）` : '开始调度全部'}
+            </Button>
+          </Space>
+        }
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          style={{ display: 'none' }}
+          aria-label="上传草稿附件"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleUploadAttachment(f);
+          }}
+        />
+
+        {visibleDrafts.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="暂无待调度草稿：请先确认规范后点「生成待调度队列」，或点击「新增草稿」手动添加。"
+          />
+        ) : (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            {visibleDrafts.map((d) => {
+              const isDraft = d.status === 'draft';
+              const pendingIndex = isDraft ? pendingDrafts.findIndex((p) => p.id === d.id) : -1;
+              const atts = attsByDraft.get(d.id) ?? [];
+              return (
+                <div
+                  key={d.id}
+                  data-draft-id={d.id}
+                  style={{
+                    border: '1px solid #f0f0f0',
+                    borderRadius: 6,
+                    padding: '10px 12px',
+                    background: isDraft ? '#fff' : '#fafafa',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8, flexWrap: 'wrap' }}>
+                    <Space size={8} wrap>
+                      {isDraft && (
+                        <Checkbox
+                          aria-label={`选择草稿 ${d.title}`}
+                          checked={selectedDraftIds.includes(d.id)}
+                          onChange={(e) =>
+                            setSelectedDraftIds((prev) =>
+                              e.target.checked ? [...prev, d.id] : prev.filter((x) => x !== d.id),
+                            )
+                          }
+                        />
+                      )}
+                      <Tag color={DRAFT_STATUS_COLOR[d.status]} style={{ margin: 0 }}>
+                        {DRAFT_STATUS_LABEL[d.status]}
+                      </Tag>
+                      <Tag color={TASK_PRIORITY_COLOR[d.priority]} style={{ margin: 0 }}>
+                        {TASK_PRIORITY_LABEL[d.priority]}
+                      </Tag>
+                      <Typography.Text strong>
+                        #{d.sortOrder} {d.title}
+                      </Typography.Text>
+                      {d.taskId && (
+                        <Link to={`/tasks/${d.taskId}`} style={{ fontSize: 12 }}>
+                          已转正为任务 #{d.taskId}
+                        </Link>
+                      )}
+                    </Space>
+
+                    {isDraft && (
+                      <Space size={4} wrap>
+                        <Button
+                          size="small"
+                          disabled={busy || pendingIndex <= 0}
+                          onClick={() => handleMoveDraft(pendingIndex, -1)}
+                        >
+                          上移
+                        </Button>
+                        <Button
+                          size="small"
+                          disabled={busy || pendingIndex < 0 || pendingIndex >= pendingDrafts.length - 1}
+                          onClick={() => handleMoveDraft(pendingIndex, 1)}
+                        >
+                          下移
+                        </Button>
+                        <Button size="small" loading={uploadingAtt && uploadDraftId === d.id} onClick={() => triggerDraftUpload(d.id)}>
+                          上传附件
+                        </Button>
+                        <Button size="small" onClick={() => openEditDraft(d)}>
+                          编辑
+                        </Button>
+                        <Popconfirm title={`删除草稿「${d.title}」`} okText="删除" okButtonProps={{ danger: true }} onConfirm={() => handleDeleteDraft(d)}>
+                          <Button size="small" danger disabled={busy}>
+                            删除
+                          </Button>
+                        </Popconfirm>
+                      </Space>
+                    )}
+                  </div>
+
+                  <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '6px 0 0', whiteSpace: 'pre-wrap' }}>
+                    {d.userPrompt}
+                  </Typography.Paragraph>
+
+                  {atts.length > 0 && (
+                    <Space size={6} wrap style={{ marginTop: 8 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        附件（.tmp）：
+                      </Typography.Text>
+                      {atts.map((att) => (
+                        <Tag
+                          key={att.id}
+                          color={att.existsOnDisk ? 'default' : 'warning'}
+                          closable={isDraft}
+                          onClose={(e) => {
+                            e.preventDefault();
+                            void handleDeleteAttachment(att);
+                          }}
+                        >
+                          {att.fileName}（{fmtBytes(att.sizeBytes)}）
+                          {!att.existsOnDisk && ' · 缓存已清理'}
+                        </Tag>
+                      ))}
+                    </Space>
+                  )}
+                </div>
+              );
+            })}
+          </Space>
+        )}
+      </Card>
+
+      {/* 生成新规范弹窗 */}
+      <Modal
+        open={genOpen}
+        title="按 Spec Kit 生成新规范"
+        okText="提交生成"
+        cancelText="取消"
+        confirmLoading={busy}
+        onCancel={() => setGenOpen(false)}
+        onOk={() => genForm.submit()}
+        width={600}
+        destroyOnClose
+      >
+        <Form<GenSpecFormValues>
+          layout="vertical"
+          form={genForm}
+          initialValues={{ title: '', requirement: '', agentId: project.defaultAgentId ?? undefined }}
+          onFinish={handleGenerateSpec}
+        >
+          <Form.Item name="title" label="功能标题" rules={[{ required: true, whitespace: true, message: '请填写功能标题' }]}>
+            <Input placeholder="例如：用户登录与权限控制" maxLength={120} autoComplete="off" />
+          </Form.Item>
+          <Form.Item
+            name="requirement"
+            label="需求描述"
+            rules={[{ required: true, whitespace: true, message: '请填写需求描述' }]}
+            extra="agent 将在项目的 specs/ 下自动生成 spec.md、plan.md 与 tasks.md，不改动业务代码。"
+          >
+            <Input.TextArea rows={6} placeholder="清晰描述要实现的功能目标、约束与验收条件" />
+          </Form.Item>
+          <Form.Item name="agentId" label="执行 agent">
+            <Select
+              allowClear
+              placeholder="默认使用项目默认 agent"
+              options={enabledAgents.map((a) => ({ value: a.id, label: `${a.name}（${a.kind}）` }))}
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 导入已有规范弹窗 */}
+      <Modal
+        open={importOpen}
+        title="导入项目已有规范"
+        okText="导入规范"
+        cancelText="取消"
+        confirmLoading={busy}
+        onCancel={() => setImportOpen(false)}
+        onOk={() => importForm.submit()}
+        width={560}
+        destroyOnClose
+      >
+        <Form<ImportSpecFormValues> layout="vertical" form={importForm} onFinish={handleImportSpec}>
+          {project.inspectFull.specs.length > 0 && (
+            <div style={{ marginBottom: 12 }}>
+              <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 6 }}>
+                探测到目录里已有规范，点击快速填入：
+              </Typography.Text>
+              <Space size={6} wrap>
+                {project.inspectFull.specs.map((s) => (
+                  <Button
+                    key={s.specPath}
+                    size="small"
+                    className="mono"
+                    onClick={() => importForm.setFieldsValue({ specPath: s.specPath, title: s.dir })}
+                  >
+                    {s.dir}
+                  </Button>
+                ))}
+              </Space>
+            </div>
+          )}
+          <Form.Item
+            name="specPath"
+            label="spec.md 路径"
+            rules={[{ required: true, whitespace: true, message: '请填写规范文件路径' }]}
+            extra="仅允许导入本项目 specs/ 目录内的 spec.md。"
+          >
+            <Input placeholder="例如 specs/001-auth/spec.md" className="mono" autoComplete="off" />
+          </Form.Item>
+          <Form.Item name="title" label="显示标题（可选）">
+            <Input placeholder="留空时自动取规范目录名" maxLength={120} autoComplete="off" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 新增 / 编辑草稿弹窗 */}
+      <Modal
+        open={draftModalOpen}
+        title={editingDraft ? `编辑草稿：${editingDraft.title}` : '新增待调度草稿'}
+        okText="保存草稿"
+        cancelText="取消"
+        confirmLoading={busy}
+        onCancel={() => setDraftModalOpen(false)}
+        onOk={() => draftForm.submit()}
+        width={600}
+        destroyOnClose
+      >
+        <Form<DraftFormValues> layout="vertical" form={draftForm} onFinish={handleSaveDraft}>
+          <Form.Item name="title" label="草稿标题" rules={[{ required: true, whitespace: true, message: '请填写标题' }]}>
+            <Input placeholder="例如：Phase 1 数据模型与迁移" autoComplete="off" />
+          </Form.Item>
+          <Form.Item
+            name="prompt"
+            label="任务提示词"
+            rules={[{ required: true, whitespace: true, message: '请填写任务提示词' }]}
+          >
+            <Input.TextArea rows={6} placeholder="说明本阶段要让 agent 完成的具体任务" />
+          </Form.Item>
+          <Space size={12} style={{ display: 'flex' }}>
+            <Form.Item name="priority" label="优先级" style={{ width: 130 }}>
+              <Select options={TASK_PRIORITY_OPTIONS} />
+            </Form.Item>
+            <Form.Item name="agentId" label="指定 agent" style={{ flex: 1 }}>
+              <Select
+                allowClear
+                placeholder="继承项目默认"
+                options={enabledAgents.map((a) => ({ value: a.id, label: `${a.name}（${a.kind}）` }))}
+              />
+            </Form.Item>
+          </Space>
+        </Form>
+      </Modal>
+    </div>
+  );
+}
