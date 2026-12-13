@@ -56,6 +56,12 @@ var (
 	fakeA, fakeB, fakeC   *fake
 	deadBase              string
 	gw                    *gateway
+
+	// procs 是本次演练启动的全部子进程（假上游与网关），TestMain 收尾时逐个停掉。
+	// 网关在 startGateway 里登记，所以 restart() 重启出来的新进程也在里面——
+	// 只记最初那一个的话，收尾时停掉的是早已退出的旧进程，重启后的那个还活着、
+	// 占着临时目录里的 tgw.exe，目录就删不掉了。
+	procs []*exec.Cmd
 )
 
 func TestMain(m *testing.M) {
@@ -69,7 +75,17 @@ func runAll(m *testing.M) int {
 		fmt.Fprintln(os.Stderr, "演练：创建临时目录失败：", err)
 		return 1
 	}
-	defer os.RemoveAll(tmp)
+	defer func() {
+		// 先停子进程、等它们退出，再删目录：Windows 下可执行文件还被进程占着时删不掉。
+		// 删除失败要报出来——悄悄吞掉的话每跑一次就留下四十多 MB（系统盘的临时目录里曾经积了
+		// 十个这样的目录）。stopProcess 里的 Wait 会等到进程真正退出。
+		for i := len(procs) - 1; i >= 0; i-- {
+			stopProcess(procs[i])
+		}
+		if err := os.RemoveAll(tmp); err != nil {
+			fmt.Fprintln(os.Stderr, "演练：清理临时目录失败（"+tmp+"）：", err)
+		}
+	}()
 	binDir := filepath.Join(tmp, "bin")
 	dataDir = filepath.Join(tmp, "data")
 	if err := os.MkdirAll(binDir, 0o700); err != nil {
@@ -92,7 +108,6 @@ func runAll(m *testing.M) int {
 	}
 
 	// 假上游。
-	var procs []*exec.Cmd
 	startFake := func(name, proto string) (*fake, error) {
 		f, err := startFakeUpstream(fakeBin, name, proto, freePort())
 		if err != nil {
@@ -117,7 +132,6 @@ func runAll(m *testing.M) int {
 	if err != nil {
 		return fail(err)
 	}
-	procs = append(procs, gw.cmd)
 
 	code := func() int {
 		upA = mustCreate("/api/upstreams", map[string]any{
@@ -136,10 +150,6 @@ func runAll(m *testing.M) int {
 		})
 		return m.Run()
 	}()
-
-	for i := len(procs) - 1; i >= 0; i-- {
-		stopProcess(procs[i])
-	}
 	return code
 }
 
@@ -240,6 +250,9 @@ func startGateway(dir, addr string, port int) (*gateway, error) {
 		stopProcess(g.cmd)
 		return nil, fmt.Errorf("设置页应说明监听地址来自启动参数：status=%d body=%s", r.status, r.body)
 	}
+	// 登记到收尾清单：无论从哪里启动（初次、restart、监听范围的用例），TestMain 结束时都会停掉它。
+	// 已退出的旧句柄留在清单里无妨，stopProcess 对它们什么都不做。
+	procs = append(procs, g.cmd)
 	return g, nil
 }
 
