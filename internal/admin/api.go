@@ -10,6 +10,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
+	"tgw/internal/workspace"
 )
 
 // ProbeFunc 执行一次立即检测。
@@ -42,12 +43,15 @@ type API struct {
 	Version        string
 	// Scheduler 是调度器的钩子（停用 agent 前暂停它的任务）；为 nil 时调度器未运行。
 	Scheduler Scheduler
+	// Layout 是 v0.3 的工作区目录布局（.tgw 与 .tmp）；兼容模式或测试未设时为 nil。
+	Layout *workspace.Layout
 
 	guard *guard
 	hub   *hub
-	// mu 串行化写操作，保证「写数据库 → 刷新快照」是原子的。
-	mu  sync.Mutex
-	ver uint64
+	// mu 串行化写操作，保证「写数据库 → 刷新快照」是原子的，也保护 pendingTgwDir。
+	mu            sync.Mutex
+	ver           uint64
+	pendingTgwDir string
 }
 
 // New 创建 API。
@@ -125,6 +129,28 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/agents/{id}/subagent", a.deleteSubagent)
 	mux.HandleFunc("PUT /api/agents/{id}/main-group", a.putMainGroup)
 	mux.HandleFunc("DELETE /api/agents/{id}", a.deleteAgent)
+
+	// v0.3 项目工作区、Spec Kit 闭环与草稿队列（contracts/dashboard-api.md 第 1–3 节）
+	mux.HandleFunc("POST /api/projects/inspect", a.inspectProject)
+	mux.HandleFunc("GET /api/projects", a.listProjects)
+	mux.HandleFunc("POST /api/projects", a.createProject)
+	mux.HandleFunc("GET /api/projects/{id}", a.getProject)
+	mux.HandleFunc("PATCH /api/projects/{id}", a.patchProject)
+	mux.HandleFunc("DELETE /api/projects/{id}", a.deleteProject)
+
+	mux.HandleFunc("GET /api/projects/{id}/specs", a.listProjectSpecs)
+	mux.HandleFunc("POST /api/projects/{id}/specs", a.createProjectSpec)
+	mux.HandleFunc("GET /api/projects/{id}/specs/{specId}", a.getProjectSpec)
+	mux.HandleFunc("POST /api/projects/{id}/specs/{specId}/revise", a.reviseProjectSpec)
+	mux.HandleFunc("POST /api/projects/{id}/specs/{specId}/confirm", a.confirmProjectSpec)
+	mux.HandleFunc("POST /api/projects/{id}/specs/{specId}/generate-queue", a.generateSpecQueue)
+
+	mux.HandleFunc("GET /api/projects/{id}/drafts", a.listProjectDrafts)
+	mux.HandleFunc("POST /api/projects/{id}/drafts", a.createProjectDraft)
+	mux.HandleFunc("PATCH /api/projects/{id}/drafts/{draftId}", a.patchProjectDraft)
+	mux.HandleFunc("DELETE /api/projects/{id}/drafts/{draftId}", a.deleteProjectDraft)
+	mux.HandleFunc("POST /api/projects/{id}/drafts/reorder", a.reorderProjectDrafts)
+	mux.HandleFunc("POST /api/projects/{id}/drafts/dispatch", a.dispatchProjectDrafts)
 	return a.guard.wrap(mux)
 }
 
@@ -160,6 +186,24 @@ func (a *API) NotifyCall() {
 // 任务的变化也会改动总览里的统计，一并标记。
 func (a *API) NotifyTask(taskID int64) {
 	a.hub.publishTaskChanged(taskID)
+}
+
+// NotifyProjects 推送项目工作区变更事件（项目、规范、草稿、记忆、知识库变动时）。
+func (a *API) NotifyProjects() {
+	a.hub.publish("projects.changed", "{}")
+}
+
+// NotifySystem 推送系统目录配置或 .tmp 缓存清理事件。
+func (a *API) NotifySystem() {
+	a.hub.publish("system.changed", "{}")
+}
+
+// activeRunDirs 返回调度器当前正在执行的运行目录，供 .tmp 清理跳过。
+func (a *API) activeRunDirs() []string {
+	if a.Scheduler == nil {
+		return nil
+	}
+	return a.Scheduler.ActiveRunDirs()
 }
 
 // NotifyHealth 把健康状态的变化变成事件记录并推送给看板。
@@ -213,10 +257,13 @@ func configEvent(ctx context.Context, st *store.Store, now int64, action, object
 
 func (a *API) session(w http.ResponseWriter, r *http.Request) {
 	addr, port, overridden := a.Listen()
+	reasons := a.restartReasons(addr, port, overridden)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": a.guard.token, "version": a.Version,
 		"listenAddress": addr, "listenPort": port, "listenOverridden": overridden,
-		"isLoopback": model.IsLoopbackAddress(addr), "restartRequired": a.restartRequired(addr, port, overridden),
+		"isLoopback": model.IsLoopbackAddress(addr),
+		"restartRequired": len(reasons) > 0,
+		"restartReasons":  reasons,
 	})
 }
 
@@ -235,10 +282,33 @@ func (a *API) Listen() (addr string, port int, overridden bool) {
 }
 
 func (a *API) restartRequired(addr string, port int, overridden bool) bool {
+	return len(a.restartReasons(addr, port, overridden)) > 0
+}
+
+// restartReasons 返回需要重启 TGW 才能生效的全部原因（监听地址变更、.tgw 根目录变更）。
+func (a *API) restartReasons(addr string, port int, overridden bool) []string {
+	reasons := []string{}
 	// 启动参数覆盖时，重启也不会换成设置页里的地址，所以不存在「等待重启生效」。
-	if overridden {
-		return false
+	if !overridden {
+		l := a.Snap.Load().Settings.Listen
+		if l.Address != addr || l.Port != port {
+			reasons = append(reasons, "监听地址已修改，重启后生效")
+		}
 	}
-	l := a.Snap.Load().Settings.Listen
-	return l.Address != addr || l.Port != port
+	if a.getPendingTgwDir() != "" {
+		reasons = append(reasons, "数据目录（.tgw）路径已修改，重启后生效")
+	}
+	return reasons
+}
+
+func (a *API) getPendingTgwDir() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pendingTgwDir
+}
+
+func (a *API) setPendingTgwDir(dir string) {
+	a.mu.Lock()
+	a.pendingTgwDir = dir
+	a.mu.Unlock()
 }

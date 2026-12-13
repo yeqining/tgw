@@ -131,8 +131,10 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "记录不存在")
+	case errors.Is(err, store.ErrDraftDispatched):
+		writeError(w, http.StatusConflict, "draft_dispatched", "这条草稿已经转正入队，不能再修改或重复调度")
 	case errors.Is(err, store.ErrConflict):
-		writeError(w, http.StatusConflict, "conflict", "名称已存在")
+		writeError(w, http.StatusConflict, "conflict", "名称或路径已存在")
 	case model.IsValidation(err):
 		writeError(w, http.StatusUnprocessableEntity, "invalid", err.Error())
 	default:

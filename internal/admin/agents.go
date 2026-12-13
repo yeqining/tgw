@@ -38,6 +38,8 @@ type Scheduler interface {
 	SetPriority(ctx context.Context, id int64, p model.TaskPriority) (*model.Task, error)
 	// Reconfigure 在调度设置变化后调用：让调度器重新读设置并跑一轮。
 	Reconfigure()
+	// ActiveRunDirs 返回当前正在执行中的任务运行目录列表，供 .tmp 清理跳过（FR-225）。
+	ActiveRunDirs() []string
 }
 
 // agentView 是 agent 对象（contracts/dashboard-api.md 2.2）。
