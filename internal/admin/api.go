@@ -151,6 +151,25 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/projects/{id}/drafts/{draftId}", a.deleteProjectDraft)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/reorder", a.reorderProjectDrafts)
 	mux.HandleFunc("POST /api/projects/{id}/drafts/dispatch", a.dispatchProjectDrafts)
+
+	// v0.3 附件、项目记忆、本地知识库 RAG、系统配置与缓存清理（contracts/dashboard-api.md 第 4–7 节）
+	mux.HandleFunc("GET /api/projects/{id}/attachments", a.listProjectAttachments)
+	mux.HandleFunc("POST /api/projects/{id}/attachments", a.uploadProjectAttachment)
+	mux.HandleFunc("DELETE /api/projects/{id}/attachments/{attId}", a.deleteProjectAttachment)
+
+	mux.HandleFunc("GET /api/projects/{id}/memory", a.getProjectMemory)
+	mux.HandleFunc("PUT /api/projects/{id}/memory", a.putProjectMemory)
+	mux.HandleFunc("GET /api/projects/{id}/memory/files/{name}", a.getProjectMemoryFile)
+
+	mux.HandleFunc("GET /api/rag/documents", a.listRAGDocuments)
+	mux.HandleFunc("POST /api/rag/documents", a.createRAGDocument)
+	mux.HandleFunc("GET /api/rag/documents/{docId}", a.getRAGDocument)
+	mux.HandleFunc("DELETE /api/rag/documents/{docId}", a.deleteRAGDocument)
+	mux.HandleFunc("GET /api/rag/search", a.searchRAG)
+
+	mux.HandleFunc("GET /api/system/storage", a.getSystemStorage)
+	mux.HandleFunc("PUT /api/system/storage", a.putSystemStorage)
+	mux.HandleFunc("POST /api/system/cache/clean", a.cleanSystemCache)
 	return a.guard.wrap(mux)
 }
 

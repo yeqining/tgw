@@ -22,15 +22,17 @@ func errSchedulerOff() error {
 	return coded(http.StatusServiceUnavailable, "scheduler_unavailable", "任务调度器没有运行，无法受理任务")
 }
 
-// submitReq 是 POST /api/tasks 的请求体（contracts 1.1 节）。
+// submitReq 是 POST /api/tasks 的请求体（contracts 1.1 节；v0.3 扩展 projectId 与 attachmentIds）。
 type submitReq struct {
-	Cwd      string             `json:"cwd"`
-	Prompt   string             `json:"prompt"`
-	Priority model.TaskPriority `json:"priority"`
-	AgentID  *int64             `json:"agentId"`
-	SpecPath string             `json:"specPath"`
-	NoSpec   bool               `json:"noSpec"`
-	Title    string             `json:"title"`
+	Cwd           string             `json:"cwd"`
+	Prompt        string             `json:"prompt"`
+	Priority      model.TaskPriority `json:"priority"`
+	AgentID       *int64             `json:"agentId"`
+	SpecPath      string             `json:"specPath"`
+	NoSpec        bool               `json:"noSpec"`
+	Title         string             `json:"title"`
+	ProjectID     *int64             `json:"projectId"`
+	AttachmentIDs []int64            `json:"attachmentIds"`
 }
 
 // createTask 处理 POST /api/tasks：校验 → 组装完整提示词 → 递交调度器 → 202。
@@ -43,15 +45,44 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, errSchedulerOff())
 		return
 	}
-	task, err := a.SubmitTask(r.Context(), store.TaskInput{
+	ctx := r.Context()
+	prompt := req.Prompt
+	var atts []*model.TaskAttachment
+	if len(req.AttachmentIDs) > 0 {
+		seen := map[int64]bool{}
+		for _, id := range req.AttachmentIDs {
+			if id <= 0 || seen[id] {
+				continue
+			}
+			seen[id] = true
+			att, err := a.Store.GetAttachment(ctx, id)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			atts = append(atts, att)
+		}
+		prompt = appendAttachmentsToPrompt(prompt, atts, a.Layout)
+	}
+	var projID *int64
+	if req.ProjectID != nil && *req.ProjectID > 0 {
+		projID = req.ProjectID
+	}
+	task, err := a.SubmitTask(ctx, store.TaskInput{
 		Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
-		UserPrompt: req.Prompt, NoSpec: req.NoSpec,
+		UserPrompt: prompt, NoSpec: req.NoSpec, ProjectID: projID,
 	}, req.SpecPath)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, a.taskView(r.Context(), task))
+	for _, att := range atts {
+		_ = a.Store.AttachToTask(ctx, att.ID, task.ID)
+	}
+	if projID != nil {
+		a.NotifyProjects()
+	}
+	writeJSON(w, http.StatusAccepted, a.taskView(ctx, task))
 }
 
 // SubmitTask 走「校验 → 递交」两步。specPath 非空时交给校验去解析（相对路径按工作目录）。

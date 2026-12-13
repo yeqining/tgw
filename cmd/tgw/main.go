@@ -103,6 +103,7 @@ func run() int {
 	gw := gateway.New(holder, hm, engine, st, clock, nil)
 	api := admin.New(st, holder, hm, engine, clock)
 	api.Version = Version
+	api.Layout = layout
 
 	// 环境变量 TGW_LISTEN（host:port）覆盖设置页里的监听地址：用于自动化演练、固定端口部署或同时运行多个实例。
 	api.ListenOverride = listenOverride(os.Getenv("TGW_LISTEN"))
@@ -158,6 +159,7 @@ func run() int {
 		Store:   st,
 		Clock:   clock,
 		DataDir: layout.TgwDir,
+		Layout:  layout,
 		BaseURL: api.GatewayBaseURL(),
 		Notify:  api.NotifyTask,
 	})

@@ -19,7 +19,7 @@ const (
 	MaxTailLines     = 2000
 )
 
-// taskView 是任务对象（contracts 2.2 节的 1.2）。在 model.Task 之上补三个由服务端现算或join来的字段。
+// taskView 是任务对象（contracts 2.2 节的 1.2）。在 model.Task 之上补服务端现算或 join 来的字段。
 type taskView struct {
 	*model.Task
 	// EffectivePriority 由服务端现算（data-model 3.2 节），看板直接显示。
@@ -28,6 +28,8 @@ type taskView struct {
 	Agent *taskAgentRef `json:"agent"`
 	// CurrentRun 只在 running 时非空。
 	CurrentRun *taskRunRef `json:"currentRun"`
+	// ProjectName 是所属项目的名称（v0.3，FR-207）；无项目或项目已删时为空串。
+	ProjectName string `json:"projectName"`
 }
 
 type taskAgentRef struct {
@@ -64,6 +66,11 @@ func (a *API) taskView(ctx context.Context, t *model.Task) *taskView {
 			ref.Name = p.Name
 		}
 		v.Agent = ref
+	}
+	if t.ProjectID != nil {
+		if p, err := a.Store.GetProject(ctx, *t.ProjectID); err == nil {
+			v.ProjectName = p.Name
+		}
 	}
 	if t.State == model.TaskRunning {
 		if runs, err := a.Store.ListRuns(ctx, t.ID); err == nil && len(runs) > 0 {
@@ -102,6 +109,11 @@ func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.AgentIDs = queryInt64s(q, "agentId")
+	if v := strings.TrimSpace(q.Get("projectId")); v != "" {
+		if pid, err := strconv.ParseInt(v, 10, 64); err == nil && pid > 0 {
+			f.ProjectID = &pid
+		}
+	}
 	if v := q.Get("page"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil {
 			f.Page = p
