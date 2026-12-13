@@ -31,6 +31,10 @@ type TaskInput struct {
 	FullPrompt string
 	SpecPath   *string
 	NoSpec     bool
+	// v0.3：任务所属的项目与规范会话（data-model 2.6 节）。都不填时是 v0.2 的普通任务。
+	ProjectID     *int64
+	SpecSessionID *int64
+	TaskKind      model.TaskKind
 }
 
 // CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
@@ -56,30 +60,41 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 	if _, err := os.Stat(cwd); err != nil {
 		return nil, model.Invalid("工作目录不存在或不可访问")
 	}
+	kind := in.TaskKind
+	if kind == "" {
+		kind = model.TaskKindNormal
+	}
+	if !kind.Valid() {
+		return nil, model.Invalid("任务种类「%s」无效：只支持 normal、spec_gen、spec_revise", kind)
+	}
 	now := s.Now()
 	// 使用者可能在任务描述或模板里粘贴了 Key：落库前掩码（FR-137）。三处文本字段都过一遍——
 	// 标题取自任务描述的第一行，full_prompt 由它拼成；在这里掩，库里的任何一列都不会留下明文，
 	// 不依赖调用方是否已经掩过（掩过的文本再掩一次不变）。标题要先掩后截：先截会把 Key 截断，
 	// 截断的后半截不再被认出是 Key，前缀与一部分明文就留在了标题里。
 	task := &model.Task{
-		Title:      firstLine(model.MaskKeyInText(in.UserPrompt)),
-		Cwd:        cwd,
-		Priority:   priority,
-		AgentID:    in.AgentID,
-		UserPrompt: model.MaskKeyInText(in.UserPrompt),
-		FullPrompt: model.MaskKeyInText(in.FullPrompt),
-		SpecPath:   in.SpecPath,
-		NoSpec:     in.NoSpec,
-		State:      model.TaskQueued,
-		QueuedAt:   now,
-		StateSince: now,
-		CreatedAt:  now,
+		Title:         firstLine(model.MaskKeyInText(in.UserPrompt)),
+		Cwd:           cwd,
+		Priority:      priority,
+		AgentID:       in.AgentID,
+		UserPrompt:    model.MaskKeyInText(in.UserPrompt),
+		FullPrompt:    model.MaskKeyInText(in.FullPrompt),
+		SpecPath:      in.SpecPath,
+		NoSpec:        in.NoSpec,
+		State:         model.TaskQueued,
+		QueuedAt:      now,
+		StateSince:    now,
+		ProjectID:     in.ProjectID,
+		SpecSessionID: in.SpecSessionID,
+		TaskKind:      kind,
+		CreatedAt:     now,
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
-		spec_path, spec_no_spec, state, queued_at, state_since, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		spec_path, spec_no_spec, state, queued_at, state_since, created_at, project_id, spec_session_id, task_kind)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.Title, task.Cwd, task.Priority, nullInt64(task.AgentID), task.UserPrompt, task.FullPrompt,
-		nullStr(task.SpecPath), task.NoSpec, task.State, task.QueuedAt, task.StateSince, task.CreatedAt)
+		nullStr(task.SpecPath), task.NoSpec, task.State, task.QueuedAt, task.StateSince, task.CreatedAt,
+		nullInt64(task.ProjectID), nullInt64(task.SpecSessionID), task.TaskKind)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -106,18 +121,22 @@ func firstLine(s string) string {
 const taskColumns = `id, title, cwd, priority, agent_id, user_prompt, full_prompt, spec_path, spec_no_spec,
 	spec_modified_at, state, session_id, queued_at, state_since, next_retry_at, wait_quota_ms, yield_ms,
 	yielding_to, yield_since, yield_pause_done, quota_blocked, resume_state, yield_ms_since_queue,
-	auto_retry_count, manual_retry_count, failure_reason, input_tokens, output_tokens, created_at`
+	auto_retry_count, manual_retry_count, failure_reason, input_tokens, output_tokens, created_at,
+	project_id, spec_session_id, task_kind`
 
 func scanTask(sc rowScanner, t *model.Task) error {
-	var agentID, specModified, nextRetry, yieldingTo, yieldSince sql.NullInt64
+	var agentID, specModified, nextRetry, yieldingTo, yieldSince, projectID, specSessionID sql.NullInt64
 	var specPath, sessionID, resume, failure sql.NullString
 	var noSpec, pauseDone, blocked int64
 	if err := sc.Scan(&t.ID, &t.Title, &t.Cwd, &t.Priority, &agentID, &t.UserPrompt, &t.FullPrompt, &specPath, &noSpec,
 		&specModified, &t.State, &sessionID, &t.QueuedAt, &t.StateSince, &nextRetry, &t.WaitQuotaMS, &t.YieldMS,
 		&yieldingTo, &yieldSince, &pauseDone, &blocked, &resume, &t.YieldMSinceQueue,
-		&t.AutoRetryCount, &t.ManualRetryCount, &failure, &t.InputTokens, &t.OutputTokens, &t.CreatedAt); err != nil {
+		&t.AutoRetryCount, &t.ManualRetryCount, &failure, &t.InputTokens, &t.OutputTokens, &t.CreatedAt,
+		&projectID, &specSessionID, &t.TaskKind); err != nil {
 		return mapErr(err)
 	}
+	t.ProjectID = ptrI64(projectID)
+	t.SpecSessionID = ptrI64(specSessionID)
 	t.AgentID = ptrI64(agentID)
 	t.SpecModifiedAt = ptrI64(specModified)
 	t.NextRetryAt = ptrI64(nextRetry)

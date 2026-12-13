@@ -1,0 +1,222 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"unicode/utf8"
+
+	"tgw/internal/model"
+)
+
+// 本文件是本地知识库（specs/003-project-workspace data-model.md 2.5 节）。全文索引 rag_fts 由触发器随
+// rag_documents 自动维护；这里只负责文档的增删改查与检索。
+
+// RAGInput 是写入一篇文档的输入。ProjectID 为 nil 表示全局库。Content 是从文件抽出的纯文本。
+type RAGInput struct {
+	ProjectID *int64
+	Title     string
+	FileName  string
+	RelPath   string
+	Content   string
+}
+
+// RAGQuery 是一次检索：Q 是关键字；ProjectID 为 nil 时只检索全局库。
+type RAGQuery struct {
+	ProjectID *int64
+	Q         string
+	Limit     int
+}
+
+// ragMetaColumns 是不含正文的列清单（列表与检索结果用，正文按需再读）。
+const ragMetaColumns = `id, project_id, title, file_name, rel_path, size_bytes, created_at, updated_at`
+
+func scanRAGMeta(sc rowScanner, d *model.RAGDocument) error {
+	var project sql.NullInt64
+	if err := sc.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		return mapErr(err)
+	}
+	d.ProjectID = ptrI64(project)
+	return nil
+}
+
+// AddRAGDocument 写入一篇文档；全文索引由触发器同步。
+func (s *Store) AddRAGDocument(ctx context.Context, in RAGInput) (*model.RAGDocument, error) {
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = strings.TrimSpace(in.FileName)
+	}
+	if title == "" {
+		return nil, model.Invalid("文档标题不能为空")
+	}
+	now := s.Now()
+	d := &model.RAGDocument{
+		ProjectID: in.ProjectID, Title: title, FileName: strings.TrimSpace(in.FileName), RelPath: in.RelPath,
+		Content: in.Content, SizeBytes: int64(len(in.Content)), CreatedAt: now, UpdatedAt: now,
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO rag_documents (project_id, title, file_name, rel_path, content, size_bytes, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		nullInt64(d.ProjectID), d.Title, d.FileName, d.RelPath, d.Content, d.SizeBytes, d.CreatedAt, d.UpdatedAt)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	d.ID, _ = res.LastInsertId()
+	return d, nil
+}
+
+// UpdateRAGDocument 修改一篇文档的标题与正文；全文索引由触发器重建该行。
+func (s *Store) UpdateRAGDocument(ctx context.Context, d *model.RAGDocument) error {
+	if strings.TrimSpace(d.Title) == "" {
+		return model.Invalid("文档标题不能为空")
+	}
+	d.SizeBytes = int64(len(d.Content))
+	d.UpdatedAt = s.Now()
+	res, err := s.db.ExecContext(ctx, "UPDATE rag_documents SET title = ?, content = ?, size_bytes = ?, updated_at = ? WHERE id = ?",
+		d.Title, d.Content, d.SizeBytes, d.UpdatedAt, d.ID)
+	if err != nil {
+		return mapErr(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteRAGDocument 删除一篇文档；全文索引由触发器同步。
+func (s *Store) DeleteRAGDocument(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM rag_documents WHERE id = ?", id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetRAGDocument 按主键读取一篇文档（含正文）。
+func (s *Store) GetRAGDocument(ctx context.Context, id int64) (*model.RAGDocument, error) {
+	d := &model.RAGDocument{}
+	var project sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, "SELECT "+ragMetaColumns+", content FROM rag_documents WHERE id = ?", id).
+		Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt, &d.Content); err != nil {
+		return nil, mapErr(err)
+	}
+	d.ProjectID = ptrI64(project)
+	return d, nil
+}
+
+// ListRAGDocuments 列出知识库文档（不含正文），最近更新的在前。projectID 为 nil 时列全局库。
+func (s *Store) ListRAGDocuments(ctx context.Context, projectID *int64) ([]*model.RAGDocument, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+ragMetaColumns+
+		" FROM rag_documents WHERE project_id IS ? ORDER BY updated_at DESC, id DESC", nullInt64(projectID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.RAGDocument
+	for rows.Next() {
+		d := &model.RAGDocument{}
+		if err := scanRAGMeta(rows, d); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// ftsMinRunes 是走全文索引的最短关键字长度（按字符计）。trigram 分词器至少要 3 个字符才能命中。
+const ftsMinRunes = 3
+
+// quoteFTS 把使用者的关键字包成 FTS5 的字符串字面量：内部的双引号翻倍，操作符一律按字面处理。
+func quoteFTS(q string) string {
+	return `"` + strings.ReplaceAll(q, `"`, `""`) + `"`
+}
+
+// SearchRAG 检索知识库（spec.md FR-229 到 FR-231）。
+//   - 关键字 ≥ 3 个字符：走 FTS5（trigram 分词，中英文子串都能命中），按相关度排序，带高亮片段。
+//   - 关键字 1–2 个字符：trigram 无法分词，降级为对标题与正文做 LIKE。
+//   - 带项目：检索该项目的文档加全局库；不带项目：只检索全局库。
+func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHit, error) {
+	kw := strings.TrimSpace(q.Q)
+	if kw == "" {
+		return nil, nil
+	}
+	limit := q.Limit
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	// project_id 为 NULL 的行是全局库；`IS ?` 对 NULL 也成立，所以无项目时只留下全局库。
+	scope := "(project_id IS ? OR project_id IS NULL)"
+	pid := nullInt64(q.ProjectID)
+	var rows *sql.Rows
+	var err error
+	var fts bool
+	if len([]rune(kw)) >= ftsMinRunes {
+		fts = true
+		rows, err = s.db.QueryContext(ctx, `SELECT d.id, d.project_id, d.title, d.file_name, d.rel_path, d.size_bytes,
+			d.created_at, d.updated_at, snippet(rag_fts, 3, '[', ']', '…', 12)
+			FROM rag_fts f JOIN rag_documents d ON d.id = f.doc_id
+			WHERE rag_fts MATCH ? AND (f.project_id IS ? OR f.project_id IS NULL)
+			ORDER BY bm25(rag_fts), d.id LIMIT ?`, quoteFTS(kw), pid, limit)
+	} else {
+		pat := "%" + escapeLike(strings.ToLower(kw)) + "%"
+		rows, err = s.db.QueryContext(ctx, "SELECT "+ragMetaColumns+", content FROM rag_documents WHERE "+
+			"(LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\') AND "+scope+
+			" ORDER BY updated_at DESC, id DESC LIMIT ?", pat, pat, pid, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.RAGSearchHit
+	rank := 1
+	for rows.Next() {
+		d := &model.RAGDocument{}
+		var project sql.NullInt64
+		var tail string
+		if err := rows.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt,
+			&tail); err != nil {
+			return nil, mapErr(err)
+		}
+		d.ProjectID = ptrI64(project)
+		snippetText := tail
+		// LIKE 降级时取到的是整篇正文：截出命中处前后一小段作为片段
+		if !fts {
+			snippetText = around(tail, kw)
+		}
+		out = append(out, &model.RAGSearchHit{Doc: d, Snippet: snippetText, Rank: rank})
+		rank++
+	}
+	return out, rows.Err()
+}
+
+// around 从正文里找到关键字（大小写不敏感），返回它前后各若干字符；找不到时返回正文开头。
+func around(text, kw string) string {
+	i := strings.Index(strings.ToLower(text), strings.ToLower(kw))
+	if i < 0 {
+		i = 0
+	}
+	start := i - snippetPad
+	if start < 0 {
+		start = 0
+	}
+	// 按字符边界回退，避免把一个多字节字符从中间切开
+	for start > 0 && !utf8.RuneStart(text[start]) {
+		start--
+	}
+	end := i + len(kw) + snippetPad
+	if end > len(text) {
+		end = len(text)
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	return text[start:end]
+}
+
+// snippetPad 是降级检索的片段在关键字前后各取的字符数（近似，按字节计）。
+const snippetPad = 48
