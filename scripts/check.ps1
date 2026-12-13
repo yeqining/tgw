@@ -1,7 +1,7 @@
 # 提交前的检查：格式、静态检查、全部测试、看板的 lint 与测试。
 #   .\scripts\check.ps1              全部检查（不含端到端演练）
 #   .\scripts\check.ps1 -GoOnly      只检查 Go 代码
-#   .\scripts\check.ps1 -WithDrill   另外运行端到端的故障演练（约 4 分钟，会构建并启动真实的 TGW 进程）
+#   .\scripts\check.ps1 -WithDrill   另外运行端到端的演练（约 15 分钟，会构建并启动真实的 TGW 进程；v0.1 时约 4 分钟）
 [CmdletBinding()]
 param(
     [switch]$GoOnly,
