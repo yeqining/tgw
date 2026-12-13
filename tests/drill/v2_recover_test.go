@@ -12,9 +12,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var drillSeq atomic.Int64
+
+// uniqueName 为演练中新建的模型组与 agent 生成进程内唯一名字，保证 -count=N 重复跑不撞名。
+func uniqueName(prefix string) string {
+	return fmt.Sprintf("%s-%d", prefix, drillSeq.Add(1))
+}
 
 type drillRunView struct {
 	RunID       string `json:"runId"`
@@ -170,7 +178,7 @@ func TestV2DrillCrashRecover(t *testing.T) {
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{
-		"modelName": "drill-recover-model",
+		"modelName": uniqueName("drill-recover-model"),
 		"members":   []map[string]any{{"upstreamId": upC, "upstreamModel": modelFake, "weight": 1}},
 	})
 	secret := "只有崩溃前知道的暗号：山茶"
@@ -182,7 +190,7 @@ func TestV2DrillCrashRecover(t *testing.T) {
 		map[string]any{"call": 1},
 		map[string]any{"exit": 0},
 	)
-	agentID, _ := createFakeAgent(t, "drill-recover-agent", groupID, scriptPath)
+	agentID, _ := createFakeAgent(t, uniqueName("drill-recover-agent"), groupID, scriptPath)
 	t.Cleanup(func() {
 		_ = gw.api(http.MethodPost, fmt.Sprintf("/api/agents/%d/disable", agentID), nil, nil)
 	})

@@ -139,7 +139,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
   **完成（2026-12-13）**：`internal/cli/args_test.go`（`TestParseSubmitArgs`、`TestDiffNewLines`、`TestExitCodesAllContracts` 覆盖全部 7 个退出码 0/1/2/3/4/5/130，含 Ctrl+C 断开跟随不向服务端发取消请求）。
 - [x] T122 [P] [US2] 地址解析的单元测试 `internal/cli/endpoint_test.go`：`--url` > `TGW_URL` > `TGW_LISTEN` > 只读打开数据库里的 `listen` > 默认 `127.0.0.1:8787`；数据库不存在时不算错误；只读打开不会创建文件
   **完成（2026-12-13）**：`internal/cli/endpoint_test.go`（`TestResolveEndpointPriority`、`TestResolveEndpointMissingDBDoesNotCreateFile`；做过变异检查：对调 `TGW_URL`/`TGW_LISTEN` 后精确报错）。
-- [ ] T123 [US2] 命令行端到端测试 `tests/drill/v2_cli_test.go`：启动真实的 TGW（`TGW_LISTEN` 固定端口）与假 agent，在测试里以子进程方式运行 `tgw task submit/list/show/cancel`，逐条核对 contracts/cli.md：提交后退出码 0 且输出含任务编号；TGW 未运行时退出码 3 并提示先启动；提交一个必然失败的任务后 `--follow` 以 1 退出；取消后以 1 退出；`list` 的表格包含状态名。**测量提交延迟（对应 spec SC-105）**：连续提交 30 次，记录从进程启动到退出的耗时，P95 不超过 2 秒；另外在调度器正忙时（队列里先压 100 个任务）再测 10 次，延迟不显著上升——证明提交接口不等待调度器
+- [x] T123 [US2] 命令行端到端测试 `tests/drill/v2_cli_test.go`：启动真实的 TGW（`TGW_LISTEN` 固定端口）与假 agent，在测试里以子进程方式运行 `tgw task submit/list/show/cancel`，逐条核对 contracts/cli.md：提交后退出码 0 且输出含任务编号；TGW 未运行时退出码 3 并提示先启动；提交一个必然失败的任务后 `--follow` 以 1 退出；取消后以 1 退出；`list` 的表格包含状态名。**测量提交延迟（对应 spec SC-105）**：连续提交 30 次，记录从进程启动到退出的耗时，P95 不超过 2 秒；另外在调度器正忙时（队列里先压 100 个任务）再测 10 次，延迟不显著上升——证明提交接口不等待调度器
+  **完成（2026-12-13）**：`tests/drill/v2_cli_test.go`（`TestV2DrillCLI` 与 `TestV2DrillCLISubmitLatency`），连跑 2 遍全过。SC-105 实测（真实 `tgw.exe` 进程启动到退出）：空闲 30 次提交 P95=108.43ms（P50=94.85ms），队列压入 100+ 任务且 3 个执行位全部占满时 10 次提交 P95=115.57ms（P50=107.83ms），均远低于 2 秒且忙时无显著上升；Ctrl+C 断开跟随（130）不取消由 `internal/cli/args_test.go` 覆盖。顺带给 `v2_recover_test.go` 与 `v2_cli_test.go` 补了 `uniqueName`，`-count=N` 重复跑不撞名。
 
 ### Implementation for US2
 
