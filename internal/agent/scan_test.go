@@ -152,7 +152,8 @@ func TestScanRealRun(t *testing.T) {
 	if err := os.Symlink(self, link); err != nil {
 		t.Skipf("无法创建符号链接（Windows 需要开发者模式或管理员）：%v", err)
 	}
-	got := Scan(context.Background(), ScanOptions{Paths: []string{dir}})
+	// Windows 全量并发 go test 时拉起测试二进制冷启动可能超过 5s 默认值；此处仅验证真实 os/exec 与 .cmd 路径，不改生产 ScanTimeout。
+	got := Scan(context.Background(), ScanOptions{Paths: []string{dir}, Timeout: 15 * time.Second})
 	if len(got) != 1 || got[0].Version != "1.2.3" {
 		t.Errorf("真实运行应取到版本 1.2.3：%+v", got)
 	}
@@ -163,14 +164,14 @@ func TestScanRealRun(t *testing.T) {
 		if err := os.WriteFile(cmdFile, []byte(script), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		got = Scan(context.Background(), ScanOptions{Paths: []string{dir}, OnlyKinds: []Kind{model.KindCodex}})
+		got = Scan(context.Background(), ScanOptions{Paths: []string{dir}, OnlyKinds: []Kind{model.KindCodex}, Timeout: 15 * time.Second})
 		if len(got) != 1 || got[0].Version != "1.2.3" || got[0].ExePath != cmdFile {
 			t.Errorf(".cmd 应经 cmd.exe 运行并取到版本：%+v", got)
 		}
 	}
 	// 运行失败
 	t.Setenv("TGW_SCAN_HELPER", "fail")
-	if got := Scan(context.Background(), ScanOptions{Paths: []string{dir}}); len(got) != 0 {
+	if got := Scan(context.Background(), ScanOptions{Paths: []string{dir}, Timeout: 15 * time.Second}); len(got) != 0 {
 		t.Errorf("退出码非 0 的不应列出：%+v", got)
 	}
 }
