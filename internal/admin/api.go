@@ -280,7 +280,7 @@ func (a *API) session(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": a.guard.token, "version": a.Version,
 		"listenAddress": addr, "listenPort": port, "listenOverridden": overridden,
-		"isLoopback": model.IsLoopbackAddress(addr),
+		"isLoopback":      model.IsLoopbackAddress(addr),
 		"restartRequired": len(reasons) > 0,
 		"restartReasons":  reasons,
 	})

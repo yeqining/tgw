@@ -153,11 +153,11 @@ func TestV3SC201ProjectConcurrencyAndCRUD(t *testing.T) {
 		t.Fatalf("inspect 失败：status=%d body=%s", r.Status, r.Body)
 	}
 	var insp struct {
-		Exists      bool   `json:"exists"`
-		IsDir       bool   `json:"isDir"`
-		HasAgentsMd bool   `json:"hasAgentsMd"`
-		HasSpecify  bool   `json:"hasSpecify"`
-		Specs       []any  `json:"specs"`
+		Exists      bool  `json:"exists"`
+		IsDir       bool  `json:"isDir"`
+		HasAgentsMd bool  `json:"hasAgentsMd"`
+		HasSpecify  bool  `json:"hasSpecify"`
+		Specs       []any `json:"specs"`
 	}
 	v.decode(r, &insp)
 	if !insp.Exists || !insp.IsDir || !insp.HasAgentsMd || !insp.HasSpecify || len(insp.Specs) != 1 {
@@ -241,7 +241,9 @@ func TestV3SC201ProjectConcurrencyAndCRUD(t *testing.T) {
 	if respB.Status != http.StatusAccepted {
 		t.Fatalf("提交项目B任务失败：status=%d body=%s", respB.Status, respB.Body)
 	}
-	var tvB struct{ ID int64 `json:"id"` }
+	var tvB struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(respB, &tvB)
 
 	// 活跃期间尝试删除项目 A → 409 project_has_active_tasks（FR-206）
@@ -333,7 +335,9 @@ func TestV3SC202SpecKitThreeStepLoop(t *testing.T) {
 	if rProj.Status != http.StatusCreated {
 		t.Fatalf("创建项目失败：%d %s", rProj.Status, rProj.Body)
 	}
-	var proj struct{ ID int64 `json:"id"` }
+	var proj struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rProj, &proj)
 
 	// Step 1：发起生成规范（mode=generate）→ 202
@@ -446,7 +450,9 @@ func TestV3SC202SpecKitThreeStepLoop(t *testing.T) {
 	if rAdd.Status != http.StatusCreated {
 		t.Fatalf("新增草稿失败：%d %s", rAdd.Status, rAdd.Body)
 	}
-	var extraDraft struct{ ID int64 `json:"id"` }
+	var extraDraft struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rAdd, &extraDraft)
 	if rDel := v.API(http.MethodDelete, fmt.Sprintf("/api/projects/%d/drafts/%d", proj.ID, extraDraft.ID), nil); rDel.Status != http.StatusOK {
 		t.Fatalf("删除草稿失败：%d %s", rDel.Status, rDel.Body)
@@ -565,7 +571,9 @@ func TestV3SC203SC204SC205StorageMigrationAndSafeClean(t *testing.T) {
 	rTask := v.API(http.MethodPost, "/api/tasks", map[string]any{
 		"projectId": proj.ID, "prompt": "长任务占住运行目录",
 	})
-	var tk struct{ ID int64 `json:"id"` }
+	var tk struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rTask, &tk)
 	v.WaitState(tk.ID, model.TaskRunning)
 
@@ -702,12 +710,16 @@ func TestV3SC206SC207MemoryAttachmentsAndMasking(t *testing.T) {
 	if rT1.Status != http.StatusAccepted {
 		t.Fatalf("提交任务1失败：%d %s", rT1.Status, rT1.Body)
 	}
-	var t1 struct{ ID int64 `json:"id"` }
+	var t1 struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rT1, &t1)
 	v.WaitState(t1.ID, model.TaskDone)
 
 	// 验证任务 1 的完整提示词引用了附件绝对路径（SC-207）
-	var p1 struct{ FullPrompt string `json:"fullPrompt"` }
+	var p1 struct {
+		FullPrompt string `json:"fullPrompt"`
+	}
 	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/tasks/%d/prompt", t1.ID), nil), &p1)
 	if !strings.Contains(p1.FullPrompt, att.AbsPath) {
 		t.Errorf("SC-207：任务提示词应包含附件绝对路径 %q，实际：\n%s", att.AbsPath, p1.FullPrompt)
@@ -757,9 +769,13 @@ func TestV3SC206SC207MemoryAttachmentsAndMasking(t *testing.T) {
 	rT2 := v.API(http.MethodPost, "/api/tasks", map[string]any{
 		"projectId": proj.ID, "prompt": "第二个任务",
 	})
-	var t2 struct{ ID int64 `json:"id"` }
+	var t2 struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rT2, &t2)
-	var p2 struct{ FullPrompt string `json:"fullPrompt"` }
+	var p2 struct {
+		FullPrompt string `json:"fullPrompt"`
+	}
 	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/tasks/%d/prompt", t2.ID), nil), &p2)
 	for _, want := range []string{"核心架构采用分层存储", "TGW_PROJECT_MEMORY_DIR", "TGW_PROJECT_RAG_DIR", "TGW_PROJECT_TMP_DIR", v.Layout.MemoryDir, v.Layout.RAGDir} {
 		if !strings.Contains(p2.FullPrompt, want) {
@@ -781,7 +797,9 @@ func TestV3SC206SC207MemoryAttachmentsAndMasking(t *testing.T) {
 	if len(attList.Items) != 1 || attList.Items[0].ExistsOnDisk {
 		t.Errorf("SC-207：清理 .tmp 后附件 existsOnDisk 应为 false：%+v", attList.Items)
 	}
-	var memAfter struct{ Content string `json:"content"` }
+	var memAfter struct {
+		Content string `json:"content"`
+	}
 	v.decode(v.API(http.MethodGet, fmt.Sprintf("/api/projects/%d/memory", proj.ID), nil), &memAfter)
 	if !strings.Contains(memAfter.Content, "核心架构采用分层存储") {
 		t.Errorf("SC-207：清理 .tmp 后记忆目录内容应完好无损：%q", memAfter.Content)
@@ -815,7 +833,9 @@ func TestV3SC208RAGSearchAndCSRFGuard(t *testing.T) {
 	if strings.Contains(string(rDoc1.Body), secret) {
 		t.Fatalf("知识库文档未对 Key 脱敏：%s", rDoc1.Body)
 	}
-	var doc1 struct{ ID int64 `json:"id"` }
+	var doc1 struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rDoc1, &doc1)
 
 	// 2. multipart 上传全局知识库文档
@@ -825,7 +845,9 @@ func TestV3SC208RAGSearchAndCSRFGuard(t *testing.T) {
 	if rDoc2.Status != http.StatusCreated {
 		t.Fatalf("上传全局知识库文档失败：%d %s", rDoc2.Status, rDoc2.Body)
 	}
-	var doc2 struct{ ID int64 `json:"id"` }
+	var doc2 struct {
+		ID int64 `json:"id"`
+	}
 	v.decode(rDoc2, &doc2)
 
 	// 3. 长词 FTS5 检索（英文 & 中文 ≥3 字）
