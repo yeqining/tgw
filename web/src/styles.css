@@ -103,3 +103,38 @@ body {
   border-radius: 3px;
   font-weight: 600;
 }
+
+.draft-card {
+  border: 1px solid #f0f0f0;
+  border-radius: 6px;
+  padding: 10px 12px;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.draft-card-draggable {
+  cursor: grab;
+}
+
+.draft-card-draggable:active {
+  cursor: grabbing;
+}
+
+.draft-card-dragging {
+  opacity: 0.45;
+}
+
+.draft-card-dragover {
+  border-color: #1677ff;
+  box-shadow: 0 -2px 0 0 #1677ff;
+}
+
+.draft-drag-handle {
+  color: #8c8c8c;
+  font-size: 13px;
+  line-height: 1;
+  user-select: none;
+  letter-spacing: -1px;
+}

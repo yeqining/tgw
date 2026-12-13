@@ -174,6 +174,33 @@ describe('项目详情工作台（T220 / T222）', () => {
     await waitFor(() => expect(dispatchSpy).toHaveBeenCalledWith(1, []));
   });
 
+  it('待调度草稿支持拖拽排序并调用 reorderProjectDrafts（FR-215）', async () => {
+    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
+      items: [
+        taskDraft({ id: 101, sortOrder: 0, title: 'Phase 1: 数据模型' }),
+        taskDraft({ id: 102, sortOrder: 1, title: 'Phase 2: 退款接口' }),
+        taskDraft({ id: 103, sortOrder: 2, title: 'Phase 3: 回归验证' }),
+      ],
+    });
+    const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText(/Phase 3: 回归验证/)).toBeInTheDocument();
+
+    const firstCard = document.querySelector<HTMLElement>('[data-draft-id="101"]');
+    const thirdCard = document.querySelector<HTMLElement>('[data-draft-id="103"]');
+    expect(firstCard).not.toBeNull();
+    expect(thirdCard).not.toBeNull();
+    expect(thirdCard?.getAttribute('draggable')).toBe('true');
+
+    fireEvent.dragStart(thirdCard!);
+    fireEvent.dragOver(firstCard!);
+    fireEvent.drop(firstCard!);
+    fireEvent.dragEnd(thirdCard!);
+
+    await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [103, 101, 102]));
+  });
+
   it('记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG', async () => {
     const putMemSpy = vi.spyOn(api, 'putProjectMemory').mockResolvedValue({ content: '# 更新后的记忆' });
     const getMemFileSpy = vi.spyOn(api, 'getProjectMemoryFile').mockResolvedValue({

@@ -120,6 +120,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const [draftModalOpen, setDraftModalOpen] = useState(false);
   const [editingDraft, setEditingDraft] = useState<TaskDraft | null>(null);
   const [draftForm] = Form.useForm<DraftFormValues>();
+  const [draggingDraftId, setDraggingDraftId] = useState<number | null>(null);
+  const [dragOverDraftId, setDragOverDraftId] = useState<number | null>(null);
 
   // 附件上传：记录当前是给哪条草稿传附件
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -274,16 +276,27 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
       onProjectChanged();
     }, `已删除草稿「${d.title}」`);
 
-  const handleMoveDraft = (index: number, delta: -1 | 1) => {
-    const target = index + delta;
-    if (target < 0 || target >= pendingDrafts.length) return;
+  const reorderPendingDraft = (fromIndex: number, targetIndex: number) => {
+    if (busy || fromIndex < 0 || targetIndex < 0) return;
+    if (fromIndex >= pendingDrafts.length || targetIndex >= pendingDrafts.length) return;
+    if (fromIndex === targetIndex) return;
     const ids = pendingDrafts.map((d) => d.id);
-    const [moved] = ids.splice(index, 1);
-    ids.splice(target, 0, moved);
+    const [moved] = ids.splice(fromIndex, 1);
+    ids.splice(targetIndex, 0, moved);
     void run(async () => {
       await api.reorderProjectDrafts(project.id, ids);
       draftsRes.refresh();
     }, '草稿顺序已调整');
+  };
+
+  const handleMoveDraft = (index: number, delta: -1 | 1) => {
+    reorderPendingDraft(index, index + delta);
+  };
+
+  const handleDropDraft = (fromId: number, toId: number) => {
+    const fromIndex = pendingDrafts.findIndex((d) => d.id === fromId);
+    const toIndex = pendingDrafts.findIndex((d) => d.id === toId);
+    reorderPendingDraft(fromIndex, toIndex);
   };
 
   const handleDispatch = () => {
@@ -606,16 +619,56 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
           <Space direction="vertical" size={10} style={{ width: '100%' }}>
             {visibleDrafts.map((d) => {
               const isDraft = d.status === 'draft';
+              const canDrag = isDraft && pendingDrafts.length > 1 && !busy;
+              const isDragging = draggingDraftId === d.id;
+              const isDragOver = dragOverDraftId === d.id && draggingDraftId !== null && draggingDraftId !== d.id;
               const pendingIndex = isDraft ? pendingDrafts.findIndex((p) => p.id === d.id) : -1;
               const atts = attsByDraft.get(d.id) ?? [];
+              const cardClasses = [
+                'draft-card',
+                canDrag ? 'draft-card-draggable' : '',
+                isDragging ? 'draft-card-dragging' : '',
+                isDragOver ? 'draft-card-dragover' : '',
+              ]
+                .filter(Boolean)
+                .join(' ');
               return (
                 <div
                   key={d.id}
                   data-draft-id={d.id}
+                  className={cardClasses}
+                  draggable={canDrag}
+                  onDragStart={(e) => {
+                    if (!canDrag) return;
+                    setDraggingDraftId(d.id);
+                    e.dataTransfer?.setData('text/plain', String(d.id));
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+                  }}
+                  onDragOver={(e) => {
+                    if (!isDraft || draggingDraftId === null || draggingDraftId === d.id) return;
+                    e.preventDefault();
+                    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                    if (dragOverDraftId !== d.id) setDragOverDraftId(d.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverDraftId === d.id) setDragOverDraftId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const raw = e.dataTransfer?.getData('text/plain');
+                    const parsed = raw ? Number(raw) : NaN;
+                    const fromId = draggingDraftId ?? (Number.isFinite(parsed) ? parsed : null);
+                    setDraggingDraftId(null);
+                    setDragOverDraftId(null);
+                    if (isDraft && fromId !== null && fromId !== d.id) {
+                      handleDropDraft(fromId, d.id);
+                    }
+                  }}
+                  onDragEnd={() => {
+                    setDraggingDraftId(null);
+                    setDragOverDraftId(null);
+                  }}
                   style={{
-                    border: '1px solid #f0f0f0',
-                    borderRadius: 6,
-                    padding: '10px 12px',
                     background: isDraft ? '#fff' : '#fafafa',
                   }}
                 >
@@ -629,6 +682,11 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                     }}
                   >
                     <Space size={8} wrap>
+                      {canDrag && (
+                        <span className="draft-drag-handle" title="拖动卡片调整调度顺序" aria-hidden="true">
+                          ⋮⋮
+                        </span>
+                      )}
                       {isDraft && (
                         <Checkbox
                           aria-label={`选择草稿 ${d.title}`}
