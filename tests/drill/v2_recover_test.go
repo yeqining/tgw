@@ -54,6 +54,8 @@ type drillTaskView struct {
 	AutoRetryCount   int              `json:"autoRetryCount"`
 	ManualRetryCount int              `json:"manualRetryCount"`
 	FailureReason    *string          `json:"failureReason"`
+	InputTokens      int64            `json:"inputTokens"`
+	OutputTokens     int64            `json:"outputTokens"`
 	OutputTail       string           `json:"outputTail"`
 	Runs             []drillRunView   `json:"runs"`
 	Events           []drillEventView `json:"events"`

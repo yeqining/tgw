@@ -251,12 +251,17 @@ type drillCallRow struct {
 	Outcome         string
 	TaskRunID       string
 	TokenGroupID    int64
+	// InputTokens、OutputTokens 是这次调用的用量（calls 表可为空，读出为 0）。
+	InputTokens  int64
+	OutputTokens int64
 }
 
 func queryCallsByRun(t *testing.T, runID string) []drillCallRow {
 	t.Helper()
 	db := openDrillDB(t)
-	rows, err := db.Query(`SELECT inbound_protocol, converted, outcome, task_run_id, COALESCE(token_group_id, 0) FROM calls WHERE task_run_id = ? ORDER BY started_at, request_id`, runID)
+	rows, err := db.Query(`SELECT inbound_protocol, converted, outcome, task_run_id, COALESCE(token_group_id, 0),
+		COALESCE(input_tokens, 0), COALESCE(output_tokens, 0)
+		FROM calls WHERE task_run_id = ? ORDER BY started_at, request_id`, runID)
 	if err != nil {
 		t.Fatalf("查询 run %s 调用记录失败：%v", runID, err)
 	}
@@ -264,7 +269,7 @@ func queryCallsByRun(t *testing.T, runID string) []drillCallRow {
 	var out []drillCallRow
 	for rows.Next() {
 		var r drillCallRow
-		if err := rows.Scan(&r.InboundProtocol, &r.Converted, &r.Outcome, &r.TaskRunID, &r.TokenGroupID); err != nil {
+		if err := rows.Scan(&r.InboundProtocol, &r.Converted, &r.Outcome, &r.TaskRunID, &r.TokenGroupID, &r.InputTokens, &r.OutputTokens); err != nil {
 			t.Fatalf("扫描 calls 失败：%v", err)
 		}
 		out = append(out, r)

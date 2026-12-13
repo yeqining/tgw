@@ -88,7 +88,50 @@ go test -v -count=1 ./tests/drill -run TestV2DrillCodex
 
 ## 6. 验证记录：真实环境冒烟（T163）
 
-（待 T163 执行后填写。）
+**日期**：2026-12-13。**环境**：Windows，Claude Code 2.1.325，codex-cli 0.166.0，Go 1.26.11。**上游**：内网真实上游，模型 `glm-5.4`（同时提供 OpenAI Chat Completions 与 Anthropic Messages 两种协议）。**额度**：已征得使用者同意，(c) 的 6 个任务共消耗 392529 输入 token、5116 输出 token（(b) 的两个任务另计，量级相近）。
+
+**方法**：自动化演练 `tests/drill/v2_real_test.go`。真实上游的地址、凭据与模型名经环境变量传入（`TGW_T163_BASE_URL`、`TGW_T163_KEY`、`TGW_T163_MODEL`），不进仓库；三个变量缺任何一个都如实跳过。`scripts/t163-real.ps1` 从本机 Claude Code 的配置里读取它们后运行演练，输出里的 Key 一律脱敏。
+
+```powershell
+.\scripts\t163-real.ps1 'TestV2DrillRealScan$'        # (a) 不消耗额度
+.\scripts\t163-real.ps1 'TestV2DrillRealClaudeCode$'  # (b) 消耗少量额度
+.\scripts\t163-real.ps1 'TestV2DrillRealCodex$'       # (c) 消耗额度：6 个任务
+```
+
+### (a) 扫描准确（SC-107）——通过
+
+| agent | 可执行文件 | 扫描到的版本 | 直接运行 `--version` |
+| --- | --- | --- | --- |
+| claude-code | `%APPDATA%\npm\claude.cmd` | `2.1.325 (Claude Code)` | `2.1.325 (Claude Code)` |
+| codex | `%APPDATA%\npm\codex.cmd` | `codex-cli 0.166.0` | `codex-cli 0.166.0` |
+
+只有配置目录（`.gemini`、`.kiro`、`.config`）、没有可执行文件的路径，扫描结果为空。
+
+### (b) 真实 Claude Code 冒烟（SC-108、SC-114）——通过
+
+| 项 | 实测 |
+| --- | --- |
+| 最小任务「创建 hello.txt，内容为 done」 | 47.8 秒完成。`hello.txt` 已创建；任务「已完成」，1 次执行；会话标识已记下；3 条调用记录，`inbound_protocol = anthropic`、未经转换、`token_group_id` 正确 |
+| 实际发送的提示词（SC-108） | 包含 FR-128 的六个要件与「## 规格文档」一节；没有配置子 agent 时不含任何关于子 agent 的字样 |
+| 必然失败的任务（SC-114） | 用「最长运行时长 45 秒」制造确定性的非额度失败。两次执行都以 `timeout` 结束，第 2 次是自动重试且续接了会话（`resumed = true`），任务转「失败」，原因写明「超过最长运行时长」；没有被判成「等待额度」。终止时已创建 13 个文件，说明进程确实在工作 |
+
+### (c) 真实 Codex 打真实上游（SC-117）——通过
+
+主配置分别指向 OpenAI 协议的 token group 与 Anthropic 协议的 token group，各跑 3 次。6 次都以 `turn.completed` 正常结束，都完成了一次工具调用（创建 `hello.txt`）与一次纯文本回复；调用记录 `inbound_protocol` 全为 `responses`、全部标明经过协议转换、`token_group_id` 等于当时的组，任务累计用量等于各条调用记录之和。
+
+| 上游协议 | 第 1 次 | 第 2 次 | 第 3 次 |
+| --- | --- | --- | --- |
+| OpenAI Chat Completions | 3 次调用，42997 / 482 | 5 次调用，72159 / 982 | 3 次调用，42059 / 487 |
+| Anthropic Messages | 4 次调用，57266 / 312 | 3 次调用，42949 / 403 | 9 次调用，135099 / 2450 |
+
+（「调用数，输入 / 输出 token」。Codex 每次调用自带约 1.4 万 token 的系统提示与工具定义。）
+
+**真实环境验证暴露并修复的两个缺陷**（假上游上不会出现）：
+
+1. **Anthropic 协议调用的输入 token 一直记成 0**（v0.1 起就有）。这个上游在 `message_start` 里给的 `input_tokens` 是占位的 0，真实值到 `message_delta` 才给出；观察器在 `message_delta` 里只取输出用量，于是输入永远是 0。表现为看板上 Anthropic 协议的 token 用量只有输出。修复：`message_delta` 里的输入用量也取，与 `message_start` 的取较大者（`internal/protocol/usage.go`）。
+2. **调用方读完结束事件就断开连接时，调用被误判为 `cancelled`，用量丢失、token 阈值不扣减**。Codex 读到 `response.completed` 就关连接，不等上游返回 EOF；网关在等 EOF 时发现请求上下文已取消，就按「调用方取消」处理了，而此时流内容与用量其实都已送达。修复：已向调用方送达结束事件、且上游的流已带结束标志时，调用方断开按成功处理并保留用量（`internal/gateway/forward.go` 的 `broken`）。修复后同一组 6 个任务从「全部 `cancelled`、用量 0/0」变为上表的结果。
+
+**与 v0.1 验证指南 S9 的关系**：S9（真实 Claude Code）在 v0.1 时没有自动化，由本节 (b) 补上。
 
 ## 7. 自动化测试
 
@@ -111,8 +154,8 @@ go test -v -count=1 ./tests/drill -run TestV2DrillCodex
 | SC-104 分类准确 | 额度不足、代码问题导致失败、进程崩溃三种情况各跑 10 次，核对判定结果 |
 | SC-105 提交即时 | 测量提交命令从执行到返回任务编号的时间（P95 不超过 2 秒） |
 | SC-106 看板实时 | 测量任务状态变化到出现在看板上的时间（5 秒内） |
-| SC-107 扫描准确 | 在装有 Claude Code 与 Codex 的机器上扫描，核对两者都被找到且版本正确；只有配置目录的 agent 不被列出（第 6 节） |
-| SC-108 默认提示词到位 | 抽取已受理的任务，核对实际发给 agent 的提示词包含 FR-128 要求的全部要点并引用了规格文档（第 5、6 节） |
+| SC-107 扫描准确 | 在装有 Claude Code 与 Codex 的机器上扫描，核对两者都被找到且版本正确；只有配置目录的 agent 不被列出（第 6 节 (a)，2026-12-13 通过） |
+| SC-108 默认提示词到位 | 抽取已受理的任务，核对实际发给 agent 的提示词包含 FR-128 要求的全部要点并引用了规格文档（第 6 节 (b)，2026-12-13 通过） |
 | SC-109 凭据不泄露 | 在全部任务、执行记录、agent 输出与看板页面里搜索对外 Key 的明文 |
 | SC-110 睡一觉能跑完 | 提交一个需要多次调用模型才能完成的任务，中途制造一次额度耗尽，核对它在没有人工介入的情况下到达「已完成」 |
 | SC-111 额度不够时高优先级能继续跑 | 高、低优先级任务共用一个额度很小的 Key，核对低优先级任务被暂停让路、高优先级任务完成后它自动恢复并续接会话；重复 5 次 |
@@ -121,6 +164,6 @@ go test -v -count=1 ./tests/drill -run TestV2DrillCodex
 | SC-114 非额度失败只自动重试一次 | 提交一个必然失败的任务，核对它自动重试恰好一次后转为「失败」，详情里两次执行、第二次标明为自动重试 |
 | SC-115 默认并发为 3 | 恢复出厂设置后同时提交 6 个任务，核对任意时刻最多 3 个「执行中」；把并发数改为 2 后再提交 6 个，核对最多 2 个 |
 | SC-116 高低档真的分开走 | 主配置用组 A、子 agent 配置用组 B，提交一个会派生子 agent 的任务，核对父、子 agent 调用的 `token_group_id` 各归各组；重复 5 次 |
-| SC-117 Codex 经 TGW 可用 | 两种上游协议各用 Codex 完成一次纯文本回复与一次工具调用往返，核对调用记录；各重复 3 次（第 5 节为假上游，第 6 节为真实上游） |
+| SC-117 Codex 经 TGW 可用 | 两种上游协议各用 Codex 完成一次纯文本回复与一次工具调用往返，核对调用记录；各重复 3 次（第 5 节为假上游；第 6 节 (c) 为真实上游，2026-12-13 通过） |
 
 SC-101 到 SC-115 的自动化演练在 `tests/drill/` 下，运行方式见第 7 节；演练输出里以 `SC-` 开头的行是测量结果。
