@@ -33,6 +33,28 @@ TGW 是本机运行、带看板的大模型 Token 网关（Go + React）。这�
 
 项目原则与流程约束在 `.specify/memory/constitution.md`，修改流程前先读它。
 
+## 代码结构
+
+| 位置 | 职责 | 依赖哪些内部包 |
+| --- | --- | --- |
+| `cmd/tgw/` | 程序入口。无参数为启动服务，`tgw task …` 为命令行 | 装配下面各个包 |
+| `internal/scheduler/` | 调度器：任务状态机、排队与挑选、让路规则、重试计时、额度判定、重启恢复。单 goroutine 的事件循环，**唯一修改任务状态的组件** | `agent`、`model`、`store`、`taskexec` |
+| `internal/agent/` | agent 种类的登记表、本机扫描、每种 agent 的适配器（Claude Code、Codex、测试用的假 agent）。适配器把一次执行翻译成命令行参数、环境变量与提示词 | `model` |
+| `internal/taskexec/` | 启动与终止 agent 进程（整棵进程树）、读它的输出、等它结束。不知道任务状态机 | 无 |
+| `internal/store/` | 存储层。v0.1 的表加上 v0.2 的任务、执行、任务事件、agent 定义——**任务的读写在这里，没有另拆包**（同一个 SQLite 文件与事务，并复用对外 Key 的创建逻辑）。任务的写操作都要求传入事务 | `crypto`、`model` |
+| `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录，加上 v0.2 的任务、agent、调度设置 | 经 `scheduler` 递交任务变更，不直接改状态 |
+| `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读出执行标识写进调用记录 | 不依赖 `scheduler` |
+| `internal/convert/` | 协议转换。v0.2 加了 Responses 与另外两种协议互转的格式映射、14 份 golden 样本（`testdata/`），以及用官方 SDK 消费转换结果的测试 | `model` |
+| `internal/cli/` | `tgw task` 子命令。它是看板接口的普通客户端：先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`scheduler` |
+| `tools/fakeagent/` | 测试与演练用的假 agent，按脚本决定退出码、打印内容与调用结果 | — |
+| `tools/fakeupstream/` | v0.1 的假上游，v0.2 没有改。Responses 入站的演练里它仍扮演上游 | — |
+| `tests/integration/` | 进程内的集成测试（假时钟 + 假 agent） | — |
+| `tests/drill/` | 端到端演练（真实 TGW 进程 + 假上游 + 假 agent，真实时钟） | — |
+| `web/src/pages/` | 看板页面。v0.2 新增 `Tasks.tsx` 与 `Agents.tsx`，`Settings.tsx` 加调度设置 | — |
+
+改动时守住这几条边界：`admin` 与 `cli` 不直接写任务状态；`taskexec` 不 import 调度器或存储；`gateway` 不依赖 `scheduler`；
+调度器不判断上游健康、不读写阈值，只读调用记录的结果。
+
 ## 验证
 
 改完代码后按下表验证，全部通过才算完成。每一行对应一类改动，数字类的验收目标以演练结果为准。
