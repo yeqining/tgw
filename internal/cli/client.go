@@ -337,3 +337,65 @@ func (c *Client) ResolveAgentID(ctx context.Context, nameOrID string) (int64, er
 		Agents:  enabled,
 	}
 }
+
+// listProjects 读取已登记的项目。服务端没有这个接口（连接的是 v0.2 及更早的版本）时返回 ok = false。
+func (c *Client) listProjects(ctx context.Context) (list []projectRef, ok bool, err error) {
+	raw, err := c.Get(ctx, "/api/projects")
+	if err != nil {
+		if ae, isAPI := asAPIErr(err); isAPI && ae.Status == http.StatusNotFound {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, false, fmt.Errorf("解析项目列表失败：%w", err)
+	}
+	return list, true, nil
+}
+
+// ResolveProjectID 按 --project 的写法（名称、UUID 或数字编号）找到已登记的项目，返回它的 id。
+// 找不到、或服务端没有项目接口时返回 err（命令行按用法错误处理：这是参数解析阶段的错误，
+// 发生在提交之前，与服务端拒绝受理不同）。err 的文本里带有可用的项目名，方便使用者照着改。
+func (c *Client) ResolveProjectID(ctx context.Context, nameOrID string) (int64, error) {
+	q := strings.TrimSpace(nameOrID)
+	list, ok, err := c.listProjects(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("找不到项目「%s」：当前连接的 TGW 不支持项目（需要 0.3.0 及以上版本）", q)
+	}
+	for _, p := range list {
+		if p.Name == q || p.UUID == q {
+			return p.ID, nil
+		}
+	}
+	if id, err := strconv.ParseInt(q, 10, 64); err == nil && id > 0 {
+		for _, p := range list {
+			if p.ID == id {
+				return p.ID, nil
+			}
+		}
+	}
+	var names []string
+	for _, p := range list {
+		names = append(names, p.Name)
+	}
+	msg := fmt.Sprintf("找不到指定的项目「%s」", q)
+	if len(names) > 0 {
+		msg += "；已登记的项目：" + strings.Join(names, "、")
+	} else {
+		msg += "（还没有登记任何项目，先在看板的「项目」页登记一个）"
+	}
+	return 0, errors.New(msg)
+}
+
+// AutoProjectID 按工作目录找到它所属的已登记项目（规格 FR-204：包含子目录匹配）。
+// 不属于任何项目、或服务端不支持项目时返回 (0, nil)——任务照常提交为普通任务。
+func (c *Client) AutoProjectID(ctx context.Context, cwd string) (int64, error) {
+	list, ok, err := c.listProjects(ctx)
+	if err != nil || !ok {
+		return 0, err
+	}
+	return matchProject(cwd, list), nil
+}

@@ -19,6 +19,7 @@ type submitOpts struct {
 	Cwd        string
 	Priority   string
 	Agent      string
+	Project    string
 	Spec       string
 	NoSpec     bool
 	Title      string
@@ -32,6 +33,7 @@ var submitValueFlags = map[string]bool{
 	"cwd":         true,
 	"priority":    true,
 	"agent":       true,
+	"project":     true,
 	"spec":        true,
 	"prompt-file": true,
 	"title":       true,
@@ -47,6 +49,7 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	fs.StringVar(&o.Cwd, "cwd", "", "工作目录，默认当前目录")
 	fs.StringVar(&o.Priority, "priority", "medium", "优先级：high | medium | low")
 	fs.StringVar(&o.Agent, "agent", "", "指定 agent")
+	fs.StringVar(&o.Project, "project", "", "指定项目（名称、UUID 或编号）；省略时按工作目录自动匹配已登记项目")
 	fs.StringVar(&o.Spec, "spec", "", "指定规格文档路径")
 	fs.BoolVar(&o.NoSpec, "no-spec", false, "跳过规格文档引导")
 	fs.StringVar(&o.PromptFile, "prompt-file", "", "从文件读任务描述")
@@ -87,6 +90,7 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	}
 
 	o.Priority = strings.ToLower(strings.TrimSpace(o.Priority))
+	o.Project = strings.TrimSpace(o.Project)
 	switch o.Priority {
 	case "high", "medium", "low":
 	default:
@@ -147,6 +151,19 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 		req["agentId"] = aid
 	}
+	// 项目（规格 FR-204）：显式 --project 时必须找到，找不到是用法错误；
+	// 省略时按工作目录自动匹配，匹配不到就是普通的自由任务（兼容 v0.2）
+	if strings.TrimSpace(o.Project) != "" {
+		pid, err := client.ResolveProjectID(ctx, o.Project)
+		if err != nil {
+			// 找不到项目是参数写错了（退出码 2），不是服务端拒绝受理（退出码 5）
+			fmt.Fprintln(stderr, err.Error())
+			return ExitUsage
+		}
+		req["projectId"] = pid
+	} else if pid, err := client.AutoProjectID(ctx, o.Cwd); err == nil && pid > 0 {
+		req["projectId"] = pid
+	}
 
 	raw, err := client.Post(ctx, "/api/tasks", req)
 	if err != nil {
@@ -204,6 +221,7 @@ const submitUsage = `用法：tgw task submit [任务描述] [选项]
   --cwd <DIR>            工作目录，默认当前目录
   --priority <P>         high | medium | low，默认 medium
   --agent <NAME>         指定 agent；省略为默认 agent
+  --project <NAME>       指定项目（名称、UUID 或编号）；省略时按工作目录自动匹配已登记项目（含子目录）
   --spec <PATH>          指定规格文档
   --no-spec              跳过规格文档引导
   --prompt-file <PATH>   从文件读任务描述；与位置参数互斥

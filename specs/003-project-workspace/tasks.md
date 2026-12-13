@@ -25,9 +25,9 @@
 
 ## Phase 4: 调度器、agent 适配器与 CLI 扩展
 
-- [ ] T213 [Test] `internal/scheduler/project_test.go`：先写测试覆盖项目并发上限（默认 1 串行、不同项目并行）、按项目继承配置与自动注入记忆/RAG/附件路径、运行临时目录与环境变量注入、`ActiveRunDirs` 追踪、以及任务终态记忆归档与规范生成/修订回调
-- [ ] T214 [Impl] 扩展 `internal/agent`（`Run.ExtraEnv` 透传）与 `internal/scheduler`（`pick.go`、`submit.go`、`prompt.go`、`finish.go`、`scheduler.go`）
-- [ ] T215 [Test & Impl] 扩展 `internal/cli`：`tgw task submit` 支持 `--project` 并自动按当前目录匹配已登记项目，补充单元测试
+- [x] T213 [Test] `internal/scheduler/project_test.go`：先写测试覆盖项目并发上限（默认 1 串行、不同项目并行）、按项目继承配置与自动注入记忆/RAG/附件路径、运行临时目录与环境变量注入、`ActiveRunDirs` 追踪、以及任务终态记忆归档与规范生成/修订回调
+- [x] T214 [Impl] 扩展 `internal/agent`（`Run.ExtraEnv` 透传）与 `internal/scheduler`（`pick.go`、`submit.go`、`prompt.go`、`finish.go`、`scheduler.go`）
+- [x] T215 [Test & Impl] 扩展 `internal/cli`：`tgw task submit` 支持 `--project` 并自动按当前目录匹配已登记项目，补充单元测试
 
 ## Phase 5: 看板后端接口与全链路集成测试
 
@@ -52,3 +52,4 @@
 - **Phase 1（T201–T206）**：`internal/workspace` 提供布局解析（默认 `.tgw`+`.tmp`，兼容布局保住 v0.1/v0.2 的全部测试与演练）、Windows 隐藏属性、引导文件、`SafeJoin`、旧 `./data` 复制迁移、`.tmp` 统计与安全清理（跳过运行中目录）。CLI 地址解析按「--data-dir → TGW_DATA_DIR → 引导文件 → .tgw/db → 旧 ./data」只读探测。启动入口已接线：日志进 `logs/`、库与主密钥进 `db/`。提交：`0a12751`、`9c6af1f`、`8486459`。
 - **Phase 2（T207–T210）**：`internal/model/project.go`（项目、规范会话、草稿、附件、知识库文档与校验）；迁移 `005_workspace.sql`（5 张新表、`rag_fts` FTS5 trigram 虚拟表、3 个自动同步触发器、`tasks` 加 3 列）；存储层 `projects.go`/`specs.go`/`drafts.go`/`attachments.go`/`rag.go`。旧库升级后旧任务的三个新列为 NULL/NULL/normal，行为不变。全文检索：关键字 ≥ 3 字符走 FTS5（中英文子串），1–2 字符降级 LIKE。
 - **Phase 3（T211–T212）**：`internal/workspace/memory.go`（任务终态归档到 `memory/<uuid>/tasks/task-<id>.md`、`MEMORY.md` 索引只追加不改写、全文脱敏、2000 字符精简摘要按任务号倒序取最近 8 条）；`specparse.go`（目录探测 `AGENTS.md`/`.specify`/`specs`、规范生成与修订提示词内置 Spec Kit 模板并禁止改业务代码、`tasks.md` 按 Phase/功能块拆解、无 `tasks.md` 时退化为单条草稿、新规范目录接着最大编号命名）；`rag.go`（知识库文件落盘 `rag/<uuid>/` 与 `rag/global/`、单文件 5MB 上限、拒绝带路径分隔符的文件名）。
+- **Phase 4（T213–T215）**：调度器按项目扩展。`Pick` 增加项目并发约束（`Slot.RunningByProject`/`MaxOfProject`，读不到项目列表时不限流，宁可多跑也不卡住全部任务）；`PrepareSubmit` 按项目继承未显式给出的 cwd/agent/优先级，提示词附加项目补充要求、精简记忆摘要（上限 2000 字符）与 `TGW_PROJECT_*` 目录指引；启动时建运行目录 `.tmp/<uuid>/runs/<runId>/` 并经 `agent.Run.ExtraEnv` 注入 `TEMP`/`TMP` 与四个 `TGW_PROJECT_*`（三种适配器在默认变量之后透传，不挤掉 Key 与接入地址）；`ActiveRunDirs()` 带锁报告执行中的运行目录供 `.tmp` 清理跳过；收尾事务提交后普通任务归档项目记忆（`workspace.ArchiveTask` 负责脱敏）、规范生成/修订任务回调规范会话（成功进 reviewing 并定位 spec.md、失败或取消标记 failed）。`buildRun` 保持在写库之前跑完，v0.2 既有的「状态变 running 时配置目录已就绪」时序不变。CLI `--project <名称|UUID|编号>`；省略时按工作目录自动匹配（项目目录是任务目录的祖先，嵌套取路径最长），匹配不到或服务端无项目接口时照常提交为普通任务；显式指定却找不到按用法错误（退出码 2）。`POST /api/tasks` 契约未变。提交：`7fcf82d`、`27b5806`、`9ac2a0d`、`b58beb3`。
