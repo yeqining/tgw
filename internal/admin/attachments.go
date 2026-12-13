@@ -125,8 +125,13 @@ func (a *API) uploadProjectAttachment(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "invalid", "taskId 无效")
 			return
 		}
-		if _, err := a.Store.GetTask(ctx, v); err != nil {
+		tk, err := a.Store.GetTask(ctx, v)
+		if err != nil {
 			fail(w, err)
+			return
+		}
+		if tk.ProjectID == nil || *tk.ProjectID != proj.ID {
+			writeError(w, http.StatusUnprocessableEntity, "invalid", "指定的任务不属于该项目")
 			return
 		}
 		taskID = &v

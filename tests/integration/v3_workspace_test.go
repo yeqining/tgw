@@ -912,3 +912,52 @@ func TestV3SC208RAGSearchAndCSRFGuard(t *testing.T) {
 		}
 	}
 }
+
+// TestV3AttachmentTaskOwnership 验证上传附件指定 taskId 时必须校验任务归属当前项目，
+// 防止跨项目或无项目任务被错挂。
+func TestV3AttachmentTaskOwnership(t *testing.T) {
+	v := newV3Env(t)
+	gid := v.addBasicGroup()
+	ag := v.AddFakeAgent(gid, FakeAgentOptions{
+		Name:   "own-agent",
+		Script: script(map[string]any{"exit": 0}),
+	})
+	dirA := makeProjectDir(t, false, false, "001-a")
+	dirB := makeProjectDir(t, false, false, "001-b")
+	dirFree := makeProjectDir(t, false, false, "001-free")
+
+	var projA, projB struct {
+		ID int64 `json:"id"`
+	}
+	v.decode(v.API(http.MethodPost, "/api/projects", map[string]any{"name": "归属A", "cwd": dirA, "defaultAgentId": ag}), &projA)
+	v.decode(v.API(http.MethodPost, "/api/projects", map[string]any{"name": "归属B", "cwd": dirB, "defaultAgentId": ag}), &projB)
+
+	var taskA, taskB, taskFree struct {
+		ID int64 `json:"id"`
+	}
+	v.decode(v.API(http.MethodPost, "/api/tasks", map[string]any{"projectId": projA.ID, "prompt": "A任务"}), &taskA)
+	v.decode(v.API(http.MethodPost, "/api/tasks", map[string]any{"projectId": projB.ID, "prompt": "B任务"}), &taskB)
+	v.decode(v.API(http.MethodPost, "/api/tasks", map[string]any{"cwd": dirFree, "agentId": ag, "noSpec": true, "prompt": "无项目任务"}), &taskFree)
+	v.WaitState(taskA.ID, model.TaskDone)
+	v.WaitState(taskB.ID, model.TaskDone)
+	v.WaitState(taskFree.ID, model.TaskDone)
+
+	// 传项目 B 的任务 → 应返回 422
+	rCross := v.uploadMultipart(fmt.Sprintf("/api/projects/%d/attachments", projA.ID), "file", "cross.txt", []byte("x"),
+		map[string]string{"taskId": fmt.Sprint(taskB.ID)})
+	if rCross.Status != http.StatusUnprocessableEntity {
+		t.Errorf("跨项目 taskId 应返回 422，得到 %d %s", rCross.Status, rCross.Body)
+	}
+	// 传无项目任务 → 应返回 422
+	rFree := v.uploadMultipart(fmt.Sprintf("/api/projects/%d/attachments", projA.ID), "file", "free.txt", []byte("x"),
+		map[string]string{"taskId": fmt.Sprint(taskFree.ID)})
+	if rFree.Status != http.StatusUnprocessableEntity {
+		t.Errorf("无项目 taskId 应返回 422，得到 %d %s", rFree.Status, rFree.Body)
+	}
+	// 传本项目任务 → 应成功 201
+	rOK := v.uploadMultipart(fmt.Sprintf("/api/projects/%d/attachments", projA.ID), "file", "ok.txt", []byte("ok"),
+		map[string]string{"taskId": fmt.Sprint(taskA.ID)})
+	if rOK.Status != http.StatusCreated {
+		t.Errorf("本项目 taskId 应返回 201，得到 %d %s", rOK.Status, rOK.Body)
+	}
+}
