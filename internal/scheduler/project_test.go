@@ -77,11 +77,12 @@ func TestProjectSerialEndToEnd(t *testing.T) {
 		ts.idsMu.Unlock()
 		return task
 	}
+	// Submit 经事件队列递交、要等循环回执：调度器必须先启动
+	ts.Start()
 	a1 := sub("a1", pA)
 	a2 := sub("a2", pA)
 	a3 := sub("a3", pA)
 	b1 := sub("b1", pB)
-	ts.Start()
 	ts.Drain()
 
 	running := func() int {

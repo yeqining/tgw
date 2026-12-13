@@ -11,6 +11,7 @@ import (
 
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workspace"
 )
 
 // 本文件是「受理一个任务」之前的校验与组装（规格 US2、US5；contracts/dashboard-api.md 第 1.1 节）。
@@ -116,6 +117,10 @@ const SpecGuide = `TGW 默认要求先有规格文档：agent 无人值守时，
 
 // PrepareSubmit 校验一个待受理的任务并组装完整提示词。不写库。
 //
+// 带项目时（v0.3，FR-204）先解析项目：未显式给出的 cwd、agentId、priority 取项目配置，
+// 再走下面同一套校验（项目目录被删、项目默认 agent 被停用时仍按原有规则拒绝）；
+// 并在提示词末尾附加项目记忆摘要与工作区目录指引（FR-230）。不存在的项目被拒绝（project_not_found）。
+//
 // 校验顺序与合同一致，先报最前面不满足的那一条：
 //
 //  1. 没有任何 agent 已启用 → no_agent_enabled
@@ -128,6 +133,27 @@ const SpecGuide = `TGW 默认要求先有规格文档：agent 无人值守时，
 // full_prompt 已按模板生成并固定（FR-128 到 FR-130；修改模板只对之后受理的任务生效，FR-129）。
 func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (store.TaskInput, error) {
 	out := in
+	var proj *model.Project
+	if out.ProjectID != nil {
+		p, err := s.store.GetProject(ctx, *out.ProjectID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return out, submitErr("project_not_found", "项目（编号 %d）不存在", *out.ProjectID)
+			}
+			return out, err
+		}
+		proj = p
+		// 未显式给出的才继承：显式值（含显式的空 agent）以使用者为先
+		if strings.TrimSpace(out.Cwd) == "" {
+			out.Cwd = p.Cwd
+		}
+		if out.AgentID == nil {
+			out.AgentID = p.DefaultAgentID
+		}
+		if out.Priority == "" {
+			out.Priority = p.DefaultPriority
+		}
+	}
 	if out.Priority == "" {
 		out.Priority = model.DefaultTaskPriority
 	}
@@ -220,9 +246,77 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 	if out.SpecPath != nil {
 		specPath = *out.SpecPath
 	}
-	out.FullPrompt = BuildPrompt(settings.Schedule.PromptTemplate, out.UserPrompt, specPath, out.NoSpec, hasSub)
+	userPrompt := out.UserPrompt
+	if proj != nil && strings.TrimSpace(proj.DefaultPrompt) != "" {
+		// 项目的默认补充提示词跟在任务描述之后（FR-202）：它是「这个项目都要遵守的要求」，不是任务本身
+		userPrompt = strings.TrimSpace(out.UserPrompt) + "\n\n项目补充要求：\n" + strings.TrimSpace(proj.DefaultPrompt)
+	}
+	out.FullPrompt = BuildPrompt(settings.Schedule.PromptTemplate, userPrompt, specPath, out.NoSpec, hasSub)
+	if proj != nil {
+		out.FullPrompt += s.projectContext(proj)
+	}
 	return out, nil
 }
+
+// 项目工作区环境变量的名字（FR-231）：启动项目任务的进程时注入，提示词的目录指引也引用它们，
+// 让 agent 用环境变量取路径而不是把绝对路径写死在命令里。
+const (
+	// EnvProjectID 是任务所属项目的编号。
+	EnvProjectID = "TGW_PROJECT_ID"
+	// EnvProjectMemoryDir 是项目的记忆目录（文本会话记忆）。
+	EnvProjectMemoryDir = "TGW_PROJECT_MEMORY_DIR"
+	// EnvProjectRAGDir 是项目的本地知识库目录（只读参考资料）。
+	EnvProjectRAGDir = "TGW_PROJECT_RAG_DIR"
+	// EnvProjectTmpDir 是本次任务所属项目在 .tmp 下的目录（大文件与缓存）。
+	EnvProjectTmpDir = "TGW_PROJECT_TMP_DIR"
+)
+
+// projectDirs 返回一个项目在工作区里的三个专属目录：记忆、知识库、临时。
+// uuid 为空时是无项目任务，落在 _unassigned 下。
+func projectDirs(l *workspace.Layout, uuid string) (memoryDir, ragDir, tmpDir string) {
+	if uuid == "" {
+		uuid = workspace.Unassigned
+	}
+	return filepath.Join(l.MemoryDir, uuid), filepath.Join(l.RAGDir, uuid), filepath.Join(l.TmpDir, uuid)
+}
+
+// projectContext 生成带项目任务附加的两段上下文（FR-230）：① 精简版项目记忆摘要（上限 2000 字符）；
+// ② 项目工作区目录指引（与注入的环境变量指向同一批目录）与知识库文档清单。
+// 没有设置工作区布局（兼容模式 / v0.2 行为）时返回空串。
+func (s *Scheduler) projectContext(p *model.Project) string {
+	l := s.opts.Layout
+	if l == nil {
+		return ""
+	}
+	memoryDir, ragDir, tmpDir := projectDirs(l, p.UUID)
+	var b strings.Builder
+	b.WriteString("\n\n## 项目记忆\n\n")
+	if sum := workspace.MemorySummary(l, p.UUID, workspace.DefaultMemorySummaryMax); sum != "" {
+		b.WriteString("以下是本项目过往任务的结论摘要，供参考（可能已过时，以当前代码为准）：\n\n")
+		b.WriteString(sum)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("本次任务的结论、决定与踩过的坑，请写入项目记忆目录（一个任务一个 Markdown 文件，" +
+		"文件名用任务标题；需要长期记住的约定再追加到该目录的 MEMORY.md）。\n")
+	b.WriteString("\n## 项目工作区\n\n")
+	fmt.Fprintf(&b, "- 项目：%s（编号 %d）\n", p.Name, p.ID)
+	fmt.Fprintf(&b, "- `%s=%s`：项目记忆目录，文本会话记忆放这里\n", EnvProjectMemoryDir, memoryDir)
+	fmt.Fprintf(&b, "- `%s=%s`：本地知识库，只读参考资料\n", EnvProjectRAGDir, ragDir)
+	fmt.Fprintf(&b, "- `%s=%s`：本次任务的临时目录，大图片、缓存与中间大文件放这里（会被清理，不要放要保留的东西）\n",
+		EnvProjectTmpDir, tmpDir)
+	ctx := context.Background()
+	pid := p.ID
+	for _, d := range docsOf(s.store.ListRAGDocuments(ctx, &pid)) {
+		fmt.Fprintf(&b, "  - 知识库文档：%s（%s）\n", d.Title, d.FileName)
+	}
+	for _, d := range docsOf(s.store.ListRAGDocuments(ctx, nil)) {
+		fmt.Fprintf(&b, "  - 全局知识库文档：%s（%s）\n", d.Title, d.FileName)
+	}
+	return b.String()
+}
+
+// docsOf 取出文档列表；读不到时当作没有（提示词里少一段清单，不影响受理）。
+func docsOf(docs []*model.RAGDocument, _ error) []*model.RAGDocument { return docs }
 
 // resolveSpec 把使用者指定的规格文档路径解析成绝对路径，并确认它是一个存在的文件。
 func resolveSpec(cwd, p string) (string, error) {
