@@ -2,10 +2,12 @@ package admin
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"tgw/internal/model"
 	"tgw/internal/store"
@@ -441,21 +443,28 @@ func readBoundedFile(path string, maxBytes int64) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	buf := make([]byte, minInt64(fi.Size(), maxBytes))
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
+	buf, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
 		return "", err
 	}
-	text := string(buf[:n])
-	if fi.Size() > maxBytes {
+	truncated := int64(len(buf)) > maxBytes
+	if truncated {
+		buf = buf[:maxBytes]
+		// 若末尾截断在多字节 UTF-8 字符中间，只回退末尾不完整的那一个字符（最多 3 字节）
+		cut := len(buf)
+		for i := len(buf) - 1; i >= 0 && i >= len(buf)-utf8.UTFMax; i-- {
+			if utf8.RuneStart(buf[i]) {
+				if !utf8.FullRune(buf[i:]) {
+					cut = i
+				}
+				break
+			}
+		}
+		buf = buf[:cut]
+	}
+	text := string(buf)
+	if truncated {
 		text += "\n\n……（文件超过 512KB，预览已截断）"
 	}
 	return text, nil
-}
-
-func minInt64(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
 }
