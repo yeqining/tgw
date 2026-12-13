@@ -95,3 +95,11 @@ body {
 .kanban-card:hover {
   border-color: #91caff;
 }
+
+.rag-hit-mark {
+  background: #fff3b0;
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+  font-weight: 600;
+}

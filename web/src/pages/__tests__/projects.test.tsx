@@ -181,7 +181,14 @@ describe('项目详情工作台（T220 / T222）', () => {
       content: '# 任务 #1 归档结论\n- 已完成',
     });
     const searchRagSpy = vi.spyOn(api, 'searchRAG').mockResolvedValue({
-      items: [{ doc: ragDocument(), snippet: '采用 BlueGreen 双活发布', rank: 1, projectName: '订单中心' }],
+      items: [
+        {
+          doc: ragDocument(),
+          snippet: '参考 [部署清单] 采用 [BlueGreen] 双活发布',
+          rank: 1,
+          projectName: '订单中心',
+        },
+      ],
     });
     vi.spyOn(api, 'getRAGDocument').mockResolvedValue(ragDocumentDetail());
 
@@ -212,5 +219,10 @@ describe('项目详情工作台（T220 / T222）', () => {
       ),
     );
     expect(await screen.findByText(/检索到 1 条命中结果/)).toBeInTheDocument();
+    // 命中词以 <mark> 高亮且剥去标记方括号；原文方括号 [部署清单] 原样保留不被误高亮
+    const marks = document.querySelectorAll('mark.rag-hit-mark');
+    expect(marks).toHaveLength(1);
+    expect(marks[0].textContent).toBe('BlueGreen');
+    expect(screen.getByText(/参考 \[部署清单\] 采用/)).toBeInTheDocument();
   });
 });

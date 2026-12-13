@@ -3,12 +3,71 @@
 
 import { Alert, App, Button, Card, Form, Input, Modal, Popconfirm, Space, Switch, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useRef, useState } from 'react';
+import { type ReactNode, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
 import type { RAGDocument, RAGDocumentDetail, RAGSearchHit } from '../api/types';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime, truncate } from '../lib/format';
+
+/**
+ * 安全渲染知识库命中片段（FR-234），全程用 React 节点拼接，不使用 dangerouslySetInnerHTML：
+ * 1) 优先解析后端输出的 [命中词] 标记：仅当方括号内文本与查询词大小写不敏感一致时去掉标记括号并包 <mark>；
+ *    原文自带的 Markdown 链接或清单方括号（如 [文档]、[x]）保持原样，不误高亮。
+ * 2) 若片段不含标记，兜底按查询词做大小写不敏感子串高亮。
+ */
+export function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
+  const q = query.trim();
+  if (!snippet || !q) return snippet;
+  const qLower = q.toLowerCase();
+
+  const bracketRe = /\[([^\]]+)\]/g;
+  const bracketNodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let matchedByBracket = false;
+  let m: RegExpExecArray | null;
+  while ((m = bracketRe.exec(snippet)) !== null) {
+    const inner = m[1];
+    if (inner.toLowerCase() !== qLower) continue;
+    matchedByBracket = true;
+    if (m.index > lastIndex) {
+      bracketNodes.push(snippet.slice(lastIndex, m.index));
+    }
+    bracketNodes.push(
+      <mark key={`b-${m.index}`} className="rag-hit-mark">
+        {inner}
+      </mark>,
+    );
+    lastIndex = m.index + m[0].length;
+  }
+  if (matchedByBracket) {
+    if (lastIndex < snippet.length) {
+      bracketNodes.push(snippet.slice(lastIndex));
+    }
+    return bracketNodes;
+  }
+
+  const nodes: ReactNode[] = [];
+  const lower = snippet.toLowerCase();
+  let pos = 0;
+  while (pos < snippet.length) {
+    const idx = lower.indexOf(qLower, pos);
+    if (idx < 0) {
+      nodes.push(snippet.slice(pos));
+      break;
+    }
+    if (idx > pos) {
+      nodes.push(snippet.slice(pos, idx));
+    }
+    nodes.push(
+      <mark key={`p-${idx}`} className="rag-hit-mark">
+        {snippet.slice(idx, idx + q.length)}
+      </mark>,
+    );
+    pos = idx + q.length;
+  }
+  return nodes;
+}
 
 interface Props {
   /** 指定项目编号时管理该项目知识库；不传或 null 时管理全局知识库（.tgw/rag/global/）。 */
@@ -37,6 +96,7 @@ export function RagManager({ projectId = null, title, hint }: Props) {
 
   // 搜索状态
   const [keyword, setKeyword] = useState('');
+  const [searchedKeyword, setSearchedKeyword] = useState('');
   const [includeGlobal, setIncludeGlobal] = useState(true);
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<RAGSearchHit[] | null>(null);
@@ -57,6 +117,7 @@ export function RagManager({ projectId = null, title, hint }: Props) {
     const trimmed = kw.trim();
     if (!trimmed) {
       setHits(null);
+      setSearchedKeyword('');
       setSearchErr(null);
       return;
     }
@@ -69,6 +130,7 @@ export function RagManager({ projectId = null, title, hint }: Props) {
         includeGlobal: isProject ? includeGlobal : undefined,
         limit: 20,
       });
+      setSearchedKeyword(trimmed);
       setHits(res.items ?? []);
     } catch (err) {
       setSearchErr(errorMessage(err));
@@ -234,7 +296,10 @@ export function RagManager({ projectId = null, title, hint }: Props) {
           value={keyword}
           onChange={(e) => {
             setKeyword(e.target.value);
-            if (e.target.value === '') setHits(null);
+            if (e.target.value === '') {
+              setHits(null);
+              setSearchedKeyword('');
+            }
           }}
           onPressEnter={() => void doSearch()}
           style={{ width: 280 }}
@@ -255,6 +320,7 @@ export function RagManager({ projectId = null, title, hint }: Props) {
             size="small"
             onClick={() => {
               setKeyword('');
+              setSearchedKeyword('');
               setHits(null);
               setSearchErr(null);
             }}
@@ -305,7 +371,7 @@ export function RagManager({ projectId = null, title, hint }: Props) {
                     </Typography.Text>
                   </Space>
                   <Typography.Paragraph style={{ marginBottom: 0, fontSize: 13, whiteSpace: 'pre-wrap' }}>
-                    {h.snippet}
+                    {renderHighlightedSnippet(h.snippet, searchedKeyword)}
                   </Typography.Paragraph>
                 </Card>
               ))}
