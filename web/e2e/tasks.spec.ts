@@ -3,6 +3,7 @@
 //   2. 任务看板提交任务 → 卡片出现 → 5 秒内自动变为「执行中」（SC-106）
 //   3. 点「暂停」→ 状态变为「已暂停」→ 点「继续」→ 续接会话并最终到达「已完成」
 //   4. 打开详情抽屉核对执行记录、完整提示词与输出，确认页面不泄露 Key 明文
+//   5. 整页重新打开 /tasks/<编号>（命令行提交后打印的「查看详情」地址）能直达这个任务的详情
 
 import { expect, test, type Page } from '@playwright/test';
 
@@ -96,6 +97,7 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
   });
 
   const taskTitle = 'e2e 看板冒烟任务';
+  let taskIdUrl = '';
 
   await test.step('在任务看板提交任务，5 秒内自动变为执行中（SC-106）', async () => {
     await page.getByRole('menuitem', { name: '任务', exact: true }).click();
@@ -106,11 +108,15 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     await submitDrawer.getByLabel('任务描述').fill(taskTitle);
     await submitDrawer.getByRole('button', { name: '提交任务' }).click();
 
-    // 提交成功后自动打开详情抽屉；关闭抽屉回到看板观察列变化。
+    // 提交成功后自动打开详情抽屉（任务编号此时已写进地址栏）；关闭抽屉回到看板观察列变化。
     const detailDrawer = page.getByRole('dialog', { name: /任务 #/ });
     await expect(detailDrawer.getByText(taskTitle).first()).toBeVisible({ timeout: 10_000 });
+    // 详情打开时地址是 /tasks/<编号>：命令行提交后打印的「查看详情」就是这个地址（contracts/cli.md 4.1）
+    await expect(page).toHaveURL(/\/tasks\/\d+$/);
+    taskIdUrl = page.url();
     await detailDrawer.getByRole('button', { name: '关闭' }).click();
     await expect(detailDrawer).toBeHidden();
+    await expect(page).toHaveURL(/\/tasks$/);
 
     const runningCol = page.getByRole('region', { name: '执行中' });
     await expect(runningCol.getByText(taskTitle)).toBeVisible({ timeout: 5_000 });
@@ -140,6 +146,15 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     await expect(detailDrawer.getByText('续接会话')).toBeVisible();
     await expect(detailDrawer.getByText(/【无人值守说明】/)).toBeVisible();
     await expect(detailDrawer.getByText(/resumed sess-e2e-1/)).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(keyPlaintext);
+  });
+
+  await test.step('直接打开 /tasks/<编号>（命令行打印的链接）能直达这个任务的详情', async () => {
+    // 整页重新加载，不经过看板上的任何点击：地址本身就是打开详情的充分条件
+    await page.goto(taskIdUrl);
+    const detailDrawer = page.getByRole('dialog', { name: /任务 #/ });
+    await expect(detailDrawer.getByText(taskTitle).first()).toBeVisible({ timeout: 10_000 });
+    await expect(detailDrawer.getByText('续接会话')).toBeVisible();
     await expect(page.locator('body')).not.toContainText(keyPlaintext);
   });
 });
