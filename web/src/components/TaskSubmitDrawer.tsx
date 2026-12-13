@@ -3,13 +3,15 @@
 // 安全边界（FR-138）：工作目录只能从 GET /api/tasks/cwds 返回的最近目录里选或手填路径，
 // 不提供浏览本机目录树的功能。提交成功后由父组件打开该任务的详情。
 
-import { Alert, Button, Checkbox, Drawer, Form, Input, Select, Space, Typography } from 'antd';
-import { useEffect, useState } from 'react';
+import { Alert, App, Button, Checkbox, Drawer, Form, Input, Select, Space, Tag, Typography } from 'antd';
+import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, errorMessage } from '../api';
-import type { AgentProfile, Task, TaskPriority, TaskSubmitInput } from '../api/types';
+import type { AgentProfile, Project, Task, TaskAttachment, TaskPriority, TaskSubmitInput } from '../api/types';
+import { fmtBytes } from '../lib/format';
 import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
 
 interface SubmitFormValues {
+  projectId?: number;
   cwd: string;
   prompt: string;
   priority: TaskPriority;
@@ -21,30 +23,50 @@ interface SubmitFormValues {
 interface Props {
   open: boolean;
   agents: AgentProfile[];
+  /** 可选项目列表（v0.3）：传入时提供按项目快速填充工作目录/默认配置及上传附件到 .tmp。 */
+  projects?: Project[];
+  /** 默认选中的项目编号（如从项目详情页打开抽屉时传入）。 */
+  defaultProjectId?: number | null;
   onClose: () => void;
   onCreated: (task: Task) => void;
 }
 
-export function TaskSubmitDrawer({ open, agents, onClose, onCreated }: Props) {
+export function TaskSubmitDrawer({ open, agents, projects = [], defaultProjectId = null, onClose, onCreated }: Props) {
   return (
     <Drawer open={open} onClose={onClose} width={560} title="提交任务" destroyOnClose>
-      {open && <TaskSubmitForm agents={agents} onClose={onClose} onCreated={onCreated} />}
+      {open && (
+        <TaskSubmitForm
+          agents={agents}
+          projects={projects}
+          defaultProjectId={defaultProjectId}
+          onClose={onClose}
+          onCreated={onCreated}
+        />
+      )}
     </Drawer>
   );
 }
 
 function TaskSubmitForm({
   agents,
+  projects,
+  defaultProjectId,
   onClose,
   onCreated,
 }: {
   agents: AgentProfile[];
+  projects: Project[];
+  defaultProjectId: number | null;
   onClose: () => void;
   onCreated: (task: Task) => void;
 }) {
+  const { message } = App.useApp();
   const [form] = Form.useForm<SubmitFormValues>();
   const [cwds, setCwds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [submitErr, setSubmitErr] = useState<{
     message: string;
     code?: string;
@@ -53,7 +75,9 @@ function TaskSubmitForm({
   } | null>(null);
 
   const noSpec = Form.useWatch('noSpec', form) ?? false;
+  const selectedProjectId = Form.useWatch('projectId', form);
   const enabledAgents = agents.filter((a) => a.enabled);
+  const initialProject = defaultProjectId ? projects.find((p) => p.id === defaultProjectId) : undefined;
 
   useEffect(() => {
     let cancelled = false;
@@ -70,6 +94,43 @@ function TaskSubmitForm({
     };
   }, []);
 
+  const handleProjectChange = (pid: number | undefined) => {
+    setAttachments([]);
+    if (!pid) return;
+    const proj = projects.find((p) => p.id === pid);
+    if (!proj) return;
+    form.setFieldsValue({
+      cwd: proj.cwd,
+      priority: proj.defaultPriority,
+      agentId: proj.defaultAgentId ?? undefined,
+    });
+  };
+
+  const handleUploadAttachment = async (file: File) => {
+    if (!selectedProjectId) return;
+    setUploading(true);
+    try {
+      const att = await api.uploadProjectAttachment(selectedProjectId, file);
+      setAttachments((prev) => [...prev, att]);
+      message.success(`附件「${att.fileName}」已上传至 .tmp 缓存目录`);
+    } catch (err) {
+      message.error(errorMessage(err));
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleRemoveAttachment = async (att: TaskAttachment) => {
+    if (!selectedProjectId) return;
+    try {
+      await api.deleteProjectAttachment(selectedProjectId, att.id);
+      setAttachments((prev) => prev.filter((item) => item.id !== att.id));
+    } catch (err) {
+      message.error(errorMessage(err));
+    }
+  };
+
   const handleSubmit = async (values: SubmitFormValues) => {
     setSubmitting(true);
     setSubmitErr(null);
@@ -79,6 +140,12 @@ function TaskSubmitForm({
       priority: values.priority,
       noSpec: Boolean(values.noSpec),
     };
+    if (values.projectId !== undefined && values.projectId !== null) {
+      input.projectId = values.projectId;
+    }
+    if (attachments.length > 0) {
+      input.attachmentIds = attachments.map((a) => a.id);
+    }
     if (values.agentId !== undefined && values.agentId !== null) {
       input.agentId = values.agentId;
     }
@@ -108,7 +175,14 @@ function TaskSubmitForm({
     <Form<SubmitFormValues>
       layout="vertical"
       form={form}
-      initialValues={{ cwd: '', prompt: '', priority: 'medium', noSpec: false }}
+      initialValues={{
+        projectId: initialProject?.id,
+        cwd: initialProject?.cwd ?? '',
+        prompt: '',
+        priority: initialProject?.defaultPriority ?? 'medium',
+        agentId: initialProject?.defaultAgentId ?? undefined,
+        noSpec: false,
+      }}
       onFinish={handleSubmit}
     >
       {enabledAgents.length === 0 && (
@@ -166,6 +240,21 @@ function TaskSubmitForm({
         />
       )}
 
+      {projects.length > 0 && (
+        <Form.Item
+          name="projectId"
+          label="所属项目（可选）"
+          extra="选择项目后会自动填入该项目目录与默认配置，并支持上传图片等大文件附件到 .tmp 缓存目录。"
+        >
+          <Select
+            allowClear
+            placeholder="不绑定项目（按工作目录独立提交）"
+            options={projects.map((p) => ({ value: p.id, label: `${p.name}（${p.cwd}）` }))}
+            onChange={handleProjectChange}
+          />
+        </Form.Item>
+      )}
+
       <Form.Item
         name="cwd"
         label="工作目录"
@@ -197,6 +286,45 @@ function TaskSubmitForm({
       >
         <Input.TextArea rows={5} placeholder="说明要让 agent 无人值守完成的任务内容" />
       </Form.Item>
+
+      {selectedProjectId && (
+        <Form.Item
+          label="大文件附件（存入 .tmp 缓存目录）"
+          extra="图片、日志、导出包等大文件会存入项目的 .tmp 缓存目录，不占 .tgw/memory 空间，任务提示词里会自动附带路径。"
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            style={{ display: 'none' }}
+            aria-label="上传任务附件"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleUploadAttachment(f);
+            }}
+          />
+          <Space direction="vertical" size={8} style={{ width: '100%' }}>
+            <Button size="small" loading={uploading} onClick={() => fileInputRef.current?.click()}>
+              上传附件
+            </Button>
+            {attachments.length > 0 && (
+              <Space size={6} wrap>
+                {attachments.map((att) => (
+                  <Tag
+                    key={att.id}
+                    closable
+                    onClose={(e) => {
+                      e.preventDefault();
+                      void handleRemoveAttachment(att);
+                    }}
+                  >
+                    {att.fileName}（{fmtBytes(att.sizeBytes)}）
+                  </Tag>
+                ))}
+              </Space>
+            )}
+          </Space>
+        </Form.Item>
+      )}
 
       <Space size={12} style={{ display: 'flex' }} align="start">
         <Form.Item name="priority" label="优先级" style={{ width: 140 }}>

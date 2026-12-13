@@ -5,7 +5,7 @@
 
 import { Alert, App, Button, Card, Input, Popconfirm, Select, Space, Switch, Tag, Typography } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../api';
 import type { Task, TaskListQuery, TaskPriority, TaskState } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
@@ -15,6 +15,7 @@ import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtClock, fmtTokens, taskDurationSummary, truncate } from '../lib/format';
 import {
+  TASK_KIND_LABEL,
   TASK_PRIORITY_COLOR,
   TASK_PRIORITY_LABEL,
   TASK_PRIORITY_OPTIONS,
@@ -43,6 +44,13 @@ function detailIdFromPath(pathname: string): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
+function projectIdFromSearch(search: string): number | undefined {
+  const raw = new URLSearchParams(search).get('projectId');
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
 export default function Tasks() {
   const { run, busy } = useAction();
   const { message } = App.useApp();
@@ -54,6 +62,7 @@ export default function Tasks() {
   const [states, setStates] = useState<TaskState[]>([]);
   const [priorities, setPriorities] = useState<TaskPriority[]>([]);
   const [agentIds, setAgentIds] = useState<number[]>([]);
+  const [projectId, setProjectId] = useState<number | undefined>(() => projectIdFromSearch(location.search));
   const [includeFinished, setIncludeFinished] = useState(false);
 
   // 抽屉状态。详情抽屉打开哪个任务由地址栏决定（见 detailIdFromPath）。
@@ -72,19 +81,26 @@ export default function Tasks() {
       state: states.length > 0 ? states : undefined,
       priority: priorities.length > 0 ? priorities : undefined,
       agentId: agentIds.length > 0 ? agentIds : undefined,
+      projectId,
       includeFinished,
       pageSize: 200,
     }),
-    [q, states, priorities, agentIds, includeFinished],
+    [q, states, priorities, agentIds, projectId, includeFinished],
   );
 
   const tasksRes = useResource(() => api.listTasks(query), [query], ['tasks.changed', 'reconnected']);
   const agentsRes = useResource(() => api.list(), [], ['config.changed', 'reconnected']);
+  const projectsRes = useResource(
+    () => api.listProjects().catch(() => ({ items: [] })),
+    [],
+    ['projects.changed', 'reconnected'],
+  );
   const settingsRes = useResource(() => api.getSettings(), [], ['config.changed', 'reconnected']);
 
   const items = tasksRes.data?.items ?? [];
   const total = tasksRes.data?.total ?? 0;
   const agentList = agentsRes.data ?? [];
+  const projectList = projectsRes.data?.items ?? [];
   const pauseAll = settingsRes.data?.schedule?.pauseAll ?? false;
 
   const hasActive = items.some((t) => !TERMINAL.has(t.state));
@@ -253,6 +269,17 @@ export default function Tasks() {
             style={{ minWidth: 160 }}
             maxTagCount="responsive"
           />
+          {projectList.length > 0 && (
+            <Select<number>
+              allowClear
+              placeholder="按项目筛选"
+              aria-label="按项目筛选"
+              options={projectList.map((p) => ({ value: p.id, label: p.name }))}
+              value={projectId}
+              onChange={setProjectId}
+              style={{ minWidth: 160 }}
+            />
+          )}
           <Space size={6}>
             <Switch aria-label="显示已完成" checked={includeFinished} onChange={setIncludeFinished} size="small" />
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>
@@ -317,6 +344,8 @@ export default function Tasks() {
       <TaskSubmitDrawer
         open={submitOpen}
         agents={agentList}
+        projects={projectList}
+        defaultProjectId={projectId ?? null}
         onClose={() => setSubmitOpen(false)}
         onCreated={(created) => {
           setSubmitOpen(false);
@@ -369,7 +398,7 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
         #{task.id} {task.title}
       </button>
 
-      {/* 优先级、公平性提升、无规格警告、agent */}
+      {/* 优先级、公平性提升、项目、任务种类、无规格警告、agent */}
       <Space size={4} wrap>
         <Tag color={TASK_PRIORITY_COLOR[task.priority]} style={{ margin: 0 }}>
           {TASK_PRIORITY_LABEL[task.priority]}
@@ -379,7 +408,19 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
             有效：{TASK_PRIORITY_LABEL[task.effectivePriority]}
           </Tag>
         )}
-        {task.noSpec && (
+        {task.projectName && task.projectId && (
+          <Tag color="geekblue" style={{ margin: 0 }}>
+            <Link to={`/projects/${task.projectId}`} style={{ color: 'inherit' }}>
+              {task.projectName}
+            </Link>
+          </Tag>
+        )}
+        {task.taskKind && task.taskKind !== 'normal' && (
+          <Tag color="purple" style={{ margin: 0 }}>
+            {TASK_KIND_LABEL[task.taskKind]}
+          </Tag>
+        )}
+        {task.noSpec && (!task.taskKind || task.taskKind === 'normal') && (
           <Tag color="warning" style={{ margin: 0 }}>
             无规格文档
           </Tag>

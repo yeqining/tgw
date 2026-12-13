@@ -12,7 +12,10 @@ import Events from './pages/Events';
 import Groups from './pages/Groups';
 import Keys from './pages/Keys';
 import Overview from './pages/Overview';
+import ProjectDetailPage from './pages/ProjectDetail';
+import Projects from './pages/Projects';
 import Settings from './pages/Settings';
+import SystemConfig from './pages/SystemConfig';
 import Tasks from './pages/Tasks';
 import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
@@ -20,6 +23,7 @@ import './styles.css';
 
 const MENU = [
   { key: '/', label: '总览' },
+  { key: '/projects', label: '项目' },
   { key: '/tasks', label: '任务' },
   { key: '/agents', label: 'agent' },
   { key: '/groups', label: 'Token组' },
@@ -29,6 +33,7 @@ const MENU = [
   { key: '/calls', label: '调用日志' },
   { key: '/events', label: '事件' },
   { key: '/settings', label: '设置' },
+  { key: '/system', label: '系统配置' },
 ];
 
 const STREAM_STATUS: Record<string, { color: string; text: string }> = {
@@ -42,8 +47,8 @@ function Shell() {
   const navigate = useNavigate();
   const location = useLocation();
   const stream = useStreamStatus();
-  // 网关重启后会话令牌会变，重连之后重新读取会话信息。
-  const session = useResource(() => api.session(), [], ['reconnected']);
+  // 网关重启后会话令牌会变，重连或配置变更后重新读取会话信息与重启提示。
+  const session = useResource(() => api.session(), [], ['reconnected', 'config.changed', 'system.changed']);
   const selected = MENU.find((m) => m.key !== '/' && location.pathname.startsWith(m.key))?.key ?? '/';
   const status = STREAM_STATUS[stream] ?? STREAM_STATUS.idle;
   const info = session.data;
@@ -79,13 +84,24 @@ function Shell() {
           {session.error && <Tag color="error">网关未连接</Tag>}
         </header>
         {info?.restartRequired && (
-          <Alert type="warning" showIcon message="监听地址或端口已修改，重启 TGW 后生效" banner />
+          <Alert
+            type="warning"
+            showIcon
+            message={
+              info.restartReasons && info.restartReasons.length > 0
+                ? info.restartReasons.join('；')
+                : '监听地址或端口已修改，重启 TGW 后生效'
+            }
+            banner
+          />
         )}
         <Layout.Content
           style={{ padding: 20, maxWidth: 1280, width: '100%', margin: '0 auto', boxSizing: 'border-box' }}
         >
           <Routes>
             <Route path="/" element={<Overview />} />
+            <Route path="/projects" element={<Projects />} />
+            <Route path="/projects/:id" element={<ProjectDetailPage />} />
             <Route path="/tasks" element={<Tasks />} />
             {/* 带任务编号时页面自己弹出该任务的详情抽屉；命令行提交后打印的看板链接用的是这个地址 */}
             <Route path="/tasks/:id" element={<Tasks />} />
@@ -98,6 +114,7 @@ function Shell() {
             <Route path="/calls" element={<Calls />} />
             <Route path="/events" element={<Events />} />
             <Route path="/settings" element={<Settings />} />
+            <Route path="/system" element={<SystemConfig />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Layout.Content>

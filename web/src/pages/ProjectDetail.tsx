@@ -32,6 +32,7 @@ import type { AgentProfile, MemoryFileInfo, ProjectDetail, Task, TaskPriority, T
 import { PageTitle } from '../components/PageTitle';
 import { ProjectSpecTab } from '../components/ProjectSpecTab';
 import { RagManager } from '../components/RagManager';
+import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime, fmtTokens } from '../lib/format';
@@ -136,7 +137,9 @@ export default function ProjectDetailPage() {
           {
             key: 'tasks',
             label: `任务（${project.totalTasks}）`,
-            children: <ProjectTasksTab project={project} onChanged={() => projectRes.refresh()} />,
+            children: (
+              <ProjectTasksTab project={project} agents={agents} onChanged={() => projectRes.refresh()} />
+            ),
           },
           {
             key: 'memory',
@@ -170,8 +173,18 @@ export default function ProjectDetailPage() {
 // 页签 2：项目任务列表
 // ---------------------------------------------------------------------------
 
-function ProjectTasksTab({ project, onChanged }: { project: ProjectDetail; onChanged: () => void }) {
+function ProjectTasksTab({
+  project,
+  agents,
+  onChanged,
+}: {
+  project: ProjectDetail;
+  agents: AgentProfile[];
+  onChanged: () => void;
+}) {
+  const navigate = useNavigate();
   const { run, busy } = useAction();
+  const [submitOpen, setSubmitOpen] = useState(false);
   const tasksRes = useResource(
     () => api.listTasks({ projectId: project.id, includeFinished: true, pageSize: 100 }),
     [project.id],
@@ -316,7 +329,15 @@ function ProjectTasksTab({ project, onChanged }: { project: ProjectDetail; onCha
   ];
 
   return (
-    <Card size="small" title={`项目任务（共 ${tasksRes.data?.total ?? items.length} 条）`}>
+    <Card
+      size="small"
+      title={`项目任务（共 ${tasksRes.data?.total ?? items.length} 条）`}
+      extra={
+        <Button size="small" type="primary" onClick={() => setSubmitOpen(true)}>
+          提交项目任务
+        </Button>
+      }
+    >
       {tasksRes.error && (
         <Alert type="error" showIcon style={{ marginBottom: 12 }} message="无法加载任务列表" description={tasksRes.error} />
       )}
@@ -327,7 +348,20 @@ function ProjectTasksTab({ project, onChanged }: { project: ProjectDetail; onCha
         columns={columns}
         dataSource={items}
         pagination={items.length > 20 ? { pageSize: 20 } : false}
-        locale={{ emptyText: '该项目还没有任务；请在「规范与队列」生成并调度草稿，或前往任务看板新建任务。' }}
+        locale={{ emptyText: '该项目还没有任务；请在「规范与队列」生成并调度草稿，或点击右上角「提交项目任务」。' }}
+      />
+      <TaskSubmitDrawer
+        open={submitOpen}
+        agents={agents}
+        projects={[project]}
+        defaultProjectId={project.id}
+        onClose={() => setSubmitOpen(false)}
+        onCreated={(created) => {
+          setSubmitOpen(false);
+          tasksRes.refresh();
+          onChanged();
+          navigate(`/tasks/${created.id}`);
+        }}
       />
     </Card>
   );
