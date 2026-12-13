@@ -531,13 +531,22 @@ func (ts *testSched) lastProc(prompt string) *fakeProc {
 	return p
 }
 
-// exitWith 让进程以 code 退出，然后等调度器处理完这次退出报告（任务已按判定迁移并推送了状态变化），
-// 再跑一轮调度（空出的执行位已重新挑选）。
+// exitWith 让进程以 code 退出，然后等调度器处理完这次退出报告（对应的执行记录已落 FinishedAt），
+// 再跑一轮调度（空出的执行位已重新挑选）。不按 notifyCount+1 等待：此前 saySession 投递的 evSession
+// 也会推送通知，按计数等可能被它提前唤醒而退出报告尚未处理完。
 func (ts *testSched) exitWith(prompt string, code int) {
 	ts.t.Helper()
-	before := ts.notifyCount(ts.idOf(prompt))
+	id := ts.idOf(prompt)
+	runID := ts.runID(id)
 	ts.proc(prompt).finish(code)
-	ts.waitNotified(ts.idOf(prompt), before+1)
+	ts.waitTask(prompt, func(*model.Task) bool {
+		for _, r := range ts.runs(id) {
+			if r.RunID == runID {
+				return r.FinishedAt != nil
+			}
+		}
+		return false
+	}, "处理完退出报告 "+runID)
 	ts.sched.Tick()
 }
 
