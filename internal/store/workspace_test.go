@@ -571,3 +571,78 @@ func TestAdminStoreHelpers(t *testing.T) {
 		t.Errorf("ExcludeGlobal=true 不应命中全局文档：%+v err=%v", hitsOnly, err)
 	}
 }
+
+// TestRAGSearchSnippetHighlight 覆盖 FR-234 片段高亮标记：
+// FTS5 路径与 1–2 字符降级路径都用一致的 [命中词] 标记包裹命中词，长文截断带省略号，
+// 遇到大小写字节长度变化的 Unicode 字符不越界。
+func TestRAGSearchSnippetHighlight(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	p := mustProject(t, s, "高亮项目")
+
+	longPrefix := strings.Repeat("前置上下文说明文字。", 8)
+	longSuffix := strings.Repeat("后续补充说明文字。", 8)
+	if _, err := s.AddRAGDocument(ctx, RAGInput{
+		ProjectID: &p.ID,
+		Title:     "短词与长词文档",
+		FileName:  "hl.md",
+		RelPath:   p.UUID + "/hl.md",
+		Content:   longPrefix + "这里使用 Go 语言实现 BlueGreen 灰度回滚机制，" + "带有特殊字符 İstanbul 和 Go 并发。" + longSuffix,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddRAGDocument(ctx, RAGInput{
+		ProjectID: &p.ID,
+		Title:     "标题含密钥词",
+		FileName:  "title-only.md",
+		RelPath:   p.UUID + "/title-only.md",
+		Content:   "正文里没有这个字，纯粹靠标题匹配。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. FTS5 长词路径带 [BlueGreen]
+	hits, err := s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "BlueGreen"})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("FTS5 检索失败：hits=%+v err=%v", hits, err)
+	}
+	if !strings.Contains(hits[0].Snippet, "[BlueGreen]") {
+		t.Errorf("FTS5 片段应包含 [BlueGreen] 标记：%q", hits[0].Snippet)
+	}
+
+	// 2. 降级 2 字符中文路径带 [回滚] 且前后有省略号
+	hits, err = s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "回滚"})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("中文短词降级检索失败：hits=%+v err=%v", hits, err)
+	}
+	if !strings.Contains(hits[0].Snippet, "[回滚]") {
+		t.Errorf("降级中文短词片段应包含 [回滚] 标记：%q", hits[0].Snippet)
+	}
+	if !strings.HasPrefix(hits[0].Snippet, "…") || !strings.HasSuffix(hits[0].Snippet, "…") {
+		t.Errorf("长正文截断后片段两端应带省略号：%q", hits[0].Snippet)
+	}
+
+	// 3. 降级大小写不敏感匹配保留原文大小写（搜 go 应标记原文的 [Go]）
+	hits, err = s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "go"})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("英文短词降级检索失败：hits=%+v err=%v", hits, err)
+	}
+	if !strings.Contains(hits[0].Snippet, "[Go]") {
+		t.Errorf("降级英文短词片段应保留原文大小写并标记 [Go]：%q", hits[0].Snippet)
+	}
+
+	// 4. Unicode 变长大小写字符 İ 后面的短词不应越界或切偏
+	got := around("前缀 İstanbul 之后的回滚步骤", "回滚")
+	if !strings.Contains(got, "[回滚]") {
+		t.Errorf("含 İ 的正文降级片段应准确标记 [回滚]：%q", got)
+	}
+
+	// 5. 仅标题命中时，降级片段返回正文开头且不含空 []
+	hits, err = s.SearchRAG(ctx, RAGQuery{ProjectID: &p.ID, Q: "密钥"})
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("仅标题命中检索失败：hits=%+v err=%v", hits, err)
+	}
+	if strings.Contains(hits[0].Snippet, "[]") || hits[0].Snippet == "" {
+		t.Errorf("仅标题命中时应返回正常正文开头而非空标记：%q", hits[0].Snippet)
+	}
+}

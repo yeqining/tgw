@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strings"
-	"unicode/utf8"
+	"unicode"
 
 	"tgw/internal/model"
 )
@@ -238,29 +238,75 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 	return out, rows.Err()
 }
 
-// around 从正文里找到关键字（大小写不敏感），返回它前后各若干字符；找不到时返回正文开头。
+// around 从正文里找到关键字（按字符做大小写不敏感匹配，避免 Unicode 变长大小写导致下标偏移），
+// 截取前后上下文并用与 FTS5 一致的 [命中词] 标记包裹窗口内所有命中项；前后有省略时补上「…」。
+// 正文里未命中（例如仅标题命中）时返回正文开头。
 func around(text, kw string) string {
-	i := strings.Index(strings.ToLower(text), strings.ToLower(kw))
-	if i < 0 {
-		i = 0
+	tr := []rune(text)
+	kr := []rune(kw)
+	if len(tr) == 0 {
+		return ""
 	}
-	start := i - snippetPad
-	if start < 0 {
-		start = 0
+	hit := findRunesFold(tr, kr, 0)
+	if hit < 0 {
+		if len(tr) <= snippetPadRunes*2 {
+			return text
+		}
+		return string(tr[:snippetPadRunes*2]) + "…"
 	}
-	// 按字符边界回退，避免把一个多字节字符从中间切开
-	for start > 0 && !utf8.RuneStart(text[start]) {
-		start--
+	winStart := hit - snippetPadRunes
+	if winStart < 0 {
+		winStart = 0
 	}
-	end := i + len(kw) + snippetPad
-	if end > len(text) {
-		end = len(text)
+	winEnd := hit + len(kr) + snippetPadRunes
+	if winEnd > len(tr) {
+		winEnd = len(tr)
 	}
-	for end < len(text) && !utf8.RuneStart(text[end]) {
-		end++
+	window := tr[winStart:winEnd]
+
+	var b strings.Builder
+	if winStart > 0 {
+		b.WriteString("…")
 	}
-	return text[start:end]
+	pos := 0
+	for pos < len(window) {
+		m := findRunesFold(window, kr, pos)
+		if m < 0 {
+			b.WriteString(string(window[pos:]))
+			break
+		}
+		b.WriteString(string(window[pos:m]))
+		b.WriteByte('[')
+		b.WriteString(string(window[m : m+len(kr)]))
+		b.WriteByte(']')
+		pos = m + len(kr)
+	}
+	if winEnd < len(tr) {
+		b.WriteString("…")
+	}
+	return b.String()
 }
 
-// snippetPad 是降级检索的片段在关键字前后各取的字符数（近似，按字节计）。
-const snippetPad = 48
+// findRunesFold 从 from 开始在 hay 中查找 needle（按 rune 忽略大小写），未找到返回 -1。
+func findRunesFold(hay, needle []rune, from int) int {
+	if len(needle) == 0 || from < 0 || from+len(needle) > len(hay) {
+		return -1
+	}
+	limit := len(hay) - len(needle)
+	for i := from; i <= limit; i++ {
+		matched := true
+		for j := range needle {
+			if unicode.ToLower(hay[i+j]) != unicode.ToLower(needle[j]) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+// snippetPadRunes 是降级检索的片段在命中词前后各取的字符数。
+const snippetPadRunes = 32
