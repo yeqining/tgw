@@ -47,6 +47,13 @@
 - [x] T223 版本号升级为 `0.3.0`（`cmd/tgw/main.go`），更新 `README.md`、`AGENTS.md` 与 `specs/003-project-workspace/checklists/requirements.md`
 - [x] T224 零缓存运行全量 `scripts/check.ps1 -WithDrill`、构建 `tgw.exe`、运行 Edge Playwright e2e，确认全部通过并勾选全部任务后交付 `tgw.exe`
 
+## Phase 8: 深度自查加固、规格细节补齐与真进程演练
+
+- [x] T225 全仓深度自查与 6 项后端边界修复（TDD）：附件 `taskId` 归属项目校验、草稿 `specSessionId` 归属校验并过滤已清理附件、知识库同作用域同名覆盖更新与防误删全局文档、旧 `./data` 迁移中途失败回滚（`tgw.db` 置末位）、规范预览多字节 UTF-8 安全截断、修改存储路径时目标 `.tgw` 失败不提前改动 `.tmp`
+- [x] T226 补齐规格细节：统一 RAG 检索片段 `[命中词]` 标记（改按 rune 折叠查找并修复 FTS5 trigram `snippet` 截断长查询词问题）、看板 `<mark class="rag-hit-mark">` 安全高亮渲染、草稿队列原生 HTML5 拖拽排序并保留上移/下移按钮
+- [x] T227 新增真进程演练 `tests/drill/v3_workspace_test.go`（`TestV3DrillDefaultLayoutMigrationAndRestart`）：覆盖独立 `exe` 同级默认隐藏目录（与外部 cwd 解耦）、旧 `./data` 无损迁移、改 `.tmp` 即时生效与改 `.tgw` 杀进程重启生效、真实 5MB+/50MB+ 流式超限 413 拒绝、以及 FTS5 长词/短词高亮片段
+- [x] T228 增强 `web/e2e/projects.spec.ts` 覆盖草稿拖拽排序与知识库高亮断言、消除 `settings.test.tsx` 高并发硬等待 1.5s 抖动，同步更新 `checklists/requirements.md`、`spec.md` 与 `tasks.md`，完成零缓存全量回归、重新打包 `tgw.exe` 并复验 Edge e2e
+
 ## 完成说明
 
 - **Phase 1（T201–T206）**：`internal/workspace` 提供布局解析（默认 `.tgw`+`.tmp`，兼容布局保住 v0.1/v0.2 的全部测试与演练）、Windows 隐藏属性、引导文件、`SafeJoin`、旧 `./data` 复制迁移、`.tmp` 统计与安全清理（跳过运行中目录）。CLI 地址解析按「--data-dir → TGW_DATA_DIR → 引导文件 → .tgw/db → 旧 ./data」只读探测。启动入口已接线：日志进 `logs/`、库与主密钥进 `db/`。提交：`0a12751`、`9c6af1f`、`8486459`。
@@ -58,4 +65,12 @@
 - **Phase 7（T223–T224）**：版本号升至 `0.3.0`（同步 `tests/drill/v2_cli_test.go` 版本断言与 `scripts/build.ps1` 运行提示），更新 `README.md`、`AGENTS.md`、`spec.md` 实测记录与 `checklists/requirements.md` 逐条核对清单；回归中发现并修复三处既有问题（`internal/store/retention.go` 的 `PurgeBefore` 改用 `res.RowsAffected()` 修复跨语句 `SELECT changes()` 并发竞态、`TestScanRealRun` 在全量并发测试时放宽子进程冷启动探测超时至 15s、`gofmt` 两处格式）。最终验收（2026-12-14）：
   - 零缓存 `.\scripts\check.ps1 -WithDrill` 全部通过（**880.6 秒**，退出码 0；Go 全包通过含 `tests/drill` 621.3s 与 `tests/integration` 106.9s，看板 `eslint`/`prettier` 通过，`vitest` 16 个文件 100/100 通过）；
   - `.\scripts\build.ps1` 构建产出 `tgw.exe`（`tgw 0.3.0`，大小 **28,608,512 字节 / 27.28 MB**，SHA256 `A73FADCB848CE2C9CD431C7DA6C85AB2D5EB3AE93E8971A3BA8A0845E90B0EA1`）；
-  - 本机 Edge Playwright 端到端测试对着最终 `tgw.exe` 运行 **4/4 通过（47.1 秒）**。提交：`56792f6`、`9486448`、`8c6eadd`、`2f4f857`、`cfa2a0f` 及本收尾提交。
+  - 本机 Edge Playwright 端到端测试对着最终 `tgw.exe` 运行 **4/4 通过（47.1 秒）**。提交：`56792f6`、`9486448`、`8c6eadd`、`2f4f857`、`cfa2a0f`、`5996b27`。
+- **Phase 8（T225–T228）**：按规格清单复查意见执行全仓深度自查、补齐遗留细节并新增真进程演练：
+  - **6 项后端边界修复（TDD）**：附件上传校验 `taskId` 归属本项目（`7c37367`、`TestV3AttachmentTaskOwnership`）；草稿创建校验 `specSessionId` 归属且转正前跳过已被 `.tmp` 清理的附件（`fc12006`、`TestV3DraftSpecOwnershipAndMissingAttachment`）；知识库同作用域同名文件覆盖更新原记录、删除时按 `relPath` 首段定位绝不回落 `global`（`ac82be9`、`TestV3RAGSameNameOverwrite`、`admin.TestRAGFileScopeNeverFallsBackToGlobal`）；旧 `./data` 迁移调整 `tgw.db` 为末位复制并在中途失败时回滚已写文件（`d1d1805`、`workspace.TestMigrateLegacyDataRollbackOnPartialFailure`）；规范预览 `readBoundedFile` 按 UTF-8 rune 边界回退避免多字节截断乱码（`969cddf`、`admin.TestReadBoundedFileUTF8Safe`）；修改存储路径先验证目标 `.tgw` 可创建并在写引导文件失败时回滚 `.tmp`（`f4068c9`、`TestV3PutStorageAtomicOnTgwFailure`）。
+  - **规格细节补齐（FR-234 与 FR-215）**：`store.SearchRAG` 统一由 Go 侧 `around()` 按 rune 折叠生成 `[命中词]` 片段，消除 Unicode 变长大小写索引错位并修复 SQLite FTS5 trigram `snippet()` 截断长查询词的问题（`88218ad`、`9a3b6d4`、`store.TestRAGSearchSnippetHighlight`）；`RagManager.tsx` 安全渲染 `<mark class="rag-hit-mark">`（不误高亮原文 Markdown 方括号，不用 `dangerouslySetInnerHTML`，`8f11b50`）；`ProjectSpecTab.tsx` 为待调度草稿队列补齐原生 HTML5 拖拽排序并保留上移/下移按钮（`8d06722`）。
+  - **真进程演练与回归稳定性**：新增 `tests/drill/v3_workspace_test.go`（`TestV3DrillDefaultLayoutMigrationAndRestart`），真进程覆盖独立 `exe` 同级 `.tgw`/`.tmp` 隐藏目录、旧 `./data` 无损迁移、改 `.tmp` 即时生效与改 `.tgw` 杀进程重启生效、流式上传超过 5MB/50MB 返回 413 `file_too_large`、以及 FTS5 长词与短词高亮（`6c3a546`）；扩展 `web/e2e/projects.spec.ts` 覆盖 `dragTo` 拖拽排序与项目/全局知识库 `mark.rag-hit-mark` 断言（`b549b8a`）；`settings.test.tsx` 用 `waitFor` 替代 1.5s 硬等待消除高并发下偶发超时（`a97d0a9`）。
+  - **最终复验（2026-12-14）**：
+    - `.\scripts\build.ps1` 重新构建 `tgw.exe`（`tgw 0.3.0`，大小 **28,618,752 字节 / 27.29 MB**，SHA256 `CF80B2482E9CBFA3C54173754612F9035C2C9E63798CB64988FC5435DF96990B`）；
+    - 本机 Edge Playwright 端到端测试对着最新 `tgw.exe` 运行 **4/4 通过（48.1 秒）**；
+    - 零缓存 `.\scripts\check.ps1 -WithDrill` 全量通过（**891.1 秒**，退出码 0；Go 全包通过含 `tests/drill` 625.3s 与 `tests/integration` 125.4s，看板 `eslint`/`prettier` 通过，`vitest` 16 个文件 101/101 通过）。
