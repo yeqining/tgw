@@ -15,7 +15,12 @@ $failed = $false
 # web/node_modules 里也有 Go 源码（某个前端依赖自带的），所以不能写 ./...，要显式列出包。
 # tests/drill 是验收用的演练，默认不跑，用 -WithDrill 打开。
 $pkgs = @('./cmd/...', './internal/...', './tools/...', './tests/integration', './web')
-if ($WithDrill) { $pkgs = @('./cmd/...', './internal/...', './tools/...', './tests/...', './web') }
+$testArgs = @()
+if ($WithDrill) {
+    $pkgs = @('./cmd/...', './internal/...', './tools/...', './tests/...', './web')
+    # tests/drill 含 v0.1 与 v0.2 全量演练，实测已达 608 秒，超过 go test 默认的 10 分钟单包上限风险很大。
+    $testArgs = @('-timeout', '20m')
+}
 
 function Step([string]$name, [scriptblock]$body) {
     Write-Output "==> $name"
@@ -32,7 +37,7 @@ try {
     if ($unformatted) { $failed = $true; Write-Output "    这些文件需要格式化：$unformatted" }
 
     Step 'go vet' { go vet @pkgs }
-    Step 'go test' { go test @pkgs }
+    Step 'go test' { go test @testArgs @pkgs }
 
     if (-not $GoOnly) {
         if (Test-Path -LiteralPath 'web/node_modules') {
