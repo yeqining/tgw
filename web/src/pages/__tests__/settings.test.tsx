@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { api } from '../../api';
-import { settings } from '../../test/fixtures';
+import { api, ApiError, DEFAULT_PROMPT_TEMPLATE } from '../../api';
+import { scheduleSettings, settings } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Settings from '../Settings';
 
@@ -114,5 +114,83 @@ describe('设置页', () => {
 
     await waitFor(() => expect(screen.getByLabelText('冷却起步时长（秒）')).toHaveValue('30'));
     expect(api.putSettings).not.toHaveBeenCalled();
+  });
+
+  it('调度分组：分钟与小时换算成毫秒、扫描范围按行拆分、保留 pauseAll（T155）', async () => {
+    vi.spyOn(api, 'getSettings').mockResolvedValue(
+      settings({
+        schedule: scheduleSettings({
+          maxConcurrent: 3,
+          retryIntervalMs: 1_800_000, // 30 分钟
+          quotaWaitMaxMs: 43_200_000, // 12 小时
+          lowMaxWaitMs: 3_600_000, // 60 分钟
+          workdirExclusive: true,
+          scanPaths: ['C:\\bin'],
+          pauseAll: true,
+        }),
+      }),
+    );
+
+    renderWith('/settings', <Settings />);
+
+    expect(await screen.findByLabelText('全局并发数')).toHaveValue('3');
+    expect(screen.getByLabelText('重试间隔（分钟）')).toHaveValue('30');
+    expect(screen.getByLabelText('等待额度上限（小时）')).toHaveValue('12');
+    expect(screen.getByLabelText('低优先级最长等待（分钟）')).toHaveValue('60');
+
+    fireEvent.change(screen.getByLabelText('全局并发数'), { target: { value: '2' } });
+    fireEvent.change(screen.getByLabelText('重试间隔（分钟）'), { target: { value: '10' } });
+    fireEvent.change(screen.getByLabelText('等待额度上限（小时）'), { target: { value: '6' } });
+    fireEvent.change(screen.getByLabelText('低优先级最长等待（分钟）'), { target: { value: '0' } });
+    fireEvent.change(screen.getByLabelText('扫描范围（每行一个目录）'), {
+      target: { value: 'D:\\tools\\bin\n  \nC:\\custom\\bin\n' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+
+    await waitFor(() =>
+      expect(api.putSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          schedule: expect.objectContaining({
+            maxConcurrent: 2,
+            retryIntervalMs: 600_000,
+            quotaWaitMaxMs: 21_600_000,
+            lowMaxWaitMs: 0,
+            workdirExclusive: true,
+            scanPaths: ['D:\\tools\\bin', 'C:\\custom\\bin'],
+            pauseAll: true,
+          }),
+        }),
+      ),
+    );
+  });
+
+  it('默认提示词模板支持「恢复默认」且不直接提交（T155）', async () => {
+    vi.spyOn(api, 'getSettings').mockResolvedValue(
+      settings({ schedule: scheduleSettings({ promptTemplate: '自定义模板内容' }) }),
+    );
+
+    renderWith('/settings', <Settings />);
+
+    const tpl = await screen.findByLabelText('默认提示词模板');
+    expect(tpl).toHaveValue('自定义模板内容');
+
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认模板' }));
+    await waitFor(() => expect(tpl).toHaveValue(DEFAULT_PROMPT_TEMPLATE));
+    expect(api.putSettings).not.toHaveBeenCalled();
+  });
+
+  it('调度设置被服务端拒绝（422 schedule_invalid）时显示服务端返回的错误说明（T155）', async () => {
+    vi.spyOn(api, 'putSettings').mockRejectedValue(
+      new ApiError(422, 'schedule_invalid', 'schedule.quotaWaitMaxMs 必须 ≥ retryIntervalMs 的 2 倍'),
+    );
+
+    renderWith('/settings', <Settings />);
+
+    fireEvent.change(await screen.findByLabelText('等待额度上限（小时）'), { target: { value: '1' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+
+    expect(
+      await screen.findByText('schedule.quotaWaitMaxMs 必须 ≥ retryIntervalMs 的 2 倍'),
+    ).toBeInTheDocument();
   });
 });

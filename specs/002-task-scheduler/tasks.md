@@ -262,7 +262,8 @@ agent 退出码 0 还要看它是否报告完成；Codex 不支持子 agent 配�
   **完成（2026-12-13）**：`web/src/components/TaskDetail.tsx`；含 `source = restart` 显示「重启」、`fromState === toState` 照常列出、让路横幅、规格修改标记、无规格警告、完整提示词与可刷新输出、抽屉内操作按钮。回归：`web/src/components/__tests__/taskDetail.test.tsx`（4/4 通过）。
 - [x] T154 [P] [US4] 看板里创建任务的入口 `web/src/components/TaskSubmitDrawer.tsx`：工作目录只能从 `GET /api/tasks/cwds` 返回的列表里选或手填路径，**不提供目录树浏览**（FR-138）；优先级、agent、规格文档路径、「跳过规格文档」复选框（勾选后出现醒目提示）；提交后打开该任务的详情。组件测试
   **完成（2026-12-13）**：`web/src/components/TaskSubmitDrawer.tsx`；拉取 `listTaskCwds` 提供点选或手填（不提供目录树），勾选「跳过规格文档」显示醒目警告并禁用规格路径输入，422 `spec_missing` 展示 spec kit 指引、422 `spec_ambiguous` 列出候选路径一键回填；提交成功后回调 `onCreated` 由看板打开详情抽屉。回归：`web/src/components/__tests__/taskSubmitDrawer.test.tsx`（4/4 通过）。
-- [ ] T155 [P] [US4] 设置页加「调度」分组 `web/src/pages/Settings.tsx`：全局并发数（默认 3，最小 1）、重试间隔（分钟）、等待额度上限（小时）、低优先级最长等待（分钟，0 表示关闭）、同一工作目录互斥、默认提示词模板（多行文本，带「恢复默认」）、扫描范围。校验失败的提示来自服务端的 `error.message`。不另开页面（FR-136）。扩展现有的 `web/src/pages/__tests__/settings.test.tsx`
+- [x] T155 [P] [US4] 设置页加「调度」分组 `web/src/pages/Settings.tsx`：全局并发数（默认 3，最小 1）、重试间隔（分钟）、等待额度上限（小时）、低优先级最长等待（分钟，0 表示关闭）、同一工作目录互斥、默认提示词模板（多行文本，带「恢复默认」）、扫描范围。校验失败的提示来自服务端的 `error.message`。不另开页面（FR-136）。扩展现有的 `web/src/pages/__tests__/settings.test.tsx`
+  **完成（2026-12-13）**：`web/src/pages/Settings.tsx` 新增「调度」卡片分组（单位按分钟/小时展示、保存换算毫秒、扫描范围按行拆数组、默认提示词带「恢复默认模板」、保留 `pauseAll` 原值、服务端 422 错误原样展示在表单内）。回归：`web/src/pages/__tests__/settings.test.tsx`（10/10 通过）。
 - [ ] T156 [P] [US4] 看板端到端冒烟 `web/e2e/tasks.spec.ts`：提交任务 → 看板上出现 → 状态在 5 秒内变为执行中（对应 spec SC-106）→ 点暂停 → 状态变为已暂停 → 点继续 → 最终完成；agent 页点扫描并启用
 
 **Checkpoint**: T146、T147、T152 到 T155 的组件测试与 `web/e2e/tasks.spec.ts` 通过；在看板上完成一次「提交 → 暂停 → 继续 → 完成」
