@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"tgw/internal/model"
@@ -80,17 +81,45 @@ func (e *Env) decodeErr(r Resp) errJSON {
 	return v
 }
 
+var (
+	fakeAgentOnce sync.Once
+	fakeAgentDir  string
+	fakeAgentPath string
+	fakeAgentErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if fakeAgentDir != "" {
+		_ = os.RemoveAll(fakeAgentDir)
+	}
+	os.Exit(code)
+}
+
 // fakeAgentBin 编译 tools/fakeagent，返回二进制路径（整个包只编译一次）。
 func fakeAgentBin(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), exeName("fakeagent"))
-	root, _ := filepath.Abs(filepath.Join("..", ".."))
-	cmd := exec.Command("go", "build", "-o", bin, "./tools/fakeagent")
-	cmd.Dir = root
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("编译 fakeagent 失败：%v\n%s", err, out)
+	fakeAgentOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "tgw-int-fakeagent-*")
+		if err != nil {
+			fakeAgentErr = fmt.Errorf("创建临时目录失败：%w", err)
+			return
+		}
+		fakeAgentDir = dir
+		bin := filepath.Join(dir, exeName("fakeagent"))
+		root, _ := filepath.Abs(filepath.Join("..", ".."))
+		cmd := exec.Command("go", "build", "-o", bin, "./tools/fakeagent")
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			fakeAgentErr = fmt.Errorf("编译 fakeagent 失败：%v\n%s", err, out)
+			return
+		}
+		fakeAgentPath = bin
+	})
+	if fakeAgentErr != nil {
+		t.Fatal(fakeAgentErr)
 	}
-	return bin
+	return fakeAgentPath
 }
 
 func exeName(name string) string {
