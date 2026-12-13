@@ -156,9 +156,37 @@ func mapTaskErr(err error) error {
 	return err
 }
 
-// stateErr 构造「当前状态不允许这个操作」的错误，消息里带上状态与操作。
-func stateErr(cur *model.Task, action string) error {
-	return fmtStateErr(errors.New(action + "：" + string(cur.State)))
+// StateError 是「当前状态不允许这个操作」的结构化形式：接口层据 Action 与 State 区分错误码
+// （contracts/dashboard-api.md 第 1.5 节：对终态任务取消是 already_finished，对已完成或已取消的任务
+// 重试是 not_retryable，其余是 invalid_state），不必再查一次库。它同时满足 errors.Is(err, ErrInvalidState)。
+type StateError struct {
+	// Action 是被拒绝的操作（取消、暂停、继续、重试）。
+	Action string
+	// State 是任务当时的状态。
+	State model.TaskState
 }
 
+func (e *StateError) Error() string {
+	return "当前状态（" + string(e.State) + "）不允许这个操作：" + e.Action
+}
+
+// Unwrap 让 errors.Is(err, ErrInvalidState) 成立。
+func (e *StateError) Unwrap() error { return ErrInvalidState }
+
+// stateErr 构造「当前状态不允许这个操作」的错误，带上状态与操作。
+func stateErr(cur *model.Task, action string) error {
+	return &StateError{Action: action, State: cur.State}
+}
+
+// fmtStateErr 包装存储层报来的「不允许的迁移」：ErrInvalidTransition 没有 Action 与 State，
+// 接口层按 invalid_state 处理。errors.Join 让 errors.Is(err, ErrInvalidState) 成立。
 func fmtStateErr(err error) error { return errors.Join(ErrInvalidState, err) }
+
+// StateErrorOf 取出 err 里的结构化状态错误；没有则返回 nil。
+func StateErrorOf(err error) *StateError {
+	var se *StateError
+	if errors.As(err, &se) {
+		return se
+	}
+	return nil
+}

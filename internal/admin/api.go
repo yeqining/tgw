@@ -104,6 +104,16 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", a.getSettings)
 	mux.HandleFunc("PUT /api/settings", a.putSettings)
 
+	// 任务（contracts/dashboard-api.md 第 1 节、第 4 节）。cwds 是字面量段，比 {id} 更具体，
+	// 所以 GET /api/tasks/cwds 不会被 GET /api/tasks/{id} 接走。
+	mux.HandleFunc("GET /api/tasks", a.listTasks)
+	mux.HandleFunc("POST /api/tasks", a.createTask)
+	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
+	mux.HandleFunc("GET /api/tasks/{id}", a.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/prompt", a.getTaskPrompt)
+	mux.HandleFunc("PATCH /api/tasks/{id}", a.patchTask)
+	mux.HandleFunc("POST /api/tasks/{id}/{action}", a.taskAction)
+
 	mux.HandleFunc("POST /api/agents/scan", a.scanAgents)
 	mux.HandleFunc("GET /api/agents", a.listAgents)
 	mux.HandleFunc("POST /api/agents", a.createAgent)

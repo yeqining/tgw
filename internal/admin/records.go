@@ -158,11 +158,18 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		key string
 		v   any
 	}{{"listen", &next.Listen}, {"health", &next.Health}, {"probe", &next.Probe},
-		{"timezone", &next.Timezone}, {"logRetentionDays", &next.LogRetentionDays}} {
+		{"timezone", &next.Timezone}, {"logRetentionDays", &next.LogRetentionDays},
+		// v0.2：调度设置并入同一个接口（contracts/dashboard-api.md 第 3 节），整组替换
+		{"schedule", &next.Schedule}} {
 		if !merge(step.key, step.v) {
 			writeError(w, http.StatusBadRequest, "bad_settings", "设置组「"+step.key+"」的格式不对")
 			return
 		}
+	}
+	// 调度设置的校验错误单独映射成 schedule_invalid（合同第 3 节：消息要说明是哪个字段、允许的范围）。
+	if err := model.ValidateScheduleSettings(&next.Schedule); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "schedule_invalid", err.Error())
+		return
 	}
 	if err := next.Validate(); err != nil {
 		fail(w, err)
@@ -178,7 +185,7 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if !a.mutate(w, func(ctx context.Context) error {
+	if !a.mutateAs(w, "settings", func(ctx context.Context) error {
 		if err := a.Store.SetSettings(ctx, next); err != nil {
 			return err
 		}
@@ -186,6 +193,12 @@ func (a *API) putSettings(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}) {
 		return
+	}
+	// 调度设置对之后启动的执行生效，不终止正在运行的（FR-113）：让调度器重新读设置并跑一轮。
+	// 调度器每轮都直接从数据库读设置，Reconfigure 只是投递一个唤醒信号、立即返回，不读快照；
+	// 放在 mutateAs 之后只是保证「数据库写成功了才通知」。
+	if a.Scheduler != nil {
+		a.Scheduler.Reconfigure()
 	}
 	writeJSON(w, http.StatusOK, a.settingsView())
 }

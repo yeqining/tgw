@@ -13,6 +13,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,8 +78,11 @@ func (se *SchedEnv) newSched() {
 		BaseURL: se.Server.URL,
 		// 假 agent 不是第三种种类：给 kind = claude-code 的 agent 换上它的适配器
 		AdapterFor: func(model.AgentKind) (agent.Adapter, bool) { return agent.Fake{}, true },
-		Notify:     func(id int64) { se.note(id) },
+		// 与 cmd/tgw 的接线一致：任务变化既通知测试（等待方按推送同步），也推送给看板（tasks.changed）
+		Notify: func(id int64) { se.note(id); se.Admin.NotifyTask(id) },
 	})
+	// 任务接口经这个钩子递交变更；不注入的话写接口一律 503（scheduler_unavailable）
+	se.Admin.Scheduler = se.Sched
 }
 
 // Restart 模拟 TGW 正常关闭后重新启动：关闭调度器（终止全部 agent 进程、执行中的任务回排队），
@@ -272,7 +276,29 @@ func (se *SchedEnv) SetSchedule(mod func(s *model.ScheduleSettings)) {
 	if err := se.Store.SetSettings(ctx, settings); err != nil {
 		se.t.Fatal(err)
 	}
+	// 与生产的 putSettings 一致：改完设置刷新看板的快照。任务接口从快照里取调度设置
+	// （taskView 算有效优先级、列表的排序），不刷新的话接口层还在用旧值。
+	if err := se.Admin.Reload(ctx); err != nil {
+		se.t.Fatal(err)
+	}
 	se.Sched.Reconfigure()
+}
+
+// SetScheduleViaAPI 经 PUT /api/settings 修改调度设置（与看板的设置页同一条路径）：
+// 整组替换 schedule，校验、保存、刷新快照、通知调度器都由接口完成。
+func (se *SchedEnv) SetScheduleViaAPI(mod func(s *model.ScheduleSettings)) {
+	se.t.Helper()
+	ctx := context.Background()
+	settings, err := se.Store.GetSettings(ctx)
+	if err != nil {
+		se.t.Fatal(err)
+	}
+	mod(&settings.Schedule)
+	r := se.API(http.MethodPut, "/api/settings", map[string]any{"schedule": settings.Schedule})
+	if r.Status != http.StatusOK {
+		se.t.Fatalf("保存调度设置失败：status=%d body=%s", r.Status, r.Body)
+	}
+	se.Drain()
 }
 
 // Drain 跑一轮调度并等这一轮跑完（tasks.md T128 的「等待调度器空闲」）。

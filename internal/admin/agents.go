@@ -21,7 +21,10 @@ import (
 type Scheduler interface {
 	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（保留会话标识）。
 	PauseAgentFor(ctx context.Context, agentID int64) error
-	// Submit 受理一个任务。校验与 full_prompt 由接口层完成后传入。
+	// PrepareSubmit 校验一个待受理的任务并组装完整提示词，不写库。
+	// 被拒绝时返回 *scheduler.SubmitError（接口层映射为 422，code 与附带数据取自其中）。
+	PrepareSubmit(ctx context.Context, in store.TaskInput) (store.TaskInput, error)
+	// Submit 受理一个任务（应先经过 PrepareSubmit）。
 	Submit(ctx context.Context, in store.TaskInput) (*model.Task, error)
 	// Cancel 取消任务：任何非终态都可以，正在执行的终止进程。
 	Cancel(ctx context.Context, id int64) (*model.Task, error)

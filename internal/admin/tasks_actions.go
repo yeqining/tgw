@@ -1,0 +1,192 @@
+package admin
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+
+	"tgw/internal/model"
+	"tgw/internal/scheduler"
+	"tgw/internal/store"
+)
+
+// 本文件是任务的提交与操作接口（tasks.md T126、T149；contracts/dashboard-api.md 第 0、1.1、1.5 节）。
+//
+// 写操作「受理而非完成」：变更递交调度器后返回 202，响应体是该任务此刻的状态。调度器在同一个进程里，
+// 递交后等它处理完再回应（通常在毫秒内），所以响应几乎总是已经反映了这次操作；但调用方不应依赖这一点。
+// 递交本身被拒绝（任务不存在、当前状态不允许、校验不通过）时同步返回 4xx，不返回 202。
+
+// errSchedulerOff 是调度器未运行时的错误（命令行子命令启动时不会出现；留作防御）。
+func errSchedulerOff() error {
+	return coded(http.StatusServiceUnavailable, "scheduler_unavailable", "任务调度器没有运行，无法受理任务")
+}
+
+// submitReq 是 POST /api/tasks 的请求体（contracts 1.1 节）。
+type submitReq struct {
+	Cwd      string             `json:"cwd"`
+	Prompt   string             `json:"prompt"`
+	Priority model.TaskPriority `json:"priority"`
+	AgentID  *int64             `json:"agentId"`
+	SpecPath string             `json:"specPath"`
+	NoSpec   bool               `json:"noSpec"`
+	Title    string             `json:"title"`
+}
+
+// createTask 处理 POST /api/tasks：校验 → 组装完整提示词 → 递交调度器 → 202。
+func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[submitReq](w, r)
+	if !ok {
+		return
+	}
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	task, err := a.SubmitTask(r.Context(), store.TaskInput{
+		Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
+		UserPrompt: req.Prompt, NoSpec: req.NoSpec,
+	}, req.SpecPath)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.taskView(r.Context(), task))
+}
+
+// SubmitTask 走「校验 → 递交」两步。specPath 非空时交给校验去解析（相对路径按工作目录）。
+// 请求体里的 title 目前不落库：标题取任务描述的第一行（data-model 2.3 节）。
+func (a *API) SubmitTask(ctx context.Context, in store.TaskInput, specPath string) (*model.Task, error) {
+	if a.Scheduler == nil {
+		return nil, errSchedulerOff()
+	}
+	if strings.TrimSpace(specPath) != "" {
+		p := specPath
+		in.SpecPath = &p
+	}
+	prepared, err := a.Scheduler.PrepareSubmit(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return a.Scheduler.Submit(ctx, prepared)
+}
+
+// patchReq 是 PATCH /api/tasks/{id} 的请求体；目前只允许改 priority（contracts 1.5 节）。
+type patchReq struct {
+	Priority *model.TaskPriority `json:"priority"`
+}
+
+// patchTask 处理 PATCH /api/tasks/{id}：修改优先级。
+func (a *API) patchTask(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	req, ok := decode[patchReq](w, r)
+	if !ok {
+		return
+	}
+	if req.Priority == nil {
+		writeError(w, http.StatusBadRequest, "missing_fields", "请指定要修改的 priority")
+		return
+	}
+	if !req.Priority.Valid() {
+		writeError(w, http.StatusUnprocessableEntity, "invalid", "优先级只能是 high、medium 或 low")
+		return
+	}
+	a.dispatch(w, r, id, func(ctx context.Context, id int64) (*model.Task, error) {
+		return a.Scheduler.SetPriority(ctx, id, *req.Priority)
+	})
+}
+
+// taskAction 处理 POST /api/tasks/{id}/cancel|pause|resume|retry。
+func (a *API) taskAction(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	s := a.Scheduler
+	var op func(ctx context.Context, id int64) (*model.Task, error)
+	switch r.PathValue("action") {
+	case "cancel":
+		op = s.Cancel
+	case "pause":
+		op = s.Pause
+	case "resume":
+		op = s.Resume
+	case "retry":
+		op = s.Retry
+	default:
+		writeError(w, http.StatusNotFound, "not_found", "未知的任务操作")
+		return
+	}
+	a.dispatch(w, r, id, op)
+}
+
+// dispatch 递交一个操作并以 202 回应，响应体是任务此刻的状态。
+func (a *API) dispatch(w http.ResponseWriter, r *http.Request, id int64,
+	op func(ctx context.Context, id int64) (*model.Task, error)) {
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	task, err := op(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.taskView(r.Context(), task))
+}
+
+// failTaskErr 已并入 fail：fail 认得 *scheduler.SubmitError 与 scheduler.ErrInvalidState。
+// 单独留一个函数是为了让「任务接口的错误映射」集中在一处、便于对照合同第 5 节。
+func taskErr(err error) error {
+	var se *scheduler.SubmitError
+	switch {
+	case errors.As(err, &se):
+		return &codedErr{status: http.StatusUnprocessableEntity, code: se.Code, msg: se.Message, extra: se.Extra}
+	case errors.Is(err, scheduler.ErrNotFound):
+		return coded(http.StatusNotFound, "not_found", "任务不存在")
+	case errors.Is(err, scheduler.ErrInvalidState):
+		// 两种有专门错误码的情形（contracts 1.5 节）；其余是 invalid_state
+		if se := scheduler.StateErrorOf(err); se != nil {
+			switch {
+			case se.Action == "取消" && se.State.Terminal():
+				return coded(http.StatusConflict, "already_finished", "任务已经结束（"+labelOfState(se.State)+"），不能再取消")
+			case se.Action == "重试" && (se.State == model.TaskDone || se.State == model.TaskCancelled):
+				return coded(http.StatusConflict, "not_retryable", "已完成或已取消的任务不能重试")
+			}
+			return coded(http.StatusConflict, "invalid_state",
+				"任务当前是「"+labelOfState(se.State)+"」，不能"+se.Action)
+		}
+		return coded(http.StatusConflict, "invalid_state", "当前状态不允许这个操作")
+	}
+	return err
+}
+
+// labelOfState 是任务状态的中文名（错误信息里用；看板上的显示名在前端 labels.ts）。
+func labelOfState(st model.TaskState) string {
+	switch st {
+	case model.TaskQueued:
+		return "排队中"
+	case model.TaskRunning:
+		return "执行中"
+	case model.TaskWaitingQuota:
+		return "等待额度"
+	case model.TaskYielding:
+		return "让路中"
+	case model.TaskPaused:
+		return "已暂停"
+	case model.TaskDone:
+		return "已完成"
+	case model.TaskFailed:
+		return "失败"
+	case model.TaskCancelled:
+		return "已取消"
+	}
+	return string(st)
+}

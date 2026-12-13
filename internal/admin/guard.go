@@ -119,9 +119,16 @@ func coded(status int, code, msg string) error {
 // fail 把内部错误翻译成接口错误。
 func fail(w http.ResponseWriter, err error) {
 	var ce *codedErr
-	switch {
-	case errors.As(err, &ce):
+	if errors.As(err, &ce) {
 		writeErrorExtra(w, ce.status, ce.code, ce.msg, ce.extra)
+		return
+	}
+	// 任务接口的语义错误（受理被拒、状态不允许、任务不存在）：映射成合同里的错误码
+	if mapped := taskErr(err); mapped != err {
+		fail(w, mapped)
+		return
+	}
+	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "记录不存在")
 	case errors.Is(err, store.ErrConflict):
