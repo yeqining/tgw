@@ -1,7 +1,7 @@
 import { act, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
-import { streamBus, useStream, useStreamStatus } from '../stream';
+import { ALL_SIGNALS, streamBus, useStream, useStreamStatus } from '../stream';
 import type { StreamSignal } from '../stream';
 
 /** 假的 EventSource：记录连接的打开与关闭，并让测试手动触发事件。 */
@@ -121,5 +121,17 @@ describe('实时变更的事件流', () => {
     expect(FakeEventSource.instances).toHaveLength(1);
     // 同一个总线在全部订阅者退订后回到未连接状态，下一次订阅会重新打开连接。
     expect(streamBus.getStatus()).toBe('reconnecting');
+  });
+
+  it('订阅 tasks.changed 时能收到任务变更推送，且 ALL_SIGNALS 包含它', () => {
+    expect(ALL_SIGNALS).toContain('tasks.changed');
+    const payloads: unknown[] = [];
+    const off = streamBus.on(['tasks.changed'], (_sig, data) => payloads.push(data));
+    try {
+      act(() => FakeEventSource.instances[0].emit('tasks.changed', '{"taskIds":[7,8]}'));
+      expect(payloads).toEqual([{ taskIds: [7, 8] }]);
+    } finally {
+      off();
+    }
   });
 });

@@ -1,5 +1,6 @@
 // 测试用的样例数据：每个工厂函数返回一份完整的对象，测试只覆盖自己关心的字段。
 
+import { DEFAULT_SCHEDULE_SETTINGS } from '../api/tasks';
 import type {
   AgentFound,
   AgentProfile,
@@ -8,7 +9,12 @@ import type {
   EventItem,
   IssuedKey,
   Overview,
+  ScheduleSettings,
   SettingsView,
+  Task,
+  TaskDetail,
+  TaskEvent,
+  TaskRun,
   Threshold,
   TokenGroup,
   Upstream,
@@ -217,6 +223,14 @@ export function overview(overrides: Partial<Overview> = {}): Overview {
   };
 }
 
+export function scheduleSettings(overrides: Partial<ScheduleSettings> = {}): ScheduleSettings {
+  return {
+    ...DEFAULT_SCHEDULE_SETTINGS,
+    scanPaths: ['C:\\Users\\me\\AppData\\Roaming\\npm'],
+    ...overrides,
+  };
+}
+
 export function settings(overrides: Partial<SettingsView> = {}): SettingsView {
   return {
     listen: { address: '127.0.0.1', port: 8787 },
@@ -239,6 +253,7 @@ export function settings(overrides: Partial<SettingsView> = {}): SettingsView {
     probe: { enabled: false, intervalMs: 300_000 },
     timezone: 'Asia/Shanghai',
     logRetentionDays: 30,
+    schedule: scheduleSettings(),
     restartRequired: false,
     effective: { address: '127.0.0.1', port: 8787 },
     listenOverridden: false,
@@ -308,6 +323,84 @@ export function agentFound(overrides: Partial<AgentFound> = {}): AgentFound {
     name: 'claude-code',
     exePath: 'C:\\Users\\me\\AppData\\Roaming\\npm\\claude.cmd',
     version: '2.1.325',
+    ...overrides,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 任务（v0.2）
+// ---------------------------------------------------------------------------
+
+export function task(overrides: Partial<Task> = {}): Task {
+  return {
+    id: 1,
+    title: '实现规格里的 FR-101',
+    cwd: 'D:\\code\\demo',
+    priority: 'medium',
+    effectivePriority: overrides.effectivePriority ?? overrides.priority ?? 'medium',
+    agentId: 1,
+    agent: { id: 1, name: 'claude-code' },
+    specPath: 'D:\\code\\demo\\specs\\001-demo\\spec.md',
+    noSpec: false,
+    specModifiedAt: null,
+    state: 'queued',
+    sessionId: null,
+    queuedAt: T0,
+    stateSince: T0,
+    nextRetryAt: null,
+    waitQuotaMs: 0,
+    yieldMs: 0,
+    yieldingTo: null,
+    autoRetryCount: 0,
+    manualRetryCount: 0,
+    failureReason: null,
+    inputTokens: 0,
+    outputTokens: 0,
+    createdAt: T0,
+    currentRun: null,
+    ...overrides,
+  };
+}
+
+export function taskRun(overrides: Partial<TaskRun> = {}): TaskRun {
+  return {
+    runId: 'run_01HZX8K3V7',
+    seq: 1,
+    isAutoRetry: false,
+    resumed: false,
+    startedAt: T0,
+    finishedAt: T0 + 120_000,
+    endReason: 'success',
+    exitCode: 0,
+    quotaKind: '',
+    inputTokens: 1200,
+    outputTokens: 340,
+    ...overrides,
+  };
+}
+
+export function taskEvent(overrides: Partial<TaskEvent> = {}): TaskEvent {
+  return {
+    id: 1,
+    taskId: 1,
+    at: T0,
+    fromState: 'queued',
+    toState: 'running',
+    reason: '调度器开始执行',
+    source: 'auto',
+    ...overrides,
+  };
+}
+
+export function taskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail {
+  const base = task(overrides);
+  return {
+    ...base,
+    userPrompt: '实现规格里的 FR-101 到 FR-103',
+    fullPrompt: '【无人值守说明】\n...\n\n## 任务\n\n实现规格里的 FR-101 到 FR-103',
+    runs: [taskRun()],
+    events: [taskEvent()],
+    outputTail: 'hello from agent\ndone',
     ...overrides,
   };
 }

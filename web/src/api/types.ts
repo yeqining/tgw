@@ -46,8 +46,14 @@ export type EventType =
   | 'config_changed'
   | 'probe_finished';
 
-/** GET /api/stream 推送的事件名（契约第 11 节）。 */
-export type StreamEventName = 'runtime.changed' | 'calls.changed' | 'thresholds.changed' | 'config.changed' | 'ping';
+/** GET /api/stream 推送的事件名（契约第 11 节；v0.2 增加 tasks.changed）。 */
+export type StreamEventName =
+  | 'runtime.changed'
+  | 'calls.changed'
+  | 'thresholds.changed'
+  | 'config.changed'
+  | 'tasks.changed'
+  | 'ping';
 
 // ---------------------------------------------------------------------------
 // 会话与统计
@@ -546,12 +552,25 @@ export interface HealthSettings {
   recoverySharePercent: number;
 }
 
+/** 调度设置（specs/002-task-scheduler/data-model.md 2.1 节；contracts/dashboard-api.md 第 3 节）。 */
+export interface ScheduleSettings {
+  maxConcurrent: number;
+  retryIntervalMs: number;
+  quotaWaitMaxMs: number;
+  lowMaxWaitMs: number;
+  workdirExclusive: boolean;
+  promptTemplate: string;
+  scanPaths: string[];
+  pauseAll: boolean;
+}
+
 export interface Settings {
   listen: { address: string; port: number };
   health: HealthSettings;
   probe: { enabled: boolean; intervalMs: number };
   timezone: string;
   logRetentionDays: number;
+  schedule: ScheduleSettings;
 }
 
 /** GET /api/settings 的响应。 */
@@ -565,3 +584,147 @@ export interface SettingsView extends Settings {
 
 /** PUT /api/settings 的请求体：只提交要替换的设置组。 */
 export type SettingsInput = Partial<Settings>;
+
+// ---------------------------------------------------------------------------
+// 任务（v0.2 长任务调度；specs/002-task-scheduler/contracts/dashboard-api.md 第 1、4 节）
+// ---------------------------------------------------------------------------
+
+export type TaskState =
+  | 'queued'
+  | 'running'
+  | 'waiting_quota'
+  | 'yielding'
+  | 'paused'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export type TaskPriority = 'high' | 'medium' | 'low';
+
+export type TaskEventSource = 'auto' | 'user' | 'restart';
+
+export type TaskRunEndReason =
+  | 'success'
+  | 'quota'
+  | 'agent_failed'
+  | 'timeout'
+  | 'paused'
+  | 'yielded'
+  | 'cancelled'
+  | 'restart';
+
+export type TaskQuotaKind = 'key_threshold' | 'no_upstream' | 'upstream_quota';
+
+export interface TaskAgentRef {
+  id: number;
+  name: string;
+}
+
+export interface TaskRunRef {
+  runId: string;
+  seq: number;
+  startedAt: number;
+  isAutoRetry: boolean;
+}
+
+/** 列表里的任务对象（contracts/dashboard-api.md 1.2 节）。 */
+export interface Task {
+  id: number;
+  title: string;
+  cwd: string;
+  priority: TaskPriority;
+  /** 由服务端现算：低优先级排队超过 lowMaxWaitMs（不含让路时间）时提升为 medium。 */
+  effectivePriority: TaskPriority;
+  agentId: number | null;
+  agent: TaskAgentRef | null;
+  specPath: string | null;
+  noSpec: boolean;
+  /** 执行期间发现规格文档被修改的时刻。 */
+  specModifiedAt: number | null;
+  state: TaskState;
+  sessionId: string | null;
+  queuedAt: number;
+  stateSince: number;
+  nextRetryAt: number | null;
+  waitQuotaMs: number;
+  yieldMs: number;
+  yieldingTo: number | null;
+  autoRetryCount: number;
+  manualRetryCount: number;
+  failureReason: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  createdAt: number;
+  /** 仅在 state === 'running' 时非空。 */
+  currentRun: TaskRunRef | null;
+}
+
+/** 单次执行记录（contracts/dashboard-api.md 1.4 节）。 */
+export interface TaskRun {
+  runId: string;
+  seq: number;
+  isAutoRetry: boolean;
+  resumed: boolean;
+  startedAt: number;
+  finishedAt: number | null;
+  endReason: TaskRunEndReason | '' | null;
+  exitCode: number | null;
+  quotaKind: TaskQuotaKind | '' | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+}
+
+/** 任务状态变更历史（contracts/dashboard-api.md 1.4 节）。 */
+export interface TaskEvent {
+  id: number;
+  taskId: number;
+  at: number;
+  fromState: TaskState;
+  toState: TaskState;
+  reason: string;
+  source: TaskEventSource | string;
+}
+
+/** 任务详情（GET /api/tasks/{id}）。 */
+export interface TaskDetail extends Task {
+  userPrompt: string;
+  fullPrompt: string;
+  runs: TaskRun[];
+  events: TaskEvent[];
+  outputTail: string;
+}
+
+/** 提交任务（POST /api/tasks）。 */
+export interface TaskSubmitInput {
+  cwd: string;
+  prompt: string;
+  priority?: TaskPriority;
+  agentId?: number | null;
+  specPath?: string;
+  noSpec?: boolean;
+  title?: string;
+}
+
+/** 任务列表筛选（GET /api/tasks）。 */
+export interface TaskListQuery {
+  state?: TaskState | TaskState[];
+  priority?: TaskPriority | TaskPriority[];
+  agentId?: number | number[];
+  cwd?: string;
+  q?: string;
+  includeFinished?: boolean;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface TaskPromptView {
+  id: number;
+  fullPrompt: string;
+}
+
+/** agent_unavailable（422）时 error 里附带的可用 agent。 */
+export interface TaskErrorAgentRef {
+  id: number;
+  name: string;
+  kind: string;
+}

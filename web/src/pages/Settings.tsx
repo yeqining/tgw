@@ -21,8 +21,8 @@ import {
 } from 'antd';
 import type { FormInstance } from 'antd';
 import { useState } from 'react';
-import { api } from '../api';
-import type { HealthSettings, Settings, SettingsView } from '../api/types';
+import { api, DEFAULT_SCHEDULE_SETTINGS } from '../api';
+import type { HealthSettings, ScheduleSettings, Settings, SettingsView } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { TimeZoneSelect } from '../components/TimeZoneSelect';
 import { useAction } from '../hooks/useAction';
@@ -50,6 +50,7 @@ export const DEFAULT_SETTINGS: Settings = {
   probe: { enabled: false, intervalMs: 300_000 },
   timezone: 'Asia/Shanghai',
   logRetentionDays: 30,
+  schedule: DEFAULT_SCHEDULE_SETTINGS,
 };
 
 /** 与后端的判定一致：只有这些算本机回环地址。 */
@@ -120,7 +121,7 @@ function toForm(s: Settings): FormValues {
   };
 }
 
-function toSettings(v: FormValues): Settings {
+function toSettings(v: FormValues, schedule: ScheduleSettings): Settings {
   const h = v.health;
   const health: HealthSettings = {
     failureThreshold: h.failureThreshold,
@@ -144,6 +145,7 @@ function toSettings(v: FormValues): Settings {
     probe: { enabled: v.probeEnabled, intervalMs: toMillis(v.probeInterval) },
     timezone: v.timezone,
     logRetentionDays: v.logRetentionDays,
+    schedule,
   };
 }
 
@@ -340,7 +342,7 @@ function SettingsForm({ initial, onSaved }: FormProps) {
     // 结果放在对象里：闭包里的赋值不会让 TypeScript 收窄类型，直接用变量会被判成 never。
     const result: { view: SettingsView | null } = { view: null };
     const ok = await run(async () => {
-      result.view = await api.putSettings(toSettings(values));
+      result.view = await api.putSettings(toSettings(values, initial.schedule));
     });
     const view = result.view;
     if (!ok || view === null) return;

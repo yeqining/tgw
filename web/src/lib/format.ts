@@ -1,6 +1,7 @@
 // 页面里用到的格式化函数。时间一律从 Unix 毫秒转成本地时间。
 
 import dayjs from 'dayjs';
+import type { Task } from '../api/types';
 
 export const MINUTE_MS = 60_000;
 export const HOUR_MS = 3_600_000;
@@ -60,4 +61,68 @@ export function fmtUntil(target: number | null | undefined, now: number = Date.n
 /** 对外 Key 的掩码已经带省略号，这里只在需要时截断较长的文本。 */
 export function truncate(text: string, max = 60): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * 较长的经过时长（面向任务运行、等待额度、让路，以秒起计）：
+ * 45000 → '45 秒'，125000 → '2 分 5 秒'，3660000 → '1 小时 1 分'，90000000 → '1 天 1 小时'。
+ */
+export function fmtElapsed(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '—';
+  const clamped = Math.max(0, Math.floor(ms));
+  if (clamped < MINUTE_MS) return `${Math.floor(clamped / 1000)} 秒`;
+  if (clamped < HOUR_MS) {
+    const mins = Math.floor(clamped / MINUTE_MS);
+    const secs = Math.floor((clamped % MINUTE_MS) / 1000);
+    return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
+  }
+  if (clamped < DAY_MS) {
+    const hours = Math.floor(clamped / HOUR_MS);
+    const mins = Math.floor((clamped % HOUR_MS) / MINUTE_MS);
+    return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+  }
+  const days = Math.floor(clamped / DAY_MS);
+  const hours = Math.floor((clamped % DAY_MS) / HOUR_MS);
+  return hours > 0 ? `${days} 天 ${hours} 小时` : `${days} 天`;
+}
+
+export interface TaskDurationSummary {
+  /** 如「已运行」「已等待」「已让路」「已排队」「已暂停」。 */
+  label: string;
+  /** 经过的毫秒数。 */
+  ms: number;
+  /** 拼好的短语，如「已运行 3 分 12 秒」。 */
+  text: string;
+}
+
+/**
+ * 计算任务在当前状态下需要展示的时长（规格 FR-131：已运行、已等待、已让路）。
+ * waiting_quota 与 yielding 的时长包含历史累计（waitQuotaMs / yieldMs）加本轮经过的时间。
+ */
+export function taskDurationSummary(task: Task, now: number = Date.now()): TaskDurationSummary | null {
+  const since = (t: number) => Math.max(0, now - t);
+  switch (task.state) {
+    case 'running': {
+      const ms = since(task.currentRun?.startedAt ?? task.stateSince);
+      return { label: '已运行', ms, text: `已运行 ${fmtElapsed(ms)}` };
+    }
+    case 'waiting_quota': {
+      const ms = task.waitQuotaMs + since(task.stateSince);
+      return { label: '已等待', ms, text: `已等待 ${fmtElapsed(ms)}` };
+    }
+    case 'yielding': {
+      const ms = task.yieldMs + since(task.stateSince);
+      return { label: '已让路', ms, text: `已让路 ${fmtElapsed(ms)}` };
+    }
+    case 'queued': {
+      const ms = since(task.stateSince);
+      return { label: '已排队', ms, text: `已排队 ${fmtElapsed(ms)}` };
+    }
+    case 'paused': {
+      const ms = since(task.stateSince);
+      return { label: '已暂停', ms, text: `已暂停 ${fmtElapsed(ms)}` };
+    }
+    default:
+      return null;
+  }
 }

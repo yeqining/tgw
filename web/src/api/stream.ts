@@ -19,6 +19,7 @@ const EVENT_NAMES: StreamEventName[] = [
   'calls.changed',
   'thresholds.changed',
   'config.changed',
+  'tasks.changed',
   'ping',
 ];
 

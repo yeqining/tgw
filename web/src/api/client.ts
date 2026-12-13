@@ -3,10 +3,18 @@
 // 写操作（POST / PATCH / PUT / DELETE）必须带请求头 X-TGW-Session，令牌来自 GET /api/session，
 // 这里在第一次写操作时懒加载并缓存；网关重启后令牌会变，收到 401 时换新令牌重试一次。
 
-import type { DeleteImpact, GroupChoice, Session } from './types';
+import type { DeleteImpact, GroupChoice, Session, TaskErrorAgentRef } from './types';
 
 const SESSION_HEADER = 'X-TGW-Session';
 const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+export interface ApiErrorExtras {
+  impact?: DeleteImpact;
+  groups?: GroupChoice[];
+  guide?: string;
+  candidates?: string[];
+  agents?: TaskErrorAgentRef[];
+}
 
 /** 接口返回的错误。status 为 0 表示没有拿到 HTTP 响应（网关未运行）。 */
 export class ApiError extends Error {
@@ -16,14 +24,30 @@ export class ApiError extends Error {
   readonly impact?: DeleteImpact;
   /** group_invalid 时（422）附带的可用 token group，供页面直接列出来让使用者选。 */
   readonly groups?: GroupChoice[];
+  /** spec_missing 时（422）附带的 spec kit 生成指引。 */
+  readonly guide?: string;
+  /** spec_ambiguous 时（422）附带的候选规格文档列表。 */
+  readonly candidates?: string[];
+  /** agent_unavailable 时（422）附带的可用 agent 列表。 */
+  readonly agents?: TaskErrorAgentRef[];
 
-  constructor(status: number, code: string, message: string, impact?: DeleteImpact, groups?: GroupChoice[]) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    impact?: DeleteImpact,
+    groups?: GroupChoice[],
+    extras?: Pick<ApiErrorExtras, 'guide' | 'candidates' | 'agents'>,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.impact = impact;
     this.groups = groups;
+    this.guide = extras?.guide;
+    this.candidates = extras?.candidates;
+    this.agents = extras?.agents;
   }
 
   /** 是否是「仍有引用，需要带 confirm=true 重发」。 */
@@ -32,13 +56,21 @@ export class ApiError extends Error {
   }
 }
 
-export type QueryValue = string | number | boolean | null | undefined;
+export type QueryScalar = string | number | boolean | null | undefined;
+export type QueryValue = QueryScalar | readonly (string | number | boolean)[];
 
-/** 把对象拼成查询串；值为 null / undefined / 空串的项会被省略。 */
+/** 把对象拼成查询串；值为 null / undefined / 空串的项会被省略，数组按同名重复键展开。 */
 export function buildQuery(params: Record<string, QueryValue>): string {
   const sp = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === '') continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item === '') continue;
+        sp.append(key, String(item));
+      }
+      continue;
+    }
     sp.set(key, String(value));
   }
   const text = sp.toString();
@@ -93,7 +125,18 @@ async function toApiError(res: Response): Promise<ApiError> {
   try {
     const parsed: unknown = JSON.parse(text);
     if (parsed && typeof parsed === 'object' && 'error' in parsed) {
-      const error = (parsed as { error: { code?: string; message?: string; groups?: GroupChoice[] } }).error;
+      const error = (
+        parsed as {
+          error: {
+            code?: string;
+            message?: string;
+            groups?: GroupChoice[];
+            guide?: string;
+            candidates?: string[];
+            agents?: TaskErrorAgentRef[];
+          };
+        }
+      ).error;
       const impact = 'impact' in parsed ? (parsed as { impact?: DeleteImpact }).impact : undefined;
       return new ApiError(
         res.status,
@@ -101,6 +144,11 @@ async function toApiError(res: Response): Promise<ApiError> {
         error?.message ?? `请求失败（HTTP ${res.status}）`,
         impact,
         error?.groups,
+        {
+          guide: error?.guide,
+          candidates: error?.candidates,
+          agents: error?.agents,
+        },
       );
     }
   } catch {

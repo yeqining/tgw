@@ -6,6 +6,10 @@ import type {
   EffectiveState,
   EventType,
   InboundProtocol,
+  TaskPriority,
+  TaskQuotaKind,
+  TaskRunEndReason,
+  TaskState,
   UpstreamProtocol,
   WindowKind,
 } from '../api/types';
@@ -163,7 +167,93 @@ export const ACTION_LABEL: Record<string, string> = {
   revoked: '吊销',
 };
 
-export const SOURCE_LABEL: Record<string, string> = { auto: '自动', user: '人工' };
+export const SOURCE_LABEL: Record<string, string> = { auto: '自动', user: '人工', restart: '重启' };
+
+// ---------------------------------------------------------------------------
+// 任务（v0.2 长任务调度）
+// ---------------------------------------------------------------------------
+
+/** 看板八列的固定顺序（contracts/dashboard-api.md 1.2 节、spec US4 场景 1）。 */
+export const TASK_STATE_ORDER: TaskState[] = [
+  'queued',
+  'running',
+  'waiting_quota',
+  'yielding',
+  'paused',
+  'done',
+  'failed',
+  'cancelled',
+];
+
+export const TASK_STATE_LABEL: Record<TaskState, string> = {
+  queued: '排队中',
+  running: '执行中',
+  waiting_quota: '等待额度',
+  yielding: '让路中',
+  paused: '已暂停',
+  done: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+export const TASK_STATE_COLOR: Record<TaskState, string> = {
+  queued: 'default',
+  running: 'processing',
+  waiting_quota: 'gold',
+  yielding: 'purple',
+  paused: 'orange',
+  done: 'green',
+  failed: 'red',
+  cancelled: 'default',
+};
+
+export const TASK_PRIORITY_LABEL: Record<TaskPriority, string> = {
+  high: '高',
+  medium: '中',
+  low: '低',
+};
+
+export const TASK_PRIORITY_COLOR: Record<TaskPriority, string> = {
+  high: 'red',
+  medium: 'blue',
+  low: 'default',
+};
+
+export const TASK_STATE_OPTIONS = TASK_STATE_ORDER.map((value) => ({ value, label: TASK_STATE_LABEL[value] }));
+
+export const TASK_PRIORITY_OPTIONS: { value: TaskPriority; label: string }[] = [
+  { value: 'high', label: '高' },
+  { value: 'medium', label: '中' },
+  { value: 'low', label: '低' },
+];
+
+export const TASK_RUN_END_LABEL: Record<TaskRunEndReason, string> = {
+  success: '成功',
+  quota: '额度不足',
+  agent_failed: 'agent 失败',
+  timeout: '超时',
+  paused: '被暂停',
+  yielded: '让路暂停',
+  cancelled: '被取消',
+  restart: '进程重启',
+};
+
+export const TASK_RUN_END_COLOR: Record<TaskRunEndReason, string> = {
+  success: 'green',
+  quota: 'gold',
+  agent_failed: 'red',
+  timeout: 'red',
+  paused: 'orange',
+  yielded: 'purple',
+  cancelled: 'default',
+  restart: 'blue',
+};
+
+export const TASK_QUOTA_KIND_LABEL: Record<TaskQuotaKind, string> = {
+  key_threshold: 'Key 阈值上限',
+  upstream_quota: '上游配额耗尽',
+  no_upstream: '暂无可用上游',
+};
 
 /** 全部调用结果，供筛选下拉用。 */
 export const OUTCOME_OPTIONS = Object.entries(OUTCOME_LABEL).map(([value, label]) => ({ value, label }));

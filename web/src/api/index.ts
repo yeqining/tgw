@@ -2,6 +2,7 @@
 
 import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from './client';
 import { agentCalls } from './agents';
+import { taskCalls } from './tasks';
 import type {
   Call,
   CallListQuery,
@@ -31,6 +32,7 @@ import type {
 export { ApiError, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
 export type { ApiError as ApiErrorType, RequestOptions } from './client';
 export { isRegistered, sameExe } from './agents';
+export { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SCHEDULE_SETTINGS } from './tasks';
 export type {
   AgentEnabled,
   AgentFound,
@@ -40,6 +42,22 @@ export type {
   AgentScanResult,
   AgentTier,
   GroupChoice,
+  ScheduleSettings,
+  Task,
+  TaskAgentRef,
+  TaskDetail,
+  TaskErrorAgentRef,
+  TaskEvent,
+  TaskEventSource,
+  TaskListQuery,
+  TaskPriority,
+  TaskPromptView,
+  TaskQuotaKind,
+  TaskRun,
+  TaskRunEndReason,
+  TaskRunRef,
+  TaskState,
+  TaskSubmitInput,
 } from './types';
 
 /** 时间常量（毫秒）。 */
@@ -120,4 +138,7 @@ export const api = {
 
   // agent（v0.2）
   ...agentCalls,
+
+  // 任务（v0.2）
+  ...taskCalls,
 };
