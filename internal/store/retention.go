@@ -10,17 +10,18 @@ import (
 // 返回删除的调用记录数。仍在进行中（结果待定）的调用不会被删除。
 func (s *Store) PurgeBefore(ctx context.Context, now, retentionMS int64) (int64, error) {
 	cutoff := now - retentionMS
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM calls WHERE started_at < ? AND outcome != ?", cutoff, OutcomePending); err != nil {
+	res, err := s.db.ExecContext(ctx, "DELETE FROM calls WHERE started_at < ? AND outcome != ?", cutoff, OutcomePending)
+	if err != nil {
 		return 0, err
 	}
-	var calls int64
-	if err := s.db.QueryRowContext(ctx, "SELECT changes()").Scan(&calls); err != nil {
+	calls, err := res.RowsAffected()
+	if err != nil {
 		calls = 0
 	}
 	if _, err := s.DeleteEventsBefore(ctx, cutoff); err != nil {
 		return calls, err
 	}
-	_, err := s.DeleteChargesBefore(ctx, now, retentionMS)
+	_, err = s.DeleteChargesBefore(ctx, now, retentionMS)
 	return calls, err
 }
 
