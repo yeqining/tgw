@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 
 	"tgw/internal/agent"
 	"tgw/internal/model"
+	"tgw/internal/store"
 	"tgw/internal/taskexec"
 )
 
@@ -211,6 +213,7 @@ func (s *Scheduler) pickAdapter(kind model.AgentKind) (agent.Adapter, bool) {
 }
 
 // buildRun 为一次执行准备适配器的输入：agent 定义、两档的模型名、Key 明文。
+// 不含 RunID 与项目环境变量：它们依赖写库时才生成的执行编号，由 launch 随后补上（见 attachRunEnv）。
 func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run, error) {
 	ctx := context.Background()
 	tiers, err := s.store.TiersOf(ctx, prof.ID)
@@ -241,7 +244,7 @@ func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run
 			return agent.Run{}, fmt.Errorf("创建 agent 配置目录 %s 失败：%w", configDir, err)
 		}
 	}
-	return agent.Run{
+	run := agent.Run{
 		ExePath:       prof.ExePath,
 		Prompt:        t.FullPrompt,
 		SessionID:     deref(t.SessionID),
@@ -252,7 +255,71 @@ func (s *Scheduler) buildRun(t *model.Task, prof *model.AgentProfile) (agent.Run
 		Cwd:           t.Cwd,
 		ConfigDir:     configDir,
 		CmdTemplate:   prof.CmdTemplate,
-	}, nil
+	}
+	return run, nil
+}
+
+// attachRunEnv 给一次执行补上项目环境变量（v0.3，FR-231）。runDir 是这次执行的运行目录；
+// 空串（兼容模式，没有设置工作区布局）时不注入任何变量，行为与 v0.2 相同（FR-236）。
+//
+// 与 buildRun 分开：buildRun 必须在写库之前跑完（任务一变成 running，配置目录就得已经就绪），
+// 而运行目录的名字里有写库时才生成的 RunID。
+func (s *Scheduler) attachRunEnv(run *agent.Run, t *model.Task, runDir string) {
+	run.ExtraEnv = s.runEnv(t, runDir)
+}
+
+// runEnv 生成这次执行额外注入的环境变量（FR-231）。runDir 为空表示不注入。
+// 只放适配器默认变量之外的项：它们在默认变量之后追加（agent.Run.ExtraEnv），
+// 同名时后出现的生效——所以这里不给 Key 与接入地址，不会覆盖适配器设的值。
+func (s *Scheduler) runEnv(t *model.Task, runDir string) []string {
+	if runDir == "" {
+		return nil
+	}
+	env := []string{"TEMP=" + runDir, "TMP=" + runDir}
+	if s.opts.Layout == nil || t.ProjectID == nil {
+		return env
+	}
+	env = append(env, EnvProjectID+"="+fmt.Sprint(*t.ProjectID))
+	// 项目在排队期间被删除（读到的是删除前的旧副本）：只给编号，不给目录
+	p, err := s.store.GetProject(context.Background(), *t.ProjectID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			slogErr("读取项目失败，本次执行不注入项目目录", "project", *t.ProjectID, "err", err)
+		}
+		return env
+	}
+	memoryDir, ragDir, tmpDir := projectDirs(s.opts.Layout, p.UUID)
+	return append(env,
+		EnvProjectMemoryDir+"="+memoryDir,
+		EnvProjectRAGDir+"="+ragDir,
+		EnvProjectTmpDir+"="+tmpDir,
+	)
+}
+
+// prepareRunDir 创建这次执行的运行目录 .tmp/<uuid>/runs/<runId>/（FR-231），返回它的绝对路径。
+// 没有设置工作区布局时返回空串（兼容模式不建目录）。创建失败不阻止执行：
+// agent 仍可以用系统默认的临时目录，只是这次的缓存不会被 TGW 的清理统计到。
+func (s *Scheduler) prepareRunDir(t *model.Task, runID string) string {
+	l := s.opts.Layout
+	if l == nil || runID == "" {
+		return ""
+	}
+	uuid := ""
+	if t.ProjectID != nil {
+		p, err := s.store.GetProject(context.Background(), *t.ProjectID)
+		if err == nil {
+			uuid = p.UUID
+		} else if !errors.Is(err, store.ErrNotFound) {
+			slogErr("读取项目失败，运行目录落在 _unassigned", "project", *t.ProjectID, "err", err)
+		}
+	}
+	_, _, tmpDir := projectDirs(l, uuid)
+	dir := filepath.Join(tmpDir, "runs", runID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		slogErr("创建运行目录失败，本次执行使用系统默认临时目录", "dir", dir, "err", err)
+		return ""
+	}
+	return dir
 }
 
 func deref(p *string) string {
@@ -262,8 +329,9 @@ func deref(p *string) string {
 	return *p
 }
 
-// launch 启动一次执行：读 agent 与两档配置 → 写库（queued → running、新建 task_runs）→ 起进程 →
-// 起读进程的 goroutine。RunID 在写库时生成，随后放进环境变量随每个请求进入网关。
+// launch 启动一次执行：读 agent 与两档配置 → 写库（queued → running、新建 task_runs）→ 建运行目录 →
+// 起进程 → 起读进程的 goroutine。RunID 在写库时生成，随后放进环境变量随每个请求进入网关，
+// 也是运行目录名的最后一段（.tmp/<uuid>/runs/<runId>/，v0.3）。
 //
 // 写库之后进程若起不来，任务已经处于 running、执行记录已建：这里自己结束它（规格边界情况
 // 「agent 进程启动失败」按其他失败处理），不留一个没有进程的 running 任务。
@@ -273,13 +341,14 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	if err != nil {
 		return err
 	}
-	in, err := s.buildRun(t, prof)
-	if err != nil {
-		return err
-	}
 	ad, ok := s.pickAdapter(prof.Kind)
 	if !ok {
 		return ErrNoAgent
+	}
+	// 适配器的输入要在写库之前备好：任务一变成 running，配置目录就必须已经就绪
+	in, err := s.buildRun(t, prof)
+	if err != nil {
+		return err
 	}
 	// 开始新的执行时检查规格文档是否被修改过（tasks.md T161；US5 场景 9）。发现被修改只记录不打断。
 	s.checkSpecModified(ctx, t)
@@ -291,6 +360,12 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 		return err
 	}
 	in.RunID = run.RunID
+	// 运行目录的名字里有 RunID，所以只能在写库之后建；项目环境变量指向它（v0.3，FR-231）
+	runDir := s.prepareRunDir(t, run.RunID)
+	if runDir != "" {
+		s.trackRunDir(runDir, t.ID)
+	}
+	s.attachRunEnv(&in, t, runDir)
 	args, env, stdin := ad.Build(in)
 	// 环境变量在父进程环境的基础上追加由 taskexec.Start 负责，这里只给适配器要设置的项
 	spec := taskexec.Spec{Exe: in.ExePath, Args: args, Cwd: t.Cwd, Env: env, Stdin: stdin}
@@ -298,7 +373,7 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	proc, err := s.startFn(ctx, spec)
 	if err != nil {
 		// 进程没起来：任务已是 running、执行记录已建，这里按「agent 无法启动」结束这次执行
-		s.conclude(t, run, classify(classifyInput{StartError: err.Error()}), finishExtra{})
+		s.conclude(t, run, classify(classifyInput{StartError: err.Error()}), finishExtra{runDir: runDir})
 		// 任务已回到排队（还有自动重试机会时），但本轮挑选用的是启动前的排队列表、不会重来，
 		// 也没有别的事件会唤醒循环：请求再跑一轮，由它决定是否重试。
 		// 如果本轮已经为同一个任务失败过（连续起不来），conclude 已把它转为失败，再跑一轮也无事发生。
@@ -313,6 +388,7 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 		proc:   proc,
 		parser: ad.NewOutput(),
 		buf:    newRing(s.tailLine),
+		runDir: runDir,
 	}
 	if prof.MaxRunMS != nil && *prof.MaxRunMS > 0 {
 		d := s.clock.Now() + *prof.MaxRunMS

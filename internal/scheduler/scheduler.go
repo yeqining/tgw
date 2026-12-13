@@ -110,6 +110,45 @@ type Scheduler struct {
 	shuttingDown bool
 	// pendingTicks 是等回执的 Tick（回执在一轮调度跑完后发，见 loop.replyTicks）。
 	pendingTicks []chan reply
+
+	// runDirMu 保护 runDirs。runDirs 是执行中任务的运行目录（绝对路径 → 任务编号）的副本，
+	// 供 ActiveRunDirs 在循环之外读取（.tmp 清理要跳过它们，FR-225）。
+	// s.running 只属于循环 goroutine，接口线程不能碰，所以另记一份带锁的。
+	runDirMu sync.Mutex
+	runDirs  map[string]int64
+}
+
+// ActiveRunDirs 返回此刻执行中的任务所占用的运行目录（.tmp/<uuid>/runs/<runId>/）。
+// .tmp 清理必须跳过这些目录：它们正被 agent 进程占用，误删会让运行中的任务出错（FR-225）。
+// 没有设置工作区布局（兼容模式）或没有执行中的任务时返回 nil。任何 goroutine 都可以调用。
+func (s *Scheduler) ActiveRunDirs() []string {
+	s.runDirMu.Lock()
+	defer s.runDirMu.Unlock()
+	if len(s.runDirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.runDirs))
+	for d := range s.runDirs {
+		out = append(out, d)
+	}
+	return out
+}
+
+// trackRunDir 记下一个执行中的任务的运行目录。
+func (s *Scheduler) trackRunDir(dir string, taskID int64) {
+	s.runDirMu.Lock()
+	s.runDirs[dir] = taskID
+	s.runDirMu.Unlock()
+}
+
+// untrackRunDir 在进程退出报告处理后忘掉它的运行目录。
+func (s *Scheduler) untrackRunDir(dir string) {
+	if dir == "" {
+		return
+	}
+	s.runDirMu.Lock()
+	delete(s.runDirs, dir)
+	s.runDirMu.Unlock()
 }
 
 // runningTask 是一个执行中的任务。
@@ -129,6 +168,8 @@ type runningTask struct {
 	wasBlocked bool
 	// exited 表示进程退出的报告已经处理过（以第一次为准）。
 	exited bool
+	// runDir 是这次执行的运行目录（.tmp/<uuid>/runs/<runId>/）；没有设置工作区布局时为空。
+	runDir string
 }
 
 // 调度器主动终止进程的原因。
@@ -200,6 +241,7 @@ func New(o Options) *Scheduler {
 		nextWake:     -1,
 		quotaEntered: make(map[int64]time.Duration),
 		specModTime:  make(map[int64]time.Time),
+		runDirs:      make(map[string]int64),
 	}
 }
 

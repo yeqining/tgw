@@ -21,6 +21,9 @@ func (s *Scheduler) finish(taskID int64) {
 	}
 	rt.exited = true
 	delete(s.running, taskID)
+	// 进程已退出：它的运行目录不再算「执行中」，.tmp 清理不必再跳过它。
+	// 目录本身先留着（里面的文件可能要进归档），收尾时再清（见 afterRun）。
+	s.untrackRunDir(rt.runDir)
 	ctx := context.Background()
 
 	tail := model.MaskKeyInText(rt.buf.String())
@@ -54,6 +57,7 @@ func (s *Scheduler) finish(taskID int64) {
 		wasBlocked: rt.wasBlocked,
 		sessionID:  sid,
 		stopped:    rt.stop != "",
+		runDir:     rt.runDir,
 	})
 	s.busyDone()
 	s.maybeFinishShutdown()
@@ -90,6 +94,8 @@ type finishExtra struct {
 	sessionID string
 	// stopped 为真表示进程是被调度器终止的（暂停、让路、重启、超时），不是自己退出的。
 	stopped bool
+	// runDir 是这次执行的运行目录；空串表示没有建（兼容模式或创建失败）。
+	runDir string
 }
 
 // conclude 按判定结果迁移任务并写完执行记录。无论进程有没有起来都走这里。
@@ -177,6 +183,7 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		return
 	}
 	s.notify(t.ID)
+	s.afterRun(t, run, next, reason, ex)
 
 	if next == model.TaskDone || next == model.TaskCancelled {
 		s.forgetSpecBaseline(t.ID)
