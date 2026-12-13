@@ -709,7 +709,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         onCancel={() => setGenOpen(false)}
         onOk={() => genForm.submit()}
         width={600}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form<GenSpecFormValues>
           layout="vertical"
@@ -748,7 +748,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         onCancel={() => setImportOpen(false)}
         onOk={() => importForm.submit()}
         width={560}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form<ImportSpecFormValues> layout="vertical" form={importForm} onFinish={handleImportSpec}>
           {project.inspectFull.specs.length > 0 && (
@@ -794,7 +794,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         onCancel={() => setDraftModalOpen(false)}
         onOk={() => draftForm.submit()}
         width={600}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form<DraftFormValues> layout="vertical" form={draftForm} onFinish={handleSaveDraft}>
           <Form.Item name="title" label="草稿标题" rules={[{ required: true, whitespace: true, message: '请填写标题' }]}>

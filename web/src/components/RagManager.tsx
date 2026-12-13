@@ -342,7 +342,7 @@ export function RagManager({ projectId = null, title, hint }: Props) {
         onCancel={() => setCreateOpen(false)}
         onOk={() => createForm.submit()}
         width={640}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form<CreateFormValues> layout="vertical" form={createForm} onFinish={handleCreate}>
           <Form.Item

@@ -28,7 +28,7 @@ interface Props {
 
 export function ProjectFormDrawer({ open, editing = null, agents, onClose, onSaved }: Props) {
   return (
-    <Drawer open={open} onClose={onClose} width={580} title={editing ? `编辑项目：${editing.name}` : '新建项目'} destroyOnClose>
+    <Drawer open={open} onClose={onClose} width={580} title={editing ? `编辑项目：${editing.name}` : '新建项目'} destroyOnHidden>
       {open && <ProjectFormBody editing={editing} agents={agents} onClose={onClose} onSaved={onSaved} />}
     </Drawer>
   );
@@ -141,13 +141,18 @@ function ProjectFormBody({
       {saveErr && <Alert type="error" showIcon style={{ marginBottom: 16 }} message="保存失败" description={saveErr} />}
 
       <Form.Item
-        name="cwd"
         label="本地工程目录"
-        rules={[{ required: true, whitespace: true, message: '请填写本地工程目录的绝对路径' }]}
+        required
         extra="必须是本机已存在的目录。点击「探测目录」可检查 AGENTS.md、.specify 与已有 specs/ 规范。"
       >
         <Space.Compact style={{ width: '100%' }}>
-          <Input placeholder="例如 D:\code\my-app" autoComplete="off" className="mono" />
+          <Form.Item
+            name="cwd"
+            noStyle
+            rules={[{ required: true, whitespace: true, message: '请填写本地工程目录的绝对路径' }]}
+          >
+            <Input aria-label="本地工程目录" placeholder="例如 D:\code\my-app" autoComplete="off" className="mono" />
+          </Form.Item>
           <Button loading={inspecting} onClick={() => void handleInspect()}>
             探测目录
           </Button>
