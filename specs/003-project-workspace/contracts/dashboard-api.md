@@ -1,0 +1,77 @@
+# 接口契约：项目工作区、Spec 闭环与系统配置（v0.3）
+
+**Date**: 2026-12-13 | 沿用 v0.1/v0.2 既有鉴权与防护约定：全部非只读请求（POST/PUT/PATCH/DELETE）必须带 `X-TGW-Session` 请求头并通过 Host/Origin 校验。
+
+## 1. 项目接口（`/api/projects`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `POST /api/projects/inspect` | 探测本地目录 `{ "cwd": "..." }` → 返回 `{ "exists", "isDir", "normalizedCwd", "hasAgentsMd", "agentsMdPath", "hasSpecify", "specs": [...] }` |
+| `GET /api/projects` | 项目列表（附运行中任务数、任务总数、草稿数、记忆文件数、知识库文档数、`.tmp` 占用字节数、目录探测摘要） |
+| `POST /api/projects` | 创建项目 `{ "name", "cwd", "description", "defaultAgentId", "defaultPriority", "maxConcurrent", "defaultPrompt" }` → 201，自动生成 UUID 并初始化 `.tgw/memory/<uuid>/`、`.tgw/rag/<uuid>/`、`.tmp/<uuid>/` |
+| `GET /api/projects/{id}` | 项目详情（含目录探测、统计、最新规范列表与默认配置） |
+| `PATCH /api/projects/{id}` | 更新项目配置（名称、工作目录、默认 agent、默认优先级、并发上限、默认补充提示词、描述） |
+| `DELETE /api/projects/{id}` | 删除项目（若有未终态任务返回 409 `project_has_active_tasks`；可选 `?cleanTmp=1` 一并清理该项目的 `.tmp/<uuid>/`） |
+
+## 2. Spec Kit 三步闭环接口（`/api/projects/{id}/specs`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/projects/{id}/specs` | 列出该项目的全部规范会话（最新在前） |
+| `POST /api/projects/{id}/specs` | 创建规范会话：`mode: "generate"`（必填 `title`、`requirement`，可选 `agentId`，后台递交 `spec_gen` 任务，202 返回会话与 `genTaskId`）；或 `mode: "import"`（必填 `specPath`，直接导入已有规范进入 `reviewing`，201 返回） |
+| `GET /api/projects/{id}/specs/{specId}` | 规范详情，包含实时读取的 `files`（`spec.md`、`plan.md`、`tasks.md` 路径与正文预览）及关联生成任务状态 |
+| `POST /api/projects/{id}/specs/{specId}/revise` | 修订规范 `{ "feedback": "...", "agentId": ... }` → 续接原会话递交 `spec_revise` 任务（202），状态切为 `revising` |
+| `POST /api/projects/{id}/specs/{specId}/confirm` | 确认规范：校验 `spec.md` 存在，将状态置为 `confirmed` 并记录确认时间与文件 mtime 指纹（200） |
+| `POST /api/projects/{id}/specs/{specId}/generate-queue` | 仅 `confirmed` 状态允许（否则 409 `spec_not_confirmed`）；按 `tasks.md` 阶段拆解（或 `spec.md` 兜底）生成草稿队列写入 `task_drafts`（201 返回草稿列表） |
+
+## 3. 草稿任务队列接口（`/api/projects/{id}/drafts`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/projects/{id}/drafts` | 获取项目草稿列表（可选 `?status=draft` 或 `?specSessionId=...`，按 `sortOrder, id` 升序） |
+| `POST /api/projects/{id}/drafts` | 新增单条草稿 `{ "title", "prompt", "priority", "agentId", "specSessionId", "specPath", "noSpec" }` |
+| `PATCH /api/projects/{id}/drafts/{draftId}` | 编辑草稿（仅 `draft` 状态允许修改） |
+| `DELETE /api/projects/{id}/drafts/{draftId}` | 删除草稿 |
+| `POST /api/projects/{id}/drafts/reorder` | 调整顺序 `{ "ids": [3, 1, 2] }` |
+| `POST /api/projects/{id}/drafts/dispatch` | **开始调度**：`{ "draftIds": [...] }`（空则调度该项目全部待调度草稿），逐条经 `PrepareSubmit` 校验并递交调度器入队，返回创建的正式任务列表（202） |
+
+## 4. 任务附件接口（大图片/大文件入 `.tmp`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/projects/{id}/attachments` | 列出项目下附件（支持 `?draftId=`、`?taskId=` 筛选，返回是否存在于磁盘 `existsOnDisk`） |
+| `POST /api/projects/{id}/attachments` | `multipart/form-data` 上传文件（字段 `file`，可选 `draftId`/`taskId`），上限 50MB，落盘 `.tmp/<uuid>/attachments/` |
+| `DELETE /api/projects/{id}/attachments/{attId}` | 删除附件记录及 `.tmp` 中对应文件 |
+| `POST /api/tasks`（扩展） | 请求体新增可选 `projectId`、`attachmentIds`（或自由上传后绑定）；未指定 `cwd`/`agentId`/`priority` 时按项目默认补全 |
+| `GET /api/tasks`（扩展） | 新增 `?projectId=` 筛选；任务对象新增 `projectId`、`projectName`、`specSessionId`、`taskKind` |
+
+## 5. 项目记忆接口（`.tgw/memory/<uuid>/`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/projects/{id}/memory` | 返回项目 `MEMORY.md` 全文、目录路径，以及 `tasks/` 下全部归档文件清单（文件名、大小、修改时间） |
+| `PUT /api/projects/{id}/memory` | 保存编辑后的 `MEMORY.md`（服务端自动脱敏 Key 明文） |
+| `GET /api/projects/{id}/memory/files/{name}` | 读取单份任务记忆归档文件正文（仅限 `tasks/` 下的 `.md` 文件） |
+
+## 6. 本地知识库 RAG 接口（`.tgw/rag/` + FTS5）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/rag/documents` | 列出知识库文档（`?projectId=123` 查项目库，`?scope=global` 查全局库，不传或 `all` 查全部；默认含预览摘要） |
+| `POST /api/rag/documents` | 新增文档：支持 JSON `{ "projectId", "title", "fileName", "content" }` 或 `multipart/form-data`（字段 `file`、`projectId`、`title`），上限 5MB UTF-8 文本；落盘并同步 FTS5 |
+| `GET /api/rag/documents/{docId}` | 获取文档完整正文与元信息 |
+| `DELETE /api/rag/documents/{docId}` | 删除文档磁盘文件、数据库记录与 FTS5 索引 |
+| `GET /api/rag/search` | 全文检索 `?q=...&projectId=...&includeGlobal=1`；返回命中文档、高亮片段与归属项目 |
+
+## 7. 系统配置与 `.tmp` 缓存清理接口（`/api/system/*`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/system/storage` | 返回：`tgwDir`、`tmpDir`、各功能子目录列表（`key`/`label`/`path`/`hidden`/`sizeBytes`/`fileCount`）、`projects`（各项目 `.tmp` 占用、名称、UUID、活跃运行数）、`unassignedTmp`、`totalTgwBytes`、`totalTmpBytes`、`migratedFrom`、`dataDirOverridden`、`pendingTgwDir`、`restartRequired` |
+| `PUT /api/system/storage` | 修改路径 `{ "tgwDir": "...", "tmpDir": "..." }`：当 `--data-dir` 覆盖时返回 409 说明由启动参数接管；否则 `.tmp` 立即生效并更新引导文件，`.tgw` 写入引导文件并置 `restartRequired = true` |
+| `POST /api/system/cache/clean` | 清理 `.tmp` 缓存：`{ "projectId": 123 }` 或 `{ "all": true }` 或 `{ "unassigned": true }`；跳过运行中任务目录，返回 `{ "freedBytes", "deletedFiles", "skippedActive" }` |
+| `GET /api/session`（扩展） | `restartRequired` 同时覆盖「监听地址变更」与「`.tgw` 根目录变更」，并新增 `restartReasons: string[]` |
+
+## 8. SSE 推送事件扩展
+- `projects.changed`：项目、规范会话、草稿队列、记忆、知识库发生变更时推送。
+- `system.changed`：系统路径配置或 `.tmp` 缓存清理后推送。

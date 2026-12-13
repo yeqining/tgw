@@ -1,0 +1,48 @@
+# 任务清单：项目工作区、Spec Kit 闭环与系统目录配置（v0.3）
+
+**Feature**: `specs/003-project-workspace/` | **Branch**: `v0.3` | **Created**: 2026-12-13
+
+## Phase 1: 规格与基础设施（目录布局 + 隐藏属性 + 旧数据迁移）
+
+- [x] T201 撰写 `specs/003-project-workspace/` 完整规格文档（`spec.md`、`data-model.md`、`plan.md`、`contracts/dashboard-api.md`、`tasks.md`）
+- [ ] T202 [Test] `internal/workspace/layout_test.go`：先写测试覆盖默认 `.tgw` / `.tmp` 目录生成、Windows `FILE_ATTRIBUTE_HIDDEN` 属性、引导文件 `.tgw-bootstrap.json` 读写、旧 `./data/tgw.db` 自动复制迁移（保留原目录）、`--data-dir` 兼容模式与路径穿越防护
+- [ ] T203 [Impl] 实现 `internal/workspace/layout.go`、`hidden_windows.go`、`hidden_other.go`、`migrate.go`、`safepath.go`
+- [ ] T204 [Test] `internal/workspace/cleanup_test.go`：先写测试覆盖目录磁盘占用统计、按项目清理 `.tmp`、全量清理 `.tmp`、以及跳过运行中任务目录的保护
+- [ ] T205 [Impl] 实现 `internal/workspace/cleanup.go`（`DirStats`、`ProjectTmpUsage`、`CleanTmp`）
+- [ ] T206 [Impl] 接入 `cmd/tgw/main.go` 与 `cmd/tgw/logging.go`：启动时初始化 `workspace.Layout`（默认 `.tgw` / `.tmp`，`--data-dir` 保持兼容），将日志放 `.tgw/logs/`、库与主密钥放 `.tgw/db/`
+
+## Phase 2: 数据模型与存储层（迁移 `005_workspace.sql` + FTS5）
+
+- [ ] T207 [Impl] 新增 `internal/model/project.go`（`Project`、`ProjectSpec`、`TaskDraft`、`TaskAttachment`、`RAGDocument`、`RAGSearchHit`、`StorageStatus` 及校验逻辑），并在 `internal/model/task.go` 扩展 `ProjectID`/`SpecSessionID`/`TaskKind`
+- [ ] T208 [Impl] 新增 `internal/store/migrations/005_workspace.sql`（5 张新表 + `rag_fts` FTS5 `trigram` 虚拟表 + `tasks` 新增 3 列）
+- [ ] T209 [Test] `internal/store/workspace_test.go`：先写测试覆盖 004→005 无损迁移、项目 CRUD 与唯一性约束、规范会话状态流转、草稿排序与转正、附件记录、以及 FTS5 中英文全文检索（长词与 1–2 字短词降级）
+- [ ] T210 [Impl] 实现 `internal/store/projects.go`、`specs.go`、`drafts.go`、`attachments.go`、`rag.go`，并更新 `internal/store/tasks.go` 与 `tasks_list.go` 支持 `project_id`/`spec_session_id`/`task_kind`
+
+## Phase 3: 记忆归档、RAG 文件管理与 Spec Kit 解析引擎
+
+- [ ] T211 [Test] `internal/workspace/memory_test.go` & `specparse_test.go`：先写测试覆盖脱敏记忆归档（`sk-tgw-...` 掩码）、`MEMORY.md` 索引更新与精简抽取、项目目录探测（`AGENTS.md`/`.specify`/`specs`）、Spec Kit 提示词模板、以及 `tasks.md` 按 Phase/User Story 自动拆解草稿
+- [ ] T212 [Impl] 实现 `internal/workspace/memory.go`、`rag.go`、`specparse.go`
+
+## Phase 4: 调度器、agent 适配器与 CLI 扩展
+
+- [ ] T213 [Test] `internal/scheduler/project_test.go`：先写测试覆盖项目并发上限（默认 1 串行、不同项目并行）、按项目继承配置与自动注入记忆/RAG/附件路径、运行临时目录与环境变量注入、`ActiveRunDirs` 追踪、以及任务终态记忆归档与规范生成/修订回调
+- [ ] T214 [Impl] 扩展 `internal/agent`（`Run.ExtraEnv` 透传）与 `internal/scheduler`（`pick.go`、`submit.go`、`prompt.go`、`finish.go`、`scheduler.go`）
+- [ ] T215 [Test & Impl] 扩展 `internal/cli`：`tgw task submit` 支持 `--project` 并自动按当前目录匹配已登记项目，补充单元测试
+
+## Phase 5: 看板后端接口与全链路集成测试
+
+- [ ] T216 [Impl] `internal/admin` 实现项目与目录探测接口（`projects.go`）、Spec Kit 三步闭环接口（`specs.go`）、草稿队列与一键调度接口（`drafts.go`）
+- [ ] T217 [Impl] `internal/admin` 实现附件上传/删除（`attachments.go`）、项目记忆读写（`memory.go`）、本地知识库 RAG 与 FTS5 搜索（`rag.go`）、系统配置与 `.tmp` 清理（`system.go`），扩展 `api.go`、`stream.go`、`tasks_actions.go`、`tasks_views.go`
+- [ ] T218 [Test] `tests/integration/v3_workspace_test.go`：端到端集成测试覆盖 SC-201 到 SC-208（项目并发、Spec 三步闭环、记忆脱敏与跨任务注入、附件入 `.tmp` 与清理保护、RAG 检索、系统配置路径切换、跨站防护、密钥零泄露）
+
+## Phase 6: 前端看板（项目工作台 + 系统配置 + 测试）
+
+- [ ] T219 [Impl] 新增前端 API 层 `web/src/api/projects.ts`、`web/src/api/system.ts` 及类型定义，在 `App.tsx` 增加左侧「项目」与「系统配置」菜单与路由及重启提示横幅
+- [ ] T220 [Impl] 实现「项目」列表页 `web/src/pages/Projects.tsx` 与项目详情工作台 `web/src/pages/ProjectDetail.tsx`（规范与队列三步闭环、任务、记忆、知识库、项目设置 5 个页签）
+- [ ] T221 [Impl] 实现「系统配置」页 `web/src/pages/SystemConfig.tsx`（目录总览、隐藏属性、路径自定义、全局知识库、按项目 `.tmp` 占用与清理），增强 `Tasks.tsx` 与 `TaskSubmitDrawer.tsx`（按项目筛选/创建、附件上传）
+- [ ] T222 [Test] 新增前端组件测试 `projects.test.tsx`、`systemConfig.test.tsx`，扩展 Playwright e2e 覆盖项目工作台与系统配置页
+
+## Phase 7: 收尾、文档、全量验证与打包交付
+
+- [ ] T223 版本号升级为 `0.3.0`（`cmd/tgw/main.go`），更新 `README.md`、`AGENTS.md` 与 `specs/003-project-workspace/checklists/requirements.md`
+- [ ] T224 零缓存运行全量 `scripts/check.ps1 -WithDrill`、构建 `tgw.exe`、运行 Edge Playwright e2e，确认全部通过并勾选全部任务后交付 `tgw.exe`
