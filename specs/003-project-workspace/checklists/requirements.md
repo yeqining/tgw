@@ -1,6 +1,6 @@
 # 规格质量清单：项目工作区、Spec Kit 闭环与系统目录配置（v0.3）
 
-**Purpose**: 实现之后，逐条核对 [spec.md](../spec.md) 的功能需求 FR-201 至 FR-236 与成功标准 SC-201 至 SC-210 是否被验证过、证据在哪里
+**Purpose**: 实现之后，逐条核对 [spec.md](../spec.md) 的功能需求 FR-201 至 FR-248 与成功标准 SC-201 至 SC-214 是否被验证过、证据在哪里
 **Created**: 2026-12-14（任务 T223）
 **Feature**: [spec.md](../spec.md)
 
@@ -50,9 +50,9 @@
 - [x] **FR-218 Windows 隐藏属性** — 测试 `workspace.TestLayoutHiddenOnWindows`；集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`（`.tgw` 与 `.tmp` 实测带 `FILE_ATTRIBUTE_HIDDEN`）；演练 `TestV3DrillDefaultLayoutMigrationAndRestart`（真进程验证两目录隐藏属性）；看板 `systemConfig.test.tsx`「展示 .tgw/.tmp 隐藏属性、子目录占用、旧数据迁移提示与运行中任务自动跳过提示」
 - [x] **FR-219 旧 `./data` 无损迁移** — 测试 `workspace.TestMigrateLegacyData`、`workspace.TestMigrateLegacyDataRollbackOnPartialFailure`（中途失败自动回滚，不留半迁移状态）；集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`（历史记录保留、原目录完好）；演练 `TestV3DrillDefaultLayoutMigrationAndRestart`（真进程旧版 `--data-dir` 写库后默认重启无损迁移、原 `data/` 完好）
 - [x] **FR-220 兼容布局** — 测试 `workspace.TestLayoutCompat`、`cmd/tgw.TestResolveLayoutCompatByFlag`、`TestResolveLayoutCompatByEnv`、`cli.TestResolveEndpointLegacyDataDirStillWins`、`TestResolveEndpointDefaultLayout`、`TestResolveEndpointBootstrapLayout`、`TestResolveEndpointDefaultLayoutMissingDB`
-- [x] **FR-221 「系统配置」菜单** — 看板菜单与路由 `/system`（`App.tsx`）；端到端 `web/e2e/projects.spec.ts`（单独运行：点菜单后地址为 `/system`）。**组件测试用的是内存路由，菜单本身只由端到端覆盖**
+- [x] **FR-221 「系统配置」菜单**（已被 FR-237 取代，见 E 节） — 看板菜单与路由 `/system`（`App.tsx`）；端到端 `web/e2e/projects.spec.ts`（单独运行：点菜单后地址为 `/system`）。**组件测试用的是内存路由，菜单本身只由端到端覆盖**。合并后独立菜单不复存在，`/system` 只作为重定向保留；现状由 FR-237 的证据覆盖
 - [x] **FR-222 存储概况接口** — 集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`（目录、字节数、文件数、迁移来源）；看板 `systemConfig.test.tsx`「展示 .tgw/.tmp 隐藏属性、子目录占用、旧数据迁移提示与运行中任务自动跳过提示」
-- [x] **FR-223 修改目录路径** — 测试 `workspace.TestBootstrapRoundTrip`、`TestLayoutFromBootstrap`、`cli.TestResolveEndpointBootstrapLayout`；集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`（`.tmp` 立即生效、`.tgw` 重启生效、`session.restartReasons`）、`TestV3PutStorageAtomicOnTgwFailure`（`.tgw` 失败时不提前改动 `.tmp`）；演练 `TestV3DrillDefaultLayoutMigrationAndRestart`（真进程改 `.tmp` 即时生效 + 改 `.tgw` 杀进程重启后新目录实际落库/密钥/日志并清除 `restartRequired`）；看板 `systemConfig.test.tsx`「保存自定义目录路径后，.tgw 修改提示需重启，.tmp 立即生效」「启动参数覆盖目录时，路径输入框与保存按钮处于禁用状态」
+- [x] **FR-223 修改目录路径** — 测试 `workspace.TestBootstrapRoundTrip`、`TestLayoutFromBootstrap`、`cli.TestResolveEndpointBootstrapLayout`；集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`（`.tmp` 立即生效、`.tgw` 重启生效、`session.restartReasons`）、`TestV3PutStorageAtomicOnTgwFailure`（`.tgw` 失败时不提前改动 `.tmp`）；演练 `TestV3DrillDefaultLayoutMigrationAndRestart`（真进程改 `.tmp` 即时生效 + 改 `.tgw` 杀进程重启后新目录实际落库/密钥/日志并清除 `restartRequired`）；看板 `systemConfig.test.tsx`「保存自定义目录路径后，.tgw 修改提示需重启，.tmp 立即生效」「启动参数覆盖目录时，路径无法修改，「修改目录路径」按钮禁用」
 - [x] **FR-224 按项目统计 `.tmp` 占用** — 测试 `workspace.TestProjectTmpUsage`、`TestDirStats`；集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`；看板 `systemConfig.test.tsx`「展示 .tgw/.tmp 隐藏属性、子目录占用、旧数据迁移提示与运行中任务自动跳过提示」
 - [x] **FR-225 安全清理 `.tmp`** — 测试 `workspace.TestCleanTmpSkipsActive`、`TestCleanTmpAll`；集成 `TestV3SC203SC204SC205StorageMigrationAndSafeClean`（释放字节数准确、运行中目录未删）、`TestV3SC206SC207MemoryAttachmentsAndMasking`（清理后附件消失、记忆完好）；看板 `systemConfig.test.tsx`「支持按项目清理 .tmp 缓存与一键清理全部缓存」；端到端 `web/e2e/projects.spec.ts`（单独运行：清理后提示释放字节数，记忆页签内容仍在）
 - [x] **FR-226 受跨站防护约束** — 集成 `TestV3SC208RAGSearchAndCSRFGuard`（4 个写接口无令牌返回 401）；端到端 `web/e2e/dashboard.spec.ts`「看板的管理操作只接受看板页面自己的请求（规格 FR-058）」（单独运行）
@@ -70,6 +70,23 @@
 - [x] **FR-235 删除文档同步清理** — 测试 `admin.TestRAGFileScopeNeverFallsBackToGlobal`（项目已删时按 `relPath` 首段定位文件，绝不回落 `global` 误删全局文档）；集成 `TestV3SC208RAGSearchAndCSRFGuard`（删除后不再命中、磁盘文件已删）
 - [x] **FR-236 v0.1 与 v0.2 全部兼容** — 测试 `store.TestMigration005KeepsV02Tasks`；演练 `TestV2DrillCLI`（含 `tgw --version` 断言已更新为 `tgw 0.3.0`）与 `tests/drill` 全量；v0.1、v0.2 的单元与集成测试随 `check.ps1` 全量通过（见 Notes）
 
+### E. 设置页合并与知识库语义检索（FR-237 ~ FR-248）
+
+本节随 Phase 9 逐个任务补充。尚未实现的需求保持 `[ ]`，不留空泛的勾。
+
+- [x] **FR-237 合并为「系统设置」** — 看板 `settings.test.tsx`「系统配置的内容追加在设置表单下方（FR-237）」（四块内容都在，且按目录总览 → 自定义路径 → 缓存清理 → 全局知识库的顺序排在设置表单之后）；原系统配置的 5 个行为用例改为渲染整页 `Settings` 后原样通过（`systemConfig.test.tsx`）；端到端 `web/e2e/projects.spec.ts`（Edge，真实浏览器：点「系统设置」菜单后地址为 `/settings`，目录总览排在「保存设置」之后，直接打开 `/system` 落到 `/settings`）。**组件测试用的是内存路由，菜单本身与 `/system` 重定向只由端到端覆盖**
+- [x] **FR-245 合并后既有行为不变** — 设置表单原有的 10 个用例未改动断言、全部通过（`settings.test.tsx`，`beforeEach` 只多了两条页面加载时的 mock）；端到端 `web/e2e/projects.spec.ts` 在合并后的页面上清理 `.tmp`、新建并检索全局知识库。检索接口的向后兼容部分（未配置嵌入模型时返回结构不变）留待 T233 实现，届时在此补证据
+- [ ] **FR-238 嵌入模型配置** — 未实现（T233、T234）
+- [ ] **FR-239 父子分块** — 未实现（T231）
+- [ ] **FR-240 向量存储与检索** — 未实现（T231、T232）
+- [ ] **FR-241 混合检索与降级** — 未实现（T233）
+- [ ] **FR-242 入库的原子性与反馈** — 未实现（T232、T234）
+- [ ] **FR-243 重新索引** — 未实现（T233、T234）
+- [ ] **FR-244 连接测试** — 未实现（T233）
+- [ ] **FR-246 重排模型配置** — 未实现（T233、T234）
+- [ ] **FR-247 重排流程** — 未实现（T233）
+- [ ] **FR-248 检索流程闭环** — 未实现（T233、T234）
+
 ## 二、成功标准
 
 | 成功标准 | 结果 | 证据与实测 |
@@ -84,6 +101,10 @@
 | SC-208 RAG 本地全文检索 | [x] 通过 | 单元 `TestRAGFullTextSearch`、`TestRAGSearchSnippetHighlight`；集成 `TestV3SC208RAGSearchAndCSRFGuard`、`TestV3RAGSameNameOverwrite`；演练 `TestV3DrillDefaultLayoutMigrationAndRestart`；看板与端到端 `mark.rag-hit-mark` 断言：中英文关键词（含 2 字与 ≥3 字长词）命中正确文档并高亮展示片段，删除后不再命中且磁盘文件已清理 |
 | SC-209 看板与端到端回归 | [x] 通过 | `scripts/check.ps1 -WithDrill` 零缓存全量：Go 全部包通过（`tests/drill` 625.3 秒、`tests/integration` 125.4 秒），看板 16 个测试文件 101 个用例通过；端到端 `web/e2e` 4 个用例通过（Edge，48.1 秒） |
 | SC-210 可执行文件交付 | [x] 通过 | `tgw --version` 输出 `tgw 0.3.0`；零缓存 `scripts/check.ps1 -WithDrill` 891.1 秒退出码 0；浏览器端到端 4/4 通过。构建记录见 [tasks.md](../tasks.md) 的 T224 与 Phase 8 |
+| SC-211 存小查大 | [ ] 未验证 | 未实现（Phase 9，T231 ~ T235） |
+| SC-212 未配置时零回归 | [~] 部分 | 合并页的部分已有证据：原 FTS5 检索的全部既有用例在合并后的页面上通过（看板 `systemConfig.test.tsx`「全局知识库支持新建文档并全文检索」、`projects.test.tsx`「记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG」；端到端 `web/e2e/projects.spec.ts` 的项目与全局检索）。语义检索尚未实现，「未配置嵌入模型时走原路径」这一半留待 T233 |
+| SC-213 检索延迟 | [ ] 未验证 | 未实现（Phase 9，T231 ~ T235） |
+| SC-214 重排提升准确性 | [ ] 未验证 | 未实现（Phase 9，T233、T235） |
 
 ## 三、与规格原文不一致、但没有改规格的地方
 

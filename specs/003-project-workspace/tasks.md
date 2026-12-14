@@ -58,7 +58,7 @@
 
 规格依据：`spec.md` E 节、`data-model.md` 2.5.1、`contracts/dashboard-api.md` 6.1、`plan.md` 2.1、选型实测见 `research/2026-12-14-vector-storage.md`。
 
-- [ ] T229 看板合并：导航「设置」与「系统配置」合并为「系统设置」；`SystemConfig.tsx` 的目录总览、自定义目录路径、`.tmp` 清理、全局知识库追加到 `Settings.tsx` 下方；`/system` 重定向到 `/settings`；更新 `App.tsx`、组件测试与 `web/e2e/projects.spec.ts` 的菜单名与路由
+- [x] T229 看板合并：导航「设置」与「系统配置」合并为「系统设置」；`SystemConfig.tsx` 的目录总览、自定义目录路径、`.tmp` 清理、全局知识库追加到 `Settings.tsx` 下方；`/system` 重定向到 `/settings`；更新 `App.tsx`、组件测试与 `web/e2e/projects.spec.ts` 的菜单名与路由
 - [ ] T230 迁移 `006_rag_vectors.sql`：`rag_chunks`、`rag_vectors`、`rag_index_state` 三张表与唯一约束；`model` 新增分块与索引状态类型及校验
 - [ ] T231 新增 `internal/ragvec`：父子分块器（父块拼回等于原文）、向量文件的 mmap 封装（unix / windows 两个文件）、槽位分配、余弦相似度、嵌入与重排 HTTP 客户端（超时、错误归类、Key 不入日志）
 - [ ] T232 存储层扩展 `rag.go`：文档增删改时同步维护分块与向量、索引状态、向量文件校验与重建、槽位失效与复用
@@ -89,3 +89,9 @@
     - `.\scripts\build.ps1` 重新构建 `tgw.exe`（`tgw 0.3.0`，大小 **28,618,752 字节 / 27.29 MB**，SHA256 `CF80B2482E9CBFA3C54173754612F9035C2C9E63798CB64988FC5435DF96990B`）；
     - 本机 Edge Playwright 端到端测试对着最新 `tgw.exe` 运行 **4/4 通过（48.1 秒）**；
     - 零缓存 `.\scripts\check.ps1 -WithDrill` 全量通过（**891.1 秒**，退出码 0；Go 全包通过含 `tests/drill` 625.3s 与 `tests/integration` 125.4s，看板 `eslint`/`prettier` 通过，`vitest` 16 个文件 101/101 通过）。
+- **Phase 9（T229）**：看板把「设置」与「系统配置」合并为「系统设置」（FR-237、FR-245）。
+  - **页面**：`App.tsx` 的菜单合并为一项「系统设置」，`/system` 用 `Navigate` 重定向到 `/settings`（收藏夹与旧链接不失效）；`Settings.tsx` 在设置表单下方渲染 `SystemConfig`，四块内容（目录总览、自定义路径、`.tmp` 清理、全局知识库）的组件、校验与提示原样保留。`SystemConfig` 用 `memo` 隔离——它与设置表单没有数据依赖，不隔离的话表单每次校验都会让三张表格与知识库跟着重算。
+  - **路径表单改为按需挂载**：合并后页面里有两个 antd `Form`，路径表单常驻时 `useForm` 实例在整页校验期间会被反复连接，且把带表单校验的用例拖慢 4 到 5 倍。改为点「修改目录路径」才挂载，值经 `initialValues` 在挂载那一刻灌入（antd 的 `useForm` 实例未连接到 `Form` 时调用 `setFieldsValue` 会一直等待），保存或取消后卸载。启动参数接管目录时按钮禁用、表单不挂载。
+  - **测试环境的一处真实缺陷（`web/src/test/setup.ts`）**：排查「清理缓存」用例超时时发现，jsdom 的 `getComputedStyle` 对每个元素都要把文档里全部样式规则逐条匹配（看板页面有 46 张样式表、2872 条规则），结果缓存还会被任何节点挂载整体作废；testing-library 的按角色查询要给页面上每个带该角色的元素各算一次无障碍名称，一次查询实测 **33~37 秒**。Popconfirm 的关闭延时只有 0.1 秒，确认框等不到被点击就自己关掉了——这才是用例超时的原因，之前靠加长超时只是在绕开它。现在 `getComputedStyle` 在计算时暂时清空文档的样式表列表（内联样式与 jsdom 的解析值照旧，组件测试从不依赖样式表算出的布局值），同一查询降到 **0.24 秒**；原先为对抗慢查询加的 110~120 秒超时全部撤回默认值。
+  - **用例本身的一处竞态**：清理进行中「一键清理」按钮带加载图标，按原名称查不到。原用例在第一次清理的请求刚返回、界面还没恢复时就同步取按钮，慢环境下被查询耗时掩盖。改为等行内「清理缓存」按钮重新可用后再做全量清理，并补一条对完成提示的断言。
+  - **验证（2026-12-14）**：`scripts/check.ps1` 全量通过（**292 秒**，退出码 0）：gofmt 无输出、`go vet` 通过、Go 23 个测试包全部 `ok`（`tests/integration` 113.5 秒），看板 `eslint` 与 `prettier` 通过、`vitest` **17 个文件 112/112 通过（63.9 秒）**；`.\scripts\build.ps1` 产出 `tgw.exe`（**28,626,944 字节 / 27.3 MB**，其中嵌入的看板产物已不含独立「系统配置」菜单）；本机 Edge Playwright 端到端 **4/4 通过（50.8 秒）**，`projects.spec.ts` 改为验证：点「系统设置」后地址为 `/settings`、目录总览排在「保存设置」之后、直接打开 `/system` 落到 `/settings`。提交：`64a01e4`（测试环境）、`a63360c`（页面合并与组件测试）、`4329a9c`（端到端）。
