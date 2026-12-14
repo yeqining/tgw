@@ -539,6 +539,11 @@ func TestV3SC211SC214ParentChildHybridAndRerank(t *testing.T) {
 	if longRankBefore < 0 {
 		t.Fatalf("SC-211：无共同关键词的长文未被语义检索命中：%+v", resHybrid.Results)
 	}
+	// SC-214 的前提：未重排时目标长文并不在第 1 位（干扰文档含精确词「回滚」，关键词与语义双命中的融合分更高）。
+	// 没有这条前提，「重排后仍排第 1」只能说明没有变差，证明不了重排提升了准确性。
+	if longRankBefore == 0 {
+		t.Fatalf("SC-214 前提不成立：未重排时目标长文已在第 1 位，重排无法体现提升：%+v", resHybrid.Results)
+	}
 
 	// 2. 配置重排模型，让假重排把含「核心恢复步骤」的子块排到第 1 位（SC-214、FR-247）
 	rerankSrv.setBoost("核心恢复步骤")
@@ -558,6 +563,7 @@ func TestV3SC211SC214ParentChildHybridAndRerank(t *testing.T) {
 	if len(resRerank.Results) == 0 || resRerank.Results[0].DocID != docLong.ID {
 		t.Fatalf("SC-214：重排后目标长文应排在第 1 位（重排前=%d），实际：%+v", longRankBefore, resRerank.Results)
 	}
+	t.Logf("SC-214 重排提升准确性：查询「%s」共 %d 条候选，目标长文重排前排第 %d 位，重排后排第 1 位", resRerank.Query, len(resRerank.Results), longRankBefore+1)
 	if resRerank.Results[0].Parent == nil || !strings.Contains(resRerank.Results[0].Parent.Content, "前置检查：确认备份快照") {
 		t.Errorf("FR-247：重排后返回给调用方的仍必须是完整父块")
 	}
