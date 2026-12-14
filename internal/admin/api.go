@@ -35,6 +35,9 @@ type API struct {
 	Clock  model.Clock
 	// Probe 执行立即检测；为空时该接口返回 503。
 	Probe ProbeFunc
+	// FetchModels 按接口地址、协议与凭据读取上游的模型列表（新增上游时使用，凭据来自表单）。
+	// 为空时该接口返回 503。
+	FetchModels func(ctx context.Context, target ModelsTarget) ([]string, error)
 	// EffectiveListen 返回当前进程实际监听的地址与端口（测试里替换它）。
 	EffectiveListen func() (string, int)
 	// ListenOverride 是启动参数对监听地址的覆盖（环境变量 TGW_LISTEN）。不为空时以它为准，
@@ -86,6 +89,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/upstreams/{id}/unpin", a.pin(false))
 	mux.HandleFunc("POST /api/upstreams/{id}/relist", a.relist)
 	mux.HandleFunc("POST /api/upstreams/{id}/probe", a.probe)
+	mux.HandleFunc("POST /api/upstreams/models", a.upstreamModels)
 
 	mux.HandleFunc("GET /api/groups", a.listGroups)
 	mux.HandleFunc("POST /api/groups", a.createGroup)

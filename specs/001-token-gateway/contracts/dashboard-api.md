@@ -77,6 +77,7 @@
 | `POST /api/upstreams/{id}/unpin` | 人工上架：解除人工下架，并把自动状态重置为在架、清零失败计数 |
 | `POST /api/upstreams/{id}/relist` | 对「需人工处理」的上游解除标记并上架 |
 | `POST /api/upstreams/{id}/probe` | 立即检测；同步返回探测结果 |
+| `POST /api/upstreams/models` | 读取上游的模型列表，供「能提供的模型」下拉选择；只读，不写库、不改变上游状态、不记入调用记录 |
 | `PATCH /api/upstreams/{id}` 的 `quotaRules` | 自定义配额耗尽规则随上游整体替换：提交完整的规则数组；规则的 `id` 为空表示新增 |
 
 上游对象的字段：
@@ -103,6 +104,8 @@
 `runtime` 里的最近请求结果由真实调用与主动探测共同更新（规格 FR-062）：`lastRequestAt` 是该次请求的结束时刻，`lastRequestOk` 表示是否成功，`lastRequestOutcome` 是结果类别（取值同调用记录里每次尝试的 `outcome`）。调用方请求错误、调用方断开，以及因阈值达到上限而没有发出的请求不更新它。上游从未被请求过时三个字段都是 `null`。
 
 新增上游的请求体：`name`、`baseUrl`、`protocol`、`credential`、`models` 必填，其余可选。修改时 `credential` 留空表示不修改；`connectTimeoutMs` 与 `responseTimeoutMs` 传 `0` 表示恢复全局默认。修改凭据或模型列表会清除 `needsManual` 并把该上游重新上架（Spec 状态迁移表）。`probe` 的响应：`{"ok": true, "status": 200, "durationMs": 0, "inputTokens": 0, "outputTokens": 0, "errorHint": null}`。
+
+`POST /api/upstreams/models` 的请求体：`baseUrl`、`protocol`、`credential`、`upstreamId` 都可选。新增上游时由表单给出 `baseUrl`、`protocol` 与 `credential`。编辑已有上游时给 `upstreamId`，接口地址、协议与凭据取已保存的值；表单里改过地址或协议时以表单为准，但此时**不会**把已保存的凭据发往新的地址，需要重新填写 `credential`。请求方法是 `GET /v1/models`（接口地址以版本段结尾时是 `/models`），鉴权头与转发推理请求时一致。响应：`{"models": ["glm-4.5-air", "glm-4.6"]}`，已去重并按字母顺序排序。读取失败返回 `422 invalid`，提示里说明上游返回的状态码或连接失败的原因，不含凭据明文；`upstreamId` 不存在返回 `404 not_found`。
 
 **接口地址怎么拼**（`baseUrl`）：它是厂商的 API 根地址，TGW 在后面接上协议端点。
 

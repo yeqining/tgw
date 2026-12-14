@@ -72,6 +72,9 @@ func New(t *testing.T) *Env {
 	prober := &probe.Prober{Store: st, Snap: holder, Health: hm, Engine: engine, Clock: clock, Shoot: gw.ProbeUpstream,
 		Notify: api.NotifyCall}
 	api.Probe = prober.Run
+	api.FetchModels = func(ctx context.Context, t admin.ModelsTarget) ([]string, error) {
+		return gw.FetchUpstreamModels(ctx, gateway.ModelsTarget{BaseURL: t.BaseURL, Protocol: t.Protocol, Credential: t.Credential})
+	}
 	if err := api.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}

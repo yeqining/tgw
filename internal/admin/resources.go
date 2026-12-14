@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 
 	"tgw/internal/model"
 	"tgw/internal/store"
@@ -394,4 +395,83 @@ func (a *API) probe(w http.ResponseWriter, r *http.Request) {
 	}
 	a.hub.publish("runtime.changed", `{"upstreamIds":[`+strconv.FormatInt(id, 10)+`]}`)
 	writeJSON(w, http.StatusOK, res)
+}
+
+// ModelsTarget 是读取上游模型列表所需的信息。凭据只在服务端使用，不记录、不下发。
+type ModelsTarget struct {
+	BaseURL    string
+	Protocol   model.Protocol
+	Credential string
+}
+
+// modelsReq 是 POST /api/upstreams/models 的请求体（contracts/dashboard-api.md 第 5 节）。
+// 新增上游时凭据取表单里填的；编辑已有上游时可以只给 id，由服务端取已保存的凭据。
+type modelsReq struct {
+	UpstreamID *int64          `json:"upstreamId"`
+	BaseURL    *string         `json:"baseUrl"`
+	Protocol   *model.Protocol `json:"protocol"`
+	Credential *string         `json:"credential"`
+}
+
+// upstreamModels 读取上游的模型列表，供「能提供的模型」下拉选择。这是一次只读请求，
+// 不写数据库、不改变上游状态，也不记入调用记录。
+func (a *API) upstreamModels(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[modelsReq](w, r)
+	if !ok {
+		return
+	}
+	if a.FetchModels == nil {
+		writeError(w, http.StatusServiceUnavailable, "no_models", "读取模型列表的功能不可用")
+		return
+	}
+	target := ModelsTarget{}
+	// 编辑已有上游：接口地址、协议与凭据默认取已保存的值，表单里改过地址或协议时以表单为准。
+	if req.UpstreamID != nil && *req.UpstreamID > 0 {
+		u, err := a.Store.GetUpstream(r.Context(), *req.UpstreamID)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		target.BaseURL, target.Protocol = u.BaseURL, u.Protocol
+		// 只有当地址与协议都没改时才沿用已保存的凭据：换了厂商或协议，旧凭据多半已不适用，
+		// 而把旧凭据发往新的地址会泄露它。
+		if target.BaseURL == strValue(req.BaseURL, target.BaseURL) && target.Protocol == protoValue(req.Protocol, target.Protocol) {
+			cred, err := a.Store.UpstreamCredential(r.Context(), u.ID)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			target.Credential = cred
+		}
+	}
+	if req.BaseURL != nil {
+		target.BaseURL = *req.BaseURL
+	}
+	if req.Protocol != nil {
+		target.Protocol = *req.Protocol
+	}
+	// 表单里填了凭据时优先用它（新建上游，或编辑时换了 Key）。
+	if req.Credential != nil && strings.TrimSpace(*req.Credential) != "" {
+		target.Credential = strings.TrimSpace(*req.Credential)
+	}
+	names, err := a.FetchModels(r.Context(), target)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": names})
+}
+
+func strValue(p *string, def string) string {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func protoValue(p *model.Protocol, def model.Protocol) model.Protocol {
+	if p == nil {
+		return def
+	}
+	return *p
 }
