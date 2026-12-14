@@ -1,10 +1,10 @@
-// 项目工作台、Spec Kit 闭环、记忆脱敏、本地知识库 RAG 与系统配置页的端到端冒烟测试（tasks.md T222）。
+// 项目工作台、Spec Kit 闭环、记忆脱敏、本地知识库 RAG 与系统设置页的端到端冒烟测试（tasks.md T222、T229）。
 // 对着真实打包的 tgw.exe 运行（看板已嵌入），验证：
 //   1. 新建项目 + 本地目录探测（AGENTS.md / .specify / specs）
 //   2. 导入规范 → 确认规范 → 生成待调度草稿队列 → 上传附件到 .tmp → 调序
 //   3. 长期记忆 MEMORY.md 编辑保存与敏感 Key 自动脱敏
 //   4. 项目知识库新建与 FTS5 全文检索
-//   5. 系统配置页目录总览、按项目清理 .tmp 缓存与全局知识库检索
+//   5. 系统设置页下半部分（原系统配置）：目录总览、按项目清理 .tmp 缓存与全局知识库检索；旧地址 /system 重定向
 //   6. 清理 .tmp 后验证 .tgw/memory 文本记忆不受影响
 
 import { expect, test } from '@playwright/test';
@@ -12,7 +12,7 @@ import { expect, test } from '@playwright/test';
 const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
 const FAKE_SECRET_KEY = 'sk-tgw-0123456789abcdef0123456789abcdef01239876';
 
-test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配置清理 .tmp（T222）', async ({ page }, testInfo) => {
+test('项目工作台三步闭环、记忆脱敏、知识库检索与系统设置清理 .tmp（T222、T229）', async ({ page }, testInfo) => {
   const sep = testInfo.config.rootDir.includes('\\') ? '\\' : '/';
   const e2eDataDir = `${testInfo.config.rootDir.replace(/[/\\]e2e[/\\]?$/, '')}${sep}.e2e-data`;
   const projectDir = `${e2eDataDir}${sep}project-demo`;
@@ -109,11 +109,23 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统配�
     await expect(page.locator('mark.rag-hit-mark')).toHaveText('蓝绿发布');
   });
 
-  await test.step('系统配置页查看目录总览、清理项目 .tmp 缓存并管理全局知识库', async () => {
-    await page.getByRole('menuitem', { name: '系统配置', exact: true }).click();
-    await expect(page).toHaveURL(/\/system$/);
+  await test.step('系统设置页下半部分：目录总览、清理项目 .tmp 缓存并管理全局知识库（FR-237）', async () => {
+    await page.getByRole('menuitem', { name: '系统设置', exact: true }).click();
+    await expect(page).toHaveURL(/\/settings$/);
+    // 原系统配置的四块内容追加在设置表单下方：目录总览排在「保存设置」之后。
+    // 按文档顺序比较：靠前的元素 compareDocumentPosition(靠后的) 结果带「后面」这一位（Node.DOCUMENT_POSITION_FOLLOWING，值为 4）。
+    const overview = page.getByText('本地数据库与密钥（db）');
+    await expect(overview).toBeVisible({ timeout: 10_000 });
+    const following = await page.evaluate(
+      ([a, b]) => (a.compareDocumentPosition(b) & 4) !== 0,
+      [await page.getByRole('button', { name: '保存设置' }).elementHandle(), await overview.elementHandle()],
+    );
+    expect(following).toBe(true);
 
-    await expect(page.getByText('本地数据库与密钥（db）')).toBeVisible({ timeout: 10_000 });
+    // 旧地址不失效：/system 重定向到 /settings。
+    await page.goto('/system');
+    await expect(page).toHaveURL(/\/settings$/);
+
     await expect(page.getByText('项目会话记忆（memory）')).toBeVisible();
     await expect(page.getByRole('link', { name: 'E2E 演示项目' })).toBeVisible();
 
