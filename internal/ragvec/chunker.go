@@ -98,7 +98,17 @@ func parentRanges(r []rune, size int) []span {
 		}
 		out = append(out, span{s, e})
 	}
-	for _, para := range paragraphRanges(r) {
+	paras := paragraphRanges(r)
+	for i, para := range paras {
+		// 标题边界优先（FR-239）：如果当前段是 Markdown 标题，且把它塞进上一父块后连同紧跟的正文段
+		// 会超出 size，就在标题前切开另起父块，避免标题孤立在上一父块末尾而与正文割裂。
+		if len(out) > 0 && isHeadingParagraph(r, para) && para[1]-para[0] <= size {
+			curStart := out[len(out)-1][0]
+			if i+1 < len(paras) && paras[i+1][1]-curStart > size {
+				out = append(out, para)
+				continue
+			}
+		}
 		if para[1]-para[0] <= size {
 			appendSeg(para[0], para[1])
 			continue
@@ -116,6 +126,20 @@ func parentRanges(r []rune, size int) []span {
 		}
 	}
 	return out
+}
+
+// isHeadingParagraph 判断一个段落是否以 Markdown 标题（1~6 个 '#' 后跟空白）开头。
+func isHeadingParagraph(r []rune, para span) bool {
+	i := para[0]
+	for i < para[1] && (r[i] == ' ' || r[i] == '\t') {
+		i++
+	}
+	hashes := 0
+	for i < para[1] && r[i] == '#' && hashes < 7 {
+		hashes++
+		i++
+	}
+	return hashes >= 1 && hashes <= 6 && i < para[1] && (r[i] == ' ' || r[i] == '\t')
 }
 
 // paragraphRanges 按空行把正文切成段落。段落末尾的连续空行归属前一段落，开头与末尾的空行也各有归属，

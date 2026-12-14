@@ -105,6 +105,18 @@ func TestSplitMarkdownDocument(t *testing.T) {
 	if atLineEnd < len(parents)-1 {
 		t.Fatalf("父块应优先在行边界上切：%d/%d 以换行结束", atLineEnd, len(parents))
 	}
+	// 标题边界优先：不应把 "## 第 N 节" 孤立留在父块末尾、与它下面的正文割裂。
+	for _, p := range parents {
+		trimmed := strings.TrimRight(p.Content, " \t\r\n")
+		lastNL := strings.LastIndexByte(trimmed, '\n')
+		lastLine := trimmed
+		if lastNL >= 0 {
+			lastLine = trimmed[lastNL+1:]
+		}
+		if strings.HasPrefix(lastLine, "## ") {
+			t.Fatalf("标题 %q 不应孤立落在父块末尾（父块 %d）", lastLine, p.Seq)
+		}
+	}
 }
 
 func TestSplitEnglishSentences(t *testing.T) {
