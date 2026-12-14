@@ -1,7 +1,14 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../api';
-import { ragDocument, ragDocumentDetail, settings, systemStorage } from '../../test/fixtures';
+import {
+  ragDocument,
+  ragDocumentDetail,
+  ragIndexState,
+  ragModelConfig,
+  settings,
+  systemStorage,
+} from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Settings from '../Settings';
 
@@ -17,6 +24,8 @@ describe('系统设置页里的系统配置部分（T221 / T222 / T229）', () =
     vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({
       items: [ragDocument({ id: 401, projectId: null, scope: 'global', projectName: '', title: '全局研发规范' })],
     });
+    vi.spyOn(api, 'getRAGModel').mockResolvedValue(ragModelConfig());
+    vi.spyOn(api, 'getRAGIndexState').mockResolvedValue(ragIndexState());
   });
 
   it('展示 .tgw/.tmp 隐藏属性、子目录占用、旧数据迁移提示与运行中任务自动跳过提示', async () => {
@@ -116,6 +125,11 @@ describe('系统设置页里的系统配置部分（T221 / T222 / T229）', () =
       .spyOn(api, 'createRAGDocument')
       .mockResolvedValue(ragDocumentDetail({ id: 402, projectId: null, scope: 'global', title: '安全规范' }));
     const searchRagSpy = vi.spyOn(api, 'searchRAG').mockResolvedValue({
+      query: '密钥',
+      mode: 'keyword',
+      reranked: false,
+      rerankConfigured: false,
+      results: [],
       items: [
         {
           doc: ragDocument({ id: 402, projectId: null, scope: 'global', title: '安全规范' }),

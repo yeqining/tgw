@@ -441,9 +441,10 @@ export default memo(function SystemConfig() {
             />
           </Card>
 
-          {/* 卡片 4：全局本地知识库 */}
+          {/* 卡片 4：全局本地知识库（含嵌入与重排模型配置入口，FR-238、FR-246） */}
           <RagManager
             projectId={null}
+            showModelSettings
             title="全局本地知识库（.tgw/rag/global）"
             hint="所有项目共享的通用文档、架构规范与排障手册；项目内检索知识库时默认同时匹配这里的内容。"
           />

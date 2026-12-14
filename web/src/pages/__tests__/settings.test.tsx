@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, DEFAULT_PROMPT_TEMPLATE } from '../../api';
-import { scheduleSettings, settings, systemStorage } from '../../test/fixtures';
+import { ragIndexState, ragModelConfig, scheduleSettings, settings, systemStorage } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Settings from '../Settings';
 
@@ -15,9 +15,11 @@ describe('设置页', () => {
   beforeEach(() => {
     vi.spyOn(api, 'getSettings').mockResolvedValue(settings());
     vi.spyOn(api, 'putSettings').mockResolvedValue(settings());
-    // FR-237 起系统配置的内容并入本页，页面加载时会读取目录与全局知识库。
+    // FR-237 起系统配置的内容并入本页，页面加载时会读取目录、全局知识库及语义检索模型配置。
     vi.spyOn(api, 'getSystemStorage').mockResolvedValue(systemStorage());
     vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({ items: [] });
+    vi.spyOn(api, 'getRAGModel').mockResolvedValue(ragModelConfig());
+    vi.spyOn(api, 'getRAGIndexState').mockResolvedValue(ragIndexState());
   });
 
   it('系统配置的内容追加在设置表单下方（FR-237）', async () => {

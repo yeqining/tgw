@@ -16,6 +16,8 @@ import type {
   ProjectSpecDetail,
   RAGDocument,
   RAGDocumentDetail,
+  RAGIndexState,
+  RAGModelConfigView,
   ScheduleSettings,
   SettingsView,
   SystemStorageView,
@@ -588,6 +590,32 @@ export function ragDocumentDetail(overrides: Partial<RAGDocumentDetail> = {}): R
   return {
     ...ragDocument(overrides),
     content: '# 灰度发布手册\n\n采用 BlueGreen 双活发布，先切 10% 流量验证。',
+    ...overrides,
+  };
+}
+
+export function ragModelConfig(overrides: Partial<RAGModelConfigView> = {}): RAGModelConfigView {
+  return {
+    baseUrl: '',
+    model: '',
+    keySet: false,
+    keyHint: '',
+    configured: false,
+    ...overrides,
+  };
+}
+
+export function ragIndexState(overrides: Partial<RAGIndexState> = {}): RAGIndexState {
+  return {
+    state: 'unconfigured',
+    model: '',
+    dim: 0,
+    documents: 0,
+    indexed: 0,
+    failed: 0,
+    pending: 0,
+    chunks: 0,
+    vectorFile: { bytes: 0, ok: true },
     ...overrides,
   };
 }

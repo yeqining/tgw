@@ -208,6 +208,11 @@ describe('项目详情工作台（T220 / T222）', () => {
       content: '# 任务 #1 归档结论\n- 已完成',
     });
     const searchRagSpy = vi.spyOn(api, 'searchRAG').mockResolvedValue({
+      query: 'BlueGreen',
+      mode: 'keyword',
+      reranked: false,
+      rerankConfigured: false,
+      results: [],
       items: [
         {
           doc: ragDocument(),

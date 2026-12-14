@@ -1,14 +1,31 @@
-// 本地知识库（RAG）管理与 FTS5 全文检索组件（v0.3，FR-233 到 FR-235）。
-// 复用于「项目详情 → 知识库」页签（传入 projectId）与「系统配置 → 全局知识库」（不传 projectId）。
+// 本地知识库（RAG）管理、FTS5 全文检索与语义混合检索展示（v0.3，FR-233 到 FR-248）。
+// 复用于「项目详情 → 知识库」页签（传入 projectId）与「系统设置 → 全局知识库」（不传 projectId）。
 
-import { Alert, App, Button, Card, Form, Input, Modal, Popconfirm, Space, Switch, Table, Tag, Typography } from 'antd';
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Collapse,
+  Form,
+  Input,
+  Modal,
+  Popconfirm,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+  Typography,
+} from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { type ReactNode, useRef, useState } from 'react';
 import { api, errorMessage } from '../api';
-import type { RAGDocument, RAGDocumentDetail, RAGSearchHit } from '../api/types';
+import type { RAGDocument, RAGDocumentDetail, RAGSearchHit, RAGSearchResponse, RAGSearchResult } from '../api/types';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime, truncate } from '../lib/format';
+import { RagModelSettings } from './RagModelSettings';
 
 /**
  * 安全渲染知识库命中片段（FR-234），全程用 React 节点拼接，不使用 dangerouslySetInnerHTML：
@@ -74,6 +91,8 @@ interface Props {
   projectId?: number | null;
   title?: string;
   hint?: string;
+  /** 是否在知识库卡片顶部显示嵌入 / 重排模型配置与索引状态（系统设置页的全局知识库开启）。 */
+  showModelSettings?: boolean;
 }
 
 interface CreateFormValues {
@@ -82,7 +101,39 @@ interface CreateFormValues {
   content: string;
 }
 
-export function RagManager({ projectId = null, title, hint }: Props) {
+/** 索引状态的展示映射（contracts/dashboard-api.md 6.1；未配置嵌入模型时后端恒返回 skipped）。 */
+const INDEX_STATUS_META: Record<string, { color: string; label: string }> = {
+  pending: { color: 'default', label: '待索引' },
+  indexed: { color: 'green', label: '已索引' },
+  failed: { color: 'red', label: '索引失败' },
+  skipped: { color: 'default', label: '未启用' },
+};
+
+/** 渲染语义检索结果里的分数条：0 到 1 的小数，保留两位，颜色随分数由灰到绿。 */
+function ScoreBar({ score }: { score: number }) {
+  const pct = Math.max(0, Math.min(100, Math.round(score * 100)));
+  return (
+    <Tooltip title={`相关度 ${score.toFixed(2)}`}>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ width: 56, height: 6, background: '#f0f0f0', borderRadius: 3, overflow: 'hidden' }}>
+          <span
+            style={{
+              display: 'block',
+              height: '100%',
+              width: `${pct}%`,
+              background: score >= 0.6 ? '#52c41a' : score >= 0.3 ? '#faad14' : '#bfbfbf',
+            }}
+          />
+        </span>
+        <span className="mono" style={{ fontSize: 12, color: '#8c8c8c' }}>
+          {score.toFixed(2)}
+        </span>
+      </span>
+    </Tooltip>
+  );
+}
+
+export function RagManager({ projectId = null, title, hint, showModelSettings = false }: Props) {
   const { message } = App.useApp();
   const { run, busy } = useAction();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -91,15 +142,15 @@ export function RagManager({ projectId = null, title, hint }: Props) {
   const docsRes = useResource(
     () => (isProject ? api.listRAGDocuments({ projectId }) : api.listRAGDocuments({ scope: 'global' })),
     [projectId],
-    ['projects.changed', 'system.changed', 'reconnected'],
+    ['projects.changed', 'system.changed', 'rag.changed', 'reconnected'],
   );
 
-  // 搜索状态
+  // 检索状态：res 为 null 表示未检索（展示文档列表）；否则展示 results（语义/混合）或回退 items（纯关键词）。
   const [keyword, setKeyword] = useState('');
   const [searchedKeyword, setSearchedKeyword] = useState('');
   const [includeGlobal, setIncludeGlobal] = useState(true);
   const [searching, setSearching] = useState(false);
-  const [hits, setHits] = useState<RAGSearchHit[] | null>(null);
+  const [res, setRes] = useState<RAGSearchResponse | null>(null);
   const [searchErr, setSearchErr] = useState<string | null>(null);
 
   // 新建文档弹窗
@@ -113,25 +164,30 @@ export function RagManager({ projectId = null, title, hint }: Props) {
 
   const docs = docsRes.data?.items ?? [];
 
+  const clearSearch = () => {
+    setKeyword('');
+    setSearchedKeyword('');
+    setRes(null);
+    setSearchErr(null);
+  };
+
   const doSearch = async (kw = keyword) => {
     const trimmed = kw.trim();
     if (!trimmed) {
-      setHits(null);
-      setSearchedKeyword('');
-      setSearchErr(null);
+      clearSearch();
       return;
     }
     setSearching(true);
     setSearchErr(null);
     try {
-      const res = await api.searchRAG({
+      const out = await api.searchRAG({
         q: trimmed,
         projectId: isProject ? projectId : undefined,
         includeGlobal: isProject ? includeGlobal : undefined,
         limit: 20,
       });
       setSearchedKeyword(trimmed);
-      setHits(res.items ?? []);
+      setRes(out);
     } catch (err) {
       setSearchErr(errorMessage(err));
     } finally {
@@ -171,10 +227,30 @@ export function RagManager({ projectId = null, title, hint }: Props) {
     run(async () => {
       await api.deleteRAGDocument(doc.id);
       docsRes.refresh();
-      if (hits) {
-        setHits((prev) => (prev ? prev.filter((h) => h.doc.id !== doc.id) : null));
+      if (res) {
+        setRes((prev) =>
+          prev
+            ? {
+                ...prev,
+                results: prev.results.filter((r) => r.docId !== doc.id),
+                items: prev.items.filter((h) => h.doc.id !== doc.id),
+              }
+            : null,
+        );
       }
     }, `已删除文档「${doc.title}」`);
+
+  const handleReindexDoc = (doc: RAGDocument) =>
+    run(async () => {
+      const out = await api.reindexRAG(doc.id);
+      docsRes.refresh();
+      if (out.failed > 0) {
+        const msg = out.errors?.[0]?.message || '未知错误';
+        message.error(`重新索引「${doc.title}」失败：${msg}`);
+      } else {
+        message.success(`已重新索引「${doc.title}」`);
+      }
+    });
 
   const openView = async (docId: number) => {
     setViewLoading(true);
@@ -226,6 +302,30 @@ export function RagManager({ projectId = null, title, hint }: Props) {
       render: (n: number) => fmtBytes(n),
     },
     {
+      title: '索引状态',
+      dataIndex: 'indexStatus',
+      key: 'indexStatus',
+      width: 150,
+      render: (status: string | undefined, record) => {
+        const meta = INDEX_STATUS_META[status ?? 'pending'] ?? INDEX_STATUS_META.pending;
+        const tag = <Tag color={meta.color}>{meta.label}</Tag>;
+        if (record.indexStatus === 'indexed' && record.chunkCount) {
+          return (
+            <Space size={4}>
+              {tag}
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {record.chunkCount} 块
+              </Typography.Text>
+            </Space>
+          );
+        }
+        if (record.indexStatus === 'failed' && record.indexError) {
+          return <Tooltip title={record.indexError}>{tag}</Tooltip>;
+        }
+        return tag;
+      },
+    },
+    {
       title: '更新时间',
       dataIndex: 'updatedAt',
       key: 'updatedAt',
@@ -235,15 +335,26 @@ export function RagManager({ projectId = null, title, hint }: Props) {
     {
       title: '操作',
       key: 'actions',
-      width: 120,
+      width: 170,
       render: (_, record) => (
         <Space size={4}>
           <Button type="link" size="small" style={{ padding: '0 4px' }} onClick={() => openView(record.id)}>
             查看
           </Button>
+          {record.indexStatus && record.indexStatus !== 'skipped' && (
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: '0 4px' }}
+              disabled={busy}
+              onClick={() => void handleReindexDoc(record)}
+            >
+              重索引
+            </Button>
+          )}
           <Popconfirm
             title={`删除文档「${record.title}」`}
-            description="会同时删除磁盘上的原始文件并移除全文检索索引。"
+            description="会同时删除磁盘上的原始文件并移除全文与向量检索索引。"
             okText="删除"
             okButtonProps={{ danger: true }}
             onConfirm={() => handleDelete(record)}
@@ -256,6 +367,115 @@ export function RagManager({ projectId = null, title, hint }: Props) {
       ),
     },
   ];
+
+  /** 渲染一条语义 / 混合检索结果：来源标签 + 分数 + 命中子块 + 可展开的完整父块。 */
+  const renderSemanticResult = (r: RAGSearchResult) => {
+    const scopeTag =
+      r.scope === 'global' ? <Tag color="blue">全局</Tag> : <Tag color="geekblue">{r.projectName || '项目'}</Tag>;
+    const sources = r.sources ?? [];
+    return (
+      <Card key={`r-${r.docId}-${r.parent?.seq ?? 0}`} size="small" style={{ background: '#fafafa' }}>
+        <Space size={8} wrap style={{ marginBottom: 4 }}>
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0, height: 'auto', fontWeight: 600 }}
+            onClick={() => void openView(r.docId)}
+          >
+            {r.title}
+          </Button>
+          {scopeTag}
+          <Typography.Text type="secondary" className="mono" style={{ fontSize: 12 }}>
+            {r.fileName}
+          </Typography.Text>
+        </Space>
+        <Space size={8} wrap style={{ marginBottom: 6 }}>
+          <ScoreBar score={r.score} />
+          {sources.includes('semantic') && <Tag color="green">语义命中</Tag>}
+          {sources.includes('keyword') && <Tag color="gold">关键词命中</Tag>}
+        </Space>
+        {r.chunk ? (
+          <Typography.Paragraph style={{ marginBottom: r.parent ? 6 : 0, fontSize: 13, whiteSpace: 'pre-wrap' }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block' }}>
+              命中子块（第 {r.chunk.startRune + 1}–{r.chunk.endRune} 字）
+            </Typography.Text>
+            {renderHighlightedSnippet(r.chunk.content, searchedKeyword)}
+          </Typography.Paragraph>
+        ) : (
+          r.snippet && (
+            <Typography.Paragraph style={{ marginBottom: r.parent ? 6 : 0, fontSize: 13, whiteSpace: 'pre-wrap' }}>
+              {renderHighlightedSnippet(r.snippet, searchedKeyword)}
+            </Typography.Paragraph>
+          )
+        )}
+        {r.parent && (
+          <Collapse
+            ghost
+            size="small"
+            items={[
+              {
+                key: 'parent',
+                label: (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    展开所属父块完整上下文（第 {r.parent.seq + 1} 段，共 {r.parent.content.length.toLocaleString()} 字）
+                  </Typography.Text>
+                ),
+                children: (
+                  <pre
+                    className="mono"
+                    style={{
+                      maxHeight: 320,
+                      overflow: 'auto',
+                      background: '#fff',
+                      border: '1px solid #f0f0f0',
+                      borderRadius: 6,
+                      padding: 10,
+                      fontSize: 12,
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-word',
+                      margin: 0,
+                    }}
+                  >
+                    {renderHighlightedSnippet(r.parent.content, searchedKeyword)}
+                  </pre>
+                ),
+              },
+            ]}
+          />
+        )}
+      </Card>
+    );
+  };
+
+  /** 渲染一条纯关键词（FTS5）检索结果，与 v0.3 行为一致。 */
+  const renderKeywordResult = (h: RAGSearchHit) => (
+    <Card key={`k-${h.doc.id}`} size="small" style={{ background: '#fafafa' }}>
+      <Space size={8} wrap style={{ marginBottom: 4 }}>
+        <Button
+          type="link"
+          size="small"
+          style={{ padding: 0, height: 'auto', fontWeight: 600 }}
+          onClick={() => void openView(h.doc.id)}
+        >
+          {h.doc.title}
+        </Button>
+        <Tag color={h.doc.scope === 'global' ? 'blue' : 'geekblue'}>
+          {h.doc.scope === 'global' ? '全局' : h.projectName || '项目'}
+        </Tag>
+        <Typography.Text type="secondary" className="mono" style={{ fontSize: 12 }}>
+          {h.doc.fileName}
+        </Typography.Text>
+      </Space>
+      <Typography.Paragraph style={{ marginBottom: 0, fontSize: 13, whiteSpace: 'pre-wrap' }}>
+        {renderHighlightedSnippet(h.snippet, searchedKeyword)}
+      </Typography.Paragraph>
+    </Card>
+  );
+
+  const searchMode = res?.mode ?? 'keyword';
+  const semanticResults = res?.results ?? [];
+  const keywordItems = res?.items ?? [];
+  const hitTotal = searchMode === 'keyword' ? keywordItems.length : semanticResults.length;
 
   return (
     <Card
@@ -285,24 +505,26 @@ export function RagManager({ projectId = null, title, hint }: Props) {
     >
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
         {hint ??
-          '支持 Markdown 或纯文本（单文件最大 5MB），保存时自动脱敏网关 Key 并实时建入 SQLite FTS5 索引，供中英文全文检索。'}
+          '支持 Markdown 或纯文本（单文件最大 5MB），保存时自动脱敏网关 Key 并实时建入 SQLite FTS5 索引；配置嵌入模型后自动启用父子分块语义检索。'}
       </Typography.Paragraph>
 
-      {/* 全文检索栏 */}
+      {showModelSettings && <RagModelSettings onChanged={docsRes.refresh} />}
+
+      {/* 检索栏 */}
       <Space size={8} wrap style={{ marginBottom: 12, width: '100%' }}>
         <Input
           allowClear
-          placeholder="输入关键词全文检索（支持中英文）"
+          placeholder="输入关键词全文检索（支持中英文与语义搜索）"
           value={keyword}
           onChange={(e) => {
             setKeyword(e.target.value);
             if (e.target.value === '') {
-              setHits(null);
+              setRes(null);
               setSearchedKeyword('');
             }
           }}
           onPressEnter={() => void doSearch()}
-          style={{ width: 280 }}
+          style={{ width: 300 }}
         />
         <Button type="primary" ghost loading={searching} onClick={() => void doSearch()}>
           搜索
@@ -315,16 +537,8 @@ export function RagManager({ projectId = null, title, hint }: Props) {
             </Typography.Text>
           </Space>
         )}
-        {hits !== null && (
-          <Button
-            size="small"
-            onClick={() => {
-              setKeyword('');
-              setSearchedKeyword('');
-              setHits(null);
-              setSearchErr(null);
-            }}
-          >
+        {res !== null && (
+          <Button size="small" onClick={clearSearch}>
             返回文档列表
           </Button>
         )}
@@ -343,38 +557,36 @@ export function RagManager({ projectId = null, title, hint }: Props) {
         <Alert type="error" showIcon style={{ marginBottom: 12 }} message="检索失败" description={searchErr} />
       )}
 
-      {hits !== null ? (
+      {res !== null ? (
         <div>
-          <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-            检索到 {hits.length} 条命中结果：
-          </Typography.Text>
-          {hits.length === 0 ? (
+          <Space size={8} wrap style={{ marginBottom: 8 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              检索到 {hitTotal} 条命中结果：
+            </Typography.Text>
+            {searchMode === 'keyword' ? (
+              <Tag color="default">关键词检索</Tag>
+            ) : (
+              <>
+                <Tag color="blue">混合检索（语义 + 关键词）</Tag>
+                {res.reranked ? (
+                  <Tag color="purple">已重排</Tag>
+                ) : (
+                  res.rerankConfigured && (
+                    <Tooltip title="重排服务本次不可用或超时，已回退到融合排序">
+                      <Tag color="orange">本次未重排（已回退）</Tag>
+                    </Tooltip>
+                  )
+                )}
+              </>
+            )}
+          </Space>
+          {hitTotal === 0 ? (
             <Alert type="info" showIcon message="没有找到匹配的知识库片段" />
           ) : (
             <Space direction="vertical" size={8} style={{ width: '100%' }}>
-              {hits.map((h) => (
-                <Card key={h.doc.id} size="small" style={{ background: '#fafafa' }}>
-                  <Space size={8} wrap style={{ marginBottom: 4 }}>
-                    <Button
-                      type="link"
-                      size="small"
-                      style={{ padding: 0, height: 'auto', fontWeight: 600 }}
-                      onClick={() => void openView(h.doc.id)}
-                    >
-                      {h.doc.title}
-                    </Button>
-                    <Tag color={h.doc.scope === 'global' ? 'blue' : 'geekblue'}>
-                      {h.doc.scope === 'global' ? '全局' : h.projectName || '项目'}
-                    </Tag>
-                    <Typography.Text type="secondary" className="mono" style={{ fontSize: 12 }}>
-                      {h.doc.fileName}
-                    </Typography.Text>
-                  </Space>
-                  <Typography.Paragraph style={{ marginBottom: 0, fontSize: 13, whiteSpace: 'pre-wrap' }}>
-                    {renderHighlightedSnippet(h.snippet, searchedKeyword)}
-                  </Typography.Paragraph>
-                </Card>
-              ))}
+              {searchMode === 'keyword'
+                ? keywordItems.map((h) => renderKeywordResult(h))
+                : semanticResults.map((r) => renderSemanticResult(r))}
             </Space>
           )}
         </div>

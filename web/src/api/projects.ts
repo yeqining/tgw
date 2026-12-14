@@ -17,7 +17,14 @@ import type {
   ProjectSpecDetail,
   RAGDocument,
   RAGDocumentDetail,
-  RAGSearchHit,
+  RAGIndexState,
+  RAGModelConfigInput,
+  RAGModelConfigView,
+  RAGModelKind,
+  RAGModelSaveResult,
+  RAGModelTestResult,
+  RAGReindexResult,
+  RAGSearchResponse,
   ReviseSpecInput,
   Task,
   TaskAttachment,
@@ -95,10 +102,19 @@ export const projectCalls = {
   getRAGDocument: (docId: number) => apiGet<RAGDocumentDetail>(`/rag/documents/${docId}`),
   deleteRAGDocument: (docId: number) => apiDelete<{ status: string }>(`/rag/documents/${docId}`),
   searchRAG: (query: { q: string; projectId?: number; includeGlobal?: boolean; limit?: number }) =>
-    apiGet<{ items: RAGSearchHit[] }>('/rag/search', {
+    apiGet<RAGSearchResponse>('/rag/search', {
       q: query.q,
       projectId: query.projectId,
       includeGlobal: query.includeGlobal === false ? '0' : undefined,
       limit: query.limit,
     }),
+
+  // 知识库嵌入 / 重排模型配置、连接测试、索引状态与重新索引（v0.3 FR-238 ~ FR-248）
+  getRAGModel: (kind: RAGModelKind) => apiGet<RAGModelConfigView>(`/rag/models/${kind}`),
+  putRAGModel: (kind: RAGModelKind, input: RAGModelConfigInput) =>
+    apiPut<RAGModelSaveResult>(`/rag/models/${kind}`, input),
+  testRAGModel: (kind: RAGModelKind, input: RAGModelConfigInput) =>
+    apiPost<RAGModelTestResult>(`/rag/models/${kind}/test`, input),
+  getRAGIndexState: () => apiGet<RAGIndexState>('/rag/index-state'),
+  reindexRAG: (docId?: number) => apiPost<RAGReindexResult>('/rag/reindex', docId ? { docId } : {}),
 };

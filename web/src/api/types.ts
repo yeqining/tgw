@@ -55,6 +55,7 @@ export type StreamEventName =
   | 'tasks.changed'
   | 'projects.changed'
   | 'system.changed'
+  | 'rag.changed'
   | 'ping';
 
 // ---------------------------------------------------------------------------
@@ -937,6 +938,12 @@ export interface RAGDocument {
   scope: 'global' | 'project';
   projectName: string;
   preview: string;
+  /** 索引状态：pending（待索引）/ indexed（已索引）/ failed（失败）/ skipped（未配置嵌入模型）。 */
+  indexStatus?: 'pending' | 'indexed' | 'failed' | 'skipped';
+  /** 索引失败原因（indexStatus=failed 时有值）。 */
+  indexError?: string;
+  /** 文档被切分出的子块数量。 */
+  chunkCount?: number;
 }
 
 export interface RAGDocumentDetail extends RAGDocument {
@@ -955,6 +962,114 @@ export interface RAGSearchHit {
   snippet: string;
   rank: number;
   projectName: string;
+}
+
+/** 知识库检索命中的子块（真正参与向量比对与重排的小块）。 */
+export interface RAGSearchChunk {
+  content: string;
+  startRune: number;
+  endRune: number;
+}
+
+/** 子块所属的父块（约 2000 字的完整原文，返回给调用方保证上下文完整）。 */
+export interface RAGSearchParent {
+  content: string;
+  seq: number;
+  startRune: number;
+  endRune: number;
+}
+
+export interface RAGSearchResult {
+  docId: number;
+  title: string;
+  fileName: string;
+  projectId: number | null;
+  projectName: string;
+  scope: 'global' | 'project';
+  /** 融合后的分数，0 到 1。 */
+  score: number;
+  /** 命中来源：semantic（语义）/ keyword（关键词）。 */
+  sources: ('semantic' | 'keyword')[];
+  chunk?: RAGSearchChunk | null;
+  parent?: RAGSearchParent | null;
+  snippet?: string;
+}
+
+/** GET /api/rag/search 的响应：同时兼容 v0.3 的 items 与语义检索的 results。 */
+export interface RAGSearchResponse {
+  query: string;
+  /** keyword（未配置嵌入或已降级）| hybrid | hybrid+rerank。 */
+  mode: 'keyword' | 'hybrid' | 'hybrid+rerank';
+  /** 为 false 且 rerankConfigured 为 true 时，表示本次重排失败、已回退。 */
+  reranked: boolean;
+  rerankConfigured: boolean;
+  results: RAGSearchResult[];
+  items: RAGSearchHit[];
+}
+
+/** 嵌入 / 重排模型类型。 */
+export type RAGModelKind = 'embedding' | 'rerank';
+
+/** 模型配置的只读视图（后端绝不返回明文 API Key）。 */
+export interface RAGModelConfigView {
+  baseUrl: string;
+  model: string;
+  keySet: boolean;
+  /** 掩码后的 Key 提示，如「…abcd」。 */
+  keyHint: string;
+  configured: boolean;
+}
+
+/** PUT /api/rag/models/{kind} 的请求体。apiKey 省略或为空表示保持原值。 */
+export interface RAGModelConfigInput {
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  /** 为 true 时清除该类型模型的配置。 */
+  clear?: boolean;
+}
+
+/** PUT /api/rag/models/{kind} 的响应。 */
+export interface RAGModelSaveResult {
+  baseUrl: string;
+  model: string;
+  keySet: boolean;
+  keyHint: string;
+  configured: boolean;
+  /** 为 true 表示更换了嵌入模型，已有向量已全部作废，需要重新索引。 */
+  vectorsInvalidated: boolean;
+}
+
+/** POST /api/rag/models/{kind}/test 的响应。 */
+export interface RAGModelTestResult {
+  ok: boolean;
+  /** 嵌入模型返回的向量维度（ok=true 时有值）。 */
+  dim?: number;
+  latencyMs?: number;
+  /** 失败原因分类：auth（鉴权）/ not_found（模型不存在）/ network（网络）/ bad_response。 */
+  reason?: 'auth' | 'not_found' | 'network' | 'bad_response' | string;
+  message?: string;
+}
+
+/** GET /api/rag/index-state 的响应。 */
+export interface RAGIndexState {
+  /** unconfigured（未配置）/ ready / stale（待重建）/ building（构建中）。 */
+  state: 'unconfigured' | 'ready' | 'stale' | 'building';
+  model: string;
+  dim: number;
+  documents: number;
+  indexed: number;
+  failed: number;
+  pending: number;
+  chunks: number;
+  vectorFile: { bytes: number; ok: boolean };
+}
+
+/** POST /api/rag/reindex 的响应。 */
+export interface RAGReindexResult {
+  indexed: number;
+  failed: number;
+  errors: { docId: number; message: string }[];
 }
 
 export interface StorageDirView {

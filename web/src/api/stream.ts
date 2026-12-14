@@ -22,6 +22,7 @@ const EVENT_NAMES: StreamEventName[] = [
   'tasks.changed',
   'projects.changed',
   'system.changed',
+  'rag.changed',
   'ping',
 ];
 
