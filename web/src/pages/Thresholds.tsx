@@ -38,7 +38,18 @@ import { TimeZoneSelect } from '../components/TimeZoneSelect';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { useUrlState } from '../hooks/useUrlState';
-import { DAY_MS, fmtNumber, fmtTime, fmtWindow, HOUR_MS, MINUTE_MS } from '../lib/format';
+import {
+  DAY_MS,
+  fmtNumber,
+  fmtTime,
+  fmtWindow,
+  HOUR_MS,
+  MINUTE_MS,
+  splitTokens,
+  tokensFromScale,
+  TOKEN_SCALES,
+} from '../lib/format';
+import type { TokenScale } from '../lib/format';
 import { OWNER_LABEL, WINDOW_KIND_HINT, WINDOW_KIND_LABEL } from '../lib/labels';
 
 /** 计量单位（FR-026）：requests 按次数，tokens 按流量。 */
@@ -73,7 +84,10 @@ interface FormValues {
   windowSize: number;
   windowUnit: Unit;
   timezone?: string;
-  limitCount: number;
+  /** 上限的数值部分：次数语义下就是次数，流量语义下要乘 limitScale。 */
+  limitAmount: number;
+  /** 流量语义下的数量级；次数语义下不使用（FR-063）。 */
+  limitScale: TokenScale;
   mode: ThresholdMode;
 }
 
@@ -111,7 +125,7 @@ function toInput(v: FormValues): ThresholdInput {
     windowSizeMs: v.windowSize * UNIT_MS[v.windowUnit],
     // 只有日历对齐用到时区；其他语义下清空。
     timezone: v.windowKind === 'calendar' ? (v.timezone ?? '').trim() : '',
-    limitCount: v.limitCount,
+    limitCount: v.unit === 'tokens' ? (tokensFromScale(v.limitAmount, v.limitScale) ?? 0) : v.limitAmount,
     mode: v.mode,
   };
 }
@@ -136,6 +150,8 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
   const { run, busy } = useAction();
   const [form] = Form.useForm<FormValues>();
   const editing = threshold !== null;
+  // 修改时按 token 个数回填「数值 + 数量级」；次数语义下这两个值不使用，原样带上。
+  const limitParts = splitTokens(threshold?.limitCount ?? 100);
 
   const initialValues: FormValues = threshold
     ? {
@@ -146,7 +162,8 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
         windowKind: threshold.windowKind,
         ...splitSize(threshold.windowSizeMs),
         timezone: threshold.timezone || defaultTimezone,
-        limitCount: threshold.limitCount,
+        limitAmount: limitParts.amount,
+        limitScale: limitParts.scale,
         mode: threshold.mode,
       }
     : {
@@ -158,13 +175,24 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
         windowSize: 5,
         windowUnit: 'hour',
         timezone: defaultTimezone,
-        limitCount: 100,
+        limitAmount: limitParts.amount,
+        limitScale: limitParts.scale,
         mode: 'enforce',
       };
   const ownerType = Form.useWatch('ownerType', form) ?? initialValues.ownerType;
   const windowKind = Form.useWatch('windowKind', form) ?? initialValues.windowKind;
   const windowUnit = Form.useWatch('windowUnit', form) ?? initialValues.windowUnit;
   const unit = Form.useWatch('unit', form) ?? initialValues.unit;
+  const limitAmount = Form.useWatch('limitAmount', form);
+  const limitScale = Form.useWatch('limitScale', form) ?? initialValues.limitScale;
+
+  // 输入框旁显示的换算结果：次数语义下就是数值本身，流量语义下是「数值 × 数量级」。
+  const limitTotal =
+    unit === 'tokens'
+      ? tokensFromScale(limitAmount ?? 0, limitScale)
+      : limitAmount && limitAmount > 0
+        ? limitAmount
+        : null;
 
   const quickPicks = QUICK_PICKS.filter(
     (pick) => windowKind !== 'calendar' || DAY_MS % (pick.windowSize * UNIT_MS[pick.windowUnit]) === 0,
@@ -305,16 +333,60 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
           />
         </Form.Item>
         <Form.Item
-          name="limitCount"
           label={unit === 'tokens' ? '上限（token）' : '上限（调用次数）'}
+          required
           extra={
             unit === 'tokens'
               ? '窗口内最多消耗多少 token。已用量在响应完成后记账；降低上限到已用量之下是允许的，保存后立即视为达到上限。'
               : '一次调用只计一次，网关内部的切换不重复计数。降低上限到已用量之下是允许的，保存后立即视为达到上限。'
           }
-          rules={[{ required: true, message: '请填写上限' }]}
         >
-          <InputNumber min={1} precision={0} style={{ width: 160 }} />
+          <Space.Compact style={{ width: '100%' }}>
+            {/* 外层没有 name，antd 不会替它生成 htmlFor；标签要靠 aria-label 关联到数字框上。 */}
+            <Form.Item
+              name="limitAmount"
+              noStyle
+              rules={[
+                { required: true, message: '请填写上限' },
+                {
+                  validator: async (_rule, value: number | null | undefined) => {
+                    if (value === undefined || value === null) return;
+                    if (unit === 'tokens' && tokensFromScale(value, limitScale) === null) {
+                      throw new Error('上限超出可表示的范围');
+                    }
+                  },
+                },
+              ]}
+            >
+              <InputNumber
+                min={1}
+                precision={0}
+                aria-label={unit === 'tokens' ? '上限（token）' : '上限（调用次数）'}
+                style={{ width: unit === 'tokens' ? '50%' : 160 }}
+              />
+            </Form.Item>
+            {unit === 'tokens' ? (
+              <Form.Item name="limitScale" noStyle>
+                <Select
+                  aria-label="上限的单位"
+                  // 只有四个数量级，不需要虚拟滚动；关掉后下拉里每个选项都在 DOM 中。
+                  virtual={false}
+                  options={TOKEN_SCALES.map((s) => ({ value: s.value, label: s.label }))}
+                  style={{ width: '50%' }}
+                />
+              </Form.Item>
+            ) : (
+              // 次数语义下单位固定，只做展示；隐藏的 limitScale 保留上次选的数量级，切回流量时不丢。
+              <Input readOnly value="次" style={{ width: 48, textAlign: 'center' }} />
+            )}
+          </Space.Compact>
+          {limitTotal !== null && (
+            <div>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                即 {fmtNumber(limitTotal)} {unit === 'tokens' ? '个 token' : '次'}
+              </Typography.Text>
+            </div>
+          )}
         </Form.Item>
         <Form.Item name="mode" label="模式" rules={[{ required: true }]}>
           <Radio.Group

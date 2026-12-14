@@ -30,6 +30,39 @@ export function fmtTokens(n: number | null | undefined): string {
   return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
+/** 阈值上限可选的 token 数量级（FR-063）：1 个、1 千、1 百万、10 亿个 token。 */
+export type TokenScale = 'token' | 'K' | 'M' | 'B';
+
+export const TOKEN_SCALES: { value: TokenScale; label: string; factor: number }[] = [
+  { value: 'token', label: 'token', factor: 1 },
+  { value: 'K', label: 'K token', factor: 1_000 },
+  { value: 'M', label: 'M token', factor: 1_000_000 },
+  { value: 'B', label: 'B token', factor: 1_000_000_000 },
+];
+
+const TOKEN_SCALE_FACTOR: Record<TokenScale, number> = { token: 1, K: 1_000, M: 1_000_000, B: 1_000_000_000 };
+
+/** 「数值 + 数量级」换算成 token 个数；不是有限正数时返回 null。 */
+export function tokensFromScale(amount: number | null | undefined, scale: TokenScale): number | null {
+  if (amount === null || amount === undefined || !Number.isFinite(amount) || amount <= 0) return null;
+  const total = amount * TOKEN_SCALE_FACTOR[scale];
+  return Number.isSafeInteger(total) ? total : null;
+}
+
+/**
+ * token 个数回填成「数值 + 数量级」（修改已有阈值时用）：
+ * 取能整除的最大的数量级（500000000 → 500 M token）；
+ * 1234567 这种不整除的回填成 1234567 token，保证换单位不会改变原值。
+ */
+export function splitTokens(total: number): { amount: number; scale: TokenScale } {
+  if (!Number.isFinite(total) || total <= 0) return { amount: total, scale: 'token' };
+  for (let i = TOKEN_SCALES.length - 1; i >= 0; i -= 1) {
+    const { value, factor } = TOKEN_SCALES[i];
+    if (factor > 1 && total % factor === 0) return { amount: total / factor, scale: value };
+  }
+  return { amount: total, scale: 'token' };
+}
+
 /** 字节数格式化：0 → '0 B'，1536 → '1.5 KB'，2621440 → '2.50 MB'。 */
 export function fmtBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || Number.isNaN(bytes)) return '—';
