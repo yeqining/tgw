@@ -120,7 +120,7 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	reqID := model.NewRequestID()
 	snap := h.Snap.Load()
 	call := &model.Call{RequestID: reqID, StartedAt: h.now(), FinishedAt: h.now(),
-		InboundProtocol: protocol.ModelsResponseFormat(r.Header)}
+		ModelName: "(模型列表)", InboundProtocol: protocol.ModelsResponseFormat(r.Header)}
 	finish := func(status int) {
 		call.HTTPStatus = status
 		if err := h.Store.RecordCall(context.Background(), call); err != nil {

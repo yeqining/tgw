@@ -194,13 +194,28 @@ func TestOverviewAndSeries(t *testing.T) {
 	e.Chat(key, "coding-test", false)
 	e.Chat("sk-tgw-wrong", "coding-test", false)
 	e.Chat(key, "nope", false)
+	e.Raw(http.MethodGet, "/v1/models", key, nil, nil)
+	e.Raw(http.MethodPost, "/v1/chat/completions", key, []byte(`{"messages":[]}`), nil)
+	// 模拟历史数据库里遗留的空 model_name（早期 GET /v1/models 写入），验证会被归一化为 (模型列表) 而不是空白。
+	legacyAt := e.Clock.Now()
+	if err := e.Store.RecordCall(context.Background(), &model.Call{
+		RequestID: model.NewRequestID(), StartedAt: legacyAt, FinishedAt: legacyAt,
+		InboundProtocol: model.ProtocolOpenAI, ModelName: "", Outcome: model.OutcomeSuccess, HTTPStatus: http.StatusOK,
+	}); err != nil {
+		t.Fatalf("写入历史空模型名记录失败：%v", err)
+	}
 	e.AddThreshold(onKey(keyID(e, key), "再 1 次", model.WindowFixed, model.HourMS, 1))
 	e.Chat(key, "coding-test", false)
 	e.Chat(key, "coding-test", false)
 
+	// 上游改名后，按上游统计应以最新名称合并展示，而不是裂成两行。
+	e.wants(e.API(http.MethodPatch, idPath("/api/upstreams/", ua, ""), map[string]any{"name": "A-重命名"}), http.StatusOK, "重命名上游 A")
+
 	// 期望值直接从调用记录里统计。
 	want := map[string]int64{}
 	var switched int64
+	type upWant struct{ req, ok, fail, inTok, outTok int64 }
+	wantUp := map[int64]*upWant{}
 	for _, c := range e.Calls() {
 		want["requests"]++
 		d := e.detail(c)
@@ -210,7 +225,7 @@ func TestOverviewAndSeries(t *testing.T) {
 		switch c.Outcome {
 		case model.OutcomeSuccess:
 			want["success"]++
-		case model.OutcomeFailed:
+		case model.OutcomeFailed, model.OutcomeMidstreamFailure:
 			want["failed"]++
 		case model.OutcomeUnavailable:
 			want["unavailable"]++
@@ -219,14 +234,49 @@ func TestOverviewAndSeries(t *testing.T) {
 		case model.OutcomeRejectedThreshold:
 			want["rejectedThreshold"]++
 		}
+		for _, at := range d.Attempts {
+			u := wantUp[at.UpstreamID]
+			if u == nil {
+				u = &upWant{}
+				wantUp[at.UpstreamID] = u
+			}
+			u.req++
+			switch at.Outcome {
+			case model.AttemptSuccess:
+				u.ok++
+			case model.AttemptFailure, model.AttemptRateLimited, model.AttemptQuotaExhausted,
+				model.AttemptCredentialFail, model.AttemptModelNotFound, model.AttemptMidstreamFailure:
+				u.fail++
+			}
+			if at.InputTokens != nil {
+				u.inTok += *at.InputTokens
+			}
+			if at.OutputTokens != nil {
+				u.outTok += *at.OutputTokens
+			}
+		}
 	}
 	if switched == 0 {
 		t.Fatal("测试前提不成立：应当出现过切换")
 	}
+	wantTotalFailed := want["failed"] + want["unavailable"]
+	if wantTotalFailed == 0 {
+		t.Fatal("测试前提不成立：应当出现过失败或无可用成员")
+	}
 	var ov struct {
-		Totals    map[string]int64 `json:"totals"`
-		Upstreams map[string]int   `json:"upstreams"`
-		Models    []map[string]any `json:"models"`
+		Totals        map[string]int64 `json:"totals"`
+		Upstreams     map[string]int   `json:"upstreams"`
+		Models        []map[string]any `json:"models"`
+		UpstreamStats []struct {
+			UpstreamID    int64  `json:"upstreamId"`
+			UpstreamName  string `json:"upstreamName"`
+			Requests      int64  `json:"requests"`
+			Success       int64  `json:"success"`
+			Failed        int64  `json:"failed"`
+			AvgDurationMS *int64 `json:"avgDurationMs"`
+			InputTokens   int64  `json:"inputTokens"`
+			OutputTokens  int64  `json:"outputTokens"`
+		} `json:"upstreamStats"`
 	}
 	now := e.Clock.Now()
 	e.decode(e.API(http.MethodGet, "/api/overview?from=0&to="+strconv.FormatInt(now, 10), nil), &ov)
@@ -241,37 +291,85 @@ func TestOverviewAndSeries(t *testing.T) {
 	if ov.Upstreams["ejected"] != 2 || ov.Upstreams["serving"] != 0 {
 		t.Errorf("上游状态计数不对：%v", ov.Upstreams)
 	}
-	// 按模型的统计：模型名为 coding-test 的调用可能落在两行里（鉴权失败的调用没有 token group），取合计。
-	var modelRequests int64
+	// 按模型的统计：模型名为 coding-test 的调用可能落在两行里（鉴权失败的调用没有 token group），取合计；
+	// 且任何行都不应出现空白 modelName。
+	var modelRequests, modelFailed, groupSuccess int64
 	for _, c := range e.Calls() {
 		if c.ModelName == "coding-test" {
 			modelRequests++
+			if c.Outcome == model.OutcomeFailed || c.Outcome == model.OutcomeUnavailable || c.Outcome == model.OutcomeMidstreamFailure {
+				modelFailed++
+			}
+			if c.TokenGroupID != nil && *c.TokenGroupID == g && c.Outcome == model.OutcomeSuccess {
+				groupSuccess++
+			}
 		}
 	}
-	var gotRequests int64
+	var gotRequests, gotFailed, modelsListReq, unnamedReq int64
 	for _, m := range ov.Models {
-		if m["modelName"] == "coding-test" {
+		name, _ := m["modelName"].(string)
+		if strings.TrimSpace(name) == "" {
+			t.Errorf("按模型统计不应出现空白名称：%v", m)
+		}
+		switch name {
+		case "coding-test":
 			gotRequests += int64(m["requests"].(float64))
+			gotFailed += int64(m["failed"].(float64))
+		case "(模型列表)":
+			modelsListReq += int64(m["requests"].(float64))
+		case "(未指定模型)":
+			unnamedReq += int64(m["requests"].(float64))
 		}
 	}
-	if gotRequests != modelRequests {
-		t.Errorf("按模型的统计不对：得到 %d，想要 %d：%v", gotRequests, modelRequests, ov.Models)
+	if gotRequests != modelRequests || gotFailed != modelFailed {
+		t.Errorf("按模型的统计不对：requests=%d（想要 %d）failed=%d（想要 %d）：%v",
+			gotRequests, modelRequests, gotFailed, modelFailed, ov.Models)
+	}
+	if modelsListReq != 2 {
+		t.Errorf("GET /v1/models 与历史空名称成功记录应归一化为 (模型列表) 合计 2 条，得到 %d：%v", modelsListReq, ov.Models)
+	}
+	if unnamedReq != 1 {
+		t.Errorf("缺少 model 的坏请求应归一化为 (未指定模型) 1 条，得到 %d：%v", unnamedReq, ov.Models)
 	}
 
-	// 按时间桶的序列：各桶之和等于总请求数。
+	// 按上游的统计：与 call_attempts 一致，且改名后的上游 A 显示最新名称。
+	if len(ov.UpstreamStats) != len(wantUp) {
+		t.Errorf("按上游统计条数不对：得到 %d，想要 %d：%+v", len(ov.UpstreamStats), len(wantUp), ov.UpstreamStats)
+	}
+	for _, us := range ov.UpstreamStats {
+		w := wantUp[us.UpstreamID]
+		if w == nil {
+			t.Errorf("按上游统计出现意外上游：%+v", us)
+			continue
+		}
+		if us.UpstreamID == ua && us.UpstreamName != "A-重命名" {
+			t.Errorf("改名后的上游 A 应展示最新名称 A-重命名，得到 %q", us.UpstreamName)
+		}
+		if us.Requests != w.req || us.Success != w.ok || us.Failed != w.fail ||
+			us.InputTokens != w.inTok || us.OutputTokens != w.outTok {
+			t.Errorf("上游 %d 统计不对：got=%+v want=%+v", us.UpstreamID, us, *w)
+		}
+		if w.ok > 0 && us.AvgDurationMS == nil {
+			t.Errorf("上游 %d 有成功请求，avgDurationMs 不应为空", us.UpstreamID)
+		}
+	}
+
+	// 按时间桶的序列：各桶之和等于总请求数、总成功数与总失败数。
 	var series []struct {
 		Requests int64 `json:"requests"`
 		Success  int64 `json:"success"`
+		Failed   int64 `json:"failed"`
 	}
 	e.decode(e.API(http.MethodGet, "/api/stats/series?from=0&to="+strconv.FormatInt(now, 10)+"&bucket=hour", nil), &series)
-	var sum, ok int64
+	var sum, ok, failSum int64
 	for _, p := range series {
 		sum += p.Requests
 		ok += p.Success
+		failSum += p.Failed
 	}
-	if sum != want["requests"] || ok != want["success"] || len(series) != 1 {
-		t.Errorf("序列的汇总应等于总量：requests=%d（想要 %d）success=%d（想要 %d）buckets=%d",
-			sum, want["requests"], ok, want["success"], len(series))
+	if sum != want["requests"] || ok != want["success"] || failSum != wantTotalFailed || len(series) != 1 {
+		t.Errorf("序列的汇总应等于总量：requests=%d（想要 %d）success=%d（想要 %d）failed=%d（想要 %d）buckets=%d",
+			sum, want["requests"], ok, want["success"], failSum, wantTotalFailed, len(series))
 	}
 	// token group 的详情统计。
 	var gv struct {
@@ -286,9 +384,10 @@ func TestOverviewAndSeries(t *testing.T) {
 		KeyCount int `json:"keyCount"`
 	}
 	e.decode(e.API(http.MethodGet, idPath("/api/groups/", g, ""), nil), &gv)
-	if gv.Stats.Requests != modelRequests-1 || gv.Stats.Success != want["success"] || gv.KeyCount != 1 ||
-		gv.Stats.P95DurationMS < gv.Stats.AvgDurationMS {
-		t.Errorf("token group 的统计不对：%+v", gv)
+	if gv.Stats.Requests != modelRequests-1 || gv.Stats.Success != groupSuccess || gv.Stats.Failed != modelFailed ||
+		gv.KeyCount != 1 || gv.Stats.P95DurationMS < gv.Stats.AvgDurationMS {
+		t.Errorf("token group 的统计不对：%+v（want requests=%d success=%d failed=%d）",
+			gv, modelRequests-1, groupSuccess, modelFailed)
 	}
 }
 

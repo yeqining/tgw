@@ -14,11 +14,12 @@ import (
 
 // overview 是 GET /api/overview 的响应（contracts/dashboard-api.md 第 4 节）。
 type overview struct {
-	Range       rangeResp    `json:"range"`
-	Totals      totals       `json:"totals"`
-	Upstreams   stateCounts  `json:"upstreams"`
-	Models      []modelStats `json:"models"`
-	NeedsManual []objectRef  `json:"needsManual"`
+	Range         rangeResp       `json:"range"`
+	Totals        totals          `json:"totals"`
+	Upstreams     stateCounts     `json:"upstreams"`
+	Models        []modelStats    `json:"models"`
+	UpstreamStats []upstreamStats `json:"upstreamStats"`
+	NeedsManual   []objectRef     `json:"needsManual"`
 }
 
 type rangeResp struct {
@@ -58,18 +59,38 @@ type modelStats struct {
 	OutputTokens int64  `json:"outputTokens"`
 }
 
+// upstreamStats 是按上游聚合的调用情况统计（data-model.md 第 7 节）。
+type upstreamStats struct {
+	UpstreamID    int64  `json:"upstreamId"`
+	UpstreamName  string `json:"upstreamName"`
+	Requests      int64  `json:"requests"`
+	Success       int64  `json:"success"`
+	Failed        int64  `json:"failed"`
+	AvgDurationMS *int64 `json:"avgDurationMs"`
+	InputTokens   int64  `json:"inputTokens"`
+	OutputTokens  int64  `json:"outputTokens"`
+}
+
 type objectRef struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
 }
 
-// servedOutcomes 是计入「已受理」的结果：成功、失败、无可用成员、流中途失败。
-const served = "('success','failed','unavailable','midstream_failure')"
+// failedOutcomes 是 calls 表计入「失败」的结果：失败、无可用成员、流中途失败（data-model.md 第 7 节）。
+const failedOutcomes = "('failed','unavailable','midstream_failure')"
+
+// attemptFailedOutcomes 是 call_attempts 表计入「上游侧失败」的结果（不含调用方错误与调用方取消）。
+const attemptFailedOutcomes = "('failure','rate_limited','quota_exhausted','credential_invalid','model_not_found','midstream_failure')"
 
 func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 	from, to := timeRange(r, a.Clock.Now())
 	ctx := r.Context()
-	ov := overview{Range: rangeResp{From: from, To: to}, Models: []modelStats{}, NeedsManual: []objectRef{}}
+	ov := overview{
+		Range:         rangeResp{From: from, To: to},
+		Models:        []modelStats{},
+		UpstreamStats: []upstreamStats{},
+		NeedsManual:   []objectRef{},
+	}
 
 	rows, err := a.Store.DB().QueryContext(ctx, `SELECT outcome, COUNT(*), COALESCE(SUM(switched), 0),
 		COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
@@ -93,7 +114,7 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 		switch model.CallOutcome(outcome) {
 		case model.OutcomeSuccess:
 			ov.Totals.Success += n
-		case model.OutcomeFailed:
+		case model.OutcomeFailed, model.OutcomeMidstreamFailure:
 			ov.Totals.Failed += n
 		case model.OutcomeUnavailable:
 			ov.Totals.Unavailable += n
@@ -107,20 +128,29 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 
-	rows, err = a.Store.DB().QueryContext(ctx, `SELECT token_group_id, model_name, COUNT(*),
-		COALESCE(SUM(outcome IN ('success')), 0), COALESCE(SUM(outcome IN `+served+`) AND outcome != 'success', 0),
+	// 历史已落库的 GET /v1/models 或缺少 model 的坏请求可能出现空 model_name，按展示名归一化避免表格空白。
+	rows, err = a.Store.DB().QueryContext(ctx, `SELECT token_group_id,
+		CASE
+			WHEN TRIM(model_name) != '' THEN model_name
+			WHEN outcome = 'success' AND attempt_count = 0 THEN '(模型列表)'
+			ELSE '(未指定模型)'
+		END AS display_name,
+		COUNT(*),
+		COALESCE(SUM(outcome = 'success'), 0),
+		COALESCE(SUM(outcome IN `+failedOutcomes+`), 0),
 		COALESCE(SUM(switched), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
-		FROM calls WHERE started_at >= ? AND started_at <= ? GROUP BY token_group_id, model_name ORDER BY COUNT(*) DESC`,
+		FROM calls WHERE started_at >= ? AND started_at <= ?
+		GROUP BY token_group_id, display_name ORDER BY COUNT(*) DESC, display_name ASC`,
 		from, to)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var ms modelStats
 		var gid sql.NullInt64
 		if err := rows.Scan(&gid, &ms.ModelName, &ms.Requests, &ms.Success, &ms.Failed, &ms.Switched, &ms.InputTokens, &ms.OutputTokens); err != nil {
+			rows.Close()
 			fail(w, err)
 			return
 		}
@@ -129,8 +159,51 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 		}
 		ov.Models = append(ov.Models, ms)
 	}
+	rows.Close()
 
 	snap := a.Snap.Load()
+	uRows, err := a.Store.DB().QueryContext(ctx, `SELECT a.upstream_id,
+		COALESCE(MAX(CASE WHEN TRIM(a.upstream_name) != '' THEN a.upstream_name END), ''),
+		COUNT(*),
+		COALESCE(SUM(a.outcome = 'success'), 0),
+		COALESCE(SUM(a.outcome IN `+attemptFailedOutcomes+`), 0),
+		AVG(CASE WHEN a.outcome = 'success' AND a.finished_at >= a.started_at THEN a.finished_at - a.started_at END),
+		COALESCE(SUM(a.input_tokens), 0),
+		COALESCE(SUM(a.output_tokens), 0)
+		FROM call_attempts a
+		JOIN calls c ON c.request_id = a.request_id
+		WHERE c.started_at >= ? AND c.started_at <= ?
+		GROUP BY a.upstream_id
+		ORDER BY COUNT(*) DESC, a.upstream_id ASC`, from, to)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer uRows.Close()
+	for uRows.Next() {
+		var us upstreamStats
+		var uid sql.NullInt64
+		var avgDur sql.NullFloat64
+		if err := uRows.Scan(&uid, &us.UpstreamName, &us.Requests, &us.Success, &us.Failed, &avgDur, &us.InputTokens, &us.OutputTokens); err != nil {
+			fail(w, err)
+			return
+		}
+		if uid.Valid {
+			us.UpstreamID = uid.Int64
+			if u := snap.Upstreams[us.UpstreamID]; u != nil && u.Name != "" {
+				us.UpstreamName = u.Name
+			}
+		}
+		if us.UpstreamName == "" {
+			us.UpstreamName = "(未知上游)"
+		}
+		if avgDur.Valid {
+			v := int64(math.Round(avgDur.Float64))
+			us.AvgDurationMS = &v
+		}
+		ov.UpstreamStats = append(ov.UpstreamStats, us)
+	}
+
 	for id, rt := range a.Health.All() {
 		switch {
 		case rt.PinnedOff:
@@ -178,7 +251,7 @@ func (a *API) series(w http.ResponseWriter, r *http.Request) {
 		args = append(args, gid)
 	}
 	rows, err := a.Store.DB().QueryContext(r.Context(), `SELECT (started_at / ?) * ?, COUNT(*),
-		COALESCE(SUM(outcome IN ('success')), 0), COALESCE(SUM(outcome IN `+served+`) AND outcome != 'success', 0),
+		COALESCE(SUM(outcome = 'success'), 0), COALESCE(SUM(outcome IN `+failedOutcomes+`), 0),
 		COALESCE(SUM(switched), 0) FROM calls WHERE started_at >= ? AND started_at <= ?`+filter+` GROUP BY 1 ORDER BY 1`, args...)
 	if err != nil {
 		fail(w, err)
@@ -212,8 +285,8 @@ type groupStats struct {
 
 func (a *API) groupStats(ctx context.Context, groupID int64, from, to int64) groupStats {
 	var gs groupStats
-	a.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(outcome IN ('success')), 0),
-		COALESCE(SUM(outcome IN `+served+`) AND outcome != 'success', 0), COALESCE(SUM(switched), 0),
+	a.Store.DB().QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(outcome = 'success'), 0),
+		COALESCE(SUM(outcome IN `+failedOutcomes+`), 0), COALESCE(SUM(switched), 0),
 		COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
 		FROM calls WHERE token_group_id = ? AND started_at >= ? AND started_at <= ?`, groupID, from, to).
 		Scan(&gs.Requests, &gs.Success, &gs.Failed, &gs.Switched, &gs.InputTokens, &gs.OutputTokens)
