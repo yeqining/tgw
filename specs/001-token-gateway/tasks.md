@@ -297,6 +297,46 @@
 
 **验证记录（2026-12-14）**：`web` 下 `eslint`、`prettier --check`、`tsc --noEmit` 全部通过；`vitest` 中阈值页 10 个用例、`lib/format` 6 个用例全部通过，原有用例未改动。全量 `vitest` 并发运行时 `projects.test.tsx` 与 `settings.test.tsx` 各有一个用例 60 秒超时，单独运行这两个文件 17/17 通过，属并发下的超时抖动，与本次改动无关。顺带修好了「上限」标签未关联到输入框的问题（提交 `f82bfb6`）。
 
+## 增量任务：总览统计修正、按上游统计与启动自动打开看板（FR-039、FR-040，2026-12-14）
+
+使用者反馈五个问题：总览「按 Token组 的调用情况」有名称空白的行；趋势图的请求数与成功、失败之和对不上；要一份「按上游的调用情况」；Token组表单成员一多，点保存没有反应；启动 `tgw.exe` 后不想再手动复制看板地址。
+
+查清的原因与规格修订（`dba3138`）：
+
+- **名称空白**：`GET /v1/models` 的调用记录 `model_name` 为空。此后写入 `(模型列表)`，历史数据在查询时归一化（data-model.md 第 6、7 节）。
+- **对不上**：两个原因。一是 `stats.go` 三处 SQL 的括号写错，`COALESCE(SUM(...) AND outcome != 'success', 0)` 里的 `, 0` 落进了 `SUM` 的参数，失败数实际算出的是 `success` 的 0/1 值；二是失败口径漏了 `midstream_failure`。另外，被拒绝与调用方取消的请求计入请求数但不计入成功或失败，规格 FR-040 改为趋势图在有这类请求时画出「拒绝/取消」一条，使三条线相加等于请求数。
+- **保存没有反应**：`Form.List` 的 `rules` 校验失败（例如同一上游选了两次）时，antd 不会自动渲染列表级的错误，`onFinish` 不触发，页面也没有任何提示。
+- **按上游统计**：数据源是 `call_attempts` 而不是 `calls`（一次调用可能尝试多个上游），契约新增 `upstreamStats`（contracts/dashboard-api.md）。
+
+- [X] T098 后端：修正三处 SQL 括号与失败口径（`failed`、`unavailable`、`midstream_failure`）；按模型统计归一化空模型名；overview 新增 `upstreamStats`（上游改名后按当前名称合并为一行，已删除的上游回退到尝试时的快照名）；`GET /v1/models` 的调用记录写 `(模型列表)`
+- [X] T099 看板总览：新增「按上游的调用情况」（上游名链到 `/calls?upstreamId=N`）；按 Token组 表格补「失败数」列，空名显示 `(未指定模型)`；趋势图在有被拒绝或取消的请求时增加「拒绝/取消」虚线
+- [X] T100 看板 Token组表单：渲染 `Form.ErrorList` 并在 `onFinishFailed` 时给出提示与自动滚动；已被其他成员选用的上游在下拉里禁用并标「（已加入）」；全部上游选满后禁用「添加成员」；抽屉加宽到 640
+- [X] T101 启动：服务就绪后用系统默认浏览器打开看板（Windows `rundll32 url.dll,FileProtocolHandler`、macOS `open`、其余 `xdg-open`，只接受 http/https 地址）；`--no-browser` 或 `TGW_NO_BROWSER=1` 关闭；演练、看板 e2e 与 `scripts/dev.ps1` 一律关闭
+- [X] T102 测试：集成测试 `TestOverviewAndSeries` 覆盖空模型名归一化、改名后的上游合并与逐上游的口径对平；看板新增 `groups.test.tsx` 三个用例，`overview.test.tsx` 覆盖按上游统计与跳转链接；`cmd/tgw/browser_test.go` 覆盖开关与三个平台的命令；看板 e2e 的「从零配置到无感切换」增加总览统计一步
+
+**Checkpoint**: 总览的三张统计能互相对平，没有空白行；Token组表单无论能不能保存都有明确反馈；双击 `tgw.exe` 就能看到看板
+
+**验证记录（2026-12-14）**：
+
+- `scripts/check.ps1`：gofmt、go vet、go test（含 `tests/integration`）、看板 lint、Prettier 全部通过，`vitest` 18 个文件 115 个用例通过。
+- `scripts/build.ps1` 重新构建后，`web` 下 `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e` 4 个用例通过（50.4 秒），新增的一步确认 `(模型列表)` 出现在按 Token组 表格里、按上游表格列出两个上游并能跳到调用日志。
+- `scripts/check.ps1 -WithDrill` 全部通过（`tests/drill` 615.3 秒、`tests/integration` 113.0 秒，当时 Go 多数包命中缓存）。随后把 `tests/drill` 零缓存单独重跑一遍取成功标准的数字，`ok tgw/tests/drill 638.897s`，24 个通过、3 个跳过（跳过的是需要真实额度与 `TGW_T163_*` 的三个真实 agent 用例），日志里的原文：
+  - SC-001：四类失败合计 200 个样本，成功率 100.00%（目标不低于 99%）
+  - SC-002：A 下架后 20 次调用全部成功，A 的请求数保持 3
+  - SC-003：冷却结束到 A 第一次成功承接 39.0999ms（要求不超过 60 秒）；恢复期间共调用 22 次，失败 0 次
+  - SC-004：20 轮，每轮 100 个并发请求争抢最后 1 个额度，恰好 1 个成功
+  - SC-005：首次调用起算 1 分钟窗口结束后 51.619ms 第一次被放行；滑动窗口 65.7102ms；日历对齐 27.6815ms
+  - SC-009（各 500 次）：直连首字节 P50 568.3µs、P95 1.1118ms；经 TGW P50 5.7606ms、P95 17.9266ms；P95 增加 16.8148ms（上限 100 毫秒）
+  - SC-011：全部成员下架时 5.4 毫秒内收到 503，Retry-After=2
+  - SC-105：空闲 30 次提交 P95=241.178ms；队列 100+ 且执行位占满时 10 次提交 P95=194.3751ms
+  - SC-110：进入等待额度后 60 秒自动恢复并完成，全程无人工介入
+  - SC-111：5 对高/低优先级任务共耗时 2m3s，全部自动完成让路与恢复
+  - SC-112：高、中、低各 10 个共 30 个任务全部完成，没有一个进入让路中
+  - SC-113：让路 13.02 小时后解除，waitQuotaMs=60001ms（上限 12h），未被判失败并最终完成
+  - SC-116：单档 1 次走组 A；双档先走组 A 再走组 B
+
+  机器：Windows，本机；命令：`go test -count=1 -timeout 20m -v ./tests/drill`。
+
 ---
 
 ## Dependencies & Execution Order
