@@ -1,4 +1,4 @@
-// 总览：总体指标、上游状态、按模型的调用情况与趋势（规格 FR-040、FR-051）。
+// 总览：总体指标、上游状态、按 Token组 与按上游的调用情况及趋势（规格 FR-040、FR-051）。
 
 import { Alert, Card, Col, Empty, Row, Segmented, Space, Statistic, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -6,23 +6,32 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, RANGE_KINDS, RANGE_LABELS, rangeFromKind } from '../api';
 import type { RangeKind } from '../api';
-import type { ModelStats } from '../api/types';
+import type { ModelStats, UpstreamStats } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { TrendChart } from '../components/TrendChart';
 import { useResource } from '../hooks/useResource';
-import { fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
+import { fmtDuration, fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
 
 type ModelRow = ModelStats & { key: string };
+type UpstreamRow = UpstreamStats & { key: string };
 
 const COLUMNS: ColumnsType<ModelRow> = [
   {
     title: 'Token组',
     dataIndex: 'modelName',
     key: 'modelName',
-    render: (_, row) => (row.groupId > 0 ? <Link to={`/groups/${row.groupId}`}>{row.modelName}</Link> : row.modelName),
+    render: (_, row) => {
+      const label = row.modelName.trim() || '(未指定模型)';
+      return row.groupId > 0 ? (
+        <Link to={`/groups/${row.groupId}`}>{label}</Link>
+      ) : (
+        <Typography.Text type="secondary">{label}</Typography.Text>
+      );
+    },
   },
   { title: '请求数', dataIndex: 'requests', key: 'requests', align: 'right', render: fmtNumber },
   { title: '成功数', dataIndex: 'success', key: 'success', align: 'right', render: fmtNumber },
+  { title: '失败数', dataIndex: 'failed', key: 'failed', align: 'right', render: fmtNumber },
   {
     title: '成功率',
     key: 'rate',
@@ -30,6 +39,40 @@ const COLUMNS: ColumnsType<ModelRow> = [
     render: (_, row) => fmtPercent(row.success, row.success + row.failed),
   },
   { title: '切换次数', dataIndex: 'switched', key: 'switched', align: 'right', render: fmtNumber },
+  { title: '输入 token', dataIndex: 'inputTokens', key: 'inputTokens', align: 'right', render: fmtTokens },
+  { title: '输出 token', dataIndex: 'outputTokens', key: 'outputTokens', align: 'right', render: fmtTokens },
+];
+
+const UPSTREAM_COLUMNS: ColumnsType<UpstreamRow> = [
+  {
+    title: '上游',
+    dataIndex: 'upstreamName',
+    key: 'upstreamName',
+    render: (_, row) => {
+      const label = row.upstreamName.trim() || '(未知上游)';
+      return row.upstreamId > 0 ? (
+        <Link to={`/calls?upstreamId=${row.upstreamId}`}>{label}</Link>
+      ) : (
+        <Typography.Text type="secondary">{label}</Typography.Text>
+      );
+    },
+  },
+  { title: '请求数', dataIndex: 'requests', key: 'requests', align: 'right', render: fmtNumber },
+  { title: '成功数', dataIndex: 'success', key: 'success', align: 'right', render: fmtNumber },
+  { title: '失败数', dataIndex: 'failed', key: 'failed', align: 'right', render: fmtNumber },
+  {
+    title: '成功率',
+    key: 'rate',
+    align: 'right',
+    render: (_, row) => fmtPercent(row.success, row.success + row.failed),
+  },
+  {
+    title: '平均耗时',
+    dataIndex: 'avgDurationMs',
+    key: 'avgDurationMs',
+    align: 'right',
+    render: fmtDuration,
+  },
   { title: '输入 token', dataIndex: 'inputTokens', key: 'inputTokens', align: 'right', render: fmtTokens },
   { title: '输出 token', dataIndex: 'outputTokens', key: 'outputTokens', align: 'right', render: fmtTokens },
 ];
@@ -187,6 +230,23 @@ export default function Overview() {
           loading={overview.loading}
           pagination={false}
           locale={{ emptyText: <Empty description="这段时间没有调用" /> }}
+        />
+      </Card>
+
+      <Card
+        size="small"
+        title="按上游的调用情况"
+        style={{ marginTop: 16 }}
+        extra={<Link to="/upstreams">管理上游</Link>}
+      >
+        <Table<UpstreamRow>
+          rowKey={(row) => `${row.upstreamId}:${row.upstreamName}`}
+          size="small"
+          columns={UPSTREAM_COLUMNS}
+          dataSource={(data?.upstreamStats ?? []).map((u) => ({ ...u, key: `${u.upstreamId}:${u.upstreamName}` }))}
+          loading={overview.loading}
+          pagination={false}
+          locale={{ emptyText: <Empty description="这段时间没有发往上游的调用" /> }}
         />
       </Card>
     </div>

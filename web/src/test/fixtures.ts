@@ -228,6 +228,7 @@ export function overview(overrides: Partial<Overview> = {}): Overview {
     },
     upstreams: { serving: 0, ejected: 0, pinnedOff: 0, needsManual: 0 },
     models: [],
+    upstreamStats: [],
     needsManual: [],
     ...overrides,
   };

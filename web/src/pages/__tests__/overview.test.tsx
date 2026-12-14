@@ -52,6 +52,28 @@ describe('总览页', () => {
             inputTokens: 1234,
             outputTokens: 567,
           },
+          {
+            groupId: 0,
+            modelName: '',
+            requests: 1,
+            success: 0,
+            failed: 0,
+            switched: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+          },
+        ],
+        upstreamStats: [
+          {
+            upstreamId: 1,
+            upstreamName: '智谱主号',
+            requests: 14,
+            success: 10,
+            failed: 4,
+            avgDurationMs: 1250,
+            inputTokens: 1234,
+            outputTokens: 567,
+          },
         ],
       }),
     );
@@ -62,11 +84,20 @@ describe('总览页', () => {
 
     expect(await screen.findByRole('link', { name: 'coding-standard' })).toHaveAttribute('href', '/groups/7');
     expect(screen.queryByText(GUIDE)).not.toBeInTheDocument();
+    // 空 modelName 兜底显示为 (未指定模型)，不显示空白。
+    expect(screen.getByText('(未指定模型)')).toBeInTheDocument();
     // 成功率 = 10 / (10 + 2)。
     expect(screen.getAllByText('83.3%').length).toBeGreaterThan(0);
     // token 用量在卡片与表格里都有：1234 → 1.2K，567 → 567。
     expect(screen.getAllByText('1.2K / 567').length).toBeGreaterThan(0);
     expect(screen.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
+
+    // 按上游的调用情况：名称跳到按上游筛选的调用日志，展示成功率与平均耗时。
+    expect(screen.getByText('按上游的调用情况')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '智谱主号' })).toHaveAttribute('href', '/calls?upstreamId=1');
+    expect(screen.getByRole('link', { name: '管理上游' })).toHaveAttribute('href', '/upstreams');
+    expect(screen.getByText('71.4%')).toBeInTheDocument();
+    expect(screen.getByText('1.25 秒')).toBeInTheDocument();
   });
 
   it('需要人工处理的上游有醒目提示', async () => {

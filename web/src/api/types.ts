@@ -110,6 +110,17 @@ export interface ModelStats {
   outputTokens: number;
 }
 
+export interface UpstreamStats {
+  upstreamId: number;
+  upstreamName: string;
+  requests: number;
+  success: number;
+  failed: number;
+  avgDurationMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export interface ObjectRef {
   id: number;
   name: string;
@@ -120,6 +131,7 @@ export interface Overview {
   totals: OverviewTotals;
   upstreams: StateCounts;
   models: ModelStats[];
+  upstreamStats: UpstreamStats[];
   /** 需要人工处理（凭据无效、模型不存在）的上游。 */
   needsManual: ObjectRef[];
 }
