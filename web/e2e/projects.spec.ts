@@ -9,7 +9,9 @@
 
 import { expect, test } from '@playwright/test';
 
-const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+// antd 会在两字按钮间插空格（「搜索」→「搜 索」），且极快完成的 loading 图标偶尔在无障碍树里
+// 残留一个透明的 img[aria-label="loading"]（rc-motion 没收到 transitionend）；允许该前缀避免假超时。
+const named = (text: string) => new RegExp(`^\\s*(?:loading\\s+)?${[...text].join('\\s*')}\\s*$`);
 const FAKE_SECRET_KEY = 'sk-tgw-0123456789abcdef0123456789abcdef01239876';
 
 test('项目工作台三步闭环、记忆脱敏、知识库检索与系统设置清理 .tmp（T222、T229）', async ({ page }, testInfo) => {

@@ -13,22 +13,31 @@ const UPSTREAM_MODEL = 'fake-task-model';
 const GROUP_NAME = 'e2e-task-model';
 const SECRET = 'sk-secret-e2e-task';
 
-// antd 会在两个汉字的按钮文字中间插一个空格（「保存」显示成「保 存」），所以按钮名用正则匹配。
-const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+// antd 会在两个汉字的按钮文字中间插一个空格（「保存」显示成「保 存」），且极快结束的 loading
+// 图标偶尔在无障碍树里残留一个透明的 img[aria-label="loading"]；正则同时兼容这两种形态。
+const named = (text: string) => new RegExp(`^\\s*(?:loading\\s+)?${[...text].join('\\s*')}\\s*$`);
 
 async function ensureUpstreamAndGroup(page: Page) {
   // 创建专用的上游，不与 dashboard.spec.ts 的名称冲突。
   await page.getByRole('menuitem', { name: '上游', exact: true }).click();
   await page.getByRole('button', { name: '新增上游' }).click();
-  const upDrawer = page.getByRole('dialog');
-  await upDrawer.getByLabel('名称', { exact: true }).fill(UPSTREAM_NAME);
-  await upDrawer.getByLabel('接口地址', { exact: true }).fill(FAKE_UPSTREAM);
-  await upDrawer.getByLabel('凭据（API Key）', { exact: true }).fill(SECRET);
-  const models = upDrawer.getByLabel('能提供的模型', { exact: true });
+  const upDialog = page.getByRole('dialog');
+  await upDialog.getByLabel('名称', { exact: true }).fill(UPSTREAM_NAME);
+  await upDialog.getByLabel('接口地址', { exact: true }).fill(FAKE_UPSTREAM);
+  await upDialog.getByLabel('凭据（API Key）', { exact: true }).fill(SECRET);
+  // 先读取模型列表，确认下拉里是假上游给出的模型；再用到的型号不在列表里，直接手输。
+  await upDialog.getByRole('button', { name: named('读取模型') }).click();
+  await expect(upDialog.getByText('已读取到 2 个模型')).toBeVisible({ timeout: 10_000 });
+  await upDialog.getByLabel('能提供的模型', { exact: true }).click();
+  // 下拉面板里的项带 title（role=option 另有一份 0×0 的无障碍隐藏列表，不能用它判断可见）。
+  await expect(page.getByTitle('fake-model', { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape'); // 只收起下拉：表单弹窗不响应 Esc，不会关闭
+  await expect(upDialog).toBeVisible();
+  const models = upDialog.getByLabel('能提供的模型', { exact: true });
   await models.fill(UPSTREAM_MODEL);
   await models.press('Enter');
-  await upDrawer.getByRole('button', { name: named('保存') }).click();
-  await expect(upDrawer).toBeHidden();
+  await upDialog.getByRole('button', { name: named('保存') }).click();
+  await expect(upDialog).toBeHidden();
   await expect(page.getByText(UPSTREAM_NAME).first()).toBeVisible();
 
   // 创建专用的 Token组。

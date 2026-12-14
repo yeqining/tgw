@@ -11,8 +11,9 @@ const GROUP = 'e2e-model';
 const SECRET_A = 'sk-secret-fake-a';
 const SECRET_B = 'sk-secret-fake-b';
 
-// antd 会在两个汉字的按钮文字中间插一个空格（「保存」显示成「保 存」），所以按钮名用正则匹配。
-const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+// antd 会在两个汉字的按钮文字中间插一个空格（「保存」显示成「保 存」），且极快结束的 loading
+// 图标偶尔在无障碍树里残留一个透明的 img[aria-label="loading"]；正则同时兼容这两种形态。
+const named = (text: string) => new RegExp(`^\\s*(?:loading\\s+)?${[...text].join('\\s*')}\\s*$`);
 
 /** 看板接口返回的调用记录里，这个测试只关心是否切换过。 */
 interface CallItem {
@@ -33,18 +34,29 @@ async function setMode(request: APIRequestContext, baseUrl: string, mode: 'ok' |
   expect(res.ok()).toBeTruthy();
 }
 
-/** 通过看板页面新增一个上游。 */
+/** 通过看板页面新增一个上游：模型列表点「读取模型」从假上游读取，再从下拉里选。 */
 async function createUpstream(page: Page, name: string, baseUrl: string, secret: string) {
   await page.getByRole('button', { name: '新增上游' }).click();
-  const drawer = page.getByRole('dialog');
-  await drawer.getByLabel('名称', { exact: true }).fill(name);
-  await drawer.getByLabel('接口地址', { exact: true }).fill(baseUrl);
-  await drawer.getByLabel('凭据（API Key）', { exact: true }).fill(secret);
-  const models = drawer.getByLabel('能提供的模型', { exact: true });
-  await models.fill(UPSTREAM_MODEL);
-  await models.press('Enter');
-  await drawer.getByRole('button', { name: named('保存') }).click();
-  await expect(drawer).toBeHidden();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('名称', { exact: true }).fill(name);
+  await dialog.getByLabel('接口地址', { exact: true }).fill(baseUrl);
+  await dialog.getByLabel('凭据（API Key）', { exact: true }).fill(secret);
+
+  // 读取模型：假上游返回乱序且带重复项的列表，这里核对看板展示的是去重、排序后的结果。
+  await dialog.getByRole('button', { name: named('读取模型') }).click();
+  await expect(dialog.getByText('已读取到 2 个模型')).toBeVisible({ timeout: 10_000 });
+  await dialog.getByLabel('能提供的模型', { exact: true }).click();
+  const options = page.getByRole('option');
+  await expect(options).toHaveText(['fake-model', 'fake-model-v2']);
+  await page.getByTitle(UPSTREAM_MODEL, { exact: true }).click();
+  await page.keyboard.press('Escape'); // 只收起下拉：表单弹窗不响应 Esc，不会关闭
+  await expect(dialog).toBeVisible();
+  // 已选中的模型以标签形式留在输入框里。antd 另有一个供读屏软件播报的同名节点（0×0，不可见），
+  // 所以认可见的标签元素本身，而不是按文本取第一个。
+  await expect(dialog.locator('.ant-select-selection-item', { hasText: UPSTREAM_MODEL })).toBeVisible();
+
+  await dialog.getByRole('button', { name: named('保存') }).click();
+  await expect(dialog).toBeHidden();
   await expect(page.getByText(name).first()).toBeVisible();
 }
 
@@ -114,6 +126,21 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
 
   await test.step('通过页面登记两个上游', async () => {
     await page.getByRole('menuitem', { name: '上游', exact: true }).click();
+
+    // 表单弹窗不会因为误点遮罩而关闭：填了一半的内容必须还在（组件测试用的 jsdom 查不出真实的遮罩点击）。
+    await test.step('点遮罩不会关掉表单', async () => {
+      await page.getByRole('button', { name: '新增上游' }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('名称', { exact: true }).fill('填了一半的名字');
+      // 遮罩铺满视口；点弹窗下方、按钮够不着的位置。
+      await page.mouse.click(5, 5);
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByLabel('名称', { exact: true })).toHaveValue('填了一半的名字');
+      // 只能通过「取消」关掉。
+      await dialog.getByRole('button', { name: named('取消') }).click();
+      await expect(dialog).toBeHidden();
+    });
+
     await createUpstream(page, 'Fake A', FAKE_A, SECRET_A);
     await createUpstream(page, 'Fake B', FAKE_B, SECRET_B);
     // 保存之后页面上只有掩码，不再出现凭据明文。
@@ -158,9 +185,12 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     const res = await chat(request, key);
     expect(res.status()).toBe(200);
     await expect(rows).toHaveCount(before + 1, { timeout: 5_000 });
-    // 每条记录直接显示每次尝试的成员与结果。
-    await expect(page.getByText('Fake A').first()).toBeVisible();
-    await expect(page.getByText('成功').first()).toBeVisible();
+    // 每条记录直接显示每次尝试的成员与结果。选哪个成员是随机的（两个成员各有可能），
+    // 所以只断言出现的是组内成员之一，不假定一定是 Fake A——那会让这条用例偶尔失败。
+    // 成员名是「每次尝试」单元格里夹在结果标签与耗时之间的裸文本，整格文本包含它即可。
+    const firstRow = rows.first();
+    await expect(firstRow.locator('td', { hasText: /Fake [AB]/ })).toBeVisible();
+    await expect(firstRow.getByText('成功').first()).toBeVisible();
   });
 
   await test.step('一个上游故障时调用方无感知：改投另一个成员，故障的上游被下架并说明原因', async () => {

@@ -1,5 +1,6 @@
 // 端到端测试用的假上游：按 OpenAI Chat Completions 协议应答（流式与非流式），
-// 同时提供确定性的 /v1/embeddings 与 /v1/rerank 端点供知识库语义检索端到端验证。
+// 同时提供确定性的 /v1/embeddings 与 /v1/rerank 端点供知识库语义检索端到端验证，
+// 以及 GET /v1/models 供看板「读取模型」验证。
 //
 // 用法：node e2e/fake-upstream.mjs <端口>
 //   POST /__control            {"mode":"ok|status500"}   切换行为
@@ -103,6 +104,23 @@ createServer(async (req, res) => {
     requests += 1;
     req.body = await readBody(req);
     reply(req, res);
+    return;
+  }
+  if (req.method === 'GET' && req.url === '/v1/models') {
+    // 模型列表。必须带凭据：看板「读取模型」把 Authorization 头原样转给上游，这里顺带验证它确实转发了。
+    if (!req.headers.authorization) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'missing api key', type: 'authentication_error' } }));
+      return;
+    }
+    // 故意乱序并带一个重复项：看板展示的列表应去重并按字母顺序排列。
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        object: 'list',
+        data: [{ id: 'fake-model-v2' }, { id: 'fake-model' }, { id: 'fake-model' }],
+      }),
+    );
     return;
   }
   if (req.method === 'POST' && req.url === '/v1/embeddings') {
