@@ -22,7 +22,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw '看板构建失败' }
     }
     Write-Output '==> 编译网关'
-    # 加载 Go 环境（本机把 Go 装在 D:\tools\go，不在 PATH 上）。
+    # 加载 Go 环境（若 Go 未在 PATH 上，可先设置 TGW_GOROOT / TGW_GOPATH）。
     . "$PSScriptRoot/go-env.ps1" | Out-Null
     go build -ldflags '-s -w' -o $Output ./cmd/tgw
     if ($LASTEXITCODE -ne 0) { throw '编译失败' }
