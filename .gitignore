@@ -11,6 +11,12 @@ data/
 .tgw/
 .tmp/
 
+# AI 协作工具的本机工作区（会话日志与记忆），属于个人内容，不进仓库
+.workbuddy/
+
+# 改写历史前留下的 .git 备份，确认无误后可手动删除
+.git-backup-*/
+
 # Claude Code 本机私有设置（.claude/skills 下的 Spec Kit 技能需要纳入版本管理）
 .claude/settings.local.json
 
