@@ -134,6 +134,29 @@
 | `rag_documents` | `id` PK、`project_id`（NULL 为全局库，FK `projects(id)` ON DELETE CASCADE）、`title`、`file_name`、`rel_path`（相对 `.tgw/rag`）、`content`（文本正文，用于摘要与短词降级匹配）、`size_bytes`、`created_at`、`updated_at` |
 | `rag_fts` | `CREATE VIRTUAL TABLE rag_fts USING fts5(doc_id UNINDEXED, project_id UNINDEXED, title, content, tokenize='trigram')` —— 由存储层在增删改事务内同步维护，支持中英文子串全文检索 |
 
+### 2.5.1 `rag_chunks`、`rag_vectors` 与向量文件（父子分块 + 语义检索，FR-239 / FR-240）
+
+迁移 `006_rag_vectors.sql`。父子分块遵循「存小查大」：父块是原样存储的连续原文，子块是父块内被嵌入与检索的片段。
+
+| 表 / 列 | 说明 |
+| --- | --- |
+| `rag_chunks` | `id` PK、`doc_id`（FK `rag_documents(id)` ON DELETE CASCADE）、`kind`（`parent` 或 `child`，CHECK 约束）、`parent_id`（子块指向父块；父块为 NULL，FK `rag_chunks(id)` ON DELETE CASCADE）、`seq`（同一文档内父块的序号，从 0 起）、`start_rune` / `end_rune`（相对文档正文的 rune 偏移，左闭右开）、`content`（父块与子块都存原文，便于重排与高亮，不再回读文档）、`created_at` |
+| `rag_vectors` | `chunk_id` PK（FK `rag_chunks(id)` ON DELETE CASCADE，只有子块有向量行）、`model`（产生它的嵌入模型名）、`dim`（向量维度）、`slot`（在向量文件中的下标，从 0 起）、`valid`（0 表示已失效、槽位可复用） |
+| 唯一约束 | `UNIQUE (doc_id, kind, seq)`、`UNIQUE (parent_id, seq)`（子块的 `seq` 在父块内从 0 起）；`rag_vectors.slot` 唯一 |
+| `rag_index_state` | 一行：`id = 1`、`model`（当前嵌入模型名，NULL 为未配置）、`dim`、`chunk_size`、`overlap`、`built_at`；与 `rag_vectors` 里实际存在的模型不一致时视为索引作废，需要重建 |
+
+**向量文件 `.tgw/rag/vectors.bin`**：连续的小端 `float32`，第 `slot` 个向量占 `[slot × dim × 4, (slot + 1) × dim × 4)` 字节。它**不是**真源：
+
+- SQLite 里的 `rag_vectors` 决定「哪个子块、用哪个模型、在哪个槽位」，文件只是这些向量的连续存放处。
+- 启动与每次检索前校验：文件长度必须等于「最大槽位 + 1」× `dim` × 4，且 `rag_index_state.model` 与 `rag_vectors.model` 一致；任何一项不符 MUST 丢弃文件并从 `rag_chunks` 重新嵌入重建。
+- 文件**只追加**：新向量写到末尾或复用 `valid = 0` 的槽位，已写入的位置不再改动。
+- **Windows 约束**：文件被映射进内存期间不能截断或删除。删除文档只把槽位标记为失效（`valid = 0`）并在文件里原地清零，不缩短文件；真正回收空间在进程重启、解除映射后进行（见 `rag_compact` 流程）。
+- 嵌入模型或维度变更后，旧向量全部作废（`rag_vectors` 清空、`rag_index_state` 更新），`rag_chunks` 保留（分块与模型无关），等待重新索引。
+
+**为什么向量不直接存 SQLite**：逐行读 BLOB 时每一行都要分配一次切片，实测 1 万子块（1536 维）单次检索 110–270 毫秒、10 万子块接近 2 秒；映射文件后同样的计算约 30 毫秒且零分配。元数据留在 SQLite 是为了沿用已有的事务与迁移，向量本体放进文件是为了读取路径上没有逐行开销。
+
+**加密的模型配置**：嵌入与重排两组配置存在 `settings` 表里，键为 `rag.embedding.*` 与 `rag.rerank.*`（`baseUrl`、`model` 明文；`apiKeyCt` / `apiKeyNonce` 用已有的 AES-256-GCM，附加认证数据分别为 `rag:embedding` 与 `rag:rerank`）。读接口不返回明文。
+
 ### 2.6 `tasks` 表新增列（向后兼容，全可空或带默认值）
 
 - `project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL`

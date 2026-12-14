@@ -61,7 +61,50 @@
 | `POST /api/rag/documents` | 新增文档：支持 JSON `{ "projectId", "title", "fileName", "content" }` 或 `multipart/form-data`（字段 `file`、`projectId`、`title`），上限 5MB UTF-8 文本；落盘并同步 FTS5 |
 | `GET /api/rag/documents/{docId}` | 获取文档完整正文与元信息 |
 | `DELETE /api/rag/documents/{docId}` | 删除文档磁盘文件、数据库记录与 FTS5 索引 |
-| `GET /api/rag/search` | 全文检索 `?q=...&projectId=...&includeGlobal=1`；返回命中文档、高亮片段与归属项目 |
+| `GET /api/rag/search` | 全文检索 `?q=...&projectId=...&includeGlobal=1`；返回命中文档、高亮片段与归属项目。已配置嵌入模型时同时做语义检索（见 6.1） |
+
+### 6.1 父子分块与语义检索（FR-238 ~ FR-248）
+
+**模型配置**（两组接口形态相同，`{kind}` 取 `embedding` 或 `rerank`）：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/rag/models/{kind}` | 读取配置：`{ "baseUrl", "model", "keySet": true, "keyHint": "…abcd", "configured": true }`。**不返回明文 Key**；未配置时 `configured` 为假 |
+| `PUT /api/rag/models/{kind}` | 保存配置 `{ "baseUrl", "model", "apiKey" }`。`apiKey` 省略或为空字符串表示保持原值；传 `"clear": true` 清除配置 |
+| `POST /api/rag/models/{kind}/test` | 连接测试：请求体可带尚未保存的 `{ "baseUrl", "model", "apiKey" }`。**实际发送一次极短请求**，嵌入返回 `{ "ok": true, "dim": 1536, "latencyMs": 210 }`，重排返回 `{ "ok": true, "latencyMs": 180 }`；失败返回 `{ "ok": false, "reason": "auth|not_found|network|bad_response", "message": "可读的原因" }`，请求本身为 200 |
+
+保存嵌入配置后，若与当前索引的模型或维度不同，**已有向量全部作废**（`indexState.state` 变为 `stale`），需要重新索引；接口在响应里带上 `{ "vectorsInvalidated": true }` 提示看板。
+
+**索引状态**（看板在知识库区块顶部展示）：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/rag/index-state` | `{ "state": "unconfigured|ready|stale|building", "model", "dim", "documents": 12, "indexed": 10, "failed": 1, "pending": 1, "chunks": 340, "vectorFile": { "bytes": 2088960, "ok": true } }`。`vectorFile.ok` 为假表示文件缺失或长度不符，下次检索前会自动重建 |
+| `POST /api/rag/reindex` | 重新索引 `{ "docId"?: 123 }`；省略 `docId` 时对全部文档执行。同步执行，返回 `{ "indexed": 12, "failed": 1, "errors": [{ "docId", "message" }] }` |
+
+**文档列表与详情新增字段**（只增不改）：每个文档带 `indexStatus`（`pending` / `indexed` / `failed` / `skipped`）、`indexError`（失败原因）、`chunkCount`（子块数）。未配置嵌入模型时 `indexStatus` 恒为 `skipped`。
+
+**检索接口扩展**（向后兼容，原有字段不变）：
+
+```json
+{
+  "query": "怎么回滚已经执行的迁移",
+  "mode": "hybrid",                       // keyword（未配置或降级）| hybrid | hybrid+rerank
+  "reranked": true,                       // 为假且配置了重排时表示本次重排失败、已回退
+  "results": [
+    {
+      "docId": 7, "title": "迁移规范.md", "projectId": 3, "projectName": "TGW",
+      "score": 0.83,                      // 融合后的分数，0 到 1
+      "sources": ["semantic", "keyword"], // 命中来源
+      "chunk": { "content": "……命中的子块原文……", "startRune": 1200, "endRune": 1495 },
+      "parent": { "content": "……所属父块的完整原文……", "seq": 1, "startRune": 980, "endRune": 2980 },
+      "snippet": "……带 [命中词] 标记的片段（关键词命中时）"
+    }
+  ]
+}
+```
+
+`mode` 为 `keyword` 时结构同 v0.3（`results[].docId/title/snippet`），`chunk` 与 `parent` 为空对象，保证旧调用方不受影响。
 
 ## 7. 系统配置与 `.tmp` 缓存清理接口（`/api/system/*`）
 

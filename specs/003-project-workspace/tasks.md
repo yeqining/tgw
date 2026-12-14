@@ -54,6 +54,21 @@
 - [x] T227 新增真进程演练 `tests/drill/v3_workspace_test.go`（`TestV3DrillDefaultLayoutMigrationAndRestart`）：覆盖独立 `exe` 同级默认隐藏目录（与外部 cwd 解耦）、旧 `./data` 无损迁移、改 `.tmp` 即时生效与改 `.tgw` 杀进程重启生效、真实 5MB+/50MB+ 流式超限 413 拒绝、以及 FTS5 长词/短词高亮片段
 - [x] T228 增强 `web/e2e/projects.spec.ts` 覆盖草稿拖拽排序与知识库高亮断言、消除 `settings.test.tsx` 高并发硬等待 1.5s 抖动，同步更新 `checklists/requirements.md`、`spec.md` 与 `tasks.md`，完成零缓存全量回归、重新打包 `tgw.exe` 并复验 Edge e2e
 
+## Phase 9: 系统设置合并与知识库语义检索（FR-237 ~ FR-248）
+
+规格依据：`spec.md` E 节、`data-model.md` 2.5.1、`contracts/dashboard-api.md` 6.1、`plan.md` 2.1、选型实测见 `research/2026-12-14-vector-storage.md`。
+
+- [ ] T229 看板合并：导航「设置」与「系统配置」合并为「系统设置」；`SystemConfig.tsx` 的目录总览、自定义目录路径、`.tmp` 清理、全局知识库追加到 `Settings.tsx` 下方；`/system` 重定向到 `/settings`；更新 `App.tsx`、组件测试与 `web/e2e/projects.spec.ts` 的菜单名与路由
+- [ ] T230 迁移 `006_rag_vectors.sql`：`rag_chunks`、`rag_vectors`、`rag_index_state` 三张表与唯一约束；`model` 新增分块与索引状态类型及校验
+- [ ] T231 新增 `internal/ragvec`：父子分块器（父块拼回等于原文）、向量文件的 mmap 封装（unix / windows 两个文件）、槽位分配、余弦相似度、嵌入与重排 HTTP 客户端（超时、错误归类、Key 不入日志）
+- [ ] T232 存储层扩展 `rag.go`：文档增删改时同步维护分块与向量、索引状态、向量文件校验与重建、槽位失效与复用
+- [ ] T233 管理接口：模型配置读写（不返回明文 Key）、连接测试、索引状态、重新索引、混合检索（关键词 + 语义 + 可选重排，结果映射回父块）；SSE 增加 `rag.changed`
+- [ ] T234 看板：全局知识库区块的嵌入与重排模型配置、连接测试、索引状态与重新索引入口；检索结果标明来源、是否重排，并展示命中的子块与父块
+- [ ] T235 测试：分块器与余弦相似度单测、mmap 读写往返、混合检索合并排序、重排回退、配置脱敏；集成测试用假嵌入与假重排服务覆盖入库、存小查大、未配置降级、重新索引、删除连带；看板组件测试与 e2e
+- [ ] T236 全量验证与回写：`scripts/check.ps1`、Edge `npm run test:e2e`，把结果记入 `spec.md` 的实测记录与 `checklists/requirements.md`
+
+**Checkpoint**：未配置模型时检索行为与 v0.3 完全一致；配置后用改述的说法能命中正确文档并拿到完整父块，重排让正确结果排到前面，重排服务挂掉时检索照常返回
+
 ## 完成说明
 
 - **Phase 1（T201–T206）**：`internal/workspace` 提供布局解析（默认 `.tgw`+`.tmp`，兼容布局保住 v0.1/v0.2 的全部测试与演练）、Windows 隐藏属性、引导文件、`SafeJoin`、旧 `./data` 复制迁移、`.tmp` 统计与安全清理（跳过运行中目录）。CLI 地址解析按「--data-dir → TGW_DATA_DIR → 引导文件 → .tgw/db → 旧 ./data」只读探测。启动入口已接线：日志进 `logs/`、库与主密钥进 `db/`。提交：`0a12751`、`9c6af1f`、`8486459`。

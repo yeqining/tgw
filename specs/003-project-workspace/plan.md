@@ -28,6 +28,24 @@
 | `cmd/tgw/` | 启动时用 `workspace.Resolve` 初始化布局（含旧 `./data` 迁移），将 `Layout` 传给 `store`、`crypto`、`logging`、`scheduler`、`admin`；`Version = "0.3.0"` | 装配各包 |
 | `web/src/` | 新增菜单「项目」（`Projects.tsx`、`ProjectDetail.tsx`）与「系统配置」（`SystemConfig.tsx`）；增强 `Tasks.tsx` 与 `TaskSubmitDrawer.tsx` | 复用既有 `api/client.ts` 与 SSE `useResource` |
 
+### 2.1 语义检索新增的包与依赖边界
+
+| 包 | 职责 | 依赖限制 |
+| --- | --- | --- |
+| `internal/ragvec/`（新增） | 父子分块器、向量文件的映射读写与槽位分配、余弦相似度计算、嵌入与重排的 HTTP 客户端 | 仅标准库与 `golang.org/x/sys`（不依赖 `store`/`admin`/`scheduler`） |
+| `internal/store/`（扩展） | 迁移 `006_rag_vectors.sql`；`rag.go` 扩展分块与向量的增删查、索引状态 | `crypto`、`model`、`ragvec` |
+| `internal/admin/`（扩展） | `rag.go` 增加模型配置、连接测试、重新索引、混合检索；SSE 增加 `rag.changed` | 经 `store` 与 `ragvec`，不直接改任务状态 |
+| `web/src/`（扩展） | 合并「设置」与「系统配置」为「系统设置」；`RagManager.tsx` 增加模型配置与检索结果展示 | — |
+
+**mmap 的跨平台封装**：`golang.org/x/sys v0.49.0` 已是直接依赖，无需新增任何第三方库。`internal/ragvec` 内用两个文件封装同一套接口：
+
+- `mmap_unix.go`（`//go:build darwin || linux || freebsd || netbsd || openbsd`）：`unix.Mmap` / `unix.Munmap`。
+- `mmap_windows.go`：`windows.CreateFileMapping` + `windows.MapViewOfFile` / `UnmapViewOfFile` + `CloseHandle`。
+
+**向量为什么不放 SQLite**（实测数据见 `research/2026-12-14-vector-storage.md`）：逐行 `Scan` BLOB 每行都要分配一次切片，1 万子块 × 1536 维单次检索 110–270 毫秒、分配 124MB；映射文件后同样的计算约 30 毫秒、零分配。SQLite 仍记录「哪个子块用哪个模型、在哪个槽位」，文件只是可重建的派生数据。
+
+## 3. 关键技术细节
+
 ## 3. 关键技术细节
 
 ### 3.1 `tgw.exe` 同级目录判定与 `go run` / 测试兼容
