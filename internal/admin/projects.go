@@ -349,9 +349,14 @@ func (a *API) deleteProject(w http.ResponseWriter, r *http.Request) {
 			"该项目还有未结束的任务，请先等待任务完成或取消后再删除项目")
 		return
 	}
+	projSlots, projDim, _ := a.Store.ProjectRAGVectorSlots(ctx, id)
 	if err := a.Store.DeleteProject(ctx, id); err != nil {
 		fail(w, err)
 		return
+	}
+	if len(projSlots) > 0 && projDim > 0 {
+		a.ragService().ZeroSlots(projDim, projSlots)
+		a.NotifyRAG()
 	}
 	if isTrue(r.URL.Query().Get("cleanTmp")) && a.Layout != nil {
 		_, _ = workspace.CleanTmp(a.Layout, workspace.CleanOptions{

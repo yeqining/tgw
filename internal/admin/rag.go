@@ -53,7 +53,7 @@ func (a *API) projectNameMap(ctx context.Context) map[int64]string {
 	return out
 }
 
-func (a *API) toRAGDocView(ctx context.Context, d *model.RAGDocument, names map[int64]string, preview string) *ragDocView {
+func (a *API) toRAGDocView(ctx context.Context, d *model.RAGDocument, names map[int64]string, preview string, embedConfigured bool) *ragDocView {
 	scope := "global"
 	projName := ""
 	if d.ProjectID != nil {
@@ -65,12 +65,26 @@ func (a *API) toRAGDocView(ctx context.Context, d *model.RAGDocument, names map[
 			}
 		}
 	}
+	docCopy := *d
+	// 契约 6.1：未配置嵌入模型时 indexStatus 恒为 skipped，不误导用户以为文档处于失败或待索引。
+	if !embedConfigured {
+		docCopy.IndexStatus = model.RAGIndexSkipped
+		docCopy.IndexError = ""
+	}
 	return &ragDocView{
-		RAGDocument: d,
+		RAGDocument: &docCopy,
 		Scope:       scope,
 		ProjectName: projName,
 		Preview:     preview,
 	}
+}
+
+func (a *API) isEmbeddingConfigured(ctx context.Context) bool {
+	if a.Store == nil {
+		return false
+	}
+	view, err := a.Store.GetRAGModelConfigView(ctx, model.RAGModelEmbedding)
+	return err == nil && view.Configured
 }
 
 func ragPreview(content string) string {
@@ -109,13 +123,14 @@ func (a *API) listRAGDocuments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	names := a.projectNameMap(ctx)
+	embedCfg := a.isEmbeddingConfigured(ctx)
 	items := make([]*ragDocView, 0, len(docs))
 	for _, d := range docs {
 		preview := ""
 		if full, err := a.Store.GetRAGDocument(ctx, d.ID); err == nil {
 			preview = ragPreview(full.Content)
 		}
-		items = append(items, a.toRAGDocView(ctx, d, names, preview))
+		items = append(items, a.toRAGDocView(ctx, d, names, preview, embedCfg))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -222,10 +237,19 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// 如果已存在同名文档，沿用原文件名写盘以保持大小写与 relPath 一致
+	// 如果已存在同名文档，沿用原文件名写盘以保持大小写与 relPath 一致；并先读出原内容，
+	// 若后续嵌入或写库失败，把磁盘文件回滚到旧版本（FR-242 原子性）。
 	diskName := fileName
-	if existing != nil && existing.FileName != "" {
-		diskName = existing.FileName
+	var oldContent string
+	hasOld := false
+	if existing != nil {
+		if existing.FileName != "" {
+			diskName = existing.FileName
+		}
+		if oldFull, gErr := a.Store.GetRAGDocument(ctx, existing.ID); gErr == nil {
+			oldContent = oldFull.Content
+			hasOld = true
+		}
 	}
 	if _, err := workspace.SaveRAGFile(a.Layout, uuid, diskName, content); err != nil {
 		if errors.Is(err, workspace.ErrTooLarge) {
@@ -235,6 +259,7 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	ragSvc := a.ragService()
 	var doc *model.RAGDocument
 	var err error
 	if existing != nil {
@@ -242,16 +267,20 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 		if title == "" {
 			title = existing.Title
 		}
-		existing.Title = title
-		existing.Content = content
-		if err = a.Store.UpdateRAGDocument(ctx, existing); err != nil {
-			fail(w, err)
+		updated := *existing
+		updated.Title = title
+		updated.Content = content
+		if err = ragSvc.UpdateDocument(ctx, &updated); err != nil {
+			if hasOld {
+				_, _ = workspace.SaveRAGFile(a.Layout, uuid, diskName, oldContent)
+			}
+			failRAGWrite(w, err)
 			return
 		}
-		doc = existing
+		doc = &updated
 	} else {
 		relPath := filepath.ToSlash(filepath.Join(uuid, diskName))
-		doc, err = a.Store.AddRAGDocument(ctx, store.RAGInput{
+		doc, err = ragSvc.AddDocument(ctx, store.RAGInput{
 			ProjectID: req.ProjectID,
 			Title:     req.Title,
 			FileName:  diskName,
@@ -260,15 +289,16 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			_ = workspace.DeleteRAGFile(a.Layout, uuid, diskName)
-			fail(w, err)
+			failRAGWrite(w, err)
 			return
 		}
 	}
 	a.NotifyProjects()
+	a.NotifyRAG()
 	if req.ProjectID == nil {
 		a.NotifySystem()
 	}
-	v := a.toRAGDocView(ctx, doc, a.projectNameMap(ctx), ragPreview(doc.Content))
+	v := a.toRAGDocView(ctx, doc, a.projectNameMap(ctx), ragPreview(doc.Content), a.isEmbeddingConfigured(ctx))
 	writeJSON(w, http.StatusCreated, &ragDocDetailView{ragDocView: v, Content: doc.Content})
 }
 
@@ -284,7 +314,7 @@ func (a *API) getRAGDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	v := a.toRAGDocView(ctx, doc, a.projectNameMap(ctx), ragPreview(doc.Content))
+	v := a.toRAGDocView(ctx, doc, a.projectNameMap(ctx), ragPreview(doc.Content), a.isEmbeddingConfigured(ctx))
 	writeJSON(w, http.StatusOK, &ragDocDetailView{ragDocView: v, Content: doc.Content})
 }
 
@@ -307,7 +337,7 @@ func (a *API) deleteRAGDocument(w http.ResponseWriter, r *http.Request) {
 		}
 		return p.UUID, true
 	})
-	if err := a.Store.DeleteRAGDocument(ctx, id); err != nil {
+	if err := a.ragService().DeleteDocument(ctx, id); err != nil {
 		fail(w, err)
 		return
 	}
@@ -315,6 +345,7 @@ func (a *API) deleteRAGDocument(w http.ResponseWriter, r *http.Request) {
 		_ = workspace.DeleteRAGFile(a.Layout, uuid, doc.FileName)
 	}
 	a.NotifyProjects()
+	a.NotifyRAG()
 	if doc.ProjectID == nil {
 		a.NotifySystem()
 	}
@@ -322,15 +353,11 @@ func (a *API) deleteRAGDocument(w http.ResponseWriter, r *http.Request) {
 }
 
 // searchRAG 处理 GET /api/rag/search（?q=&projectId=&includeGlobal=1&limit=）。
+// 未配置嵌入模型时退回 FR-234 纯关键词检索；已配置时走混合检索与可选重排（FR-241、FR-247、FR-248）。
 func (a *API) searchRAG(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
-	kw := strings.TrimSpace(q.Get("q"))
-	if kw == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"items": []*ragSearchHitView{}})
-		return
-	}
-	query := store.RAGQuery{Q: kw}
+	query := store.RAGQuery{Q: strings.TrimSpace(q.Get("q"))}
 	if rawPID := strings.TrimSpace(q.Get("projectId")); rawPID != "" {
 		pid, err := strconv.ParseInt(rawPID, 10, 64)
 		if err != nil || pid <= 0 {
@@ -347,23 +374,22 @@ func (a *API) searchRAG(w http.ResponseWriter, r *http.Request) {
 			query.Limit = n
 		}
 	}
-	hits, err := a.Store.SearchRAG(ctx, query)
+	resp, err := a.ragService().Search(ctx, query, a.projectNameMap(ctx))
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	names := a.projectNameMap(ctx)
-	items := make([]*ragSearchHitView, 0, len(hits))
-	for _, h := range hits {
-		dv := a.toRAGDocView(ctx, h.Doc, names, h.Snippet)
-		items = append(items, &ragSearchHitView{
-			Doc:         dv,
-			Snippet:     h.Snippet,
-			Rank:        h.Rank,
-			ProjectName: dv.ProjectName,
-		})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// failRAGWrite 把知识库文档入库/更新阶段的错误映射为清晰的接口响应：
+// 外部嵌入服务错误返回 502 embedding_failed，向看板给出明确原因（FR-242）。
+func failRAGWrite(w http.ResponseWriter, err error) {
+	if isEmbeddingClientError(err) {
+		writeError(w, http.StatusBadGateway, "embedding_failed", "嵌入向量服务调用失败，文档未写入："+err.Error())
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	fail(w, err)
 }
 
 func sanitizeRAGFileName(title string) string {

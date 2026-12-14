@@ -105,6 +105,7 @@ func run() int {
 	api := admin.New(st, holder, hm, engine, clock)
 	api.Version = Version
 	api.Layout = layout
+	api.RAG = admin.NewRAGService(st, nil, func() string { return layout.RAGDir })
 
 	// 环境变量 TGW_LISTEN（host:port）覆盖设置页里的监听地址：用于自动化演练、固定端口部署或同时运行多个实例。
 	api.ListenOverride = listenOverride(os.Getenv("TGW_LISTEN"))
@@ -213,6 +214,9 @@ func run() int {
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
 	hm.Drain()
+	if err := api.CloseRAG(); err != nil {
+		slog.Warn("释放知识库向量文件映射失败", "err", err)
+	}
 	return 0
 }
 

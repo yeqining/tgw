@@ -44,6 +44,7 @@ func newV3Env(t *testing.T) *v3Env {
 		t.Fatalf("关闭旧调度器失败：%v", err)
 	}
 	se.Admin.Layout = layout
+	t.Cleanup(func() { _ = se.Admin.CloseRAG() })
 	se.Sched = scheduler.New(scheduler.Options{
 		Store:      se.Store,
 		Clock:      se.Clock,

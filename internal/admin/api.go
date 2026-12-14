@@ -45,9 +45,15 @@ type API struct {
 	Scheduler Scheduler
 	// Layout 是 v0.3 的工作区目录布局（.tgw 与 .tmp）；兼容模式或测试未设时为 nil。
 	Layout *workspace.Layout
+	// RAG 是知识库语义索引与混合检索服务（v0.3 FR-238 到 FR-248）。为 nil 时按需惰性创建；
+	// 测试里可以注入使用假嵌入服务的实例。
+	RAG *RAGService
 
 	guard *guard
-	hub   *hub
+	// ragOnce 保证 ragService 只创建一次 RAGService（包含向量文件的 mmap 句柄，不能重复创建）。
+	ragOnce sync.Once
+	ragSvc  *RAGService
+	hub     *hub
 	// mu 串行化写操作，保证「写数据库 → 刷新快照」是原子的，也保护 pendingTgwDir。
 	mu            sync.Mutex
 	ver           uint64
@@ -167,14 +173,58 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/rag/documents/{docId}", a.deleteRAGDocument)
 	mux.HandleFunc("GET /api/rag/search", a.searchRAG)
 
+	// 知识库嵌入/重排模型配置、连接测试、索引状态与重新索引（contracts/dashboard-api.md 6.1 节）
+	mux.HandleFunc("GET /api/rag/models/{kind}", a.getRAGModel)
+	mux.HandleFunc("PUT /api/rag/models/{kind}", a.putRAGModel)
+	mux.HandleFunc("POST /api/rag/models/{kind}/test", a.testRAGModel)
+	mux.HandleFunc("GET /api/rag/index-state", a.getRAGIndexState)
+	mux.HandleFunc("POST /api/rag/reindex", a.reindexRAG)
+
 	mux.HandleFunc("GET /api/system/storage", a.getSystemStorage)
 	mux.HandleFunc("PUT /api/system/storage", a.putSystemStorage)
 	mux.HandleFunc("POST /api/system/cache/clean", a.cleanSystemCache)
 	return a.guard.wrap(mux)
 }
 
-// Start 启动推送中心的后台协程。
-func (a *API) Start(ctx context.Context) { go a.hub.run(ctx) }
+// Start 启动推送中心的后台协程，并校验知识库向量索引（文件损坏时自动重建）。
+func (a *API) Start(ctx context.Context) {
+	go a.hub.run(ctx)
+	if a.RAG != nil {
+		a.RAG.Startup(ctx)
+	}
+}
+
+// ragService 返回知识库语义索引服务；首次调用时按当前目录布局惰性创建。
+func (a *API) ragService() *RAGService {
+	if a.RAG != nil {
+		return a.RAG
+	}
+	a.ragOnce.Do(func() {
+		a.ragSvc = NewRAGService(a.Store, nil, func() string {
+			if a.Layout == nil {
+				return ""
+			}
+			return a.Layout.RAGDir
+		})
+	})
+	return a.ragSvc
+}
+
+// NotifyRAG 推送知识库变更事件（文档、模型配置、索引状态变化）。
+func (a *API) NotifyRAG() {
+	a.hub.publish("rag.changed", "{}")
+}
+
+// CloseRAG 释放知识库向量文件的内存映射；进程退出与测试清理时调用。
+func (a *API) CloseRAG() error {
+	if a.RAG != nil {
+		return a.RAG.Close()
+	}
+	if a.ragSvc != nil {
+		return a.ragSvc.Close()
+	}
+	return nil
+}
 
 // Reload 从数据库重新加载配置快照，并让健康状态与成员关系保持同步。
 func (a *API) Reload(ctx context.Context) error {
