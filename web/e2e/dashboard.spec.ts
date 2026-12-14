@@ -151,8 +151,9 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
 
   await test.step('调用情况 5 秒内出现在看板上，不需要手动刷新', async () => {
     await page.getByRole('menuitem', { name: '调用日志', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '调用日志' })).toBeVisible();
     const rows = page.locator('tr.ant-table-row');
-    await expect(rows.first()).toBeVisible();
+    await expect(rows).toHaveCount(2);
     const before = await rows.count();
     const res = await chat(request, key);
     expect(res.status()).toBe(200);
@@ -198,7 +199,28 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     await row.getByRole('button', { name: '立即检测' }).click();
     await expect(page.getByText('检测 Fake A')).toBeVisible();
     await expect(page.getByRole('dialog').getByText('成功')).toBeVisible();
+    // 这个弹窗没有底部按钮，只能点右上角的关闭图标。
+    await page.locator('.ant-modal-close').first().click();
+    await expect(page.getByText('检测 Fake A')).toBeHidden();
     await expect(row.getByText('在架', { exact: false }).first()).toBeVisible({ timeout: 10_000 });
+  });
+
+  await test.step('总览页按 Token组 与按上游的调用统计正常展示，模型列表请求不出现空白行', async () => {
+    const modelsRes = await request.get('/v1/models', {
+      headers: { Authorization: `Bearer ${key}` },
+    });
+    expect(modelsRes.status()).toBe(200);
+
+    await page.getByRole('menuitem', { name: '总览', exact: true }).click();
+    await expect(page.getByText('按 Token组 的调用情况')).toBeVisible();
+    await expect(page.getByText('(模型列表)')).toBeVisible();
+    await expect(page.getByText('按上游的调用情况')).toBeVisible();
+
+    const upstreamCard = page.locator('.ant-card', { hasText: '按上游的调用情况' });
+    await expect(upstreamCard.getByRole('link', { name: 'Fake A' })).toBeVisible();
+    await expect(upstreamCard.getByRole('link', { name: 'Fake B' })).toBeVisible();
+    await upstreamCard.getByRole('link', { name: 'Fake A' }).click();
+    await expect(page).toHaveURL(/\/calls\?upstreamId=\d+/);
   });
 });
 
