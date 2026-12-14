@@ -219,7 +219,8 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
               </Button>
               {upstreams.length > 0 && fields.length >= upstreams.length && (
                 <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
-                  当前已登记的全部 {upstreams.length} 个上游均已列出（已选 {distinctSelectedCount} 个）；同一上游在一个 Token组 中只能出现一次。
+                  当前已登记的全部 {upstreams.length} 个上游均已列出（已选 {distinctSelectedCount} 个）；同一上游在一个
+                  Token组 中只能出现一次。
                 </Typography.Text>
               )}
             </>
