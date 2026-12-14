@@ -8,7 +8,7 @@ import type { AgentEnabled, AgentProfile, GroupChoice, TokenGroup } from '../api
 import { errorMessage } from '../api/client';
 import { CopyButton } from './KeyConnectInfo';
 import type { TierName } from './AgentCard';
-
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 // ---------------------------------------------------------------------------
 // 启用
 // ---------------------------------------------------------------------------
@@ -186,6 +186,7 @@ export function TierDialog({
 
   return (
     <Modal
+      {...FORM_MODAL_PROPS}
       open
       title={`${current ? '更换' : '设置'} ${agent.name} 的${TIER_TITLE[tier]}`}
       onCancel={onClose}
@@ -246,6 +247,7 @@ export function ParamsDialog({
   const [error, setError] = useState<string | null>(null);
   return (
     <Modal
+      {...FORM_MODAL_PROPS}
       open
       title={`${agent.name} 的启动参数`}
       onCancel={onClose}

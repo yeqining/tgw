@@ -1,10 +1,11 @@
-// 新建 / 编辑项目的抽屉表单（v0.3，FR-201 到 FR-205）。
+// 新建 / 编辑项目的弹窗表单（v0.3，FR-201 到 FR-205）。
 // 支持输入本地工程目录后实时探测 AGENTS.md、.specify 与 specs/ 下的已有规范。
 
-import { Alert, Button, Drawer, Form, Input, InputNumber, Select, Space, Tag, Typography } from 'antd';
+import { Alert, Button, Form, Input, InputNumber, Modal, Select, Space, Tag, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 import { api, errorMessage } from '../api';
 import type { AgentProfile, Project, ProjectInspectResult, TaskPriority } from '../api/types';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
 
 interface FormValues {
@@ -26,17 +27,18 @@ interface Props {
   onSaved: (project: Project) => void;
 }
 
-export function ProjectFormDrawer({ open, editing = null, agents, onClose, onSaved }: Props) {
+export function ProjectFormModal({ open, editing = null, agents, onClose, onSaved }: Props) {
   return (
-    <Drawer
+    <Modal
+      {...FORM_MODAL_PROPS}
       open={open}
-      onClose={onClose}
-      width={580}
+      onCancel={onClose}
+      width={640}
       title={editing ? `编辑项目：${editing.name}` : '新建项目'}
-      destroyOnHidden
+      footer={null}
     >
       {open && <ProjectFormBody editing={editing} agents={agents} onClose={onClose} onSaved={onSaved} />}
-    </Drawer>
+    </Modal>
   );
 }
 

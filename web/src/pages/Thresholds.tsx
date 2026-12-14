@@ -6,11 +6,11 @@
 import {
   Button,
   Divider,
-  Drawer,
   Empty,
   Form,
   Input,
   InputNumber,
+  Modal,
   Popconfirm,
   Radio,
   Select,
@@ -50,6 +50,7 @@ import {
   TOKEN_SCALES,
 } from '../lib/format';
 import type { TokenScale } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { OWNER_LABEL, WINDOW_KIND_HINT, WINDOW_KIND_LABEL } from '../lib/labels';
 
 /** 计量单位（FR-026）：requests 按次数，tokens 按流量。 */
@@ -137,7 +138,7 @@ function readOwnerRef(params: URLSearchParams): OwnerRef | null {
   return { type, id };
 }
 
-interface DrawerProps {
+interface FormModalProps {
   threshold: Threshold | null;
   owners: OwnerOption[];
   defaultTimezone: string;
@@ -146,7 +147,7 @@ interface DrawerProps {
   onSaved: () => void;
 }
 
-function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onClose, onSaved }: DrawerProps) {
+function ThresholdFormModal({ threshold, owners, defaultTimezone, initialOwner, onClose, onSaved }: FormModalProps) {
   const { run, busy } = useAction();
   const [form] = Form.useForm<FormValues>();
   const editing = threshold !== null;
@@ -199,13 +200,13 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
   );
 
   return (
-    <Drawer
+    <Modal
+      {...FORM_MODAL_PROPS}
       open
-      width={520}
+      width={640}
       title={editing ? `编辑阈值 ${threshold.name}` : '新增阈值'}
-      onClose={onClose}
-      destroyOnHidden
-      extra={
+      onCancel={onClose}
+      footer={
         <Space>
           <Button onClick={onClose}>取消</Button>
           <Button type="primary" htmlType="submit" form="threshold-form" loading={busy}>
@@ -397,7 +398,7 @@ function ThresholdDrawer({ threshold, owners, defaultTimezone, initialOwner, onC
           />
         </Form.Item>
       </Form>
-    </Drawer>
+    </Modal>
   );
 }
 
@@ -610,7 +611,7 @@ export default function Thresholds() {
         plan。用量要到响应完成后才确定，所以调用前只检查已用量是否达到上限，最后一次放行的调用可能略超上限；上游没有报告用量的调用不计入。
       </Typography.Paragraph>
       {draft !== undefined && (
-        <ThresholdDrawer
+        <ThresholdFormModal
           threshold={draft.threshold}
           initialOwner={draft.owner}
           owners={owners}

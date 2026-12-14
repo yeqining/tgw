@@ -1,20 +1,6 @@
 // 对外 Key：网关签发给 agent 的凭据。明文只在创建时显示一次（规格 FR-043、FR-055，User Story 4 场景 9）。
 
-import {
-  Alert,
-  Button,
-  DatePicker,
-  Drawer,
-  Form,
-  Input,
-  Modal,
-  Popconfirm,
-  Select,
-  Space,
-  Table,
-  Tag,
-  Typography,
-} from 'antd';
+import { Alert, Button, DatePicker, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs, { type Dayjs } from 'dayjs';
 import { useState } from 'react';
@@ -27,6 +13,7 @@ import { ThresholdBar } from '../components/ThresholdBar';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtTime } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { KEY_STATUS_LABEL } from '../lib/labels';
 
 const STATUS_COLOR: Record<string, string> = { active: 'green', disabled: 'orange', revoked: 'red' };
@@ -37,7 +24,7 @@ interface FormValues {
   groupIds: number[];
 }
 
-interface DrawerProps {
+interface FormModalProps {
   issuedKey: IssuedKey | null;
   groups: TokenGroup[];
   onClose: () => void;
@@ -46,17 +33,17 @@ interface DrawerProps {
   onSaved: () => void;
 }
 
-function KeyDrawer({ issuedKey, groups, onClose, onCreated, onSaved }: DrawerProps) {
+function KeyFormModal({ issuedKey, groups, onClose, onCreated, onSaved }: FormModalProps) {
   const { run, busy } = useAction();
   const editing = issuedKey !== null;
   return (
-    <Drawer
+    <Modal
+      {...FORM_MODAL_PROPS}
       open
-      width={480}
+      width={520}
       title={editing ? `编辑对外 Key ${issuedKey.name}` : '创建对外 Key'}
-      onClose={onClose}
-      destroyOnHidden
-      extra={
+      onCancel={onClose}
+      footer={
         <Space>
           <Button onClick={onClose}>取消</Button>
           <Button type="primary" htmlType="submit" form="key-form" loading={busy}>
@@ -126,7 +113,7 @@ function KeyDrawer({ issuedKey, groups, onClose, onCreated, onSaved }: DrawerPro
           <DatePicker showTime style={{ width: '100%' }} />
         </Form.Item>
       </Form>
-    </Drawer>
+    </Modal>
   );
 }
 
@@ -287,7 +274,7 @@ export default function Keys() {
         }}
       />
       {editing !== undefined && (
-        <KeyDrawer
+        <KeyFormModal
           issuedKey={editing}
           groups={groups.data ?? []}
           onClose={() => setEditing(undefined)}

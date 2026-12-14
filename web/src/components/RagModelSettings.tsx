@@ -8,6 +8,7 @@ import type { RAGIndexState, RAGModelConfigView, RAGModelKind, RAGModelTestResul
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 
 interface ModelFormValues {
   baseUrl: string;
@@ -296,11 +297,11 @@ export function RagModelSettings({ onChanged }: Props) {
       )}
 
       <Modal
+        {...FORM_MODAL_PROPS}
         open={modalKind !== null}
         title={activeMeta ? `配置${activeMeta.label}` : '配置模型'}
         onCancel={closeModal}
         width={560}
-        destroyOnHidden
         footer={
           <Space>
             <Button onClick={closeModal}>取消</Button>

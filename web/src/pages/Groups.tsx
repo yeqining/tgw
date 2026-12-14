@@ -1,6 +1,6 @@
 // Token组（token group）：把属性相近的上游打包成一组资源，对外是一个模型名（规格 FR-002、FR-041）。
 
-import { App, Button, Drawer, Empty, Form, Input, InputNumber, Select, Space, Table, Typography } from 'antd';
+import { App, Button, Drawer, Empty, Form, Input, InputNumber, Modal, Select, Space, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -13,6 +13,7 @@ import { useConfirmDelete } from '../components/ConfirmDelete';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtNumber, fmtPercent } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 
 interface MemberForm {
   upstreamId?: number;
@@ -26,14 +27,14 @@ interface FormValues {
   members: MemberForm[];
 }
 
-interface DrawerProps {
+interface FormModalProps {
   group: TokenGroup | null;
   upstreams: Upstream[];
   onClose: () => void;
   onSaved: () => void;
 }
 
-function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
+function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) {
   const { message } = App.useApp();
   const { run, busy } = useAction();
   const [form] = Form.useForm<FormValues>();
@@ -68,13 +69,13 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
   ).size;
 
   return (
-    <Drawer
+    <Modal
+      {...FORM_MODAL_PROPS}
       open
-      width={640}
+      width={720}
       title={editing ? `编辑 Token组 ${group.modelName}` : '创建 Token组'}
-      onClose={onClose}
-      destroyOnHidden
-      extra={
+      onCancel={onClose}
+      footer={
         <Space>
           <Button onClick={onClose}>取消</Button>
           <Button type="primary" loading={busy} onClick={() => form.submit()}>
@@ -227,7 +228,7 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
           )}
         </Form.List>
       </Form>
-    </Drawer>
+    </Modal>
   );
 }
 
@@ -347,7 +348,7 @@ export default function Groups() {
         locale={{ emptyText: <Empty description="还没有 Token组" /> }}
       />
       {editing !== undefined && (
-        <GroupDrawer
+        <GroupFormModal
           group={editing}
           upstreams={upstreams.data ?? []}
           onClose={() => setEditing(undefined)}

@@ -29,6 +29,8 @@ import type {
   TokenGroup,
   Upstream,
   UpstreamInput,
+  UpstreamModelsQuery,
+  UpstreamModelsResult,
 } from './types';
 
 export { ApiError, apiPostForm, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
@@ -101,6 +103,8 @@ export type {
   TaskState,
   TaskSubmitInput,
   UnassignedTmpView,
+  UpstreamModelsQuery,
+  UpstreamModelsResult,
 } from './types';
 
 /** 时间常量（毫秒）。 */
@@ -144,6 +148,7 @@ export const api = {
   unpinUpstream: (id: number) => apiPost<Upstream['runtime']>(`/upstreams/${id}/unpin`),
   relistUpstream: (id: number) => apiPost<Upstream['runtime']>(`/upstreams/${id}/relist`),
   probeUpstream: (id: number) => apiPost<ProbeResult>(`/upstreams/${id}/probe`),
+  fetchUpstreamModels: (query: UpstreamModelsQuery) => apiPost<UpstreamModelsResult>('/upstreams/models', query),
 
   // 模型（token group）
   listGroups: () => apiGet<TokenGroup[]>('/groups'),

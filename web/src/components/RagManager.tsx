@@ -25,6 +25,7 @@ import type { RAGDocument, RAGDocumentDetail, RAGSearchHit, RAGSearchResponse, R
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime, truncate } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { RagModelSettings } from './RagModelSettings';
 
 /**
@@ -604,6 +605,7 @@ export function RagManager({ projectId = null, title, hint, showModelSettings = 
 
       {/* 新建文档弹窗 */}
       <Modal
+        {...FORM_MODAL_PROPS}
         open={createOpen}
         title={isProject ? '新建项目知识库文档' : '新建全局知识库文档'}
         okText="保存文档"
@@ -612,7 +614,6 @@ export function RagManager({ projectId = null, title, hint, showModelSettings = 
         onCancel={() => setCreateOpen(false)}
         onOk={() => createForm.submit()}
         width={640}
-        destroyOnHidden
       >
         <Form<CreateFormValues> layout="vertical" form={createForm} onFinish={handleCreate}>
           <Form.Item

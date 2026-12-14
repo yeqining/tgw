@@ -127,6 +127,7 @@ describe('上游页', () => {
       target: { value: 'https://open.bigmodel.cn/api/coding/paas/v4' },
     });
     fireEvent.change(within(dialog).getByLabelText('凭据（API Key）'), { target: { value: 'sk-abc123' } });
+    // 模型可以手输：上游没公开模型列表、或想要的型号不在列表里时仍然能填。
     fireEvent.change(within(dialog).getByLabelText('能提供的模型'), { target: { value: 'glm-4.6' } });
     fireEvent.click(await screen.findByTitle('glm-4.6'));
     fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
@@ -143,6 +144,117 @@ describe('上游页', () => {
         }),
       ),
     );
+  });
+
+  it('新增上游：点「读取模型」用表单里的地址、协议与凭据读取上游的模型列表，再从中选择', async () => {
+    vi.spyOn(api, 'fetchUpstreamModels').mockResolvedValue({ models: ['glm-4.5-air', 'glm-4.6'] });
+    vi.spyOn(api, 'createUpstream').mockResolvedValue(upstream());
+
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: '新增上游' }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '智谱主号' } });
+    fireEvent.change(within(dialog).getByLabelText('接口地址'), {
+      target: { value: 'https://open.bigmodel.cn/api/paas/v4' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('凭据（API Key）'), { target: { value: 'sk-abc123' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: named('读取模型') }));
+
+    await waitFor(() =>
+      expect(api.fetchUpstreamModels).toHaveBeenCalledWith({
+        baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        protocol: 'openai',
+        credential: 'sk-abc123',
+      }),
+    );
+    expect(await within(dialog).findByText('已读取到 2 个模型')).toBeInTheDocument();
+
+    // 读取到的模型出现在下拉里，点一下即选中，不需要逐个输入。
+    // 与对外 Key 页的用例同一手法：下拉项带 title，按 title 取可见面板里的那一项
+    // （role=listbox 取到的是 0×0 的无障碍隐藏列表，点它不会选中）。
+    fireEvent.mouseDown(within(dialog).getByLabelText('能提供的模型'));
+    fireEvent.click(await screen.findByTitle('glm-4.5-air'));
+    expect(within(dialog).getByText('glm-4.5-air')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() =>
+      expect(api.createUpstream).toHaveBeenCalledWith(expect.objectContaining({ models: ['glm-4.5-air'] })),
+    );
+  });
+
+  it('读取模型失败时在表单里说明原因，不清空已填的内容', async () => {
+    vi.spyOn(api, 'fetchUpstreamModels').mockRejectedValue(
+      new Error('上游返回了 HTTP 401，没有给出模型列表；请检查接口地址、协议与 API Key'),
+    );
+
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: '新增上游' }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('接口地址'), { target: { value: 'https://example.com' } });
+    fireEvent.change(within(dialog).getByLabelText('凭据（API Key）'), { target: { value: 'sk-abc123' } });
+    fireEvent.change(within(dialog).getByLabelText('能提供的模型'), { target: { value: '手填的模型' } });
+    fireEvent.click(await screen.findByTitle('手填的模型'));
+    fireEvent.click(within(dialog).getByRole('button', { name: named('读取模型') }));
+
+    expect(await within(dialog).findByText(/HTTP 401/)).toBeInTheDocument();
+    // 弹窗仍然开着，之前填好的模型还在。
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(dialog).getByText('手填的模型')).toBeInTheDocument();
+  });
+
+  it('新增上游时凭据还没填就点「读取模型」：提示先填 API Key，不发请求', async () => {
+    const fetchSpy = vi.spyOn(api, 'fetchUpstreamModels');
+
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: '新增上游' }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('接口地址'), { target: { value: 'https://example.com' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: named('读取模型') }));
+
+    expect(await within(dialog).findByText('请先填写上游的 API Key')).toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('编辑上游：读取模型时带上上游编号，凭据留空则由后端使用已保存的', async () => {
+    vi.spyOn(api, 'fetchUpstreamModels').mockResolvedValue({ models: ['glm-4.6', 'glm-4-plus'] });
+    const existing = upstream({ models: ['glm-4.6'] });
+
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: named('编辑') }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: named('读取模型') }));
+
+    await waitFor(() =>
+      expect(api.fetchUpstreamModels).toHaveBeenCalledWith({
+        upstreamId: existing.id,
+        baseUrl: existing.baseUrl,
+        protocol: existing.protocol,
+      }),
+    );
+    // 读取到的模型与已保存的合并，都在下拉里。glm-4.6 本来就已选中，
+    // 所以页面上有已选的标签和下拉里的项两个同名节点。
+    fireEvent.mouseDown(within(dialog).getByLabelText('能提供的模型'));
+    expect(await screen.findByTitle('glm-4-plus')).toBeInTheDocument();
+    expect(screen.getAllByTitle('glm-4.6').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('表单弹窗不会因为点击遮罩或按 Esc 而关闭', async () => {
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: '新增上游' }));
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '填了一半的名字' } });
+    // 点遮罩：弹窗的父节点就是遮罩。
+    fireEvent.click(dialog.parentElement ?? dialog);
+    // 按 Esc。
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape', code: 'Escape' });
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(screen.getByRole('dialog')).getByLabelText('名称')).toHaveValue('填了一半的名字');
   });
 
   it('编辑时凭据留空表示不修改，页面上只有掩码', async () => {

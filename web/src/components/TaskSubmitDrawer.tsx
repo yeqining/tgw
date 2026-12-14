@@ -1,13 +1,17 @@
-// 看板上创建任务的抽屉（tasks.md T154；规格 FR-127、FR-138、US5 场景 1/3/8）。
+// 看板上创建任务的弹窗（tasks.md T154；规格 FR-127、FR-138、US5 场景 1/3/8）。
 //
 // 安全边界（FR-138）：工作目录只能从 GET /api/tasks/cwds 返回的最近目录里选或手填路径，
 // 不提供浏览本机目录树的功能。提交成功后由父组件打开该任务的详情。
+//
+// 组件名保留 TaskSubmitDrawer：它被任务页、项目详情页与测试引用，改名只增加噪音；
+// 实现已是弹窗（Modal），并且和其余表单弹窗一样只能通过按钮关闭。
 
-import { Alert, App, Button, Checkbox, Drawer, Form, Input, Select, Space, Tag, Typography } from 'antd';
+import { Alert, App, Button, Checkbox, Form, Input, Modal, Select, Space, Tag, Typography } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError, errorMessage } from '../api';
 import type { AgentProfile, Project, Task, TaskAttachment, TaskPriority, TaskSubmitInput } from '../api/types';
 import { fmtBytes } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
 
 interface SubmitFormValues {
@@ -33,7 +37,7 @@ interface Props {
 
 export function TaskSubmitDrawer({ open, agents, projects = [], defaultProjectId = null, onClose, onCreated }: Props) {
   return (
-    <Drawer open={open} onClose={onClose} width={560} title="提交任务" destroyOnClose>
+    <Modal {...FORM_MODAL_PROPS} open={open} onCancel={onClose} width={640} title="提交任务" footer={null}>
       {open && (
         <TaskSubmitForm
           agents={agents}
@@ -43,7 +47,7 @@ export function TaskSubmitDrawer({ open, agents, projects = [], defaultProjectId
           onCreated={onCreated}
         />
       )}
-    </Drawer>
+    </Modal>
   );
 }
 

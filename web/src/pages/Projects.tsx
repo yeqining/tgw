@@ -7,7 +7,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, errorMessage } from '../api';
 import type { Project } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
-import { ProjectFormDrawer } from '../components/ProjectFormDrawer';
+import { ProjectFormModal } from '../components/ProjectFormModal';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes } from '../lib/format';
 import { TASK_PRIORITY_COLOR, TASK_PRIORITY_LABEL } from '../lib/labels';
@@ -220,7 +220,7 @@ export default function Projects() {
         </Row>
       )}
 
-      <ProjectFormDrawer
+      <ProjectFormModal
         open={drawerOpen}
         editing={editing}
         agents={agents}

@@ -276,6 +276,21 @@ export interface ProbeResult {
   errorHint: string;
 }
 
+/** 读取上游模型列表的请求体（contracts/dashboard-api.md 第 5 节）。字段都可选，按场景组合。 */
+export interface UpstreamModelsQuery {
+  /** 编辑已有上游时传入：地址、协议与凭据默认取已保存的值。 */
+  upstreamId?: number;
+  baseUrl?: string;
+  protocol?: UpstreamProtocol;
+  /** 表单里填了凭据时优先使用；编辑时留空则用已保存的凭据（前提是地址与协议没改）。 */
+  credential?: string;
+}
+
+export interface UpstreamModelsResult {
+  /** 已去重并按字母顺序排序。 */
+  models: string[];
+}
+
 // ---------------------------------------------------------------------------
 // 模型（token group）
 // ---------------------------------------------------------------------------

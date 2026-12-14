@@ -6,7 +6,6 @@ import {
   Checkbox,
   Descriptions,
   Divider,
-  Drawer,
   Empty,
   Form,
   Input,
@@ -22,7 +21,7 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { api } from '../api';
+import { api, errorMessage } from '../api';
 import type { ProbeResult, QuotaRuleInput, Upstream, UpstreamInput, UpstreamProtocol } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { StateTag } from '../components/StateTag';
@@ -31,6 +30,7 @@ import { useConfirmDelete } from '../components/ConfirmDelete';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtDuration, fmtTime, fmtUntil } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { ATTEMPT_COLOR, ATTEMPT_LABEL, PROTOCOL_LABEL, PROTOCOL_SHORT, STATE_LABEL } from '../lib/labels';
 
 interface FormValues {
@@ -91,25 +91,64 @@ function initialValues(upstream: Upstream | null): Partial<FormValues> {
   };
 }
 
-interface DrawerProps {
+interface FormModalProps {
   upstream: Upstream | null;
   onClose: () => void;
   onSaved: () => void;
 }
 
-function UpstreamDrawer({ upstream, onClose, onSaved }: DrawerProps) {
+function UpstreamFormModal({ upstream, onClose, onSaved }: FormModalProps) {
   const { run, busy } = useAction();
+  const [form] = Form.useForm<FormValues>();
   const editing = upstream !== null;
   const label = (timeout: number | null | undefined) => (timeout == null ? '使用全局默认' : `${timeout} 毫秒`);
 
+  // 从上游读取到的模型列表。编辑时已保存的模型名先作为选项，读取成功后合并，
+  // 这样新增的模型不会因为不在上游列表里而从表单里消失。
+  const [options, setOptions] = useState<string[]>(upstream?.models ?? []);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsNote, setModelsNote] = useState<string | null>(null);
+
+  // 读取模型列表用的是表单当前的接口地址、协议与凭据，所以不必先保存。
+  // 编辑时凭据留空：后端会用已保存的凭据；填了则用新填的。
+  const loadModels = async () => {
+    const baseUrl = (form.getFieldValue('baseUrl') ?? '').trim();
+    const protocol = form.getFieldValue('protocol') as UpstreamProtocol | undefined;
+    const credential = (form.getFieldValue('credential') ?? '').trim();
+    if (!baseUrl || !protocol) {
+      setModelsNote('请先填写接口地址与协议');
+      return;
+    }
+    if (!editing && !credential) {
+      setModelsNote('请先填写上游的 API Key');
+      return;
+    }
+    setLoadingModels(true);
+    setModelsNote(null);
+    try {
+      const res = await api.fetchUpstreamModels({
+        ...(editing ? { upstreamId: upstream.id } : {}),
+        baseUrl,
+        protocol,
+        ...(credential ? { credential } : {}),
+      });
+      setOptions((prev) => Array.from(new Set([...res.models, ...prev])).sort());
+      setModelsNote(`已读取到 ${res.models.length} 个模型`);
+    } catch (err) {
+      setModelsNote(errorMessage(err));
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
   return (
-    <Drawer
+    <Modal
+      {...FORM_MODAL_PROPS}
       open
-      width={520}
+      width={640}
       title={editing ? `编辑上游 ${upstream.name}` : '新增上游'}
-      onClose={onClose}
-      destroyOnHidden
-      extra={
+      onCancel={onClose}
+      footer={
         <Space>
           <Button onClick={onClose}>取消</Button>
           <Button type="primary" htmlType="submit" form="upstream-form" loading={busy}>
@@ -120,6 +159,7 @@ function UpstreamDrawer({ upstream, onClose, onSaved }: DrawerProps) {
     >
       <Form<FormValues>
         id="upstream-form"
+        form={form}
         layout="vertical"
         initialValues={initialValues(upstream)}
         onFinish={async (values) => {
@@ -166,12 +206,44 @@ function UpstreamDrawer({ upstream, onClose, onSaved }: DrawerProps) {
           <Input.Password autoComplete="new-password" placeholder={editing ? '留空表示不修改' : 'sk-…'} />
         </Form.Item>
         <Form.Item
-          name="models"
           label="能提供的模型"
-          extra="上游自己的模型名。创建 Token组时从这里选。"
-          rules={[{ required: true, type: 'array', min: 1, message: '至少填一个模型' }]}
+          htmlFor="upstream-models"
+          required
+          extra="点「读取模型」从上游读取可选的模型；列表里没有的也可以直接输入模型名后回车。创建 Token组时从这里选。"
         >
-          <Select mode="tags" placeholder="输入模型名后回车" tokenSeparators={[',', ' ', '\n']} />
+          <Space.Compact style={{ width: '100%' }}>
+            <Form.Item
+              name="models"
+              noStyle
+              rules={[{ required: true, type: 'array', min: 1, message: '至少选一个模型' }]}
+            >
+              <Select
+                id="upstream-models"
+                mode="tags"
+                placeholder="读取模型后从下拉里选，或直接输入模型名后回车"
+                tokenSeparators={[',', ' ', '\n']}
+                loading={loadingModels}
+                options={options.map((m) => ({ value: m, label: m }))}
+                style={{ flex: 1 }}
+                filterOption={(input, option) =>
+                  String(option?.value ?? '')
+                    .toLowerCase()
+                    .includes(input.toLowerCase())
+                }
+                data-testid="upstream-models"
+              />
+            </Form.Item>
+            <Button loading={loadingModels} onClick={() => void loadModels()}>
+              读取模型
+            </Button>
+          </Space.Compact>
+          {modelsNote && (
+            <div style={{ marginTop: 6 }}>
+              <Typography.Text type={loadingModels ? 'secondary' : 'warning'} style={{ fontSize: 12 }}>
+                {modelsNote}
+              </Typography.Text>
+            </div>
+          )}
         </Form.Item>
         <Form.Item name="isSubscription" valuePropName="checked">
           <Checkbox>这是订阅制的 Key（Token Plan / Coding Plan）</Checkbox>
@@ -238,7 +310,7 @@ function UpstreamDrawer({ upstream, onClose, onSaved }: DrawerProps) {
           )}
         </Form.List>
       </Form>
-    </Drawer>
+    </Modal>
   );
 }
 
@@ -482,7 +554,7 @@ export default function Upstreams() {
         locale={{ emptyText: <Empty description="还没有上游。点击「新增上游」开始。" /> }}
       />
       {editing !== undefined && (
-        <UpstreamDrawer upstream={editing} onClose={() => setEditing(undefined)} onSaved={upstreams.refresh} />
+        <UpstreamFormModal upstream={editing} onClose={() => setEditing(undefined)} onSaved={upstreams.refresh} />
       )}
       <Modal open={probe !== null} title={`检测 ${probe?.name ?? ''}`} footer={null} onCancel={() => setProbe(null)}>
         {probe && (

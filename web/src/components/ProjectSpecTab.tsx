@@ -37,6 +37,7 @@ import type {
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime } from '../lib/format';
+import { FORM_MODAL_PROPS } from '../lib/formModal';
 import {
   DRAFT_STATUS_COLOR,
   DRAFT_STATUS_LABEL,
@@ -790,6 +791,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
 
       {/* 生成新规范弹窗 */}
       <Modal
+        {...FORM_MODAL_PROPS}
         open={genOpen}
         title="按 Spec Kit 生成新规范"
         okText="提交生成"
@@ -798,7 +800,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         onCancel={() => setGenOpen(false)}
         onOk={() => genForm.submit()}
         width={600}
-        destroyOnHidden
       >
         <Form<GenSpecFormValues>
           layout="vertical"
@@ -833,6 +834,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
 
       {/* 导入已有规范弹窗 */}
       <Modal
+        {...FORM_MODAL_PROPS}
         open={importOpen}
         title="导入项目已有规范"
         okText="导入规范"
@@ -841,7 +843,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         onCancel={() => setImportOpen(false)}
         onOk={() => importForm.submit()}
         width={560}
-        destroyOnHidden
       >
         <Form<ImportSpecFormValues> layout="vertical" form={importForm} onFinish={handleImportSpec}>
           {project.inspectFull.specs.length > 0 && (
@@ -879,6 +880,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
 
       {/* 新增 / 编辑草稿弹窗 */}
       <Modal
+        {...FORM_MODAL_PROPS}
         open={draftModalOpen}
         title={editingDraft ? `编辑草稿：${editingDraft.title}` : '新增待调度草稿'}
         okText="保存草稿"
@@ -887,7 +889,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         onCancel={() => setDraftModalOpen(false)}
         onOk={() => draftForm.submit()}
         width={600}
-        destroyOnHidden
       >
         <Form<DraftFormValues> layout="vertical" form={draftForm} onFinish={handleSaveDraft}>
           <Form.Item
