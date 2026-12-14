@@ -168,6 +168,14 @@ func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 	if len(runs) > 0 {
 		tail = model.MaskKeyInText(runs[len(runs)-1].OutputTail)
 	}
+	// 契约（contracts 1.4 节）里 runs 与 events 恒为数组。刚受理、尚未被执行的任务没有任何行，
+	// 存储层此时返回 nil，直接序列化会变成 null；看板会读 runs.length 而整页崩溃，这里补成空数组。
+	if runs == nil {
+		runs = []*model.TaskRun{}
+	}
+	if events == nil {
+		events = []model.TaskEvent{}
+	}
 	writeJSON(w, http.StatusOK, &taskDetailView{
 		taskView:   a.taskView(r.Context(), t),
 		UserPrompt: model.MaskKeyInText(t.UserPrompt),

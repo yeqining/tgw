@@ -136,6 +136,8 @@
 
 `outputTail` 默认 200 行，用 `?tailLines=N` 调整（上限 2000）。`fullPrompt` 里的 Key 已掩码。
 详情不包含 agent 与模型之间的完整请求与响应正文（规格 US4 场景 10）。
+`runs` 与 `events` 恒为数组：刚受理、还没有任何执行记录的任务返回 `"runs": []`，**不是** `null`
+（看板直接读 `runs.length`；实现此前在没有行时序列化成 `null`，打开一个尚未被执行的任务会让详情整页崩溃）。
 
 `events[].source` 三个取值：`user`（人工）、`restart`（进程重启）、`auto`（自动），显示为「人工」「重启」「自动」
 （data-model 2.5 节）。`restart` 的迁移不是重试，看板不要把它算进「自动重试」。

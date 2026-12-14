@@ -370,6 +370,20 @@ func TestV2TaskAPIDetail(t *testing.T) {
 	if !strings.Contains(kd.FullPrompt, "sk-tgw-…") {
 		t.Errorf("掩码应保留可辨认的形式：%q", kd.FullPrompt)
 	}
+
+	// 刚受理、还没被执行的任务没有任何执行记录：runs 与 events 必须是数组而不是 null（contracts 1.4 节）。
+	// 看板详情直接读 runs.length，拿到 null 会让整页崩溃。断言针对原始响应体——解码成切片后
+	// null 与 [] 都是 nil，区分不出来。全部暂停，保证任务停在排队中。
+	se.SetScheduleViaAPI(func(s *model.ScheduleSettings) { s.PauseAll = true })
+	fresh := postTask(t, se, "尚未执行的任务")
+	raw := se.API(http.MethodGet, "/api/tasks/"+itoa(fresh.ID), nil)
+	se.wants(raw, http.StatusOK, "读尚未执行的任务详情")
+	if strings.Contains(string(raw.Body), `"runs":null`) || strings.Contains(string(raw.Body), `"events":null`) {
+		t.Errorf("没有执行记录时 runs 与 events 应是空数组，而不是 null：%s", raw.Body)
+	}
+	if !strings.Contains(string(raw.Body), `"runs":[]`) {
+		t.Errorf("尚未执行的任务 runs 应为空数组：%s", raw.Body)
+	}
 }
 
 // fakeKeyPlaintext 拼出一个结构上合法的对外 Key 明文（sk-tgw- 加 40 位十六进制），只用于验证掩码。
