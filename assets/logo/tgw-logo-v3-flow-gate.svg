@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" width="1000" height="900" role="img" aria-labelledby="tgw-v3-title tgw-v3-desc">
+  <title id="tgw-v3-title">TGW Logo 方案三：流转智关</title>
+  <desc id="tgw-v3-desc">流线现代双翼金檐之下，居中 G 采用上下双弧切换环搭配金色路由派发箭头横闩，直观表达 Token 上游无感切换与 Task 调度流转双引擎。</desc>
+  <defs>
+    <clipPath id="v3-w-top-clip">
+      <rect x="600" y="430" width="360" height="380" rx="14"/>
+    </clipPath>
+
+    <mask id="v3-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 631.2 500.9
+    A 172 172 0 1 0 634.6 698.2
+    L 566.6 652.3
+    A 90 90 0 1 1 564.8 549.1
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <path d="
+    M 116 430
+    L 358 430
+    L 358 510
+    L 256 510
+    L 256 722
+    A 48 48 0 0 1 160 722
+    L 160 510
+    L 84 510
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <g clip-path="url(#v3-w-top-clip)">
+        <path d="
+    M 664 416
+    L 708 714
+    C 713 746, 740 746, 749 714
+    L 778 556
+    C 782 536, 792 536, 796 556
+    L 825 714
+    C 834 746, 861 746, 866 714
+    L 908 416" fill="none" stroke="black" stroke-width="98" stroke-linecap="butt" stroke-linejoin="round"/>
+      </g>
+    </mask>
+
+    <mask id="v3-t-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 631.2 500.9
+    A 172 172 0 1 0 634.6 698.2
+    L 566.6 652.3
+    A 90 90 0 1 1 564.8 549.1
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+    </mask>
+
+    <mask id="v3-w-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 631.2 500.9
+    A 172 172 0 1 0 634.6 698.2
+    L 566.6 652.3
+    A 90 90 0 1 1 564.8 549.1
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <path d="
+    M 476 574
+    L 592 574
+    L 592 542
+    L 668 602
+    L 592 662
+    L 592 630
+    L 476 630
+    A 28 28 0 0 1 476 574
+    Z" fill="black" stroke="black" stroke-width="32" stroke-linejoin="round"/>
+    </mask>
+
+    <mask id="v3-g-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 308 626 L 414 580" fill="none" stroke="black" stroke-width="18" stroke-linecap="butt"/>
+      <path d="
+    M 476 574
+    L 592 574
+    L 592 542
+    L 668 602
+    L 592 662
+    L 592 630
+    L 476 630
+    A 28 28 0 0 1 476 574
+    Z" fill="black" stroke="black" stroke-width="24" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+
+  <g id="roof-gold">
+    <circle cx="500" cy="116" r="17" fill="#FBB01B"/>
+    <path d="
+      M 500 120
+      C 548 186, 650 232, 756 196
+      C 716 266, 594 268, 500 202
+      C 406 268, 284 266, 244 196
+      C 350 232, 452 186, 500 120 Z" fill="#FBB01B"/>
+    <path d="
+      M 500 222
+      C 584 294, 766 334, 926 258
+      C 868 362, 642 364, 500 288
+      C 358 364, 132 362, 74 258
+      C 234 334, 416 294, 500 222 Z" fill="#FBB01B"/>
+  </g>
+
+  <path d="
+      M 500 308
+      C 572 352, 650 374, 722 384
+      C 644 416, 568 416, 500 414
+      C 432 416, 356 416, 278 384
+      C 350 374, 428 352, 500 308 Z" fill="#0068FF" mask="url(#v3-gable-mask)"/>
+  <path d="
+    M 116 430
+    L 358 430
+    L 358 510
+    L 256 510
+    L 256 722
+    A 48 48 0 0 1 160 722
+    L 160 510
+    L 84 510
+    Z" fill="#0068FF" mask="url(#v3-t-mask)"/>
+
+  <g clip-path="url(#v3-w-top-clip)" mask="url(#v3-w-mask)">
+    <path d="
+    M 664 416
+    L 708 714
+    C 713 746, 740 746, 749 714
+    L 778 556
+    C 782 536, 792 536, 796 556
+    L 825 714
+    C 834 746, 861 746, 866 714
+    L 908 416" fill="none" stroke="#0068FF" stroke-width="64" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+
+  <path d="
+    M 631.2 500.9
+    A 172 172 0 1 0 634.6 698.2
+    L 566.6 652.3
+    A 90 90 0 1 1 564.8 549.1
+    Z" fill="#0068FF" mask="url(#v3-g-mask)"/>
+  <path d="
+    M 476 574
+    L 592 574
+    L 592 542
+    L 668 602
+    L 592 662
+    L 592 630
+    L 476 630
+    A 28 28 0 0 1 476 574
+    Z" fill="#FBB01B"/>
+</svg>

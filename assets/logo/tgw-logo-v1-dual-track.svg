@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" width="1000" height="900" role="img" aria-labelledby="tgw-v1-title tgw-v1-desc">
+  <title id="tgw-v1-title">TGW Logo 方案一：重檐双轨</title>
+  <desc id="tgw-v1-desc">琥珀金双层飞檐象征 Token Gateway 与 Task Gateway 双重网关；克莱因蓝互锁字标 TGW 中，T 的并立双柱象征 Token 与 Task 双轨共源，居中正圆 G 为核心网关枢纽，双圆谷 W 象征多任务并行流。</desc>
+  <defs>
+    <!-- W 顶部建筑齐平裁切（y=430，与 T 顶横和 G 顶弧严格平齐） -->
+    <clipPath id="v1-w-top-clip">
+      <rect x="600" y="430" width="360" height="380" rx="14"/>
+    </clipPath>
+
+    <mask id="v1-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 627.5 496.1
+    A 172 172 0 1 0 661 584
+    Q 661 570, 647 570
+    L 484 570
+    A 33 33 0 0 0 484 636
+    L 575.3 636
+    A 90 90 0 1 1 562.9 546.6
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <path d="
+    M 112 430
+    L 358 430
+    L 358 510
+    L 268 510
+    L 268 718
+    A 56 56 0 0 1 156 718
+    L 156 510
+    L 112 510
+    A 28 28 0 0 1 84 482
+    L 84 458
+    A 28 28 0 0 1 112 430 Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <g clip-path="url(#v1-w-top-clip)">
+        <path d="
+    M 664 416
+    L 708 714
+    C 713 746, 740 746, 749 714
+    L 778 556
+    C 782 536, 792 536, 796 556
+    L 825 714
+    C 834 746, 861 746, 866 714
+    L 908 416" fill="none" stroke="black" stroke-width="98" stroke-linecap="butt" stroke-linejoin="round"/>
+      </g>
+    </mask>
+
+    <mask id="v1-t-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 627.5 496.1
+    A 172 172 0 1 0 661 584
+    Q 661 570, 647 570
+    L 484 570
+    A 33 33 0 0 0 484 636
+    L 575.3 636
+    A 90 90 0 1 1 562.9 546.6
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <path d="M 212 510 L 212 786" fill="none" stroke="black" stroke-width="18" stroke-linecap="butt"/>
+    </mask>
+
+    <mask id="v1-w-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 627.5 496.1
+    A 172 172 0 1 0 661 584
+    Q 661 570, 647 570
+    L 484 570
+    A 33 33 0 0 0 484 636
+    L 575.3 636
+    A 90 90 0 1 1 562.9 546.6
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+
+  <g id="roof-gold">
+    <circle cx="500" cy="114" r="18" fill="#FBB01B"/>
+    <path d="
+    M 500 120
+    C 546 190, 650 242, 752 204
+    C 714 276, 590 272, 500 202
+    C 410 272, 286 276, 248 204
+    C 350 242, 454 190, 500 120 Z" fill="#FBB01B"/>
+    <path d="
+    M 500 224
+    C 586 298, 768 344, 926 266
+    C 880 374, 646 372, 500 292
+    C 354 372, 120 374, 74 266
+    C 232 344, 414 298, 500 224 Z" fill="#FBB01B"/>
+  </g>
+
+  <path d="
+    M 500 312
+    C 570 356, 646 378, 714 388
+    C 638 424, 566 420, 500 420
+    C 434 420, 362 424, 286 388
+    C 354 378, 430 356, 500 312 Z" fill="#0068FF" mask="url(#v1-gable-mask)"/>
+  <path d="
+    M 112 430
+    L 358 430
+    L 358 510
+    L 268 510
+    L 268 718
+    A 56 56 0 0 1 156 718
+    L 156 510
+    L 112 510
+    A 28 28 0 0 1 84 482
+    L 84 458
+    A 28 28 0 0 1 112 430 Z" fill="#0068FF" mask="url(#v1-t-mask)"/>
+
+  <g clip-path="url(#v1-w-top-clip)" mask="url(#v1-w-mask)">
+    <path d="
+    M 664 416
+    L 708 714
+    C 713 746, 740 746, 749 714
+    L 778 556
+    C 782 536, 792 536, 796 556
+    L 825 714
+    C 834 746, 861 746, 866 714
+    L 908 416" fill="none" stroke="#0068FF" stroke-width="64" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+
+  <path d="
+    M 627.5 496.1
+    A 172 172 0 1 0 661 584
+    Q 661 570, 647 570
+    L 484 570
+    A 33 33 0 0 0 484 636
+    L 575.3 636
+    A 90 90 0 1 1 562.9 546.6
+    Z" fill="#0068FF"/>
+</svg>

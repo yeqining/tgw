@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TGW Logo 设计方案对比 — Token &amp; Task Gateway</title>
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-sub: #f8fafc;
+      --border: #e5e9f2;
+      --text: #161b26;
+      --text-sub: #5c667a;
+      --brand-blue: #0068FF;
+      --brand-gold: #FBB01B;
+    }
+    body.dark {
+      --bg: #0f141e;
+      --surface: #171e2b;
+      --surface-sub: #1e2738;
+      --border: #2a3448;
+      --text: #eef2f8;
+      --text-sub: #98a4bc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 28px 24px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      transition: background 0.2s, color 0.2s;
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+    header h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; }
+    header p { margin: 0; font-size: 13px; color: var(--text-sub); }
+    .toolbar { display: flex; gap: 10px; align-items: center; }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+      font-weight: 500;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--brand-blue); color: var(--brand-blue); }
+    .btn-primary {
+      background: var(--brand-blue);
+      border-color: var(--brand-blue);
+      color: #fff;
+    }
+    .btn-primary:hover { background: #0057d6; color: #fff; }
+    .palette-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 22px;
+      font-size: 13px;
+    }
+    .swatch { display: inline-flex; align-items: center; gap: 8px; }
+    .dot { width: 16px; height: 16px; border-radius: 4px; display: inline-block; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+    .badge {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(0, 104, 255, 0.12);
+      color: var(--brand-blue);
+      font-weight: 600;
+    }
+    .badge-gold {
+      background: rgba(251, 176, 27, 0.16);
+      color: #b77700;
+    }
+    body.dark .badge-gold { color: #FBB01B; }
+    .stage {
+      height: 256px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      transition: background 0.2s;
+    }
+    body.dark .stage { background: #101622; }
+    .stage img { max-width: 236px; max-height: 220px; width: 100%; height: auto; display: block; }
+    .sub-previews {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .sub-box {
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      min-height: 76px;
+      border: 1px solid var(--border);
+    }
+    .sub-dark { background: #141a26; border-color: #263044; }
+    .sub-dark img { width: 72px; height: auto; }
+    .sub-light { background: var(--surface-sub); }
+    .sider-mock {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      background: #fff;
+      border: 1px solid #e6eaf2;
+      border-radius: 8px;
+      color: #161b26;
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.5px;
+    }
+    .sider-mock img { width: 30px; height: 27px; }
+    .sizes-strip {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-around;
+      background: var(--surface-sub);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+    .sz-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--text-sub);
+    }
+    .desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--text-sub);
+    }
+    .desc strong { color: var(--text); font-weight: 600; }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: auto;
+      padding-top: 4px;
+    }
+    .actions .btn { flex: 1; text-align: center; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>TGW 品牌 Logo 矢量方案（Token Gateway &amp; Task Gateway）</h1>
+        <p>延承参考图「中式重檐金顶 + 粗体几何蓝字互锁」视觉基因，融合双轨网关、令牌核心与任务流转意象</p>
+      </div>
+      <div class="toolbar">
+        <button class="btn" id="themeBtn" type="button">切换深色 / 浅色背景</button>
+      </div>
+    </header>
+
+    <div class="palette-bar">
+      <strong>品牌色规范：</strong>
+      <span class="swatch"><span class="dot" style="background:#0068FF"></span>克莱因网关蓝 <code>#0068FF</code>（贴合看板主色 <code>#1677FF</code>）</span>
+      <span class="swatch"><span class="dot" style="background:#FBB01B"></span>重檐琥珀金 <code>#FBB01B</code>（双层飞檐与令牌高光）</span>
+      <span class="swatch"><span class="dot" style="background:transparent;border:1px dashed #8c96a8"></span>真透明 SVG Mask 切割（浅/深背景零白边）</span>
+    </div>
+
+    <div class="grid">
+      <article class="card">
+        <div class="card-head">
+          <h2>方案一：重檐双轨 TGW</h2>
+          <span class="badge">推荐主标 · 极简纯双色</span>
+        </div>
+        <div class="stage">
+          <img src="./tgw-logo-v1-dual-track.svg" alt="方案一：重檐双轨 TGW" />
+        </div>
+        <div class="sub-previews">
+          <div class="sub-box sub-dark">
+            <img src="./tgw-logo-v1-dual-track.svg" alt="深色预览" />
+          </div>
+          <div class="sub-box sub-light">
+            <div class="sider-mock">
+              <img src="./tgw-logo-v1-dual-track.svg" alt="侧栏图标" />
+              <span>TGW</span>
+            </div>
+          </div>
+        </div>
+        <div class="sizes-strip">
+          <div class="sz-item"><img src="./tgw-logo-v1-dual-track.svg" width="48" height="43" alt="" /><span>48px</span></div>
+          <div class="sz-item"><img src="./tgw-logo-v1-dual-track.svg" width="32" height="29" alt="" /><span>32px</span></div>
+          <div class="sz-item"><img src="./tgw-logo-v1-dual-track.svg" width="20" height="18" alt="" /><span>20px</span></div>
+        </div>
+        <p class="desc">
+          <strong>最贴近参考图极简纯双色气质：</strong>上/下双层金檐象征 <strong>Task 编排</strong> 与 <strong>Token 路由</strong> 双层网关；<strong>T</strong>（Token &amp; Task 共首字母）以经典负空间竖缝切出并立双柱，居中正圆 <strong>G</strong> 为网关门环，双圆谷 <strong>W</strong> 象征多路并行任务流。
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="./tgw-logo-v1-dual-track.svg" download="tgw-logo-v1-dual-track.svg">下载 SVG</a>
+          <button class="btn" type="button" onclick="exportPng('./tgw-logo-v1-dual-track.svg', 'tgw-logo-v1.png')">导出高清 PNG</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>方案二：牌楼双核 TGW</h2>
+          <span class="badge badge-gold">强雕塑感 · 显性双符号</span>
+        </div>
+        <div class="stage">
+          <img src="./tgw-logo-v2-keystone.svg" alt="方案二：牌楼双核 TGW" />
+        </div>
+        <div class="sub-previews">
+          <div class="sub-box sub-dark">
+            <img src="./tgw-logo-v2-keystone.svg" alt="深色预览" />
+          </div>
+          <div class="sub-box sub-light">
+            <div class="sider-mock">
+              <img src="./tgw-logo-v2-keystone.svg" alt="侧栏图标" />
+              <span>TGW</span>
+            </div>
+          </div>
+        </div>
+        <div class="sizes-strip">
+          <div class="sz-item"><img src="./tgw-logo-v2-keystone.svg" width="48" height="43" alt="" /><span>48px</span></div>
+          <div class="sz-item"><img src="./tgw-logo-v2-keystone.svg" width="32" height="29" alt="" /><span>32px</span></div>
+          <div class="sz-item"><img src="./tgw-logo-v2-keystone.svg" width="20" height="18" alt="" /><span>20px</span></div>
+        </div>
+        <p class="desc">
+          <strong>轮廓致敬参考图底部双分垂柱：</strong>顶部<strong>金色菱形令牌</strong>与居中 <strong>G</strong> 门洞内的<strong>金色圆核</strong>上下呼应（Token 核心）；底部延伸圆底双分垂柱（Token + Task 双引擎底座）；右侧 <strong>W</strong> 尾臂高扬呼应飞檐并暗藏 <strong>Task 完成对勾</strong>。
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="./tgw-logo-v2-keystone.svg" download="tgw-logo-v2-keystone.svg">下载 SVG</a>
+          <button class="btn" type="button" onclick="exportPng('./tgw-logo-v2-keystone.svg', 'tgw-logo-v2.png')">导出高清 PNG</button>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h2>方案三：流转智关 TGW</h2>
+          <span class="badge">现代动感 · 切换与派发</span>
+        </div>
+        <div class="stage">
+          <img src="./tgw-logo-v3-flow-gate.svg" alt="方案三：流转智关 TGW" />
+        </div>
+        <div class="sub-previews">
+          <div class="sub-box sub-dark">
+            <img src="./tgw-logo-v3-flow-gate.svg" alt="深色预览" />
+          </div>
+          <div class="sub-box sub-light">
+            <div class="sider-mock">
+              <img src="./tgw-logo-v3-flow-gate.svg" alt="侧栏图标" />
+              <span>TGW</span>
+            </div>
+          </div>
+        </div>
+        <div class="sizes-strip">
+          <div class="sz-item"><img src="./tgw-logo-v3-flow-gate.svg" width="48" height="43" alt="" /><span>48px</span></div>
+          <div class="sz-item"><img src="./tgw-logo-v3-flow-gate.svg" width="32" height="29" alt="" /><span>32px</span></div>
+          <div class="sz-item"><img src="./tgw-logo-v3-flow-gate.svg" width="20" height="18" alt="" /><span>20px</span></div>
+        </div>
+        <p class="desc">
+          <strong>最突出网关流转与调度动感：</strong>流线双翼飞檐下，<strong>G</strong> 左侧斜切出上下双弧（象征 <strong>Token 无感切换 Failover</strong> 与 <strong>Task 断点续接 Resume</strong>），横向门闩化作<strong>金色路由派发箭头</strong>直指 <strong>W</strong> 任务流水线。
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="./tgw-logo-v3-flow-gate.svg" download="tgw-logo-v3-flow-gate.svg">下载 SVG</a>
+          <button class="btn" type="button" onclick="exportPng('./tgw-logo-v3-flow-gate.svg', 'tgw-logo-v3.png')">导出高清 PNG</button>
+        </div>
+      </article>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById('themeBtn').addEventListener('click', () => {
+      document.body.classList.toggle('dark');
+    });
+
+    async function exportPng(svgUrl, filename) {
+      const res = await fetch(svgUrl);
+      const svgText = await res.text();
+      const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1000;
+        canvas.height = 900;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, 1000, 900);
+        URL.revokeObjectURL(url);
+        const a = document.createElement('a');
+        a.download = filename;
+        a.href = canvas.toDataURL('image/png');
+        a.click();
+      };
+      img.src = url;
+    }
+  </script>
+</body>
+</html>

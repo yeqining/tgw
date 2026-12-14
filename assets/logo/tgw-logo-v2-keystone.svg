@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" width="1000" height="900" role="img" aria-labelledby="tgw-v2-title tgw-v2-desc">
+  <title id="tgw-v2-title">TGW Logo 方案二：牌楼双核</title>
+  <desc id="tgw-v2-desc">金色菱形令牌宝顶与居中 G 门洞内的金色令牌圆核上下呼应，表现 Token 核心；G 正下方延展双分圆底垂柱复刻参考图牌楼雕塑轮廓；右侧 W 尾臂高扬呼应飞檐并暗藏 Task 完成对勾。</desc>
+  <defs>
+    <!-- 左侧与中峰在 y=430 平切，右侧对勾高扬至 y=406 斜切收锋 -->
+    <clipPath id="v2-w-clip">
+      <polygon points="600,430 858,430 886,406 960,406 960,800 600,800"/>
+    </clipPath>
+
+    <mask id="v2-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 624.4 490.6
+    A 168 168 0 1 0 657.3 578
+    Q 657.3 564, 643.3 564
+    L 514 564
+    A 31 31 0 0 0 514 626
+    L 574 626
+    A 88 88 0 1 1 561.3 539.8
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <path d="
+    M 112 430
+    L 358 430
+    L 358 510
+    L 256 510
+    L 256 722
+    A 48 48 0 0 1 160 722
+    L 160 510
+    L 112 510
+    A 28 28 0 0 1 84 482
+    L 84 458
+    A 28 28 0 0 1 112 430 Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+      <g clip-path="url(#v2-w-clip)">
+        <path d="
+    M 662 416
+    L 706 710
+    C 711 742, 738 742, 747 710
+    L 776 554
+    C 780 534, 790 534, 794 554
+    L 823 710
+    C 832 742, 859 742, 866 708
+    L 920 398" fill="none" stroke="black" stroke-width="98" stroke-linecap="butt" stroke-linejoin="round"/>
+      </g>
+    </mask>
+
+    <mask id="v2-t-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 624.4 490.6
+    A 168 168 0 1 0 657.3 578
+    Q 657.3 564, 643.3 564
+    L 514 564
+    A 31 31 0 0 0 514 626
+    L 574 626
+    A 88 88 0 1 1 561.3 539.8
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+    </mask>
+
+    <mask id="v2-w-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 624.4 490.6
+    A 168 168 0 1 0 657.3 578
+    Q 657.3 564, 643.3 564
+    L 514 564
+    A 31 31 0 0 0 514 626
+    L 574 626
+    A 88 88 0 1 1 561.3 539.8
+    Z" fill="black" stroke="black" stroke-width="34" stroke-linejoin="round"/>
+    </mask>
+
+    <mask id="v2-g-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 492 722 L 492 874" fill="none" stroke="black" stroke-width="18" stroke-linecap="butt"/>
+    </mask>
+  </defs>
+
+  <g id="roof-gold">
+    <path d="M 500 84 L 522 110 L 500 136 L 478 110 Z" fill="#FBB01B"/>
+    <path d="
+    M 500 120
+    C 546 190, 650 242, 752 204
+    C 714 276, 590 272, 500 202
+    C 410 272, 286 276, 248 204
+    C 350 242, 454 190, 500 120 Z" fill="#FBB01B"/>
+    <path d="
+    M 500 224
+    C 586 298, 768 344, 926 266
+    C 880 374, 646 372, 500 292
+    C 354 372, 120 374, 74 266
+    C 232 344, 414 298, 500 224 Z" fill="#FBB01B"/>
+  </g>
+
+  <path d="
+    M 500 312
+    C 570 356, 646 378, 714 388
+    C 638 424, 566 420, 500 420
+    C 434 420, 362 424, 286 388
+    C 354 378, 430 356, 500 312 Z" fill="#0068FF" mask="url(#v2-gable-mask)"/>
+  <path d="
+    M 112 430
+    L 358 430
+    L 358 510
+    L 256 510
+    L 256 722
+    A 48 48 0 0 1 160 722
+    L 160 510
+    L 112 510
+    A 28 28 0 0 1 84 482
+    L 84 458
+    A 28 28 0 0 1 112 430 Z" fill="#0068FF" mask="url(#v2-t-mask)"/>
+
+  <g clip-path="url(#v2-w-clip)" mask="url(#v2-w-mask)">
+    <path d="
+    M 662 416
+    L 706 710
+    C 711 742, 738 742, 747 710
+    L 776 554
+    C 780 534, 790 534, 794 554
+    L 823 710
+    C 832 742, 859 742, 866 708
+    L 920 398" fill="none" stroke="#0068FF" stroke-width="64" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+
+  <g mask="url(#v2-g-mask)">
+    <path d="
+    M 412 720
+    Q 436 742, 436 774
+    L 436 810
+    A 56 56 0 0 0 548 810
+    L 548 774
+    Q 548 742, 572 720
+    Z" fill="#0068FF"/>
+    <path d="
+    M 624.4 490.6
+    A 168 168 0 1 0 657.3 578
+    Q 657.3 564, 643.3 564
+    L 514 564
+    A 31 31 0 0 0 514 626
+    L 574 626
+    A 88 88 0 1 1 561.3 539.8
+    Z" fill="#0068FF"/>
+  </g>
+
+  <!-- G 门洞光学居中的金色 Token 圆核 -->
+  <circle cx="460" cy="594" r="25" fill="#FBB01B"/>
+</svg>
