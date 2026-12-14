@@ -5,8 +5,11 @@
 *.pem
 *.key
 
-# 运行时数据（上游凭据、对外 Key、用量记录）；目录名在技术计划阶段确定后同步
+# 运行时数据（上游凭据、对外 Key、用量记录、项目记忆与知识库），任何情况下都不进仓库
+# v0.1/v0.2 的兼容布局是 data/；v0.3 起默认布局是 tgw.exe 同级的 .tgw（数据）与 .tmp（临时文件）
 data/
+.tgw/
+.tmp/
 
 # Claude Code 本机私有设置（.claude/skills 下的 Spec Kit 技能需要纳入版本管理）
 .claude/settings.local.json
