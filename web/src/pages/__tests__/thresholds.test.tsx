@@ -95,7 +95,7 @@ describe('阈值页', () => {
     fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '每天 500M token' } });
     fireEvent.click(within(dialog).getByRole('radio', { name: '日历对齐' }));
     fireEvent.click(within(dialog).getByRole('button', { name: named('每天') }));
-    fireEvent.change(within(dialog).getByLabelText(/上限/), { target: { value: '500000000' } });
+    fireEvent.change(within(dialog).getByLabelText('上限（token）'), { target: { value: '500000000' } });
     fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
 
     await waitFor(() =>
@@ -107,6 +107,116 @@ describe('阈值页', () => {
           limitCount: 500000000,
         }),
       ),
+    );
+  });
+
+  it('次数语义下上限的单位固定显示「次」，没有单位下拉', async () => {
+    vi.spyOn(api, 'listThresholds').mockResolvedValue([]);
+    vi.spyOn(api, 'createThreshold').mockResolvedValue(threshold());
+
+    renderWith('/thresholds?ownerType=upstream&ownerId=1&new=1', <Thresholds />);
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText('上限（调用次数）')).toHaveValue('100');
+    // 「次」是只读的展示，没有可选的单位下拉。
+    expect(within(dialog).queryByRole('combobox', { name: '上限的单位' })).not.toBeInTheDocument();
+    expect(within(dialog).getByText('即 100 次')).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '每 5 小时 300 次' } });
+    fireEvent.change(within(dialog).getByLabelText('上限（调用次数）'), { target: { value: '300' } });
+    expect(within(dialog).getByText('即 300 次')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() =>
+      expect(api.createThreshold).toHaveBeenCalledWith(expect.objectContaining({ unit: 'requests', limitCount: 300 })),
+    );
+  });
+
+  it('流量语义下上限带数量级，选 M token 填 500 提交 5 亿个 token，并实时显示换算结果', async () => {
+    vi.spyOn(api, 'listThresholds').mockResolvedValue([]);
+    vi.spyOn(api, 'createThreshold').mockResolvedValue(threshold());
+
+    renderWith('/thresholds?ownerType=upstream&ownerId=1&new=1', <Thresholds />);
+
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('radio', { name: '流量（token）' }));
+
+    // 默认数量级是 token：100 就是 100 个 token，输入框旁如实写明。
+    expect(within(dialog).getByText('即 100 个 token')).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: '每 5 小时 500M token' } });
+    fireEvent.change(within(dialog).getByLabelText('上限（token）'), { target: { value: '500' } });
+    expect(within(dialog).getByText('即 500 个 token')).toBeInTheDocument();
+
+    // 单位下拉有四个数量级，按从小到大排列。
+    // antd 把 aria-label 同时写在容器和内部 combobox 上，按角色定位到真正的输入框。
+    fireEvent.mouseDown(within(dialog).getByRole('combobox', { name: '上限的单位' }));
+    const listbox = await screen.findByRole('listbox');
+    expect(
+      within(listbox)
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['token', 'K token', 'M token', 'B token']);
+    fireEvent.click(within(listbox).getByText('M token'));
+
+    // 换单位不偷偷改数字框，只更新换算结果。
+    expect(within(dialog).getByLabelText('上限（token）')).toHaveValue('500');
+    expect(within(dialog).getByText('即 500,000,000 个 token')).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() =>
+      expect(api.createThreshold).toHaveBeenCalledWith(
+        expect.objectContaining({ unit: 'tokens', limitCount: 500_000_000 }),
+      ),
+    );
+  });
+
+  it('修改已有的流量阈值时，按数值回填数量级，不改上限也能原样保存', async () => {
+    vi.spyOn(api, 'listThresholds').mockResolvedValue([
+      threshold({
+        unit: 'tokens',
+        name: '每天 500M token',
+        windowKind: 'calendar',
+        windowSizeMs: DAY,
+        limitCount: 500_000_000,
+      }),
+    ]);
+    vi.spyOn(api, 'patchThreshold').mockResolvedValue(threshold());
+
+    renderWith('/thresholds', <Thresholds />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText('上限（token）')).toHaveValue('500');
+    expect(within(dialog).getByText('M token')).toBeInTheDocument();
+    expect(within(dialog).getByText('即 500,000,000 个 token')).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() =>
+      expect(api.patchThreshold).toHaveBeenCalledWith(
+        1,
+        expect.objectContaining({ unit: 'tokens', limitCount: 500_000_000 }),
+      ),
+    );
+  });
+
+  it('上限不是整千整百万时回填成 token 单位，保存后数值不变', async () => {
+    vi.spyOn(api, 'listThresholds').mockResolvedValue([threshold({ unit: 'tokens', limitCount: 1_234_567 })]);
+    vi.spyOn(api, 'patchThreshold').mockResolvedValue(threshold());
+
+    renderWith('/thresholds', <Thresholds />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText('上限（token）')).toHaveValue('1234567');
+    expect(within(dialog).queryByText('M token')).not.toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() =>
+      expect(api.patchThreshold).toHaveBeenCalledWith(1, expect.objectContaining({ limitCount: 1_234_567 })),
     );
   });
 
