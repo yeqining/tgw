@@ -31,14 +31,17 @@ type RAGQuery struct {
 }
 
 // ragMetaColumns 是不含正文的列清单（列表与检索结果用，正文按需再读）。
-const ragMetaColumns = `id, project_id, title, file_name, rel_path, size_bytes, created_at, updated_at`
+const ragMetaColumns = `id, project_id, title, file_name, rel_path, size_bytes, index_status, index_error, created_at, updated_at`
 
 func scanRAGMeta(sc rowScanner, d *model.RAGDocument) error {
 	var project sql.NullInt64
-	if err := sc.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt); err != nil {
+	var idxStatus string
+	if err := sc.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes,
+		&idxStatus, &d.IndexError, &d.CreatedAt, &d.UpdatedAt); err != nil {
 		return mapErr(err)
 	}
 	d.ProjectID = ptrI64(project)
+	d.IndexStatus = model.RAGIndexStatus(idxStatus)
 	return nil
 }
 
@@ -54,7 +57,8 @@ func (s *Store) AddRAGDocument(ctx context.Context, in RAGInput) (*model.RAGDocu
 	now := s.Now()
 	d := &model.RAGDocument{
 		ProjectID: in.ProjectID, Title: title, FileName: strings.TrimSpace(in.FileName), RelPath: in.RelPath,
-		Content: in.Content, SizeBytes: int64(len(in.Content)), CreatedAt: now, UpdatedAt: now,
+		Content: in.Content, SizeBytes: int64(len(in.Content)), IndexStatus: model.RAGIndexPending,
+		CreatedAt: now, UpdatedAt: now,
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO rag_documents (project_id, title, file_name, rel_path, content, size_bytes, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -67,24 +71,33 @@ func (s *Store) AddRAGDocument(ctx context.Context, in RAGInput) (*model.RAGDocu
 }
 
 // UpdateRAGDocument 修改一篇文档的标题与正文；全文索引由触发器重建该行。
+// 正文变化后旧分块与旧向量不再有效，因此同时把索引状态重置为 pending 并移除旧分块。
 func (s *Store) UpdateRAGDocument(ctx context.Context, d *model.RAGDocument) error {
 	if strings.TrimSpace(d.Title) == "" {
 		return model.Invalid("文档标题不能为空")
 	}
 	d.SizeBytes = int64(len(d.Content))
 	d.UpdatedAt = s.Now()
-	res, err := s.db.ExecContext(ctx, "UPDATE rag_documents SET title = ?, content = ?, size_bytes = ?, updated_at = ? WHERE id = ?",
-		d.Title, d.Content, d.SizeBytes, d.UpdatedAt, d.ID)
-	if err != nil {
-		return mapErr(err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	d.IndexStatus = model.RAGIndexPending
+	d.IndexError = ""
+	d.ChunkCount = 0
+	return s.InTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE rag_documents
+			SET title = ?, content = ?, size_bytes = ?, index_status = 'pending', index_error = '', updated_at = ?
+			WHERE id = ?`,
+			d.Title, d.Content, d.SizeBytes, d.UpdatedAt, d.ID)
+		if err != nil {
+			return mapErr(err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		_, err = tx.ExecContext(ctx, "DELETE FROM rag_chunks WHERE doc_id = ?", d.ID)
+		return err
+	})
 }
 
-// DeleteRAGDocument 删除一篇文档；全文索引由触发器同步。
+// DeleteRAGDocument 删除一篇文档；全文索引由触发器同步，分块与向量由外键级联删除。
 func (s *Store) DeleteRAGDocument(ctx context.Context, id int64) error {
 	res, err := s.db.ExecContext(ctx, "DELETE FROM rag_documents WHERE id = ?", id)
 	if err != nil {
@@ -96,15 +109,19 @@ func (s *Store) DeleteRAGDocument(ctx context.Context, id int64) error {
 	return nil
 }
 
-// GetRAGDocument 按主键读取一篇文档（含正文）。
+// GetRAGDocument 按主键读取一篇文档（含正文与子块计数）。
 func (s *Store) GetRAGDocument(ctx context.Context, id int64) (*model.RAGDocument, error) {
 	d := &model.RAGDocument{}
 	var project sql.NullInt64
+	var idxStatus string
 	if err := s.db.QueryRowContext(ctx, "SELECT "+ragMetaColumns+", content FROM rag_documents WHERE id = ?", id).
-		Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt, &d.Content); err != nil {
+		Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes,
+			&idxStatus, &d.IndexError, &d.CreatedAt, &d.UpdatedAt, &d.Content); err != nil {
 		return nil, mapErr(err)
 	}
 	d.ProjectID = ptrI64(project)
+	d.IndexStatus = model.RAGIndexStatus(idxStatus)
+	_ = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM rag_chunks WHERE doc_id = ? AND kind = 'child'", d.ID).Scan(&d.ChunkCount)
 	return d, nil
 }
 
@@ -124,7 +141,13 @@ func (s *Store) ListRAGDocuments(ctx context.Context, projectID *int64) ([]*mode
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.fillRAGChunkCounts(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListAllRAGDocuments 返回全部知识库文档（项目库与全局库），最近更新的在前。
@@ -142,7 +165,40 @@ func (s *Store) ListAllRAGDocuments(ctx context.Context) ([]*model.RAGDocument, 
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.fillRAGChunkCounts(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Store) fillRAGChunkCounts(ctx context.Context, docs []*model.RAGDocument) error {
+	if len(docs) == 0 {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT doc_id, COUNT(*) FROM rag_chunks WHERE kind = 'child' GROUP BY doc_id")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	counts := make(map[int64]int, len(docs))
+	for rows.Next() {
+		var docID int64
+		var n int
+		if err := rows.Scan(&docID, &n); err != nil {
+			return err
+		}
+		counts[docID] = n
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, d := range docs {
+		d.ChunkCount = counts[d.ID]
+	}
+	return nil
 }
 
 // RAGCountsByProject 返回各个项目的知识库文档数（不含全局库）。
@@ -202,7 +258,7 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 		// FTS5 trigram 负责倒排检索与 bm25 排序；片段统一在 Go 侧由 around() 生成，
 		// 避免 trigram 分词器把每个 3 字滑窗算作一个 token 导致 snippet(..., N) 将长查询词拦腰截断。
 		rows, err = s.db.QueryContext(ctx, `SELECT d.id, d.project_id, d.title, d.file_name, d.rel_path, d.size_bytes,
-			d.created_at, d.updated_at, d.content
+			d.index_status, d.index_error, d.created_at, d.updated_at, d.content
 			FROM rag_fts f JOIN rag_documents d ON d.id = f.doc_id
 			WHERE rag_fts MATCH ? AND `+ftsScope+`
 			ORDER BY bm25(rag_fts), d.id LIMIT ?`, quoteFTS(kw), pid, limit)
@@ -221,12 +277,14 @@ func (s *Store) SearchRAG(ctx context.Context, q RAGQuery) ([]*model.RAGSearchHi
 	for rows.Next() {
 		d := &model.RAGDocument{}
 		var project sql.NullInt64
+		var idxStatus string
 		var content string
-		if err := rows.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes, &d.CreatedAt, &d.UpdatedAt,
-			&content); err != nil {
+		if err := rows.Scan(&d.ID, &project, &d.Title, &d.FileName, &d.RelPath, &d.SizeBytes,
+			&idxStatus, &d.IndexError, &d.CreatedAt, &d.UpdatedAt, &content); err != nil {
 			return nil, mapErr(err)
 		}
 		d.ProjectID = ptrI64(project)
+		d.IndexStatus = model.RAGIndexStatus(idxStatus)
 		out = append(out, &model.RAGSearchHit{Doc: d, Snippet: around(content, kw), Rank: rank})
 		rank++
 	}
