@@ -150,6 +150,53 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统设�
     await page.getByRole('button', { name: named('搜索') }).click();
     await expect(page.getByText(/检索到 1 条命中结果/)).toBeVisible({ timeout: 10_000 });
     await expect(page.locator('mark.rag-hit-mark')).toHaveText('会话令牌');
+    await page.getByRole('button', { name: '返回文档列表' }).click();
+  });
+
+  await test.step('系统设置页配置嵌入与重排模型、重新索引并验证混合检索与父块展开（T234 / T235）', async () => {
+    // 1. 配置嵌入模型：先测试连接再保存，确认只展示掩码 Key
+    await page.getByRole('button', { name: '配置嵌入模型' }).click();
+    const embDialog = page.getByRole('dialog');
+    await embDialog.getByLabel('服务地址（Base URL）').fill('http://127.0.0.1:18901/v1');
+    await embDialog.getByLabel('模型名称').fill('e2e-embed');
+    await embDialog.getByLabel(/API Key/).fill('sk-e2e-embed-1234');
+    await embDialog.getByRole('button', { name: '测试连接' }).click();
+    await expect(embDialog.getByText(/连接成功：向量维度 8/)).toBeVisible({ timeout: 10_000 });
+    await embDialog.getByRole('button', { name: '保存配置' }).click();
+    await expect(embDialog).toBeHidden();
+    await expect(page.getByText('e2e-embed')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Key …1234')).toBeVisible();
+    await expect(page.getByText('sk-e2e-embed-1234')).toHaveCount(0);
+
+    // 2. 配置重排模型：测试连接并保存
+    await page.getByRole('button', { name: '配置重排模型' }).click();
+    const rrDialog = page.getByRole('dialog');
+    await rrDialog.getByLabel('服务地址（Base URL）').fill('http://127.0.0.1:18902/v1');
+    await rrDialog.getByLabel('模型名称').fill('e2e-rerank');
+    await rrDialog.getByLabel(/API Key/).fill('sk-e2e-rerank-5678');
+    await rrDialog.getByRole('button', { name: '测试连接' }).click();
+    await expect(rrDialog.getByText(/连接成功：耗时/)).toBeVisible({ timeout: 10_000 });
+    await rrDialog.getByRole('button', { name: '保存配置' }).click();
+    await expect(rrDialog).toBeHidden();
+    await expect(page.getByText('e2e-rerank')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('Key …5678')).toBeVisible();
+
+    // 3. 重新索引全部文档 → 索引就绪
+    await page.getByRole('button', { name: '重新索引全部文档' }).click();
+    await expect(page.getByText('向量索引就绪')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('已索引', { exact: true }).first()).toBeVisible();
+
+    // 4. 用无共同关键词的改述查询（「访问控制」）命中「全局安全基线」，展示已重排与可展开父块
+    await page.getByPlaceholder(/输入关键词全文检索/).fill('访问控制');
+    await page.getByRole('button', { name: named('搜索') }).click();
+    await expect(page.getByText('混合检索（语义 + 关键词）')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText('已重排')).toBeVisible();
+    await expect(page.getByRole('button', { name: '全局安全基线' })).toBeVisible();
+    await page
+      .getByText(/展开所属父块完整上下文/)
+      .first()
+      .click();
+    await expect(page.locator('pre', { hasText: '所有对外接口均需校验会话令牌。' })).toBeVisible();
   });
 
   await test.step('清理 .tmp 后返回项目工作台验证 .tgw/memory 文本记忆完好', async () => {

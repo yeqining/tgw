@@ -1,4 +1,5 @@
-// 端到端测试用的假上游：按 OpenAI Chat Completions 协议应答（流式与非流式），行为可以随时切换。
+// 端到端测试用的假上游：按 OpenAI Chat Completions 协议应答（流式与非流式），
+// 同时提供确定性的 /v1/embeddings 与 /v1/rerank 端点供知识库语义检索端到端验证。
 //
 // 用法：node e2e/fake-upstream.mjs <端口>
 //   POST /__control            {"mode":"ok|status500"}   切换行为
@@ -6,6 +7,27 @@
 //
 // 行为与 Go 测试里的 tools/fakeupstream 对齐，但只保留冒烟测试用得到的两种。
 import { createServer } from 'node:http';
+
+const EMBED_DIM = 8;
+const SEMANTIC_AXES = [
+  ['会话令牌', '访问控制', '签名校验', '安全基线'],
+  ['蓝绿发布', '灰度', '回滚', '逆向撤销'],
+];
+
+function deterministicEmbedding(text) {
+  const vec = new Array(EMBED_DIM).fill(0);
+  const chars = [...String(text ?? '')];
+  for (let i = 0; i < chars.length; i += 1) {
+    vec[(chars[i].codePointAt(0) + i) % EMBED_DIM] += 0.01;
+  }
+  for (let axis = 0; axis < SEMANTIC_AXES.length; axis += 1) {
+    if (SEMANTIC_AXES[axis].some((kw) => text.includes(kw))) {
+      vec[axis] += 4.0;
+    }
+  }
+  const norm = Math.hypot(...vec) || 1;
+  return vec.map((v) => v / norm);
+}
 
 const port = Number(process.argv[2]);
 if (!Number.isInteger(port) || port <= 0) {
@@ -81,6 +103,38 @@ createServer(async (req, res) => {
     requests += 1;
     req.body = await readBody(req);
     reply(req, res);
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/v1/embeddings') {
+    if (mode === 'status500') {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'fake embedding is down' } }));
+      return;
+    }
+    const body = JSON.parse((await readBody(req)) || '{}');
+    const inputs = Array.isArray(body.input) ? body.input : [String(body.input ?? '')];
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        data: inputs.map((text, index) => ({ index, embedding: deterministicEmbedding(text) })),
+      }),
+    );
+    return;
+  }
+  if (req.method === 'POST' && req.url === '/v1/rerank') {
+    if (mode === 'status500') {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'fake rerank is down' } }));
+      return;
+    }
+    const body = JSON.parse((await readBody(req)) || '{}');
+    const docs = Array.isArray(body.documents) ? body.documents : [];
+    const results = docs.map((doc, index) => ({
+      index,
+      relevance_score: String(doc).includes('会话令牌') ? 0.96 : Math.max(0.1, 0.5 - index * 0.05),
+    }));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results }));
     return;
   }
   res.writeHead(404, { 'content-type': 'text/plain' });
