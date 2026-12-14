@@ -130,17 +130,20 @@ type TaskAttachment struct {
 	CreatedAt int64  `json:"createdAt"`
 }
 
-// RAGDocument 是知识库里的一篇文档（data-model.md 2.5 节）。Content 不参与列表 JSON，按需读取。
+// RAGDocument 是知识库里的一篇文档（data-model.md 2.5 / 2.5.1 节）。Content 不参与列表 JSON，按需读取。
 type RAGDocument struct {
-	ID        int64  `json:"id"`
-	ProjectID *int64 `json:"projectId"`
-	Title     string `json:"title"`
-	FileName  string `json:"fileName"`
-	RelPath   string `json:"-"`
-	Content   string `json:"-"`
-	SizeBytes int64  `json:"sizeBytes"`
-	CreatedAt int64  `json:"createdAt"`
-	UpdatedAt int64  `json:"updatedAt"`
+	ID          int64          `json:"id"`
+	ProjectID   *int64         `json:"projectId"`
+	Title       string         `json:"title"`
+	FileName    string         `json:"fileName"`
+	RelPath     string         `json:"-"`
+	Content     string         `json:"-"`
+	SizeBytes   int64          `json:"sizeBytes"`
+	IndexStatus RAGIndexStatus `json:"indexStatus,omitempty"`
+	IndexError  string         `json:"indexError,omitempty"`
+	ChunkCount  int            `json:"chunkCount"`
+	CreatedAt   int64          `json:"createdAt"`
+	UpdatedAt   int64          `json:"updatedAt"`
 }
 
 // RAGSearchHit 是一条检索结果。

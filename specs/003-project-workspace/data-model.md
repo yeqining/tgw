@@ -140,15 +140,16 @@
 
 | 表 / 列 | 说明 |
 | --- | --- |
-| `rag_chunks` | `id` PK、`doc_id`（FK `rag_documents(id)` ON DELETE CASCADE）、`kind`（`parent` 或 `child`，CHECK 约束）、`parent_id`（子块指向父块；父块为 NULL，FK `rag_chunks(id)` ON DELETE CASCADE）、`seq`（同一文档内父块的序号，从 0 起）、`start_rune` / `end_rune`（相对文档正文的 rune 偏移，左闭右开）、`content`（父块与子块都存原文，便于重排与高亮，不再回读文档）、`created_at` |
-| `rag_vectors` | `chunk_id` PK（FK `rag_chunks(id)` ON DELETE CASCADE，只有子块有向量行）、`model`（产生它的嵌入模型名）、`dim`（向量维度）、`slot`（在向量文件中的下标，从 0 起）、`valid`（0 表示已失效、槽位可复用） |
-| 唯一约束 | `UNIQUE (doc_id, kind, seq)`、`UNIQUE (parent_id, seq)`（子块的 `seq` 在父块内从 0 起）；`rag_vectors.slot` 唯一 |
-| `rag_index_state` | 一行：`id = 1`、`model`（当前嵌入模型名，NULL 为未配置）、`dim`、`chunk_size`、`overlap`、`built_at`；与 `rag_vectors` 里实际存在的模型不一致时视为索引作废，需要重建 |
+| `rag_documents`（新增列） | `index_status`（`pending`/`indexed`/`failed`，默认 `pending`；未配置嵌入模型时读接口对外展示为 `skipped`）、`index_error`（最近一次嵌入失败的可读原因，默认空串） |
+| `rag_chunks` | `id` PK、`doc_id`（FK `rag_documents(id)` ON DELETE CASCADE）、`kind`（`parent` 或 `child`，CHECK 约束）、`parent_id`（子块指向父块；父块为 NULL，FK `rag_chunks(id)` ON DELETE CASCADE，并 CHECK 父块必须为空、子块必须非空）、`seq`（父块在同一文档内从 0 起，子块在所属父块内从 0 起）、`start_rune` / `end_rune`（相对文档正文的 rune 偏移，左闭右开且 `end_rune >= start_rune`）、`content`（父块与子块都存原文，便于重排与高亮，不再回读文档）、`created_at` |
+| `rag_vectors` | `chunk_id` PK（FK `rag_chunks(id)` ON DELETE CASCADE，只有子块有向量行）、`model`（产生它的嵌入模型名）、`dim`（向量维度，> 0）、`slot`（在向量文件中的下标，从 0 起且唯一）、`valid`（0 表示已失效、槽位可复用，1 表示有效） |
+| 唯一约束 | 父块部分唯一索引 `UNIQUE (doc_id, seq) WHERE kind = 'parent'`、子块部分唯一索引 `UNIQUE (parent_id, seq) WHERE kind = 'child'`；`rag_vectors.slot` 唯一 |
+| `rag_index_state` | 一行：`id = 1`、`model`（当前嵌入模型名，NULL 为未配置）、`dim`、`parent_size`（默认 2000）、`chunk_size`（默认 300）、`overlap`（默认 50）、`slot_count`（向量文件已分配的总槽位数）、`built_at`；与 `rag_vectors` 里实际存在的模型不一致时视为索引作废，需要重建 |
 
 **向量文件 `.tgw/rag/vectors.bin`**：连续的小端 `float32`，第 `slot` 个向量占 `[slot × dim × 4, (slot + 1) × dim × 4)` 字节。它**不是**真源：
 
 - SQLite 里的 `rag_vectors` 决定「哪个子块、用哪个模型、在哪个槽位」，文件只是这些向量的连续存放处。
-- 启动与每次检索前校验：文件长度必须等于「最大槽位 + 1」× `dim` × 4，且 `rag_index_state.model` 与 `rag_vectors.model` 一致；任何一项不符 MUST 丢弃文件并从 `rag_chunks` 重新嵌入重建。
+- 启动与每次检索前校验：文件长度必须等于 `rag_index_state.slot_count × dim × 4`（`slot_count = 0` 时文件可不存在或为 0 字节），`rag_vectors` 中全部有效行的 `slot < slot_count`，且 `rag_index_state.model` 与 `rag_vectors.model` 一致；任何一项不符 MUST 丢弃文件并从 `rag_chunks` 重新嵌入重建。
 - 文件**只追加**：新向量写到末尾或复用 `valid = 0` 的槽位，已写入的位置不再改动。
 - **Windows 约束**：文件被映射进内存期间不能截断或删除。删除文档只把槽位标记为失效（`valid = 0`）并在文件里原地清零，不缩短文件；真正回收空间在进程重启、解除映射后进行（见 `rag_compact` 流程）。
 - 嵌入模型或维度变更后，旧向量全部作废（`rag_vectors` 清空、`rag_index_state` 更新），`rag_chunks` 保留（分块与模型无关），等待重新索引。
