@@ -36,6 +36,8 @@ coverage/
 # 编译出的可执行文件
 tgw.exe
 *.exe
+# 目标文件正在运行时 go build 无法覆盖，会把旧文件改名为 *.exe~ 再写新文件
+*.exe~
 
 # 看板的构建产物：只保留占位文件，保证 go:embed 在全新克隆上也能编译
 !web/dist/
