@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" width="1000" height="900" role="img" aria-labelledby="tgw-v4a-title tgw-v4a-desc">
+  <title id="tgw-v4a-title">TGW Logo · 中柱屋梁版（v4a）</title>
+  <desc id="tgw-v4a-desc">金色双层飞檐与蓝色山花之下，居中粗体 T 化作建筑大梁与主支柱；T 横梁下方左 G 右 W 严格对称排布，G 采用双弧切换环与金色路由箭头直指中枢 T 柱。</desc>
+  <defs>
+    <clipPath id="va-w-clip"><rect x="540" y="508" width="420" height="330" rx="12"/></clipPath>
+    <mask id="va-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 134 418
+    L 866 418
+    L 890 490
+    L 546 490
+    L 546 802
+    A 46 46 0 0 1 454 802
+    L 454 490
+    L 110 490
+    Z" fill="black" stroke="black" stroke-width="32" stroke-linejoin="round"/>
+    </mask>
+    <mask id="va-g-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 108 672 L 206 642" fill="none" stroke="black" stroke-width="15" stroke-linecap="butt"/>
+      <path d="
+    M 260 630
+    L 372 630
+    L 372 606
+    L 432 652
+    L 372 698
+    L 372 674
+    L 260 674
+    A 22 22 0 0 1 260 630
+    Z" fill="black" stroke="black" stroke-width="20" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g id="roof-gold">
+    <circle cx="500" cy="100" r="17" fill="#FBB01B"/>
+    <path d="
+    M 500 104
+    C 548 170, 650 216, 756 180
+    C 716 250, 594 252, 500 186
+    C 406 252, 284 250, 244 180
+    C 350 216, 452 170, 500 104 Z" fill="#FBB01B"/>
+    <path d="
+    M 500 206
+    C 584 278, 766 318, 926 242
+    C 868 346, 642 348, 500 272
+    C 358 348, 132 346, 74 242
+    C 234 318, 416 278, 500 206 Z" fill="#FBB01B"/>
+  </g>
+  <path d="
+    M 500 292
+    C 578 340, 668 364, 756 374
+    C 666 402, 580 400, 500 400
+    C 420 400, 334 402, 244 374
+    C 332 364, 422 340, 500 292 Z" fill="#0068FF" mask="url(#va-gable-mask)"/>
+  <path d="
+    M 134 418
+    L 866 418
+    L 890 490
+    L 546 490
+    L 546 802
+    A 46 46 0 0 1 454 802
+    L 454 490
+    L 110 490
+    Z" fill="#0068FF"/>
+  <path d="
+    M 393.5 577.6
+    A 148 148 0 1 0 401 720.9
+    L 334.5 688.4
+    A 74 74 0 1 1 330.8 616.8
+    Z" fill="#0068FF" mask="url(#va-g-mask)"/>
+  <path d="
+    M 260 630
+    L 372 630
+    L 372 606
+    L 432 652
+    L 372 698
+    L 372 674
+    L 260 674
+    A 22 22 0 0 1 260 630
+    Z" fill="#FBB01B"/>
+  <g clip-path="url(#va-w-clip)">
+    <path d="
+    M 588 470
+    L 640 748
+    C 647 780, 675 780, 683 748
+    L 728 627.7
+    C 732 607.7, 740 607.7, 744 627.7
+    L 789 748
+    C 797 780, 825 780, 832 748
+    L 884 470" fill="none" stroke="#0068FF" stroke-width="60" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+</svg>

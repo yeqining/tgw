@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" width="1000" height="900" role="img" aria-labelledby="tgw-v4c-title tgw-v4c-desc">
+  <title id="tgw-v4c-title">TGW Logo · 飞梁穿箭版（v4c）</title>
+  <desc id="tgw-v4c-desc">金色双层飞檐与微翘建筑飞梁 T 浑然一体，居中立柱撑起整座网关门楼；金色路由箭头从左 G 门洞出发，穿透中柱直指右侧 W 任务流水线。</desc>
+  <defs>
+    <clipPath id="vc-w-clip"><rect x="550" y="516" width="410" height="330" rx="12"/></clipPath>
+    <mask id="vc-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 114 410
+    Q 308 434, 500 434
+    Q 692 434, 886 410
+    L 874 484
+    Q 692 502, 548 502
+    L 548 800
+    A 48 48 0 0 1 452 800
+    L 452 502
+    Q 308 502, 126 484
+    Z" fill="black" stroke="black" stroke-width="30" stroke-linejoin="round"/>
+    </mask>
+    <mask id="vc-g-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 106 678 L 202 648" fill="none" stroke="black" stroke-width="15" stroke-linecap="butt"/>
+      <path d="
+    M 254 636
+    L 522 636
+    L 522 612
+    L 584 656
+    L 522 700
+    L 522 676
+    L 254 676
+    A 20 20 0 0 1 254 636
+    Z" fill="black" stroke="black" stroke-width="20" stroke-linejoin="round"/>
+    </mask>
+    <mask id="vc-t-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 254 636
+    L 522 636
+    L 522 612
+    L 584 656
+    L 522 700
+    L 522 676
+    L 254 676
+    A 20 20 0 0 1 254 636
+    Z" fill="black" stroke="black" stroke-width="22" stroke-linejoin="round"/>
+    </mask>
+    <mask id="vc-w-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="
+    M 254 636
+    L 522 636
+    L 522 612
+    L 584 656
+    L 522 700
+    L 522 676
+    L 254 676
+    A 20 20 0 0 1 254 636
+    Z" fill="black" stroke="black" stroke-width="22" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g id="roof-gold">
+    <circle cx="500" cy="100" r="17" fill="#FBB01B"/>
+    <path d="
+    M 500 104
+    C 548 170, 650 216, 756 180
+    C 716 250, 594 252, 500 186
+    C 406 252, 284 250, 244 180
+    C 350 216, 452 170, 500 104 Z" fill="#FBB01B"/>
+    <path d="
+    M 500 206
+    C 584 278, 766 318, 926 242
+    C 868 346, 642 348, 500 272
+    C 358 348, 132 346, 74 242
+    C 234 318, 416 278, 500 206 Z" fill="#FBB01B"/>
+  </g>
+  <path d="
+    M 500 292
+    C 578 340, 668 364, 756 374
+    C 666 402, 580 400, 500 400
+    C 420 400, 334 402, 244 374
+    C 332 364, 422 340, 500 292 Z" fill="#0068FF" mask="url(#vc-gable-mask)"/>
+  <path d="
+    M 114 410
+    Q 308 434, 500 434
+    Q 692 434, 886 410
+    L 874 484
+    Q 692 502, 548 502
+    L 548 800
+    A 48 48 0 0 1 452 800
+    L 452 502
+    Q 308 502, 126 484
+    Z" fill="#0068FF" mask="url(#vc-t-mask)"/>
+  <path d="
+    M 387.8 584.6
+    A 146 146 0 1 0 395.2 726
+    L 330.5 694.4
+    A 74 74 0 1 1 326.8 622.8
+    Z" fill="#0068FF" mask="url(#vc-g-mask)"/>
+  <g clip-path="url(#vc-w-clip)" mask="url(#vc-w-mask)">
+    <path d="
+    M 592 478
+    L 643.1 752
+    C 650.1 784, 678.1 784, 686.1 752
+    L 730 634.2
+    C 734 614.2, 742 614.2, 746 634.2
+    L 789.9 752
+    C 797.9 784, 825.9 784, 832.9 752
+    L 884 478" fill="none" stroke="#0068FF" stroke-width="60" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+  <path d="
+    M 254 636
+    L 522 636
+    L 522 612
+    L 584 656
+    L 522 700
+    L 522 676
+    L 254 676
+    A 20 20 0 0 1 254 636
+    Z" fill="#FBB01B"/>
+</svg>
