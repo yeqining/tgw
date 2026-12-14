@@ -133,3 +133,17 @@ v0.3 在完整保留 v0.1 网关能力与 v0.2 调度能力的前提下，引入
   - 文件大小 **28,618,752 字节（27.29 MB）**，SHA256 `CF80B2482E9CBFA3C54173754612F9035C2C9E63798CB64988FC5435DF96990B`（对比 v0.2 的 28,060,160 字节增加 558,592 字节 / 约 545.5 KB）。
 - **浏览器端到端冒烟**：`$env:TGW_E2E_CHANNEL = 'msedge'; npm --prefix web run test:e2e` 对着最终构建的 `tgw.exe` 运行，**4/4 通过（48.1 秒）**（含 `dashboard.spec.ts` 2 项、`tasks.spec.ts` 1 项与 `projects.spec.ts` 1 项，后者覆盖草稿拖拽排序及项目/全局知识库命中词高亮）。
 - 逐条 FR-201 至 FR-248 与 SC-201 至 SC-214 证据核对见 [规格质量清单](checklists/requirements.md)。
+
+### 实测记录：知识库语义检索（2026-12-14，Phase 9 / FR-238 ~ FR-248）
+
+- **环境**：Windows（本机，8 逻辑处理器），Go 1.26.11（`-ldflags '-s -w'`），Node.js / Vite 7.3.8 / Vitest 3.2.7 / Playwright + 本机 Microsoft Edge。全部测试使用假嵌入与假重排服务，不消耗额度。
+- **SC-213（检索延迟）**：`ragvec.TestSearchTopKLatencySC213`——1 万个子块 × 1536 维（向量文件 61,440,000 字节）做一次语义检索，预热后取 5 次中的最小值：
+  - **14.0 毫秒**（主仓库单独运行）；
+  - **15.8 毫秒**（零缓存全量回归中运行）；
+  - 两次均远低于 100 毫秒上限。耗时只含 mmap 映射后的余弦计算与 top-K，不含嵌入与重排服务的网络耗时。
+- **SC-211（存小查大）**：`TestV3SC211SC214ParentChildHybridAndRerank`——写入一篇超过 1 万字的文档，数据库中全部父块按序拼接与原文逐字节一致；用与原文没有共同关键词的说法「怎么回滚已执行的变更」检索（原文写的是「逆向撤销」「表结构恢复」），命中目标文档并同时返回命中的子块与包含「前置检查」和「核心恢复步骤」的完整父块，父块长度大于子块。
+- **SC-214（重排提升准确性）**：同一用例——查询「怎么回滚已执行的变更」共 5 条候选，目标长文**重排前排第 2 位，重排后排第 1 位**（用例先断言重排前不在第 1 位，否则前提不成立）。干扰文档是一篇含精确词「回滚」的短文，未重排时它因关键词与语义双命中而排在前面。重排服务返回 500 时检索仍返回 200，`mode=hybrid`、`reranked=false`、`rerankConfigured=true`。日志原文（`26c46dd`）：`SC-214 重排提升准确性：查询「怎么回滚已执行的变更」共 5 条候选，目标长文重排前排第 2 位，重排后排第 1 位`。
+- **SC-212（未配置时零回归）**：`TestV3SC212ModelConfigSecurityAndUnconfiguredFallback`——未配置嵌入模型时索引状态为 `unconfigured`，文档 `indexStatus=skipped`，检索 `mode=keyword` 且 `items` 结构与 v0.3 一致；v0.3 原有的 FTS5 用例全部原样通过。
+- **全量回归**：`go clean -testcache` 后在提交 `46dbe65` 的独立工作树里运行 `scripts/check.ps1`，**10 分 45 秒**（其中 `npm ci` 约 2 分钟），退出码 0：`gofmt` 无输出、`go vet` 通过、Go 23 个测试包全部 `ok`（`tests/integration` 137.5 秒、`internal/ragvec` 27.0 秒），看板 `eslint` 与 `prettier` 通过、`vitest` 19 个文件 118/118 通过。
+- **构建产物与端到端**：`.\scripts\build.ps1` 产出 `tgw.exe`（`tgw 0.3.0`，**28,898,816 字节 / 27.56 MB**，SHA256 `1CA1751C52331F728FCAE828A747FB580E3BD208028252C2031EFE913D118101`）；本机 Edge Playwright 端到端对着该 `tgw.exe` **4/4 通过（59.6 秒）**，其中 `projects.spec.ts` 新增一步：在系统设置页配置嵌入与重排模型、测试连接（向量维度 8）、重新索引全部文档、混合检索并展开父块。
+- **范围说明**：这次 Phase 9 没有重跑 `-WithDrill`（v0.1 网关与 v0.2 调度的端到端演练）。Phase 9 没有改动转发、选路、调度状态机与 agent 适配器；这部分最近一次全量通过是 FR-039 / FR-040 收尾时的 `check.ps1 -WithDrill`。

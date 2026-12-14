@@ -16,7 +16,7 @@
 - **演练**：`tests/drill`（真实的 `tgw.exe` 进程 + 假上游 + 假 agent，真实时钟）——随 `check.ps1 -WithDrill` 运行。
 - **看板**：`web/src` 下的 vitest 用例——随 `check.ps1` 运行（`npm --prefix web run test`）。
 - **端到端**：`web/e2e`（真实浏览器操作真实的 `tgw.exe`）——**不在 `check.ps1` 里，要单独运行**
-  `TGW_E2E_CHANNEL=msedge npm --prefix web run test:e2e`。2026-12-14 运行通过（4 个用例，48.1 秒，Edge）。
+  `TGW_E2E_CHANNEL=msedge npm --prefix web run test:e2e`。2026-12-14 运行通过（4 个用例，48.1 秒，Edge）；Phase 9 加入语义检索后重跑通过（4 个用例，59.6 秒，Edge，`projects.spec.ts` 多了一步模型配置与混合检索）。
 
 本功能没有「真实环境」类的证据（v0.3 的全部测试与演练都用假 agent 与假上游，不消耗额度）。
 
@@ -72,20 +72,20 @@
 
 ### E. 设置页合并与知识库语义检索（FR-237 ~ FR-248）
 
-本节随 Phase 9 逐个任务补充。尚未实现的需求保持 `[ ]`，不留空泛的勾。
+本节随 Phase 9 逐个任务补充。尚未实现的需求保持 `[ ]`，不留空泛的勾。Phase 9（T230 ~ T236）完成后，FR-238 ~ FR-248 全部有证据；每条后面用粗体写明了**没有覆盖到的边界**，评审时请一并看。
 
 - [x] **FR-237 合并为「系统设置」** — 看板 `settings.test.tsx`「系统配置的内容追加在设置表单下方（FR-237）」（四块内容都在，且按目录总览 → 自定义路径 → 缓存清理 → 全局知识库的顺序排在设置表单之后）；原系统配置的 5 个行为用例改为渲染整页 `Settings` 后原样通过（`systemConfig.test.tsx`）；端到端 `web/e2e/projects.spec.ts`（Edge，真实浏览器：点「系统设置」菜单后地址为 `/settings`，目录总览排在「保存设置」之后，直接打开 `/system` 落到 `/settings`）。**组件测试用的是内存路由，菜单本身与 `/system` 重定向只由端到端覆盖**
-- [x] **FR-245 合并后既有行为不变** — 设置表单原有的 10 个用例未改动断言、全部通过（`settings.test.tsx`，`beforeEach` 只多了两条页面加载时的 mock）；端到端 `web/e2e/projects.spec.ts` 在合并后的页面上清理 `.tmp`、新建并检索全局知识库。检索接口的向后兼容部分（未配置嵌入模型时返回结构不变）留待 T233 实现，届时在此补证据
-- [ ] **FR-238 嵌入模型配置** — 未实现（T233、T234）
-- [ ] **FR-239 父子分块** — 未实现（T231）
-- [ ] **FR-240 向量存储与检索** — 未实现（T231、T232）
-- [ ] **FR-241 混合检索与降级** — 未实现（T233）
-- [ ] **FR-242 入库的原子性与反馈** — 未实现（T232、T234）
-- [ ] **FR-243 重新索引** — 未实现（T233、T234）
-- [ ] **FR-244 连接测试** — 未实现（T233）
-- [ ] **FR-246 重排模型配置** — 未实现（T233、T234）
-- [ ] **FR-247 重排流程** — 未实现（T233）
-- [ ] **FR-248 检索流程闭环** — 未实现（T233、T234）
+- [x] **FR-245 合并后既有行为不变** — 设置表单原有的 10 个用例未改动断言、全部通过（`settings.test.tsx`，`beforeEach` 只多了两条页面加载时的 mock）；端到端 `web/e2e/projects.spec.ts` 在合并后的页面上清理 `.tmp`、新建并检索全局知识库。检索接口的向后兼容见下面 FR-241 的证据：未配置嵌入模型时走原 FTS5 路径、`items` 字段原样保留，由集成 `TestV3SC212ModelConfigSecurityAndUnconfiguredFallback` 与原有 FTS5 用例（`TestV3SC208RAGSearchAndCSRFGuard`、`TestV3RAGSameNameOverwrite`、`store.TestRAGFullTextSearch`、`store.TestRAGSearchSnippetHighlight`）验证
+- [x] **FR-238 嵌入模型配置** — 集成 `TestV3SC212ModelConfigSecurityAndUnconfiguredFallback`（保存后读接口只返回 `keySet` 与 `keyHint=…9999`，保存与读取的响应都不含明文 Key；省略 `apiKey` 再保存后原密钥不变；PUT 缺令牌返回 401）；单元 `store.TestRAGModelConfigEncryptionAndInvalidation`（数据库密文不含明文 Key、解密还原、`vectorsInvalidated` 标记）；看板 `ragManager.test.tsx`「展示嵌入/重排模型入口、索引待重建提示、文档索引状态，并支持全量与单篇重新索引（FR-238、FR-242、FR-243）」；端到端 `web/e2e/projects.spec.ts` 的「系统设置页配置嵌入与重排模型、重新索引并验证混合检索与父块展开（T234 / T235）」一步（保存后页面显示 `Key …1234`，明文出现 0 次）。配置入口在系统设置页的全局知识库卡片，对项目与全局知识库同时生效。**日志与事件里是否出现明文 Key 没有专门的断言**，见下面「没有验证的部分」
+- [x] **FR-239 父子分块** — 单元 `ragvec.TestSplitMarkdownDocument`（父块长度、子块长度与重叠、Markdown 标题处优先切分、父块末行不留孤立标题）、`ragvec.TestSplitEnglishSentences`、`ragvec.TestSplitLongSingleLine`、`ragvec.TestSplitSmallAndEmpty`、`ragvec.TestSplitTrailingFragmentMerged`、`ragvec.TestSplitRandomText`（随机文本上父块拼接恒等于原文）；集成 `TestV3SC211SC214ParentChildHybridAndRerank`（1 万字以上长文在数据库中的全部父块按序拼接等于原文）；`store.TestMigration006RAGVectorsUpgradesFromV03`（父块与子块的 CHECK 约束、同一父块内子块序号唯一）。默认值父块 2000、子块 300、重叠 50 字符（`ragvec/chunker.go` 的 `DefaultSplitOptions`）
+- [x] **FR-240 向量存储与检索** — 单元 `ragvec.TestVectorFileWriteSearchReuseCompact`（写入后文件长度等于槽位数 × 维度 × 4、内容是归一化的小端 float32、清零不缩短文件、失效槽位复用、紧凑整理）、`ragvec.TestVectorFileDetectsMismatch`（文件缺失或长度不符时报错、`Reset`、按新元数据重新校验）、`ragvec.TestVectorFileConcurrentSearchDuringWrite`（一边写一边检索）、`ragvec.TestBytesAsFloat32LEBigEndianFallback`（大端主机上的解码分支）；`store.TestRAGChunksVectorsLifecycleAndCompact`（删除文档释放槽位、原地清零后文件仍健康、紧凑后槽位对应关系正确）；集成 `TestV3FR240FR243ModelSwitchReindexSelfHealAndDelete`（关闭服务后把 `vectors.bin` 写坏，`vectorFile.ok=false`、状态 `stale`，下一次检索自动重建并命中）。检索走 mmap，不从 SQLite 逐行读向量
+- [x] **FR-241 混合检索与降级** — 集成 `TestV3SC212ModelConfigSecurityAndUnconfiguredFallback`（未配置时 `mode=keyword`、结构兼容）、`TestV3SC211SC214ParentChildHybridAndRerank`（已配置时 `mode=hybrid`、返回 `chunk` 与 `parent`；嵌入服务返回 500 时检索降级为 `mode=keyword` 并照常返回 200）；看板 `ragManager.test.tsx`「混合检索结果标明来源、是否重排，支持查看子块并展开所属父块完整上下文（FR-241、FR-247、FR-248）」（「语义命中」「关键词命中」标签）；端到端 `web/e2e/projects.spec.ts`（「混合检索（语义 + 关键词）」标签可见）。**查询词为空时只返回关键词结果这一条没有专门的用例**
+- [x] **FR-242 入库的原子性与反馈** — 集成 `TestV3SC211SC214ParentChildHybridAndRerank`（嵌入服务返回 500 时新增文档返回 502 且 `.tgw/rag` 下无磁盘残留；同名覆盖失败时返回 502，原磁盘文件内容完整保留）；看板 `ragManager.test.tsx` 第 1 个用例（文档表显示「已索引」与块数、「重新索引全部文档」与单篇「重索引」按钮）；端到端 `web/e2e/projects.spec.ts`（点「重新索引全部文档」后显示「向量索引就绪」）。分块与嵌入都在写入之前完成。**502 响应体里的错误码 `embedding_failed` 本身没有断言**，只断言了状态码；看板「失败及原因」的展示只在用例里造了一条 `failed` 数据，没有点开看原因的断言
+- [x] **FR-243 重新索引** — 单元 `store.TestRAGModelConfigEncryptionAndInvalidation`（更换模型名或维度后 `vectorsInvalidated=true`、向量清零、文档回到 `pending`、父块保留）；集成 `TestV3FR240FR243ModelSwitchReindexSelfHealAndDelete`（全量重索引返回 `indexed=2`、`failed=0`，状态 `ready` 且维度为新值 24；带 `docId` 的单篇重索引返回 `indexed=1`）；看板 `ragManager.test.tsx` 第 1 个用例（全量与单篇重索引）、第 2 个用例（保存后提示「旧向量已作废」）。更换模型时旧向量作废并要求重建，不同模型或维度的向量不混用。**不合法的 `docId`（处理函数里返回 422）没有用例**
+- [x] **FR-244 连接测试** — 集成 `TestV3SC212ModelConfigSecurityAndUnconfiguredFallback`（错误密钥返回 `ok=false`、`reason=auth`，响应里没有输入的 Key 明文；正确密钥返回 `ok=true`、`dim=16`；重排连接测试 `ok=true`）；看板 `ragManager.test.tsx`「支持在保存前测试嵌入与重排模型连接，并提示更换模型后需重新索引（FR-244、FR-246）」（鉴权失败与连接成功两种文案）；端到端 `web/e2e/projects.spec.ts`（「连接成功：向量维度 8」与重排的「连接成功：耗时」）。**网络不可达、模型不存在、返回格式异常这三种失败原因只在客户端层由 `ragvec.TestClientErrorClassificationAndSecretRedaction` 覆盖**，接口层的可读文案没有逐种验证
+- [x] **FR-246 重排模型配置** — 集成 `TestV3SC212ModelConfigSecurityAndUnconfiguredFallback`（重排连接测试 `ok=true`）；单元 `store.TestRAGModelConfigEncryptionAndInvalidation`（重排配置的保存与清除，清除不影响嵌入配置）；看板 `ragManager.test.tsx` 第 1、2 个用例（重排一行的配置入口与连接测试）；端到端 `web/e2e/projects.spec.ts`（重排模型用另一个端口的服务地址）。未配置重排时不影响检索：`TestV3SC211SC214ParentChildHybridAndRerank` 在配置重排前检索 `mode=hybrid`、`reranked=false`。**重排配置的读接口脱敏与缺令牌 401 没有单独断言**，与嵌入共用同一套处理代码
+- [x] **FR-247 重排流程** — 集成 `TestV3SC211SC214ParentChildHybridAndRerank`（配置后 `mode=hybrid+rerank`、`reranked=true`；传给重排服务的文档长度都不超过 600 字，即子块而非父块；返回给调用方的仍是包含完整上下文的父块；重排服务返回 500 时检索仍 200，`reranked=false`）；看板 `ragManager.test.tsx` 第 3 个用例（「已重排」与「本次未重排（已回退）」标签）。**返回条数没有精确断言**：代码里配置重排时取前 5 条、未配置取前 10 条（`internal/admin/rag_semantic.go` 的 `defaultRerankFinalLimit` 与 `defaultHybridFinalLimit`），上面那次实测重排后返回 5 条
+- [x] **FR-248 检索流程闭环** — 集成 `TestV3SC211SC214ParentChildHybridAndRerank`（关键词召回 + 语义召回 → 合并 → 重排 → 返回父块的完整路径，含回退分支）；看板 `ragManager.test.tsx` 第 3 个用例（每条结果标明来源与是否重排，可展开子块与父块）；端到端 `web/e2e/projects.spec.ts`（检索「访问控制」后显示「混合检索（语义 + 关键词）」「已重排」，展开父块后能看到完整的那一句话）
 
 ## 二、成功标准
 
@@ -101,10 +101,10 @@
 | SC-208 RAG 本地全文检索 | [x] 通过 | 单元 `TestRAGFullTextSearch`、`TestRAGSearchSnippetHighlight`；集成 `TestV3SC208RAGSearchAndCSRFGuard`、`TestV3RAGSameNameOverwrite`；演练 `TestV3DrillDefaultLayoutMigrationAndRestart`；看板与端到端 `mark.rag-hit-mark` 断言：中英文关键词（含 2 字与 ≥3 字长词）命中正确文档并高亮展示片段，删除后不再命中且磁盘文件已清理 |
 | SC-209 看板与端到端回归 | [x] 通过 | `scripts/check.ps1 -WithDrill` 零缓存全量：Go 全部包通过（`tests/drill` 625.3 秒、`tests/integration` 125.4 秒），看板 16 个测试文件 101 个用例通过；端到端 `web/e2e` 4 个用例通过（Edge，48.1 秒） |
 | SC-210 可执行文件交付 | [x] 通过 | `tgw --version` 输出 `tgw 0.3.0`；零缓存 `scripts/check.ps1 -WithDrill` 891.1 秒退出码 0；浏览器端到端 4/4 通过。构建记录见 [tasks.md](../tasks.md) 的 T224 与 Phase 8 |
-| SC-211 存小查大 | [ ] 未验证 | 未实现（Phase 9，T231 ~ T235） |
-| SC-212 未配置时零回归 | [~] 部分 | 合并页的部分已有证据：原 FTS5 检索的全部既有用例在合并后的页面上通过（看板 `systemConfig.test.tsx`「全局知识库支持新建文档并全文检索」、`projects.test.tsx`「记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG」；端到端 `web/e2e/projects.spec.ts` 的项目与全局检索）。语义检索尚未实现，「未配置嵌入模型时走原路径」这一半留待 T233 |
-| SC-213 检索延迟 | [ ] 未验证 | 未实现（Phase 9，T231 ~ T235） |
-| SC-214 重排提升准确性 | [ ] 未验证 | 未实现（Phase 9，T233、T235） |
+| SC-211 存小查大 | [x] 通过 | 单元 `ragvec.TestSplitRandomText`、`TestSplitMarkdownDocument`；集成 `TestV3SC211SC214ParentChildHybridAndRerank`：写入超过 1 万字的文档，数据库中全部父块按序拼接等于原文；用与原文无共同关键词的「怎么回滚已执行的变更」检索（原文写的是「逆向撤销」「表结构恢复」），命中并同时返回命中的子块与包含「前置检查」「核心恢复步骤」的完整父块。看板 `ragManager.test.tsx` 第 3 个用例与端到端 `web/e2e/projects.spec.ts` 验证展开父块 |
+| SC-212 未配置时零回归 | [x] 通过 | 集成 `TestV3SC212ModelConfigSecurityAndUnconfiguredFallback`：未配置时索引状态 `unconfigured`、文档 `indexStatus=skipped`、检索 `mode=keyword` 且 `items` 与 v0.3 一致。原有 FTS5 用例未改断言、全部通过：`store.TestRAGFullTextSearch`、`store.TestRAGSearchSnippetHighlight`、`store.TestMigration006RAGVectorsUpgradesFromV03`（005→006 升级后检索零回归）、`TestV3SC208RAGSearchAndCSRFGuard`、`TestV3RAGSameNameOverwrite`。合并页的部分见 FR-237、FR-245。**演练 `TestV3DrillDefaultLayoutMigrationAndRestart` 里的 FTS5 断言在 Phase 9 没有重跑**（它随 `-WithDrill` 运行，Phase 9 没有带这个开关；最近一次通过是 Phase 8） |
+| SC-213 检索延迟 | [x] 通过 | 单元 `ragvec.TestSearchTopKLatencySC213`：1 万个子块 × 1536 维，预热后取 5 次最小值，**14.0 毫秒**（单独运行）/ **15.8 毫秒**（零缓存全量回归中），上限 100 毫秒。只计 mmap 后的余弦与 top-K，不含嵌入与重排的网络耗时 |
+| SC-214 重排提升准确性 | [x] 通过 | 集成 `TestV3SC211SC214ParentChildHybridAndRerank`：查询「怎么回滚已执行的变更」共 5 条候选，目标长文**重排前排第 2 位、重排后排第 1 位**（用例先断言重排前不在第 1 位，否则前提不成立）；重排服务返回 500 时检索仍 200，`mode=hybrid`、`reranked=false`、`rerankConfigured=true`。看板 `ragManager.test.tsx` 第 3 个用例验证「已重排」与「本次未重排（已回退）」标签。**真实重排模型的排序质量没有验证**，用例用的是按指定子串打分的假重排服务 |
 
 ## 三、与规格原文不一致、但没有改规格的地方
 
@@ -123,12 +123,25 @@
 
 > 注：此前 Phase 7 尚缺的「`.tgw` 路径修改后的真进程重启生效」与「真实超过 50MB 附件 / 5MB 知识库文件流式超限拒绝」两项，已由 Phase 8 新增的真进程演练 `TestV3DrillDefaultLayoutMigrationAndRestart` 补齐验证。
 
+Phase 9（知识库语义检索）的边界：
+
+- **真实的嵌入与重排模型**：全部用例用的是假服务。假嵌入按「同义主题词表」把不同措辞映射到相近的向量方向，假重排按「是否含指定子串」打分。它们能证明流程、排序与回退的逻辑正确，**证明不了真实模型的检索质量**——真实嵌入模型对中文改述的召回效果、真实重排模型能提升多少，没有测过（会消耗额度，按约定动之前先问使用者）。SC-213 的延迟数字也只反映本机 mmap 余弦计算，真实场景还要加上一次嵌入请求的网络耗时。
+- **语义检索只在 Windows 上运行过**：`internal/ragvec/mmap_unix.go`（darwin / linux / freebsd 等）与 `mmap_windows.go` 各有构建约束，`GOOS=linux`、`GOOS=darwin` 的 `go vet` 通过，但 Unix 分支从未实际运行。大端主机上的解码分支只在单元测试里靠切换变量验证（`ragvec.TestBytesAsFloat32LEBigEndianFallback`）。
+- **没有重跑端到端演练**：Phase 9 只跑了 `scripts/check.ps1`（不带 `-WithDrill`）与看板 e2e。v0.1 网关与 v0.2 调度的演练（`tests/drill`）最近一次通过是 FR-039 / FR-040 收尾时；Phase 9 的提交没有改动这些演练覆盖的转发、选路、调度与适配器代码。
+- **几个没有专门用例的接口细节**（条目里已逐条标注）：不合法的 `docId` 返回 422；502 响应体里的错误码 `embedding_failed`；查询词为空时只返回关键词结果；重排配置读接口的脱敏与缺令牌 401（与嵌入共用处理代码）；连接测试在网络不可达、模型不存在、返回格式异常三种情况下接口层的可读文案（只在客户端层由 `ragvec.TestClientErrorClassificationAndSecretRedaction` 归类）；混合检索最终返回条数（代码里配置重排取 5 条、未配置取 10 条，没有断言条数）。
+- **模型 API Key 不进日志与事件**：依据是处理代码不打印请求体、客户端的错误信息会脱敏（`ragvec.TestClientErrorClassificationAndSecretRedaction` 断言错误文本里不含 Key），没有对日志文件或 SSE 事件流做专门的扫描断言。
+- **知识库规模与并发**：SC-213 的 1 万子块是直接写向量文件构造的，没有通过接口入库 1 万个子块的文档；多个请求同时入库、同时重索引、同时检索的并发场景，只有 `ragvec.TestVectorFileConcurrentSearchDuringWrite` 覆盖了「边写边检索」这一种。
+
 ## Notes
 
-- 清单由实现者在任务 T223 写成，并于 Phase 8（T228）同步更新。`[x]` 的依据是 2026-12-14 的最新运行：零缓存 `scripts/check.ps1 -WithDrill` 全量（891.1 秒，全部通过，含 16 个前端测试文件 101 个用例）与端到端 `web/e2e`（4 个用例，48.1 秒，Edge）。
-- Phase 7 与 Phase 8 期间修复的问题均已记入 [tasks.md](../tasks.md)：
+- 清单由实现者在任务 T223 写成，并于 Phase 8（T228）、Phase 9（T236）同步更新。
+- `[x]` 的依据，分两次运行：
+  - **Phase 8 及以前**（FR-201 ~ FR-245 中除语义检索的部分，SC-201 ~ SC-210）：2026-12-14 零缓存 `scripts/check.ps1 -WithDrill` 全量（891.1 秒，全部通过，含 16 个前端测试文件 101 个用例）与端到端 `web/e2e`（4 个用例，48.1 秒，Edge）。
+  - **Phase 9**（FR-238 ~ FR-248，SC-211 ~ SC-214）：2026-12-14 在提交 `46dbe65` 的独立工作树里 `go clean -testcache` 后运行 `scripts/check.ps1`（不带 `-WithDrill`，10 分 45 秒，退出码 0，Go 23 个测试包全部通过，看板 19 个文件 118/118）与端到端 `web/e2e`（4 个用例，59.6 秒，Edge）。SC-214 用例里补的前提断言（`26c46dd`）是在这次全量检查之后单独跑三组语义检索集成用例通过的。实测数字见 [spec.md](../spec.md) 的「实测记录：知识库语义检索」。
+- Phase 7、Phase 8 与 Phase 9 期间修复的问题均已记入 [tasks.md](../tasks.md)：
   - Phase 7（T224）三处既有问题：`PurgeBefore` 改用 `RowsAffected()` 消除跨语句 `SELECT changes()` 并发竞态、`TestScanRealRun` 放宽全量并发冷启动超时、`gofmt` 格式对齐；
-  - Phase 8（T225–T228）深度自查与加固：6 项后端边界/归属/回滚修复、1 项 FTS5 trigram 长查询词截断修复、1 项 `settings.test.tsx` 去硬等待修复，以及 FR-234 高亮、FR-215 拖拽和真进程演练补齐。
+  - Phase 8（T225–T228）深度自查与加固：6 项后端边界/归属/回滚修复、1 项 FTS5 trigram 长查询词截断修复、1 项 `settings.test.tsx` 去硬等待修复，以及 FR-234 高亮、FR-215 拖拽和真进程演练补齐；
+  - Phase 9（T231 ~ T236）：分块器 Markdown 标题边界（标题孤立在上一父块末尾，`6307d42`）；`TestScanRealRun` 再次在全量并发下超时，测试内上限放宽到 60 秒（根因未查明，见 tasks.md）；SC-214 用例补上「重排前目标文档不在第 1 位」的前提断言。
 - 清单里出现的测试名都对照过仓库里真实存在的函数（Go 用 `grep "^func Test"`，看板用 `it(...)` 的标题原文或其起始部分）。
-  `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在这台机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，2.18 秒）。
+  `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在这台机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，3.02 秒）。
 - 本清单不替评审者做决定：第一、二节里所有 `[x]` 表示「有证据」，第四节的客观边界是否可以接受，由评审者判断。
