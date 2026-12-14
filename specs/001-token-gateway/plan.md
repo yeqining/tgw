@@ -26,7 +26,7 @@ TGW 是一个在本机运行的单进程程序：它用自己签发的 Key 替 c
 
 ## Technical Context
 
-**Language/Version**: Go 1.26.10 或更高（协议转换库的最低要求；本机已装 1.26.11，便携包在 `D:/tools/go`，见 `scripts/go-env.*`）；TypeScript 5.9 与 React 18（看板）
+**Language/Version**: Go 1.26.10 或更高（协议转换库的最低要求；本机已装 1.26.11，便携包位置由 `TGW_GOROOT` 指定，见 `scripts/go-env.*`）；TypeScript 5.9 与 React 18（看板）
 
 **Primary Dependencies**:
 

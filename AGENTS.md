@@ -88,7 +88,7 @@ TGW 是本机运行、带看板的大模型 Token 网关（Go + React）。这�
 
 这些是从配置文件里看不出来的：
 
-- Go 装在 `D:\tools\go`，不在 PATH 上。每个 shell 里先 `source scripts/go-env.sh`（PowerShell 用 `scripts/go-env.ps1`），它设置 GOPATH、缓存的 D 盘位置与国内代理。
+- Go 没有装在 PATH 上时，先设置 `TGW_GOROOT` / `TGW_GOPATH`（或让 Go 可被 `go` 命令找到）。每个 shell 里先 `source scripts/go-env.sh`（PowerShell 用 `scripts/go-env.ps1`），它设置 GOPATH、缓存位置与国内代理。
 - `go test ./...` 会钻进 `web/node_modules`（里面有 Go 源码）而失败。始终用显式的包列表，`scripts/check.ps1` 里有一份（新加的包只要在 `cmd`、`internal`、`tools` 之下就会被通配符带到）。
 - 端到端演练与看板的 e2e 用环境变量 `TGW_LISTEN` 让网关监听别的端口。给测试或工具启动网关时也这样做，8787 留给使用者正在运行的实例。
 - 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。本机没有下载 Playwright 自带的浏览器，

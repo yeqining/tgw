@@ -73,16 +73,21 @@ v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项）�
 **开发时**不用每次构建：运行 `.\scripts\dev.ps1`，或者一个终端 `go run ./cmd/tgw`、另一个终端 `npm --prefix web run dev`，
 Vite 会把 `/api` 与 `/v1` 代理到网关，改了看板代码浏览器自动刷新。
 
-### 本机现状（2026-12-13）
+### 构建 Env 说明（2026-12-14）
 
-这台机器上有几处与默认安装不同，换机器时可以忽略：
+Go 没有装在 PATH 上时，用环境变量告诉脚本它在哪里：
 
-- Go 1.26.11 是便携包，装在 `D:\tools\go`，不在 PATH 上。每个 shell 先加载环境：Git Bash 里 `source scripts/go-env.sh`，
-  PowerShell 里 `. .\scripts\go-env.ps1`。它把 GOPATH 与两个缓存放到了 D 盘，并使用国内代理 `goproxy.cn`。
-- `scripts/build.ps1` 与 `scripts/check.ps1` 自己会加载这个环境；运行 PowerShell 脚本用
-  `powershell -NoProfile -File scripts\<名字>.ps1`。
-- Playwright 自带的浏览器没有下载。看板的冒烟测试用本机已安装的 Edge：`web` 下
-  `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e`（2026-12-13 实测通过）。要改用自带浏览器，先 `npx playwright install chromium`。
+```sh
+export TGW_GOROOT=/path/to/go     # 便携包的目录，下面有 bin/go
+export TGW_GOPATH=/path/to/gopath # 模块与缓存的目录
+```
+
+两个变量都可选：Go 已在 PATH 上时不需要设置，脚本会从 `go env` 读取；只想换缓存位置时只设 `TGW_GOPATH` 即可。
+`scripts/build.ps1` 与 `scripts/check.ps1` 自己会加载这个环境；运行 PowerShell 脚本用
+`powershell -NoProfile -File scripts\<名字>.ps1`。
+- Playwright 自带的浏览器没有下载时，看板的冒烟测试可以用系统里已安装的 Edge 或 Chrome：`web` 下
+  `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e`。要改用自带浏览器，先 `npx playwright install chromium`。
+- 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。
 - 机器上没有 WSL，也没有容器运行时。
 - 真实上游在内网。v0.2 的真实环境演练（会消耗额度）用 `scripts/t163-real.ps1` 从本机 Claude Code 的配置里读取接入信息，不进仓库；详见
   [验证指南](specs/002-task-scheduler/quickstart.md) 第 6 节。
