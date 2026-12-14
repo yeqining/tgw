@@ -1,6 +1,6 @@
 // Token组（token group）：把属性相近的上游打包成一组资源，对外是一个模型名（规格 FR-002、FR-041）。
 
-import { Button, Drawer, Empty, Form, Input, InputNumber, Select, Space, Table, Typography } from 'antd';
+import { App, Button, Drawer, Empty, Form, Input, InputNumber, Select, Space, Table, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
@@ -34,9 +34,10 @@ interface DrawerProps {
 }
 
 function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
+  const { message } = App.useApp();
   const { run, busy } = useAction();
   const [form] = Form.useForm<FormValues>();
-  const members = Form.useWatch('members', form) ?? [];
+  const watchedMembers = Form.useWatch('members', form);
   const editing = group !== null;
 
   const initialValues: Partial<FormValues> = group
@@ -51,19 +52,32 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
       }
     : { members: [{ weight: 1 }] };
 
+  const currentMembers = watchedMembers ?? initialValues.members ?? [];
   const modelsOf = (upstreamId?: number): string[] => upstreams.find((u) => u.id === upstreamId)?.models ?? [];
+  const selectedIdsExcluding = (rowIndex: number): Set<number> => {
+    const used = new Set<number>();
+    currentMembers.forEach((m, idx) => {
+      if (idx !== rowIndex && typeof m?.upstreamId === 'number') {
+        used.add(m.upstreamId);
+      }
+    });
+    return used;
+  };
+  const distinctSelectedCount = new Set(
+    currentMembers.map((m) => m?.upstreamId).filter((id): id is number => typeof id === 'number'),
+  ).size;
 
   return (
     <Drawer
       open
-      width={560}
+      width={640}
       title={editing ? `编辑 Token组 ${group.modelName}` : '创建 Token组'}
       onClose={onClose}
       destroyOnHidden
       extra={
         <Space>
           <Button onClick={onClose}>取消</Button>
-          <Button type="primary" htmlType="submit" form="group-form" loading={busy}>
+          <Button type="primary" loading={busy} onClick={() => form.submit()}>
             保存
           </Button>
         </Space>
@@ -74,6 +88,11 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
         form={form}
         layout="vertical"
         initialValues={initialValues}
+        scrollToFirstError={{ behavior: 'smooth', block: 'center' }}
+        onFinishFailed={({ errorFields }) => {
+          const firstError = errorFields.find((f) => f.errors.length > 0)?.errors[0];
+          message.warning(firstError ? `无法保存：${firstError}` : '无法保存：请检查标红的配置项');
+        }}
         onFinish={async (values) => {
           const input = {
             modelName: values.modelName.trim(),
@@ -113,7 +132,7 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
         </Form.Item>
         <Typography.Text strong>成员</Typography.Text>
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-          组内成员应属性相近、可以互相替代。某个成员不可用时流量会转给其他成员。
+          组内成员应属性相近、可以互相替代。某个成员不可用时流量会转给其他成员。同一个上游在一个 Token组中只能出现一次。
         </Typography.Text>
         <Form.List
           name="members"
@@ -121,50 +140,88 @@ function GroupDrawer({ group, upstreams, onClose, onSaved }: DrawerProps) {
             {
               validator: async (_, value: MemberForm[] | undefined) => {
                 if (!value || value.length === 0) throw new Error('至少加入一个成员');
-                const ids = value.map((m) => m.upstreamId);
+                const ids = value.map((m) => m?.upstreamId).filter((id): id is number => typeof id === 'number');
                 if (new Set(ids).size !== ids.length) throw new Error('同一个上游只能出现一次');
               },
             },
           ]}
         >
-          {(fields, { add, remove }) => (
+          {(fields, { add, remove }, { errors }) => (
             <>
-              {fields.map((field) => (
-                <Space key={field.key} align="baseline" wrap>
-                  <Form.Item
-                    name={[field.name, 'upstreamId']}
-                    label="上游"
-                    rules={[{ required: true, message: '选择上游' }]}
-                    style={{ minWidth: 180 }}
+              {fields.map((field) => {
+                const usedByOthers = selectedIdsExcluding(field.name);
+                const selectedUpstreamId = currentMembers[field.name]?.upstreamId;
+                return (
+                  <div
+                    key={field.key}
+                    style={{
+                      padding: '10px 12px 0',
+                      marginBottom: 10,
+                      border: '1px solid #f0f0f0',
+                      borderRadius: 6,
+                      background: '#fafafa',
+                    }}
                   >
-                    <Select
-                      placeholder="选择上游"
-                      options={upstreams.map((u) => ({ value: u.id, label: u.name }))}
-                      onChange={() => form.setFieldValue(['members', field.name, 'upstreamModel'], undefined)}
-                    />
-                  </Form.Item>
-                  <Form.Item
-                    name={[field.name, 'upstreamModel']}
-                    label="该上游用哪个模型"
-                    rules={[{ required: true, message: '选择模型' }]}
-                    style={{ minWidth: 180 }}
-                  >
-                    <Select
-                      placeholder="选择模型"
-                      options={modelsOf(members[field.name]?.upstreamId).map((m) => ({ value: m, label: m }))}
-                    />
-                  </Form.Item>
-                  <Form.Item name={[field.name, 'weight']} label="权重">
-                    <InputNumber min={1} max={1000} />
-                  </Form.Item>
-                  <Button type="link" danger onClick={() => remove(field.name)} disabled={fields.length === 1}>
-                    移除
-                  </Button>
-                </Space>
-              ))}
-              <Button type="dashed" onClick={() => add({ weight: 1 })} block>
+                    <Space align="baseline" wrap style={{ width: '100%' }}>
+                      <Form.Item
+                        name={[field.name, 'upstreamId']}
+                        label="上游"
+                        rules={[{ required: true, message: '选择上游' }]}
+                        style={{ minWidth: 180, marginBottom: 12 }}
+                      >
+                        <Select
+                          placeholder="选择上游"
+                          options={upstreams.map((u) => {
+                            const taken = usedByOthers.has(u.id);
+                            return {
+                              value: u.id,
+                              label: taken ? `${u.name}（已加入）` : u.name,
+                              disabled: taken,
+                            };
+                          })}
+                          onChange={() => form.setFieldValue(['members', field.name, 'upstreamModel'], undefined)}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name={[field.name, 'upstreamModel']}
+                        label="该上游用哪个模型"
+                        rules={[{ required: true, message: '选择模型' }]}
+                        style={{ minWidth: 180, marginBottom: 12 }}
+                      >
+                        <Select
+                          placeholder="选择模型"
+                          options={modelsOf(selectedUpstreamId).map((m) => ({ value: m, label: m }))}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name={[field.name, 'weight']}
+                        label="权重"
+                        rules={[{ required: true, message: '填写权重' }]}
+                        style={{ marginBottom: 12 }}
+                      >
+                        <InputNumber min={1} precision={0} style={{ width: 96 }} />
+                      </Form.Item>
+                      <Button type="link" danger onClick={() => remove(field.name)} disabled={fields.length === 1}>
+                        移除
+                      </Button>
+                    </Space>
+                  </div>
+                );
+              })}
+              <Form.ErrorList errors={errors} />
+              <Button
+                type="dashed"
+                onClick={() => add({ weight: 1 })}
+                block
+                disabled={upstreams.length > 0 && fields.length >= upstreams.length}
+              >
                 添加成员
               </Button>
+              {upstreams.length > 0 && fields.length >= upstreams.length && (
+                <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
+                  当前已登记的全部 {upstreams.length} 个上游均已列出（已选 {distinctSelectedCount} 个）；同一上游在一个 Token组 中只能出现一次。
+                </Typography.Text>
+              )}
             </>
           )}
         </Form.List>
@@ -201,8 +258,8 @@ export default function Groups() {
           <Typography.Text type="secondary">没有成员</Typography.Text>
         ) : (
           <Space direction="vertical" size={2}>
-            {row.members.map((m) => (
-              <Space key={m.upstreamId} size={6}>
+            {row.members.map((m, idx) => (
+              <Space key={`${m.upstreamId}:${m.upstreamModel}:${idx}`} size={6}>
                 <StateTag state={m.effectiveState} reason={m.reason} />
                 <span>
                   {m.upstreamName} / {m.upstreamModel}
