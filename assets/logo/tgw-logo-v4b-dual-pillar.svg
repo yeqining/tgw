@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" width="1000" height="900" role="img" aria-labelledby="tgw-v4b-title tgw-v4b-desc">
-  <title id="tgw-v4b-title">TGW Logo · 双轨中柱版（v4b）</title>
-  <desc id="tgw-v4b-desc">金色双层飞檐之下，居中 T 作为建筑大梁与双分立柱（中缝象征 Token 与 Task 双轨擎天），横梁下方左 G 右 W 对称布局，G 携带双弧切换环与金色路由箭头指向双轨中柱。</desc>
+  <title id="tgw-v4b-title">TGW Logo · 双轨中柱古建重檐版（v4b）</title>
+  <desc id="tgw-v4b-desc">采用中式传统古建举折重檐（Token 与 Task 双层檐顶），下接居中双分立柱大 T（Token 与 Task 双轨擎柱）及梁下对称排布的 G（双弧切换环与金色路由箭头）与 W（并行任务流）。</desc>
   <defs>
     <clipPath id="vb-w-clip"><rect x="550" y="508" width="410" height="330" rx="12"/></clipPath>
     <mask id="vb-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
@@ -36,26 +36,26 @@
     </mask>
   </defs>
   <g id="roof-gold">
-    <circle cx="500" cy="100" r="17" fill="#FBB01B"/>
+    <circle cx="500" cy="132" r="18" fill="#FBB01B"/>
     <path d="
-    M 500 104
-    C 548 170, 650 216, 756 180
-    C 716 250, 594 252, 500 186
-    C 406 252, 284 250, 244 180
-    C 350 216, 452 170, 500 104 Z" fill="#FBB01B"/>
+    M 500 138
+    C 554 198, 650 254, 764 252
+    C 706 292, 594 274, 500 214
+    C 406 274, 294 292, 236 252
+    C 350 254, 446 198, 500 138 Z" fill="#FBB01B"/>
     <path d="
-    M 500 206
-    C 584 278, 766 318, 926 242
-    C 868 346, 642 348, 500 272
-    C 358 348, 132 346, 74 242
-    C 234 318, 416 278, 500 206 Z" fill="#FBB01B"/>
+    M 500 234
+    C 584 300, 754 364, 932 356
+    C 854 408, 642 374, 500 302
+    C 358 374, 146 408, 68 356
+    C 246 364, 416 300, 500 234 Z" fill="#FBB01B"/>
   </g>
   <path d="
-    M 500 292
-    C 578 340, 668 364, 756 374
-    C 666 402, 580 400, 500 400
-    C 420 400, 334 402, 244 374
-    C 332 364, 422 340, 500 292 Z" fill="#0068FF" mask="url(#vb-gable-mask)"/>
+    M 500 324
+    C 580 364, 672 386, 764 396
+    C 674 406, 588 402, 500 402
+    C 412 402, 326 406, 236 396
+    C 328 386, 420 364, 500 324 Z" fill="#0068FF" mask="url(#vb-gable-mask)"/>
   <path d="
     M 134 418
     L 866 418
