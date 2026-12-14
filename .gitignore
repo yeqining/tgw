@@ -46,6 +46,8 @@ web/dist/*
 # 测试输出（Playwright 的截图、跟踪与报告；任意层级）
 test-results/
 playwright-report/
+# scripts/e2e-report.ps1 落在仓库根的 JSON 报告
+.e2e-last.json
 # 端到端测试用的临时数据目录
 web/.e2e-data/
 
