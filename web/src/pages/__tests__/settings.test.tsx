@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, DEFAULT_PROMPT_TEMPLATE } from '../../api';
-import { scheduleSettings, settings } from '../../test/fixtures';
+import { scheduleSettings, settings, systemStorage } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Settings from '../Settings';
 
@@ -15,6 +15,31 @@ describe('设置页', () => {
   beforeEach(() => {
     vi.spyOn(api, 'getSettings').mockResolvedValue(settings());
     vi.spyOn(api, 'putSettings').mockResolvedValue(settings());
+    // FR-237 起系统配置的内容并入本页，页面加载时会读取目录与全局知识库。
+    vi.spyOn(api, 'getSystemStorage').mockResolvedValue(systemStorage());
+    vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({ items: [] });
+  });
+
+  it('系统配置的内容追加在设置表单下方（FR-237）', async () => {
+    renderWith('/settings', <Settings />);
+
+    // 原设置表单在前。
+    const cooldown = await screen.findByLabelText('冷却起步时长（秒）');
+    expect(screen.getByText('系统设置')).toBeInTheDocument();
+
+    // 原系统配置的四块内容在后，且顺序是目录总览 → 自定义路径 → 缓存清理 → 全局知识库。
+    // 「项目临时缓存与附件」在目录总览表格的功能目录列里也有一行，用标题里的「.tmp 总计」精确定位卡片。
+    const overview = await screen.findByText('目录总览与磁盘占用');
+    const paths = screen.getByText('自定义目录路径');
+    const cache = screen.getByText(/^项目临时缓存与附件（\.tmp 总计 .*）$/);
+    const rag = screen.getByText('全局本地知识库（.tgw/rag/global）');
+
+    // 按文档顺序比较：靠前的元素 compareDocumentPosition(靠后的) 带 FOLLOWING 位。
+    const before = (a: Element, b: Element) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    expect(before(cooldown, overview)).toBe(true);
+    expect(before(overview, paths)).toBe(true);
+    expect(before(paths, cache)).toBe(true);
+    expect(before(cache, rag)).toBe(true);
   });
 
   it('显示当前进程实际监听的地址与端口（规格 FR-057）', async () => {
@@ -116,6 +141,7 @@ describe('设置页', () => {
     fireEvent.click(screen.getByRole('button', { name: '全部恢复默认值' }));
     fireEvent.click(await screen.findByRole('button', { name: named('恢复') }));
 
+    // 恢复默认值会一次性重置整张表单的几十个字段。
     await waitFor(() => expect(screen.getByLabelText('冷却起步时长（秒）')).toHaveValue('30'));
     expect(api.putSettings).not.toHaveBeenCalled();
   });

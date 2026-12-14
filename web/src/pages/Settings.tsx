@@ -1,5 +1,6 @@
-// 设置：健康判定的全局默认值、调度、巡检、时区、保留期、监听地址与端口
-//（规格 FR-047、FR-048、FR-057、FR-060、FR-135、FR-136）。
+// 系统设置：健康判定的全局默认值、调度、巡检、时区、保留期、监听地址与端口
+//（规格 FR-047、FR-048、FR-057、FR-060、FR-135、FR-136），以及原「系统配置」页的
+// 目录、缓存与全局知识库（FR-237 起合并到本页，实现在 SystemConfig.tsx）。
 //
 // 时长类的字段在界面上按便于阅读的单位显示（健康/巡检用秒、调度重试与低优等待用分钟、
 // 等待额度上限用小时），保存时换算成毫秒；后端只认毫秒。
@@ -27,6 +28,7 @@ import type { HealthSettings, ScheduleSettings, Settings, SettingsView } from '.
 import { PageTitle } from '../components/PageTitle';
 import { TimeZoneSelect } from '../components/TimeZoneSelect';
 import { useResource } from '../hooks/useResource';
+import SystemConfig from './SystemConfig';
 
 /** 规格里的初始默认值（contracts/dashboard-api.md 第 10 节）。 */
 export const DEFAULT_SETTINGS: Settings = {
@@ -650,7 +652,10 @@ export default function Settings() {
 
   return (
     <div>
-      <PageTitle title="设置" hint="除了监听地址与端口需要重启进程，其余设置保存后立即对新发起的调用生效。" />
+      <PageTitle
+        title="系统设置"
+        hint="除了监听地址与端口需要重启进程，其余设置保存后立即对新发起的调用生效。目录、缓存与知识库在页面下方。"
+      />
       {settings.error && (
         <Alert type="error" showIcon style={{ marginBottom: 16 }} message="无法读取设置" description={settings.error} />
       )}
@@ -664,6 +669,8 @@ export default function Settings() {
           }}
         />
       )}
+      {/* FR-237：原「系统配置」页的内容原样追加在设置表单下方，不再单独成页。 */}
+      <SystemConfig />
     </div>
   );
 }

@@ -1,15 +1,19 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../api';
-import { ragDocument, ragDocumentDetail, systemStorage } from '../../test/fixtures';
+import { ragDocument, ragDocumentDetail, settings, systemStorage } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
-import SystemConfig from '../SystemConfig';
+import Settings from '../Settings';
 
 const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
 
-describe('系统配置页（T221 / T222）', () => {
+// FR-237 起系统配置并入「系统设置」页。这些用例验证的是并入后那几块内容的行为，
+// 所以渲染整页 Settings 并在 /settings 路由下断言。
+describe('系统设置页里的系统配置部分（T221 / T222 / T229）', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(api, 'getSettings').mockResolvedValue(settings());
+    vi.spyOn(api, 'putSettings').mockResolvedValue(settings());
     vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({
       items: [ragDocument({ id: 401, projectId: null, scope: 'global', projectName: '', title: '全局研发规范' })],
     });
@@ -22,7 +26,7 @@ describe('系统配置页（T221 / T222）', () => {
       }),
     );
 
-    renderWith('/system', <SystemConfig />);
+    renderWith('/settings', <Settings />);
 
     expect(await screen.findByText('已自动完成旧数据目录迁移')).toBeInTheDocument();
     expect(screen.getByText(/D:\\tgw\\data/)).toBeInTheDocument();
@@ -44,8 +48,10 @@ describe('系统配置页（T221 / T222）', () => {
       }),
     );
 
-    renderWith('/system', <SystemConfig />);
+    renderWith('/settings', <Settings />);
 
+    // 路径表单按需挂载：先点「修改目录路径」才出现输入框。
+    fireEvent.click(await screen.findByRole('button', { name: '修改目录路径' }));
     const tgwInput = await screen.findByLabelText(/数据目录（\.tgw/);
     const tmpInput = screen.getByLabelText(/缓存目录（\.tmp/);
     fireEvent.change(tgwInput, { target: { value: 'E:\\tgw-data' } });
@@ -54,17 +60,22 @@ describe('系统配置页（T221 / T222）', () => {
 
     await waitFor(() => expect(putSpy).toHaveBeenCalledWith({ tgwDir: 'E:\\tgw-data', tmpDir: 'E:\\tgw-cache' }));
     expect(await screen.findByText(/存在需要重启 TGW 后生效的变更/)).toBeInTheDocument();
+    // 保存成功后退出编辑态：路径输入框消失。.tgw 的修改要重启才生效，所以它出现在「待切换的数据目录」里。
+    await waitFor(() => expect(screen.queryByLabelText(/数据目录（\.tgw/)).not.toBeInTheDocument());
+    expect(screen.getByText(/E:\\tgw-data（重启后生效）/)).toBeInTheDocument();
+    // .tmp 立即生效：目录总览与路径卡片都显示新路径，所以用 getAllByText。
+    expect(screen.getAllByText('E:\\tgw-cache').length).toBeGreaterThan(0);
   });
 
-  it('启动参数覆盖目录时，路径输入框与保存按钮处于禁用状态', async () => {
+  it('启动参数覆盖目录时，路径无法修改，「修改目录路径」按钮禁用', async () => {
     vi.spyOn(api, 'getSystemStorage').mockResolvedValue(systemStorage({ dataDirOverridden: true }));
 
-    renderWith('/system', <SystemConfig />);
+    renderWith('/settings', <Settings />);
 
     expect(await screen.findByText('目录路径当前由启动参数接管')).toBeInTheDocument();
-    expect(screen.getByLabelText(/数据目录（\.tgw/)).toBeDisabled();
-    expect(screen.getByLabelText(/缓存目录（\.tmp/)).toBeDisabled();
-    expect(screen.getByRole('button', { name: '保存目录路径' })).toBeDisabled();
+    expect(await screen.findByRole('button', { name: '修改目录路径' })).toBeDisabled();
+    // 表单没有挂载，页面上不存在路径输入框。
+    expect(screen.queryByLabelText(/数据目录（\.tgw/)).not.toBeInTheDocument();
   });
 
   it('支持按项目清理 .tmp 缓存与一键清理全部缓存', async () => {
@@ -75,19 +86,28 @@ describe('系统配置页（T221 / T222）', () => {
       skippedActive: 1,
     });
 
-    renderWith('/system', <SystemConfig />);
+    renderWith('/settings', <Settings />);
     expect(await screen.findByText('订单中心')).toBeInTheDocument();
 
     // 单项目清理
     const cleanBtns = screen.getAllByRole('button', { name: '清理缓存' });
     fireEvent.click(cleanBtns[0]);
+    // 确认按钮的文字是「清理」，antd 会在两个汉字之间插一个空格，所以用忽略空格的正则匹配。
     fireEvent.click(await screen.findByRole('button', { name: named('清理') }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledWith({ projectId: 1 }));
+    // 清理进行中按钮处于忙碌态：行内按钮被禁用，「一键清理」带着加载图标（按原名称查不到）。
+    // 等请求结束、行内按钮重新可用后，再做全量清理。
+    await waitFor(() => {
+      for (const btn of screen.getAllByRole('button', { name: '清理缓存' })) expect(btn).toBeEnabled();
+    });
 
     // 一键清理全部
     fireEvent.click(screen.getByRole('button', { name: '一键清理全部缓存' }));
     fireEvent.click(await screen.findByRole('button', { name: '确认清理' }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledWith({ all: true }));
+    expect(
+      await screen.findByText(/一键清理全部缓存完成：删除 2 个文件，释放 [\d.]+ KB，已自动跳过 1 个运行中任务目录/),
+    ).toBeInTheDocument();
   });
 
   it('全局知识库支持新建文档并全文检索', async () => {
@@ -106,7 +126,7 @@ describe('系统配置页（T221 / T222）', () => {
       ],
     });
 
-    renderWith('/system', <SystemConfig />);
+    renderWith('/settings', <Settings />);
     expect(await screen.findByText('全局研发规范')).toBeInTheDocument();
 
     // 新建全局知识库文档

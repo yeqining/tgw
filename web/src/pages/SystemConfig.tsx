@@ -1,5 +1,6 @@
-// 系统配置页（v0.3，tasks.md T221；FR-221 到 FR-226，SC-203 到 SC-205）：
+// 系统配置区块（v0.3，tasks.md T221；FR-221 到 FR-226，SC-203 到 SC-205）：
 // 展示 .tgw / .tmp 隐藏目录总览与磁盘占用、自定义目录路径、按项目清理 .tmp 缓存与全局本地知识库（RAG）。
+// FR-237 起不再单独成页，作为区块追加在「系统设置」页的设置表单下方（由 Settings.tsx 渲染）。
 
 import {
   Alert,
@@ -19,11 +20,10 @@ import {
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { memo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errorMessage } from '../api';
 import type { CleanCacheInput, StorageDirView, SystemStorageView } from '../api/types';
-import { PageTitle } from '../components/PageTitle';
 import { RagManager } from '../components/RagManager';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
@@ -45,11 +45,15 @@ interface CacheRow {
   activeRuns: number;
 }
 
-export default function SystemConfig() {
+// 用 memo 隔离：本区块与上面的设置表单没有数据依赖。设置表单每次校验都会重渲染整页，
+// 不隔离的话目录表格、缓存表格与知识库会跟着重算，实测把带表单校验的用例拖慢 4 到 5 倍。
+export default memo(function SystemConfig() {
   const { message } = App.useApp();
   const { run, busy } = useAction();
   const [form] = Form.useForm<PathFormValues>();
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  // 目录路径的表单按需挂载（见下方注释）。
+  const [editingPaths, setEditingPaths] = useState(false);
 
   const storageRes = useResource(
     () => api.getSystemStorage(),
@@ -59,13 +63,17 @@ export default function SystemConfig() {
 
   const data: SystemStorageView | null = storageRes.data;
 
-  useEffect(() => {
-    if (!data) return;
-    form.setFieldsValue({
-      tgwDir: data.pendingTgwDir || data.tgwDir,
-      tmpDir: data.tmpDir,
-    });
-  }, [data, form]);
+  // 路径表单按需挂载：值通过 initialValues 在挂载那一刻灌入，不在表单不存在时调用 setFieldsValue
+  //（antd 的 useForm 实例未连接到 Form 时调用它会一直等待连接）。
+  const pathInitialValues: PathFormValues | null = data
+    ? { tgwDir: data.pendingTgwDir || data.tgwDir, tmpDir: data.tmpDir }
+    : null;
+
+  // 退出编辑态或数据刷新后重新进入时，表单重新挂载以拿到最新路径。
+  const openPaths = () => {
+    setSaveErr(null);
+    setEditingPaths(true);
+  };
 
   const handleSavePaths = async (values: PathFormValues) => {
     setSaveErr(null);
@@ -75,6 +83,7 @@ export default function SystemConfig() {
         tmpDir: values.tmpDir.trim(),
       });
       storageRes.setData(next);
+      setEditingPaths(false);
       if (next.pendingTgwDir) {
         message.warning('已保存。缓存目录（.tmp）立即生效，数据目录（.tgw）变更将在重启 TGW 后生效');
       } else {
@@ -238,62 +247,60 @@ export default function SystemConfig() {
 
   return (
     <div>
-      <PageTitle
-        title="系统配置"
-        hint="管理 TGW 同级目录下的 .tgw 数据目录（数据库、记忆、知识库、日志）与 .tmp 运行缓存及大文件附件目录。"
-      />
+      <Card size="small" title="目录总览与磁盘占用">
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
+          管理 TGW 同级目录下的 .tgw 数据目录（数据库、记忆、知识库、日志）与 .tmp 运行缓存及大文件附件目录。
+        </Typography.Paragraph>
 
-      {storageRes.error && (
-        <Alert
-          type="error"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message="无法读取系统目录配置"
-          description={storageRes.error}
-        />
-      )}
+        {storageRes.error && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 16 }}
+            message="无法读取系统目录配置"
+            description={storageRes.error}
+          />
+        )}
 
-      {storageRes.loading && !data && (
-        <div style={{ padding: 48, textAlign: 'center' }}>
-          <Spin />
-        </div>
-      )}
+        {storageRes.loading && !data && (
+          <div style={{ padding: 48, textAlign: 'center' }}>
+            <Spin />
+          </div>
+        )}
 
-      {data && (
-        <Space direction="vertical" size={16} style={{ width: '100%' }}>
-          {data.migratedFrom && (
-            <Alert
-              type="info"
-              showIcon
-              message="已自动完成旧数据目录迁移"
-              description={`启动时已从「${data.migratedFrom}」复制迁移数据库与主密钥到新的 .tgw/db 目录，原目录完整保留作为备份。`}
-            />
-          )}
+        {data && (
+          <>
+            {data.migratedFrom && (
+              <Alert
+                type="info"
+                showIcon
+                message="已自动完成旧数据目录迁移"
+                description={`启动时已从「${data.migratedFrom}」复制迁移数据库与主密钥到新的 .tgw/db 目录，原目录完整保留作为备份。`}
+              />
+            )}
 
-          {data.dataDirOverridden && (
-            <Alert
-              type="info"
-              showIcon
-              message="目录路径当前由启动参数接管"
-              description="进程启动时指定了 --data-dir 或 TGW_DATA_DIR 环境变量（兼容模式），界面上的目录路径已锁定为只读。"
-            />
-          )}
+            {data.dataDirOverridden && (
+              <Alert
+                type="info"
+                showIcon
+                message="目录路径当前由启动参数接管"
+                description="进程启动时指定了 --data-dir 或 TGW_DATA_DIR 环境变量（兼容模式），界面上的目录路径已锁定为只读。"
+              />
+            )}
 
-          {(data.pendingTgwDir || data.restartRequired) && (
-            <Alert
-              type="warning"
-              showIcon
-              message="存在需要重启 TGW 后生效的变更"
-              description={
-                data.restartReasons.length > 0
-                  ? data.restartReasons.join('；')
-                  : `数据目录将在重启后切换到：${data.pendingTgwDir}`
-              }
-            />
-          )}
+            {(data.pendingTgwDir || data.restartRequired) && (
+              <Alert
+                type="warning"
+                showIcon
+                message="存在需要重启 TGW 后生效的变更"
+                description={
+                  data.restartReasons.length > 0
+                    ? data.restartReasons.join('；')
+                    : `数据目录将在重启后切换到：${data.pendingTgwDir}`
+                }
+              />
+            )}
 
-          {/* 卡片 1：目录总览 */}
-          <Card size="small" title="目录总览与磁盘占用">
             <Descriptions size="small" column={{ xs: 1, md: 2 }} style={{ marginBottom: 12 }}>
               <Descriptions.Item label="程序所在目录">
                 <span className="mono">{data.exeDir}</span>
@@ -327,9 +334,14 @@ export default function SystemConfig() {
               columns={dirColumns}
               dataSource={data.dirs}
               pagination={false}
+              style={{ marginTop: 12 }}
             />
-          </Card>
+          </>
+        )}
+      </Card>
 
+      {data && (
+        <Space direction="vertical" size={16} style={{ width: '100%', marginTop: 16 }}>
           {/* 卡片 2：自定义目录路径 */}
           <Card size="small" title="自定义目录路径">
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
@@ -348,31 +360,57 @@ export default function SystemConfig() {
               />
             )}
 
-            <Form<PathFormValues> layout="vertical" form={form} onFinish={handleSavePaths}>
-              <Row gutter={16}>
-                <Col xs={24} md={12}>
-                  <Form.Item
-                    name="tgwDir"
-                    label="数据目录（.tgw，保存数据库、记忆与知识库）"
-                    rules={[{ required: true, whitespace: true, message: '请填写数据目录路径' }]}
-                  >
-                    <Input className="mono" autoComplete="off" disabled={data.dataDirOverridden} />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} md={12}>
-                  <Form.Item
-                    name="tmpDir"
-                    label="缓存目录（.tmp，保存运行缓存与大文件附件）"
-                    rules={[{ required: true, whitespace: true, message: '请填写缓存目录路径' }]}
-                  >
-                    <Input className="mono" autoComplete="off" disabled={data.dataDirOverridden} />
-                  </Form.Item>
-                </Col>
-              </Row>
-              <Button type="primary" htmlType="submit" disabled={data.dataDirOverridden}>
-                保存目录路径
-              </Button>
-            </Form>
+            {/* 路径很少改：表单按需挂载。常驻第二个 Form 会让上方设置表单的每次校验都多一份开销。 */}
+            {editingPaths && pathInitialValues ? (
+              <Form<PathFormValues>
+                layout="vertical"
+                form={form}
+                preserve={false}
+                initialValues={pathInitialValues}
+                onFinish={handleSavePaths}
+              >
+                <Row gutter={16}>
+                  <Col xs={24} md={12}>
+                    <Form.Item
+                      name="tgwDir"
+                      label="数据目录（.tgw，保存数据库、记忆与知识库）"
+                      rules={[{ required: true, whitespace: true, message: '请填写数据目录路径' }]}
+                    >
+                      <Input className="mono" autoComplete="off" disabled={data.dataDirOverridden} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item
+                      name="tmpDir"
+                      label="缓存目录（.tmp，保存运行缓存与大文件附件）"
+                      rules={[{ required: true, whitespace: true, message: '请填写缓存目录路径' }]}
+                    >
+                      <Input className="mono" autoComplete="off" disabled={data.dataDirOverridden} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+                <Space>
+                  <Button type="primary" htmlType="submit" disabled={data.dataDirOverridden}>
+                    保存目录路径
+                  </Button>
+                  <Button onClick={() => setEditingPaths(false)}>取消</Button>
+                </Space>
+              </Form>
+            ) : (
+              <Space wrap>
+                <Descriptions
+                  size="small"
+                  column={1}
+                  items={[
+                    { key: 'tgw', label: '数据目录（.tgw）', children: <span className="mono">{data.tgwDir}</span> },
+                    { key: 'tmp', label: '缓存目录（.tmp）', children: <span className="mono">{data.tmpDir}</span> },
+                  ]}
+                />
+                <Button size="small" disabled={data.dataDirOverridden} onClick={openPaths}>
+                  修改目录路径
+                </Button>
+              </Space>
+            )}
           </Card>
 
           {/* 卡片 3：按项目 .tmp 缓存占用与清理 */}
@@ -413,4 +451,4 @@ export default function SystemConfig() {
       )}
     </div>
   );
-}
+});

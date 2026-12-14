@@ -16,7 +16,6 @@ import Overview from './pages/Overview';
 import ProjectDetailPage from './pages/ProjectDetail';
 import Projects from './pages/Projects';
 import Settings from './pages/Settings';
-import SystemConfig from './pages/SystemConfig';
 import Tasks from './pages/Tasks';
 import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
@@ -33,8 +32,8 @@ const MENU = [
   { key: '/thresholds', label: '阈值' },
   { key: '/calls', label: '调用日志' },
   { key: '/events', label: '事件' },
-  { key: '/settings', label: '设置' },
-  { key: '/system', label: '系统配置' },
+  // FR-237：原「设置」与「系统配置」合并为「系统设置」，/system 重定向到这里。
+  { key: '/settings', label: '系统设置' },
 ];
 
 const STREAM_STATUS: Record<string, { color: string; text: string }> = {
@@ -118,7 +117,8 @@ function Shell() {
             <Route path="/calls" element={<Calls />} />
             <Route path="/events" element={<Events />} />
             <Route path="/settings" element={<Settings />} />
-            <Route path="/system" element={<SystemConfig />} />
+            {/* 旧地址：系统配置已并入系统设置（FR-237），保留重定向让收藏夹与旧链接继续可用。 */}
+            <Route path="/system" element={<Navigate to="/settings" replace />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Layout.Content>
