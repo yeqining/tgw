@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="56 104 888 756" role="img" aria-labelledby="tgw-brand-title">
+  <title id="tgw-brand-title">TGW Logo</title>
+  <defs>
+    <clipPath id="br-w-clip"><rect x="550" y="508" width="410" height="330" rx="12"/></clipPath>
+    <mask id="br-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 134 418 L 866 418 L 890 490 L 554 490 L 554 796 A 54 54 0 0 1 446 796 L 446 490 L 110 490 Z" fill="black" stroke="black" stroke-width="32" stroke-linejoin="round"/>
+    </mask>
+    <mask id="br-g-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 104 672 L 202 642" fill="none" stroke="black" stroke-width="15" stroke-linecap="butt"/>
+      <path d="M 256 630 L 364 630 L 364 606 L 424 652 L 364 698 L 364 674 L 256 674 A 22 22 0 0 1 256 630 Z" fill="black" stroke="black" stroke-width="20" stroke-linejoin="round"/>
+    </mask>
+    <mask id="br-t-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
+      <rect width="1000" height="900" fill="white"/>
+      <path d="M 500 490 L 500 860" fill="none" stroke="black" stroke-width="16" stroke-linecap="butt"/>
+    </mask>
+  </defs>
+  <g fill="#FBB01B">
+    <circle cx="500" cy="132" r="18"/>
+    <path d="M 500 138 C 554 198, 650 254, 764 252 C 706 292, 594 274, 500 214 C 406 274, 294 292, 236 252 C 350 254, 446 198, 500 138 Z"/>
+    <path d="M 500 234 C 584 300, 754 364, 932 356 C 854 408, 642 374, 500 302 C 358 374, 146 408, 68 356 C 246 364, 416 300, 500 234 Z"/>
+  </g>
+  <path d="M 500 324 C 580 364, 672 386, 764 396 C 674 406, 588 402, 500 402 C 412 402, 326 406, 236 396 C 328 386, 420 364, 500 324 Z" fill="#0068FF" mask="url(#br-gable-mask)"/>
+  <path d="M 134 418 L 866 418 L 890 490 L 554 490 L 554 796 A 54 54 0 0 1 446 796 L 446 490 L 110 490 Z" fill="#0068FF" mask="url(#br-t-mask)"/>
+  <path d="M 389.5 577.6 A 148 148 0 1 0 397 720.9 L 330.5 688.4 A 74 74 0 1 1 326.8 616.8 Z" fill="#0068FF" mask="url(#br-g-mask)"/>
+  <path d="M 256 630 L 364 630 L 364 606 L 424 652 L 364 698 L 364 674 L 256 674 A 22 22 0 0 1 256 630 Z" fill="#FBB01B"/>
+  <g clip-path="url(#br-w-clip)">
+    <path d="M 592 470 L 643.5 748 C 650.5 780, 678.5 780, 686.5 748 L 731 627.7 C 735 607.7, 743 607.7, 747 627.7 L 791.5 748 C 799.5 780, 827.5 780, 834.5 748 L 886 470" fill="none" stroke="#0068FF" stroke-width="60" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -5,6 +5,7 @@ import zhCN from 'antd/locale/zh_CN';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { api } from './api';
 import { useStreamStatus } from './api/stream';
+import tgwLogoUrl from './assets/tgw-logo.svg';
 import { useResource } from './hooks/useResource';
 import Agents from './pages/Agents';
 import Calls from './pages/Calls';
@@ -62,7 +63,10 @@ function Shell() {
         collapsedWidth={0}
         style={{ position: 'sticky', top: 0, height: '100vh' }}
       >
-        <div className="brand">TGW</div>
+        <div className="brand">
+          <img src={tgwLogoUrl} alt="" className="brand-logo" />
+          <span>TGW</span>
+        </div>
         <Menu
           mode="inline"
           selectedKeys={[selected]}
