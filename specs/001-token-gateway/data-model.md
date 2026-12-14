@@ -193,6 +193,8 @@ calls：
 因为它不属于任何 token group，这样在统计与调用日志里不会和真正的模型混在一起；`call_attempts` 里是那一次探测请求。
 上游的阈值已达到上限时探测不会发出，`call_attempts` 为空、`outcome` 是 `rejected_threshold`。
 
+模型列表查询（`GET /v1/models`）同样记为一条 `calls` 记录：`token_group_id` 为空，`model_name` 写成 `(模型列表)`，以便在调用日志与总览统计里清晰辨认，不出现空白名称。
+
 call_attempts：
 
 | 字段 | 类型 | 说明 |
@@ -292,9 +294,11 @@ tokens 阈值（FR-061）把「检查」与「记账」拆成两步：调用前�
 
 ## 7. 统计口径
 
-看板的统计直接从 `calls` 聚合，口径如下（对应 `checklists/gateway.md` CHK031、CHK032）：
+看板的统计直接从 `calls` 与 `call_attempts` 聚合，口径如下（对应 `checklists/gateway.md` CHK031、CHK032）：
 
 - **请求总数**：时间范围内所有 `calls` 记录，包含被拒绝的调用与探测。
-- **成功数**：`outcome = success`。**失败数**：`failed`、`unavailable`、`midstream_failure`。被拒绝与调用方取消的调用单独计数，不计入成功率。
+- **成功数**：`outcome = success`。**失败数**：`failed`、`unavailable`、`midstream_failure`（适用于总览合计、按模型统计、按时间桶趋势与 token group 详情统计）。被拒绝与调用方取消的调用单独计数，不计入成功率。
 - **切换次数**：`switched = 1` 的调用数（按调用计，不按尝试计）。
 - **token 用量**：`calls` 上的 `input_tokens` 与 `output_tokens` 之和；取不到用量的记录不计入。
+- **按模型（token group）统计**：按 `token_group_id` 与模型展示名聚合；历史已落库或坏请求中 `model_name` 为空的记录归一化为 `(模型列表)`（`outcome = success` 且未发起上游尝试）或 `(未指定模型)`，不显示空白。
+- **按上游统计**：从所选时间范围内 `calls` 关联的 `call_attempts` 按 `upstream_id` 聚合（含探测尝试，不含未发往上游即被拒绝的调用）。**请求数**为发往该上游的尝试总数；**成功数**为 `outcome = success`；**失败数**为上游侧失败（`failure`、`rate_limited`、`quota_exhausted`、`credential_invalid`、`model_not_found`、`midstream_failure`）；调用方错误（`caller_error`）与调用方取消（`cancelled`）不计入上游失败与成功率分母；**平均耗时**为成功尝试的 `finished_at - started_at` 均值；**token 用量**为 `call_attempts` 上 `input_tokens` 与 `output_tokens` 之和。上游名称优先取当前配置快照（改名后合并为一行），已删除上游回退至历史快照名。

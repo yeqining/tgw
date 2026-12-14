@@ -50,13 +50,18 @@
   "models": [
     {"groupId": 0, "modelName": "", "requests": 0, "success": 0, "failed": 0,
      "switched": 0, "inputTokens": 0, "outputTokens": 0}
-  ]
+  ],
+  "upstreamStats": [
+    {"upstreamId": 0, "upstreamName": "", "requests": 0, "success": 0, "failed": 0,
+     "avgDurationMs": null, "inputTokens": 0, "outputTokens": 0}
+  ],
+  "needsManual": [{"id": 0, "name": ""}]
 }
 ```
 
-`successRate` 由前端计算：`success / (success + failed + unavailable)`。被拒绝与调用方取消的调用计入 `requests`，不计入成功率。统计口径见 data-model.md 第 7 节。
+`successRate` 由前端计算：`success / (success + failed + unavailable)`（`models` 与 `upstreamStats` 的 `failed` 已汇总全部失败类结果，按 `success / (success + failed)` 计算）。被拒绝与调用方取消的调用计入 `requests`，不计入成功率。`models` 中历史空模型名归一化为 `(模型列表)` 或 `(未指定模型)`；`upstreamStats` 从时间范围内的 `call_attempts` 按 `upstream_id` 聚合，按 `requests` 倒序排列（口径见 data-model.md 第 7 节）。
 
-`stats/series` 返回 `[{bucketStart, requests, success, failed, switched}]`。
+`stats/series` 返回 `[{bucketStart, requests, success, failed, switched}]`，其中 `failed` 统计 `failed`、`unavailable`、`midstream_failure` 三类结果；同桶内 `requests - success - failed` 为被拒绝、调用方取消或调用方错误的请求数。
 
 ## 5. 上游
 
