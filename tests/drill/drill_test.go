@@ -230,7 +230,10 @@ func startGateway(dir, addr string, port int) (*gateway, error) {
 	g := &gateway{base: "http://127.0.0.1:" + strconv.Itoa(port), port: port, dataDir: dir,
 		client: &http.Client{Timeout: 60 * time.Second}, log: &bytes.Buffer{}}
 	g.cmd = exec.Command(tgwBin, "--data-dir", dir)
-	g.cmd.Env = append(os.Environ(), "TGW_LISTEN="+net.JoinHostPort(addr, strconv.Itoa(port)))
+	g.cmd.Env = append(os.Environ(),
+		"TGW_LISTEN="+net.JoinHostPort(addr, strconv.Itoa(port)),
+		"TGW_NO_BROWSER=1",
+	)
 	g.cmd.Stdout, g.cmd.Stderr = g.log, g.log
 	if err := g.cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 TGW：%w", err)

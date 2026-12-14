@@ -52,6 +52,7 @@ func run() int {
 	// v0.3：未指定数据目录时用默认布局（tgw.exe 同级的 .tgw 与 .tmp），见 layout.go。
 	dataDirFlag := flag.String("data-dir", "", "兼容布局的数据目录（也可用环境变量 "+config.EnvDataDir+"）；不指定时用 tgw.exe 同级的 .tgw")
 	showVersion := flag.Bool("version", false, "打印版本后退出")
+	noBrowser := flag.Bool("no-browser", false, "启动后不自动打开浏览器（也可用环境变量 "+envNoBrowser+"=1）")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("tgw " + Version)
@@ -186,6 +187,13 @@ func run() int {
 		Version, url, url, url)
 	if !model.IsLoopbackAddress(listen.Address) {
 		fmt.Println("  注意：监听地址不是回环地址，本机以外的机器可能访问到网关与看板。")
+	}
+	if shouldOpenBrowser(*noBrowser, os.Getenv(envNoBrowser)) {
+		go func() {
+			if err := openBrowser(url); err != nil {
+				slog.Warn("自动打开浏览器失败", "url", url, "err", err)
+			}
+		}()
 	}
 
 	select {

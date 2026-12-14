@@ -11,7 +11,7 @@ $gateway = $null
 try {
     . "$PSScriptRoot/go-env.ps1" | Out-Null
     Write-Output "==> 启动网关（http://127.0.0.1:$Port），数据目录 .\data"
-    $gateway = Start-Process -FilePath 'go' -ArgumentList @('run', './cmd/tgw') -WorkingDirectory $root `
+    $gateway = Start-Process -FilePath 'go' -ArgumentList @('run', './cmd/tgw', '--no-browser') -WorkingDirectory $root `
         -PassThru -NoNewWindow
     Write-Output '==> 启动看板开发服务器（Vite）。按 Ctrl+C 结束。'
     npm --prefix web run dev

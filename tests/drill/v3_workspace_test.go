@@ -55,6 +55,7 @@ func startStandaloneGateway(t *testing.T, exePath, cwd, childTemp, compatDataDir
 		upper := strings.ToUpper(kv)
 		if strings.HasPrefix(upper, "TGW_DATA_DIR=") ||
 			strings.HasPrefix(upper, "TGW_LISTEN=") ||
+			strings.HasPrefix(upper, "TGW_NO_BROWSER=") ||
 			strings.HasPrefix(upper, "TEMP=") ||
 			strings.HasPrefix(upper, "TMP=") ||
 			strings.HasPrefix(upper, "TMPDIR=") {
@@ -64,6 +65,7 @@ func startStandaloneGateway(t *testing.T, exePath, cwd, childTemp, compatDataDir
 	}
 	env = append(env,
 		"TGW_LISTEN="+net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		"TGW_NO_BROWSER=1",
 		"TEMP="+childTemp,
 		"TMP="+childTemp,
 		"TMPDIR="+childTemp,

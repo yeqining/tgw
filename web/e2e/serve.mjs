@@ -84,6 +84,7 @@ for (const [k, v] of Object.entries(process.env)) {
 }
 childEnv.PATH = existingPath ? `${fakeBinDir}${delimiter}${existingPath}` : fakeBinDir;
 childEnv.TGW_LISTEN = `127.0.0.1:${port}`;
+childEnv.TGW_NO_BROWSER = '1';
 
 const child = spawn(binary, ['--data-dir', dataDir], {
   stdio: 'inherit',
