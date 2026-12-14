@@ -152,8 +152,13 @@ func TestScanRealRun(t *testing.T) {
 	if err := os.Symlink(self, link); err != nil {
 		t.Skipf("无法创建符号链接（Windows 需要开发者模式或管理员）：%v", err)
 	}
-	// Windows 全量并发 go test 时拉起测试二进制冷启动可能超过 5s 默认值；此处仅验证真实 os/exec 与 .cmd 路径，不改生产 ScanTimeout。
-	got := Scan(context.Background(), ScanOptions{Paths: []string{dir}, Timeout: 15 * time.Second})
+	// 本用例验证的是真实的 os/exec 与 .cmd 包装路径，不验证超时值（超时行为由 TestScanRules 覆盖），不改生产 ScanTimeout。
+	// go test 并发跑全部包时，Windows 上拉起刚链接出来的测试二进制可能很慢（杀毒软件实时扫描加 CPU 争用），
+	// 全量回归里本用例先后在 5 秒、15 秒的上限下各失败过一次。这里的上限只用来保证真出问题时用例不会永远挂住。
+	const realRunTimeout = 60 * time.Second
+	start := time.Now()
+	got := Scan(context.Background(), ScanOptions{Paths: []string{dir}, Timeout: realRunTimeout})
+	t.Logf("第一次真实拉起子进程并取到版本用了 %s", time.Since(start))
 	if len(got) != 1 || got[0].Version != "1.2.3" {
 		t.Errorf("真实运行应取到版本 1.2.3：%+v", got)
 	}
@@ -164,14 +169,14 @@ func TestScanRealRun(t *testing.T) {
 		if err := os.WriteFile(cmdFile, []byte(script), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		got = Scan(context.Background(), ScanOptions{Paths: []string{dir}, OnlyKinds: []Kind{model.KindCodex}, Timeout: 15 * time.Second})
+		got = Scan(context.Background(), ScanOptions{Paths: []string{dir}, OnlyKinds: []Kind{model.KindCodex}, Timeout: realRunTimeout})
 		if len(got) != 1 || got[0].Version != "1.2.3" || got[0].ExePath != cmdFile {
 			t.Errorf(".cmd 应经 cmd.exe 运行并取到版本：%+v", got)
 		}
 	}
 	// 运行失败
 	t.Setenv("TGW_SCAN_HELPER", "fail")
-	if got := Scan(context.Background(), ScanOptions{Paths: []string{dir}, Timeout: 15 * time.Second}); len(got) != 0 {
+	if got := Scan(context.Background(), ScanOptions{Paths: []string{dir}, Timeout: realRunTimeout}); len(got) != 0 {
 		t.Errorf("退出码非 0 的不应列出：%+v", got)
 	}
 }
