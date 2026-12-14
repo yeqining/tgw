@@ -286,6 +286,15 @@
 
 **验证记录（2026-12-11）**：`scripts/check.ps1` 的 Go 部分全部通过；看板 9 个测试文件 46 个用例通过。新构建的 `tgw.exe` 在临时端口与临时数据目录上对着 mock 上游做了端到端验证：真实调用后 `lastRequestOutcome=success`；手动检测后为 `success`；真实流量连续 3 次 502 后该上游为 `ejected/failure`，`lastRequestOutcome=failure`，页面显示的是这次失败而不是更早的检测成功。
 
+## 增量任务：阈值上限带单位填写（FR-063，2026-12-14）
+
+按「规格先于实现」追加：阈值表单里流量（token）的上限只有一个数字框，填 100 就是 100 个 token，使用者看不出数量级，与同表单里「窗口长度」的「数值 + 单位」写法不一致。规格修订见 spec.md FR-063 与 contracts/dashboard-api.md 第 8 节；接口与后端不变，`limitCount` 仍是 token 个数。
+
+- [ ] T096 看板：`lib/format.ts` 增加 token 数量与「数值 + 单位」的互转（按数值回填合适的单位，回填后换单位不改变原值）；`Thresholds.tsx` 的上限输入框在次数语义下固定显示「次」，流量语义下带 token/K/M/B 单位下拉并实时显示换算结果
+- [ ] T097 测试：`lib` 的换算单测覆盖整除、不整除与边界数量级；`thresholds.test.tsx` 覆盖「选 M token 提交 500000000」「编辑已有阈值回填单位且不改值」「次数语义显示次」；记录 `scripts/check.ps1` 的结果
+
+**Checkpoint**: 流量阈值不用手数零就能填对数量级，保存后的数值与输入框旁显示的换算结果一致
+
 ---
 
 ## Dependencies & Execution Order

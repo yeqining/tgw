@@ -175,6 +175,8 @@
 
 新增与修改可传 `unit`（`requests` 或 `tokens`，缺省 `requests`；修改时不传保持原值）。`unit` 决定 `limitCount`、`usage.used`、`usage.remaining` 的含义：`requests` 是调用次数，`tokens` 是窗口内 token 总量（FR-061）。
 
+`tokens` 语义下 `limitCount` 始终是 token 的个数（整数，不带 K/M 之类的倍率），接口不接受倍率单位。看板表单里的「K token / M token / B token」单位选择（FR-063）只是输入方式，由看板在提交前换算成个数，不改变接口的取值。
+
 ## 9. 调用记录与事件
 
 | 方法与路径 | 说明 |
