@@ -1,6 +1,6 @@
 # TGW：给代理的工作说明
 
-TGW 是本机运行、带看板的大模型 Token 网关（Go + React）。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
+TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关与任务网关（Go + React）——既是词元网关，更是任务网关。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
 目前有三个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）与 `specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）。
 
 ## 规格先于实现

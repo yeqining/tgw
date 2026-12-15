@@ -76,7 +76,7 @@ function Shell() {
       </Layout.Sider>
       <Layout>
         <header className="topbar">
-          <Typography.Text strong>Token 网关</Typography.Text>
+          <Typography.Text strong>Token &amp; Task Gateway</Typography.Text>
           <Tag color={status.color}>{status.text}</Tag>
           {info && (
             <Typography.Text type="secondary">

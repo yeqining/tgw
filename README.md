@@ -1,6 +1,8 @@
-# Token 网关 TGW
+# TGW：Token & Task Gateway
 
-本机运行、带看板的大模型 Token 网关。把多家厂商的 token API（含订阅制 Token / Coding Plan 的 Key）登记为上游，
+**既是词元网关，更是任务网关。**
+
+本机运行、带看板的大模型 Token 与长任务网关。把多家厂商的 token API（含订阅制 Token / Coding Plan 的 Key）登记为上游，
 打包成 token group 对外提供一个 Key 和一个模型名；上游不可用时自动下架并切换、调用方无感知，恢复后自动上架；
 支持挂在上游和对外 Key 上的窗口阈值；全部配置与调用情况都在本机浏览器的看板里查看和操作。
 
