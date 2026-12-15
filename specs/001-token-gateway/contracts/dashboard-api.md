@@ -134,7 +134,7 @@
 }
 ```
 
-成员里 `upstreamModel` 不在该上游的模型列表里时返回 422。
+成员里 `upstreamModel` 不在该上游的模型列表里时返回 422。同一个上游可以作为多条成员出现（各用一个模型，FR-002）；两条成员的 `upstreamId` 与 `upstreamModel` 都相同时返回 422。因此看板不能只用 `upstreamId` 区分成员行。
 
 ## 7. 对外 Key
 

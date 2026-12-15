@@ -81,7 +81,9 @@ group_members：
 | upstream_model | TEXT | 非空；必须是该上游 `upstream_models` 中已有的模型 |
 | weight | INTEGER | ≥ 1，默认 1 |
 
-主键为 `(token_group_id, upstream_id)`：同一上游在一个组里只出现一次。
+主键为 `(token_group_id, upstream_id, upstream_model)`：同一个上游可以在一个组里出现多次，每条成员用它的一个模型；上游与模型都相同的两条成员没有意义，由主键拒绝。
+
+健康状态与阈值按上游维护（2.10 节），不按成员区分：同一上游的多条成员总是同进同出。选路以成员为单位（上游 + 模型）；一次调用里失败的成员不再被选中，同一次调用里也不会把同一个成员选两次（FR-003、FR-023 的「3 个不同成员」按成员计）。
 
 ### 2.6 issued_keys 与 key_groups（对外 Key）
 
@@ -278,6 +280,7 @@ tokens 阈值（FR-061）把「检查」与「记账」拆成两步：调用前�
 ## 5. 校验规则（来自规格）
 
 - `token_groups.model_name` 全局唯一（FR-002）。
+- `group_members` 里同一个上游可以有多条成员，但 `(token_group_id, upstream_id, upstream_model)` 唯一：上游与模型都相同的成员不能重复（FR-002）。
 - `group_members.upstream_model` 必须属于该上游的 `upstream_models`（FR-001、FR-002）。
 - `thresholds.unit` 只能是 `requests` 或 `tokens`（FR-026）。
 - `thresholds.window_size_ms` 为 `calendar` 时必须不超过 24 小时且能整除 24 小时（FR-029）。
