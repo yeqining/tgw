@@ -4,17 +4,39 @@ import { api } from '../../api';
 import { group, overview, upstream } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Groups from '../Groups';
+import { GroupDetail } from '../GroupDetail';
 
 const named = (text: string) => new RegExp(`^\\s*${[...text].join('\\s*')}\\s*$`);
+
+/** 取下拉里的选项条目：已选中项的展示元素与选项带着同样的 title，要排除掉。 */
+async function optionOf(label: string): Promise<HTMLElement> {
+  const hits = await screen.findAllByTitle(label);
+  const option = hits.find((el) => el.classList.contains('ant-select-item-option'));
+  if (!option) throw new Error(`下拉里没有选项「${label}」`);
+  return option as HTMLElement;
+}
+
+/** 弹窗里从末尾数第 offset 个下拉（offset 为 0 是最后一个）。 */
+function comboboxFromEnd(drawer: HTMLElement, offset: number): HTMLElement {
+  const boxes = within(drawer).getAllByRole('combobox');
+  const box = boxes[boxes.length - 1 - offset];
+  if (!box) throw new Error(`弹窗里没有倒数第 ${offset + 1} 个下拉`);
+  return box;
+}
 
 describe('Token组页', () => {
   beforeEach(() => {
     vi.spyOn(api, 'overview').mockResolvedValue(overview());
   });
 
-  it('编辑多成员 Token组（超过 5 个成员且含大权重）可正常点击保存', async () => {
+  it('全部上游都已加入后仍可继续添加：同一个上游用另一个模型再加入一次并保存', async () => {
     const ups = Array.from({ length: 6 }, (_, i) =>
-      upstream({ id: i + 1, name: `上游-${i + 1}`, models: [`model-${i + 1}`] }),
+      upstream({
+        id: i + 1,
+        name: `上游-${i + 1}`,
+        // 上游-1 有两个模型，第二次加入时用另一个。
+        models: i === 0 ? ['model-1', 'model-1-pro'] : [`model-${i + 1}`],
+      }),
     );
     const target = group({
       id: 7,
@@ -38,10 +60,29 @@ describe('Token组页', () => {
     fireEvent.click(screen.getByRole('button', { name: named('编辑') }));
 
     const drawer = await screen.findByRole('dialog');
-    // 已添加全部 6 个上游，提示同一上游只能出现一次并禁用继续添加。
-    expect(within(drawer).getByText(/当前已登记的全部 6 个上游均已列出/)).toBeInTheDocument();
-    expect(within(drawer).getByRole('button', { name: '添加成员' })).toBeDisabled();
+    // 6 个上游都已列出，「添加成员」仍可点，也没有「全部上游均已列出」的提示（规格 FR-002）。
+    expect(within(drawer).getByRole('button', { name: '添加成员' })).toBeEnabled();
+    expect(within(drawer).queryByText(/当前已登记的全部/)).not.toBeInTheDocument();
 
+    // 再添加一行，选已经被第一行选用的「上游-1」。
+    fireEvent.click(within(drawer).getByRole('button', { name: '添加成员' }));
+    // 每一行依次是「上游」「模型」两个下拉，所以新添加这一行的上游下拉是倒数第二个。
+    fireEvent.mouseDown(comboboxFromEnd(drawer, 1));
+    const taken = await optionOf('上游-1');
+    // 选项所在的条目没有被禁用，也没有「（已加入）」的标注。
+    expect(taken).not.toHaveClass('ant-select-item-option-disabled');
+    expect(taken).not.toHaveTextContent('已加入');
+    fireEvent.click(taken);
+
+    // 这一行还没选模型就保存：按「每行都要填完」提示，不会误报成员重复。
+    fireEvent.click(within(drawer).getByRole('button', { name: named('保存') }));
+    expect(await screen.findByText('无法保存：选择模型')).toBeInTheDocument();
+    expect(within(drawer).queryByText('同一个上游的同一个模型只能出现一次')).not.toBeInTheDocument();
+    expect(patch).not.toHaveBeenCalled();
+
+    // 选上游-1 的另一个模型后保存。
+    fireEvent.mouseDown(comboboxFromEnd(drawer, 0));
+    fireEvent.click(await optionOf('model-1-pro'));
     fireEvent.click(within(drawer).getByRole('button', { name: named('保存') }));
 
     await waitFor(() => {
@@ -50,20 +91,80 @@ describe('Token组页', () => {
     expect(patch).toHaveBeenCalledWith(7, {
       modelName: 'HIGH_M',
       note: '',
-      members: ups.map((u, idx) => ({
-        upstreamId: u.id,
-        upstreamModel: u.models[0],
-        weight: idx === 0 ? 2000 : 100,
-      })),
+      members: [
+        ...ups.map((u, idx) => ({
+          upstreamId: u.id,
+          upstreamModel: u.models[0],
+          weight: idx === 0 ? 2000 : 100,
+        })),
+        { upstreamId: 1, upstreamModel: 'model-1-pro', weight: 1 },
+      ],
     });
   });
 
-  it('存在重复上游或未填完的成员时，点击保存会给出明确提示而非毫无反应', async () => {
+  it('同一个上游用两个不同的模型加入同一 Token组时可以保存', async () => {
     const ups = [
       upstream({ id: 1, name: 'upstream-a', models: ['glm-5.4', 'qwen4-max'] }),
       upstream({ id: 2, name: 'upstream-b', models: ['glm-5.4'] }),
     ];
-    // 构造一个带重复上游的历史数据场景，验证 Form.List 的错误会被显式渲染与提示。
+    const target = group({
+      id: 9,
+      modelName: 'LOWER_M',
+      members: [
+        {
+          upstreamId: 1,
+          upstreamName: 'upstream-a',
+          upstreamModel: 'glm-5.4',
+          weight: 1000,
+          effectiveState: 'serving',
+          reason: '',
+        },
+        {
+          upstreamId: 1,
+          upstreamName: 'upstream-a',
+          upstreamModel: 'qwen4-max',
+          weight: 500,
+          effectiveState: 'serving',
+          reason: '',
+        },
+      ],
+    });
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue(ups);
+    vi.spyOn(api, 'listGroups').mockResolvedValue([target]);
+    const patch = vi.spyOn(api, 'patchGroup').mockResolvedValue(target);
+
+    renderWith('/groups', <Groups />);
+
+    expect(await screen.findByRole('link', { name: 'LOWER_M' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: named('编辑') }));
+
+    const drawer = await screen.findByRole('dialog');
+    // 表单里两条成员都列出来，各带自己的模型。
+    expect(within(drawer).getAllByText('upstream-a')).toHaveLength(2);
+    expect(within(drawer).getByText('glm-5.4')).toBeInTheDocument();
+    expect(within(drawer).getByText('qwen4-max')).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole('button', { name: named('保存') }));
+
+    await waitFor(() => {
+      expect(patch).toHaveBeenCalledTimes(1);
+    });
+    expect(patch).toHaveBeenCalledWith(9, {
+      modelName: 'LOWER_M',
+      note: '',
+      members: [
+        { upstreamId: 1, upstreamModel: 'glm-5.4', weight: 1000 },
+        { upstreamId: 1, upstreamModel: 'qwen4-max', weight: 500 },
+      ],
+    });
+  });
+
+  it('两条成员的上游与模型都相同时，点击保存会给出明确提示而非毫无反应', async () => {
+    const ups = [
+      upstream({ id: 1, name: 'upstream-a', models: ['glm-5.4', 'qwen4-max'] }),
+      upstream({ id: 2, name: 'upstream-b', models: ['glm-5.4'] }),
+    ];
+    // 构造一个带重复成员的历史数据场景，验证 Form.List 的错误会被显式渲染与提示。
     const duplicated = group({
       id: 9,
       modelName: 'DUP_GROUP',
@@ -79,7 +180,7 @@ describe('Token组页', () => {
         {
           upstreamId: 1,
           upstreamName: 'upstream-a',
-          upstreamModel: 'qwen4-max',
+          upstreamModel: 'glm-5.4',
           weight: 5,
           effectiveState: 'serving',
           reason: '',
@@ -98,8 +199,8 @@ describe('Token组页', () => {
     const drawer = await screen.findByRole('dialog');
     fireEvent.click(within(drawer).getByRole('button', { name: named('保存') }));
 
-    expect(await within(drawer).findByText('同一个上游只能出现一次')).toBeInTheDocument();
-    expect(await screen.findByText('无法保存：同一个上游只能出现一次')).toBeInTheDocument();
+    expect(await within(drawer).findByText('同一个上游的同一个模型只能出现一次')).toBeInTheDocument();
+    expect(await screen.findByText('无法保存：同一个上游的同一个模型只能出现一次')).toBeInTheDocument();
     expect(patch).not.toHaveBeenCalled();
   });
 
@@ -124,8 +225,64 @@ describe('Token组页', () => {
 
     expect(await within(drawer).findByText('请填写模型名')).toBeInTheDocument();
     expect(await screen.findByText('无法保存：请填写模型名')).toBeInTheDocument();
-    // 两行均未选上游时，不应误报「同一个上游只能出现一次」。
-    expect(within(drawer).queryByText('同一个上游只能出现一次')).not.toBeInTheDocument();
+    // 两行均未选上游时，不应误报成员重复。
+    expect(within(drawer).queryByText('同一个上游的同一个模型只能出现一次')).not.toBeInTheDocument();
     expect(create).not.toHaveBeenCalled();
+  });
+});
+
+describe('Token组详情', () => {
+  beforeEach(() => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview());
+  });
+
+  it('同一个上游有两个模型时，成员表显示两行、事件只按上游读取一次', async () => {
+    const target = group({
+      id: 11,
+      modelName: 'LOWER_M',
+      members: [
+        {
+          upstreamId: 1,
+          upstreamName: 'upstream-a',
+          upstreamModel: 'glm-5.4',
+          weight: 1000,
+          effectiveState: 'serving',
+          reason: '',
+        },
+        {
+          upstreamId: 1,
+          upstreamName: 'upstream-a',
+          upstreamModel: 'qwen4-max',
+          weight: 500,
+          effectiveState: 'serving',
+          reason: '',
+        },
+        {
+          upstreamId: 2,
+          upstreamName: 'upstream-b',
+          upstreamModel: 'glm-5.4',
+          weight: 1,
+          effectiveState: 'serving',
+          reason: '',
+        },
+      ],
+    });
+    const listEvents = vi
+      .spyOn(api, 'listEvents')
+      .mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 8 } as never);
+    vi.spyOn(api, 'series').mockResolvedValue([]);
+
+    renderWith('/groups', <GroupDetail group={target} onEdit={() => {}} onDelete={async () => {}} />);
+
+    // 成员表里三条成员各占一行，每行写明「上游 / 模型」（模型名前的间距由样式留出）；同一个上游的两个模型不会因为 key 相同而互相覆盖。
+    await waitFor(() => expect(screen.getAllByText('upstream-a')).toHaveLength(2));
+    const memberRows = screen
+      .getAllByText(/\/ (glm-5\.4|qwen4-max)/)
+      .map((cell) => (cell.parentElement?.textContent ?? '').replace(/\s+/g, ' ').trim());
+    expect(memberRows).toEqual(['upstream-a/ glm-5.4', 'upstream-a/ qwen4-max', 'upstream-b/ glm-5.4']);
+    // 三条成员、两个上游：事件按上游只读取两次。
+    await waitFor(() => expect(listEvents).toHaveBeenCalledTimes(2));
+    const asked = listEvents.mock.calls.flatMap(([query]) => (query ? [query.objectId] : []));
+    expect(new Set(asked)).toEqual(new Set([1, 2]));
   });
 });

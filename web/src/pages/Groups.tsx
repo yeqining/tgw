@@ -55,18 +55,6 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
 
   const currentMembers = watchedMembers ?? initialValues.members ?? [];
   const modelsOf = (upstreamId?: number): string[] => upstreams.find((u) => u.id === upstreamId)?.models ?? [];
-  const selectedIdsExcluding = (rowIndex: number): Set<number> => {
-    const used = new Set<number>();
-    currentMembers.forEach((m, idx) => {
-      if (idx !== rowIndex && typeof m?.upstreamId === 'number') {
-        used.add(m.upstreamId);
-      }
-    });
-    return used;
-  };
-  const distinctSelectedCount = new Set(
-    currentMembers.map((m) => m?.upstreamId).filter((id): id is number => typeof id === 'number'),
-  ).size;
 
   return (
     <Modal
@@ -133,7 +121,7 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
         </Form.Item>
         <Typography.Text strong>成员</Typography.Text>
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-          组内成员应属性相近、可以互相替代。某个成员不可用时流量会转给其他成员。同一个上游在一个 Token组中只能出现一次。
+          组内成员应属性相近、可以互相替代。某个成员不可用时流量会转给其他成员。同一个上游可以加入多次、各用一个模型；成员的状态按上游共享，一个模型出问题时这个上游的所有成员一起下架。
         </Typography.Text>
         <Form.List
           name="members"
@@ -141,8 +129,13 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
             {
               validator: async (_, value: MemberForm[] | undefined) => {
                 if (!value || value.length === 0) throw new Error('至少加入一个成员');
-                const ids = value.map((m) => m?.upstreamId).filter((id): id is number => typeof id === 'number');
-                if (new Set(ids).size !== ids.length) throw new Error('同一个上游只能出现一次');
+                const seen = new Set<string>();
+                for (const m of value) {
+                  if (typeof m?.upstreamId !== 'number' || !m?.upstreamModel) continue;
+                  const key = `${m.upstreamId}\u0000${m.upstreamModel}`;
+                  if (seen.has(key)) throw new Error('同一个上游的同一个模型只能出现一次');
+                  seen.add(key);
+                }
               },
             },
           ]}
@@ -150,7 +143,6 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
           {(fields, { add, remove }, { errors }) => (
             <>
               {fields.map((field) => {
-                const usedByOthers = selectedIdsExcluding(field.name);
                 const selectedUpstreamId = currentMembers[field.name]?.upstreamId;
                 return (
                   <div
@@ -172,14 +164,7 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
                       >
                         <Select
                           placeholder="选择上游"
-                          options={upstreams.map((u) => {
-                            const taken = usedByOthers.has(u.id);
-                            return {
-                              value: u.id,
-                              label: taken ? `${u.name}（已加入）` : u.name,
-                              disabled: taken,
-                            };
-                          })}
+                          options={upstreams.map((u) => ({ value: u.id, label: u.name }))}
                           onChange={() => form.setFieldValue(['members', field.name, 'upstreamModel'], undefined)}
                         />
                       </Form.Item>
@@ -210,20 +195,9 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
                 );
               })}
               <Form.ErrorList errors={errors} />
-              <Button
-                type="dashed"
-                onClick={() => add({ weight: 1 })}
-                block
-                disabled={upstreams.length > 0 && fields.length >= upstreams.length}
-              >
+              <Button type="dashed" onClick={() => add({ weight: 1 })} block>
                 添加成员
               </Button>
-              {upstreams.length > 0 && fields.length >= upstreams.length && (
-                <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
-                  当前已登记的全部 {upstreams.length} 个上游均已列出（已选 {distinctSelectedCount} 个）；同一上游在一个
-                  Token组 中只能出现一次。
-                </Typography.Text>
-              )}
             </>
           )}
         </Form.List>

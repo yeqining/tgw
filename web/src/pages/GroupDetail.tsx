@@ -77,13 +77,13 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
     () => api.series({ from: now - DAY_MS, to: now, bucket: 'hour', groupId: group.id }),
     [group.id],
   );
-  // 事件按成员各自读取再合并：事件视图只能按单个对象筛选。
-  const memberKey = group.members.map((m) => m.upstreamId).join(',');
+  // 事件按成员各自读取再合并：事件视图只能按单个对象筛选。同一个上游可以有多条成员（规格 FR-002），
+  // 事件是上游级别的，所以按上游去重，避免同一个上游的事件被读取并显示多次。
+  const upstreamIds = [...new Set(group.members.map((m) => m.upstreamId))];
+  const memberKey = upstreamIds.join(',');
   const events = useResource(async () => {
     const pages = await Promise.all(
-      group.members.map((m) =>
-        api.listEvents({ objectType: 'upstream', objectId: m.upstreamId, page: 1, pageSize: 8 }),
-      ),
+      upstreamIds.map((id) => api.listEvents({ objectType: 'upstream', objectId: id, page: 1, pageSize: 8 })),
     );
     return pages
       .flatMap((p) => p.items)
@@ -126,7 +126,7 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
       <TrendChart data={series.data} />
       <Typography.Title level={5}>成员</Typography.Title>
       <Table<GroupMember>
-        rowKey="upstreamId"
+        rowKey={(row) => `${row.upstreamId}\u0000${row.upstreamModel}`}
         size="small"
         pagination={false}
         columns={MEMBER_COLUMNS}
