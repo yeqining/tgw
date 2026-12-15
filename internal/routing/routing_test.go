@@ -26,6 +26,46 @@ func TestPickExcludesFailedMembers(t *testing.T) {
 
 func ok3() *rand.Rand { return rand.New(rand.NewSource(1)) }
 
+// TestPickDedupesMembers 对应规格 FR-002：同一个上游可以有多条成员（各用一个模型），它们是不同的候选；
+// 同一个成员在候选里出现两次时只参与一次，权重不被重复计算。
+func TestPickDedupesMembers(t *testing.T) {
+	// 同一上游的两个模型：两条不同的成员，都可以被选到。
+	two := []Candidate{
+		{UpstreamID: 1, UpstreamModel: "m1", Weight: 1},
+		{UpstreamID: 1, UpstreamModel: "m2", Weight: 1},
+	}
+	r := rand.New(rand.NewSource(3))
+	seen := map[string]int{}
+	for i := 0; i < 2000; i++ {
+		got, ok := Pick(two, model.ProtocolOpenAI, nil, r)
+		if !ok {
+			t.Fatal("同上游的两个模型都应可选")
+		}
+		seen[got.UpstreamModel]++
+	}
+	if len(seen) != 2 {
+		t.Fatalf("两个成员都应被选到过：%v", seen)
+	}
+	// 候选里同一个成员出现两次：只算一次。否则它的权重会被重复计算（这里会是 3:1 而不是 2:1）。
+	dup := []Candidate{
+		{UpstreamID: 1, UpstreamModel: "m1", Weight: 1},
+		{UpstreamID: 1, UpstreamModel: "m1", Weight: 1},
+		{UpstreamID: 2, UpstreamModel: "m1", Weight: 1},
+	}
+	r = rand.New(rand.NewSource(42))
+	count := map[int64]int{}
+	for i := 0; i < 20000; i++ {
+		got, _ := Pick(dup, model.ProtocolOpenAI, nil, r)
+		count[got.UpstreamID]++
+	}
+	if ratio := float64(count[1]) / 20000; ratio < 0.47 || ratio > 0.53 {
+		t.Errorf("重复出现的成员只应算一次，分配比例应约为 0.5，得到 %.3f", ratio)
+	}
+	if c := (Candidate{UpstreamID: 7, UpstreamModel: "x"}); c.Key() == (Candidate{UpstreamID: 7, UpstreamModel: "y"}).Key() {
+		t.Error("同上游不同模型的成员应有不同的键")
+	}
+}
+
 func TestPickPrefersSameProtocol(t *testing.T) {
 	cands := []Candidate{
 		{UpstreamID: 1, Protocol: model.ProtocolAnthropic, Weight: 1},

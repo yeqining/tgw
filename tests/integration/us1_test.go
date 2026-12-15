@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -238,4 +239,145 @@ func groupIDByName(e *Env, modelName string) int64 {
 	}
 	e.t.Fatalf("找不到 token group %s", modelName)
 	return 0
+}
+
+// TestUS1SameUpstreamMultipleMembers 对应 User Story 1 场景 8（规格 FR-002）：同一个上游可以作为多条成员
+// 加入同一个 token group，每条成员用它的一个模型；上游与模型都相同的成员被拒绝。
+// 选路以成员为单位：一条成员失败后，同上游的另一条成员仍然可以承接这次调用；
+// 而健康状态按上游共享，下架时同上游的所有成员一起下架。
+func TestUS1SameUpstreamMultipleMembers(t *testing.T) {
+	e := New(t)
+	const good, bad = "vendor-good", "vendor-bad"
+	// 同一个上游地址：请求体里 model 是 bad 时回 500，否则正常。
+	var mu sync.Mutex
+	var seen []string
+	vendor := e.Custom("vendor", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		json.Unmarshal(body, &req)
+		mu.Lock()
+		seen = append(seen, req.Model)
+		mu.Unlock()
+		if req.Model == bad {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"message":"boom","type":"server_error"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-x","object":"chat.completion","model":"`+req.Model+`","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`)
+	})
+	uv := e.AddUpstream("vendor", vendor.URL(), model.ProtocolOpenAI, good, bad)
+	ub := e.AddUpstream("spare", e.FakeUpstream("spare", fakeupstream.ProtoOpenAI).URL(), model.ProtocolOpenAI, modelFake)
+
+	// 新建：同一上游的两条成员（不同模型）+ 另一个上游。保存成功，接口原样返回三条成员。
+	g := e.AddGroup("multi", Member{Upstream: uv, Model: good, Weight: 1}, Member{Upstream: uv, Model: bad, Weight: 1},
+		Member{Upstream: ub, Model: modelFake, Weight: 1})
+	type memberView struct {
+		UpstreamID    int64  `json:"upstreamId"`
+		UpstreamModel string `json:"upstreamModel"`
+		Weight        int64  `json:"weight"`
+	}
+	var view struct {
+		Members []memberView `json:"members"`
+	}
+	r := e.API(http.MethodGet, idPath("/api/groups/", g, ""), nil)
+	e.wants(r, http.StatusOK, "读取 token group")
+	e.decode(r, &view)
+	if len(view.Members) != 3 {
+		t.Fatalf("应有三条成员：%+v", view.Members)
+	}
+	for _, want := range []memberView{{uv, good, 1}, {uv, bad, 1}, {ub, modelFake, 1}} {
+		found := false
+		for _, m := range view.Members {
+			if m == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("成员 %+v 应在列表里：%+v", want, view.Members)
+		}
+	}
+	// 上游与模型都相同的两条成员：422。修改已有的组时也是同样的规则。
+	r = e.API(http.MethodPost, "/api/groups", map[string]any{"modelName": "dup", "members": []map[string]any{
+		{"upstreamId": uv, "upstreamModel": good, "weight": 1},
+		{"upstreamId": uv, "upstreamModel": good, "weight": 2},
+	}})
+	e.wants(r, http.StatusUnprocessableEntity, "上游与模型都相同的成员应被拒绝")
+	r = e.API(http.MethodPatch, idPath("/api/groups/", g, ""), map[string]any{"members": []map[string]any{
+		{"upstreamId": uv, "upstreamModel": good, "weight": 1},
+		{"upstreamId": uv, "upstreamModel": good, "weight": 2},
+	}})
+	e.wants(r, http.StatusUnprocessableEntity, "修改时上游与模型都相同的成员应被拒绝")
+	r = e.API(http.MethodGet, idPath("/api/groups/", g, ""), nil)
+	e.wants(r, http.StatusOK, "被拒绝的修改不生效")
+	e.decode(r, &view)
+	if len(view.Members) != 3 {
+		t.Errorf("被拒绝的修改不应改动成员：%+v", view.Members)
+	}
+	// 上游详情里「所属 Token组」只列一次。
+	var ups []struct {
+		ID     int64 `json:"id"`
+		Groups []any `json:"groups"`
+	}
+	r = e.API(http.MethodGet, "/api/upstreams", nil)
+	e.wants(r, http.StatusOK, "读取上游")
+	e.decode(r, &ups)
+	for _, u := range ups {
+		if u.ID == uv && len(u.Groups) != 1 {
+			t.Errorf("同一个组里有多条成员时，上游所属的 Token组只应列一次：%+v", u.Groups)
+		}
+	}
+	_, key := e.AddKey("k", g)
+
+	// 选路以成员为单位：一次调用先选中 bad（500），改投的成员可以是同一个上游的 good，调用成功。
+	// 这两次尝试都记在同一个上游上——这正是「排除的单位是成员而不是上游」的证据。
+	// 上游连续 3 次失败就会下架，所以这种排列只在前几次调用里出现；选路是随机的，用 until 等它出现。
+	call := func() Resp {
+		return e.Raw(http.MethodPost, "/v1/chat/completions", key, e.json(map[string]any{"model": "multi", "max_tokens": 32,
+			"messages": []map[string]string{{"role": "user", "content": "hi"}}}), nil)
+	}
+	e.until("一次先选 bad 再切到同上游 good 的调用", 200, func() bool {
+		e.wants(call(), http.StatusOK, "切换到同上游另一条成员的调用")
+		c := e.lastDetail()
+		return c.Switched && len(c.Attempts) == 2 &&
+			c.Attempts[0].UpstreamID == uv && c.Attempts[1].UpstreamID == uv &&
+			c.Attempts[0].Outcome == model.AttemptFailure && c.Attempts[1].Outcome == model.AttemptSuccess
+	})
+	mu.Lock()
+	last2 := append([]string(nil), seen[len(seen)-2:]...)
+	mu.Unlock()
+	if last2[0] != bad || last2[1] != good {
+		t.Errorf("两次尝试应分别用 bad 与 good 模型：得到 %v", last2)
+	}
+
+	// 健康状态按上游共享：bad 连续失败 3 次后，这个上游（连同 good 成员）一起下架，流量落到 spare。
+	e.until("vendor 因连续失败被下架", 400, func() bool {
+		e.wants(call(), http.StatusOK, "vendor 下架之前的调用")
+		return e.Runtime(uv).AutoState == model.AutoEjected
+	})
+	if rt := e.Runtime(uv); rt.EjectReason != model.ReasonFailure {
+		t.Errorf("vendor 应因故障下架：%+v", rt)
+	}
+	// 下架后不再有任何请求发到这个地址；调用由 spare 承接。
+	mu.Lock()
+	before := len(seen)
+	mu.Unlock()
+	for i := 0; i < 10; i++ {
+		e.wants(e.Chat(key, "multi", false), http.StatusOK, "vendor 下架期间的调用")
+	}
+	mu.Lock()
+	after := len(seen)
+	mu.Unlock()
+	if after != before {
+		t.Errorf("上游下架期间它的所有成员都不应再被请求：之前 %d 次，之后 %d 次", before, after)
+	}
+	// 尝试上限按成员计：同一个上游出现在两条成员里，最多仍然只尝试 3 次（规格 FR-023）。
+	for _, c := range e.Calls() {
+		if d := e.detail(c); len(d.Attempts) > 3 {
+			t.Errorf("一次调用最多尝试 3 个成员，得到 %d 次：%+v", len(d.Attempts), d.Attempts)
+		}
+	}
 }

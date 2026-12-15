@@ -4,6 +4,7 @@ package routing
 
 import (
 	"math/rand"
+	"strconv"
 
 	"tgw/internal/model"
 )
@@ -20,17 +21,30 @@ type Candidate struct {
 	Affinity bool
 }
 
+// Key 是成员的标识：上游 + 上游模型。同一个上游可以有多条成员，所以只凭 UpstreamID 区分不了成员。
+func (c Candidate) Key() string {
+	return strconv.FormatInt(c.UpstreamID, 10) + "\x00" + c.UpstreamModel
+}
+
 // Pick 选出一个候选。规则依次是：
-//  1. 排除本次调用里已经失败过的成员；
-//  2. 同协议成员优先——有与入站协议相同的成员时，需要转换的成员不参与；
-//  3. 会话粘滞命中的成员优先；
-//  4. 在余下的候选里按「权重 × 份额」加权随机。
+//  1. 排除本次调用里已经失败的成员；
+//  2. 同一个成员（上游 + 上游模型）只参与一次——同一个上游可以有多条成员（规格 FR-002），
+//     但同一条成员在候选里出现两次没有意义，会让它的权重被重复计算；
+//  3. 同协议成员优先——有与入站协议相同的成员时，需要转换的成员不参与；
+//  4. 会话粘滞命中的成员优先；
+//  5. 在余下的候选里按「权重 × 份额」加权随机。
 func Pick(cands []Candidate, inbound model.Protocol, exclude map[int64]bool, r *rand.Rand) (Candidate, bool) {
 	pool := make([]Candidate, 0, len(cands))
+	seen := make(map[string]bool, len(cands))
 	for _, c := range cands {
 		if exclude[c.UpstreamID] {
 			continue
 		}
+		key := c.Key()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		pool = append(pool, c)
 	}
 	if len(pool) == 0 {

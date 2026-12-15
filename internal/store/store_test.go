@@ -203,11 +203,11 @@ func TestGroupValidation(t *testing.T) {
 	a := mustUpstream(t, s, "A", "m1")
 	b := mustUpstream(t, s, "B", "m1")
 	cases := map[string]GroupInput{
-		"模型不在上游列表": {ModelName: "g1", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "nope", Weight: 1}}},
-		"上游重复":     {ModelName: "g2", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 1}, {UpstreamID: a.ID, UpstreamModel: "m1", Weight: 2}}},
-		"权重为零":     {ModelName: "g3", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 0}}},
-		"上游不存在":    {ModelName: "g4", Members: []model.GroupMember{{UpstreamID: 999, UpstreamModel: "m1", Weight: 1}}},
-		"模型名非法":    {ModelName: "bad name", Members: nil},
+		"模型不在上游列表":       {ModelName: "g1", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "nope", Weight: 1}}},
+		"成员重复（上游与模型都相同）": {ModelName: "g2", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 1}, {UpstreamID: a.ID, UpstreamModel: "m1", Weight: 2}}},
+		"权重为零":           {ModelName: "g3", Members: []model.GroupMember{{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 0}}},
+		"上游不存在":          {ModelName: "g4", Members: []model.GroupMember{{UpstreamID: 999, UpstreamModel: "m1", Weight: 1}}},
+		"模型名非法":          {ModelName: "bad name", Members: nil},
 	}
 	for name, in := range cases {
 		if _, err := s.CreateGroup(ctx, in); !model.IsValidation(err) {
@@ -223,6 +223,80 @@ func TestGroupValidation(t *testing.T) {
 	g := s.SnapshotGroupByName(t, "g")
 	if len(g.Members) != 2 || g.Members[0].Weight != 2 {
 		t.Errorf("成员不对：%+v", g.Members)
+	}
+}
+
+// TestGroupSameUpstreamMultipleModels 对应规格 FR-002：同一个上游可以在一个 token group 里出现多次，
+// 每条成员用它的一个模型；上游与模型都相同的成员被拒绝；读出的成员顺序稳定。
+func TestGroupSameUpstreamMultipleModels(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	a := mustUpstream(t, s, "A", "m1", "m2")
+	b := mustUpstream(t, s, "B", "m1")
+
+	in := GroupInput{ModelName: "g", Members: []model.GroupMember{
+		{UpstreamID: b.ID, UpstreamModel: "m1", Weight: 1},
+		{UpstreamID: a.ID, UpstreamModel: "m2", Weight: 500},
+		{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 1000},
+	}}
+	g, err := s.CreateGroup(ctx, in)
+	if err != nil {
+		t.Fatalf("同一上游配不同模型应当可以保存：%v", err)
+	}
+	// 列表接口把成员顺序打乱不影响语义，但每次读出必须稳定：按上游、再按模型排序。
+	want := []model.GroupMember{
+		{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 1000},
+		{UpstreamID: a.ID, UpstreamModel: "m2", Weight: 500},
+		{UpstreamID: b.ID, UpstreamModel: "m1", Weight: 1},
+	}
+	for i := 0; i < 3; i++ {
+		got, err := s.GetGroup(ctx, g.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Members) != len(want) {
+			t.Fatalf("成员数不对：%+v", got.Members)
+		}
+		for i := range want {
+			if got.Members[i] != want[i] {
+				t.Errorf("第 %d 次读出的成员[%d] 不对：得到 %+v，想要 %+v", i, i, got.Members[i], want[i])
+			}
+		}
+	}
+	// 修改时把其中一条成员换成同上游的另一个模型：仍然可以保存。
+	in.Members = []model.GroupMember{
+		{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 1000},
+		{UpstreamID: a.ID, UpstreamModel: "m2", Weight: 500},
+	}
+	if _, err := s.UpdateGroup(ctx, g.ID, in); err != nil {
+		t.Fatalf("修改为同一上游的两条成员应当可以保存：%v", err)
+	}
+	got, _ := s.GetGroup(ctx, g.ID)
+	if len(got.Members) != 2 || got.Members[0].UpstreamModel != "m1" || got.Members[1].UpstreamModel != "m2" {
+		t.Errorf("修改后的成员不对：%+v", got.Members)
+	}
+	// 上游与模型都相同的两条成员：不论权重是否相同都被拒绝，并且原来的成员不被改动。
+	in.Members = append([]model.GroupMember{}, got.Members...)
+	in.Members[1] = model.GroupMember{UpstreamID: a.ID, UpstreamModel: "m1", Weight: 7}
+	if _, err := s.UpdateGroup(ctx, g.ID, in); !model.IsValidation(err) {
+		t.Errorf("上游与模型都相同的成员应当被拒绝，得到 %v", err)
+	}
+	after, _ := s.GetGroup(ctx, g.ID)
+	if len(after.Members) != 2 || after.Members[1].UpstreamModel != "m2" {
+		t.Errorf("被拒绝的修改不应改动原有成员：%+v", after.Members)
+	}
+	// 引用检查：这个上游只被报告一次。
+	using, err := s.GroupsUsingUpstream(ctx, a.ID)
+	if err != nil || len(using) != 1 || using[0].ID != g.ID {
+		t.Errorf("同一个组里有多条成员时，引用它的 token group 只应报告一次：%+v err=%v", using, err)
+	}
+	// 删除 token group：它的全部成员（含同一上游的多条）随外键级联删除。
+	if err := s.DeleteGroup(ctx, g.ID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM group_members WHERE token_group_id = ?", g.ID).Scan(&n); err != nil || n != 0 {
+		t.Errorf("删除 token group 后成员应全部删除：n=%d err=%v", n, err)
 	}
 }
 

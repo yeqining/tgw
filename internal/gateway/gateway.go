@@ -347,7 +347,9 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 	call *model.Call, proto model.Protocol, m meta, body []byte) {
 	hdr := snap.Settings.Health
 	start := h.Clock.Mono()
-	exclude := map[int64]bool{}
+	// 排除的单位是成员（上游 + 模型），不是上游：同一个上游可以在组里有多条成员（规格 FR-002），
+	// 一条成员失败后，同上游的另一条成员仍然可以承接这次调用。
+	exclude := map[string]bool{}
 	attempts := []model.Attempt{}
 	converted := false
 	// 对外 Key 的 tokens 阈值按全部尝试的用量之和记账（FR-061）；known 表示至少一次尝试报告了用量。
@@ -361,7 +363,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 		}
 		up := snap.Upstreams[cand.UpstreamID]
 		if up == nil {
-			exclude[cand.UpstreamID] = true
+			exclude[cand.Key()] = true
 			continue
 		}
 		dec, err := h.chargeUpstream(call.RequestID, snap.ThresholdsFor(model.OwnerUpstream, up.ID))
@@ -377,7 +379,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 				reset = &at
 			}
 			h.Health.EjectForThreshold(up.ID, *reset)
-			exclude[up.ID] = true
+			exclude[cand.Key()] = true
 			continue
 		}
 
@@ -443,7 +445,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 			return
 		}
 
-		exclude[up.ID] = true
+		exclude[cand.Key()] = true
 		if len(attempts) >= hdr.MaxAttemptsPerCall ||
 			h.Clock.Mono()-start >= time.Duration(hdr.TimeBudgetMS)*time.Millisecond {
 			break
@@ -486,16 +488,18 @@ func (h *Handler) chargeKeyTokens(snap *model.Snapshot, call *model.Call, known 
 	}
 }
 
-// pick 在组内可选的成员里选一个。
+// pick 在组内可选的成员里选一个。exclude 的键是成员（上游 + 模型），与 routing.Candidate.Key 一致。
+// 健康状态按上游维护：同一上游的多条成员总是同进同出，所以这里只需要按上游问 Selectable。
 func (h *Handler) pick(snap *model.Snapshot, group *model.TokenGroup, inbound model.Protocol,
-	exclude map[int64]bool, session string) (routing.Candidate, bool) {
+	exclude map[string]bool, session string) (routing.Candidate, bool) {
 	sticky := int64(0)
 	if session != "" {
 		sticky = h.affinityFor(session)
 	}
 	cands := []routing.Candidate{}
 	for _, mem := range group.Members {
-		if exclude[mem.UpstreamID] {
+		c := routing.Candidate{UpstreamID: mem.UpstreamID, UpstreamModel: mem.UpstreamModel}
+		if exclude[c.Key()] {
 			continue
 		}
 		up := snap.Upstreams[mem.UpstreamID]

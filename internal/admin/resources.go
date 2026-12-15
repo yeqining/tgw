@@ -163,10 +163,16 @@ type upstreamView struct {
 func (a *API) upstreamView(ctx context.Context, snap *model.Snapshot, u *model.Upstream) upstreamView {
 	v := upstreamView{Upstream: u, Runtime: a.runtimeView(u.ID), Groups: []groupRef{}, Thresholds: []thresholdView{}}
 	for _, g := range sortedGroups(snap) {
+		// 同一个上游可以在一个组里有多条成员（规格 FR-002），所属的组只列一次。
+		used := false
 		for _, m := range g.Members {
 			if m.UpstreamID == u.ID {
-				v.Groups = append(v.Groups, groupRef{ID: g.ID, ModelName: g.ModelName})
+				used = true
+				break
 			}
+		}
+		if used {
+			v.Groups = append(v.Groups, groupRef{ID: g.ID, ModelName: g.ModelName})
 		}
 	}
 	v.Thresholds = a.thresholdViews(ctx, snap.ThresholdsFor(model.OwnerUpstream, u.ID))
