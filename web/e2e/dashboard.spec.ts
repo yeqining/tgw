@@ -7,6 +7,7 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 const FAKE_A = 'http://127.0.0.1:18901';
 const FAKE_B = 'http://127.0.0.1:18902';
 const UPSTREAM_MODEL = 'fake-model';
+const UPSTREAM_MODEL_V2 = 'fake-model-v2';
 const GROUP = 'e2e-model';
 const SECRET_A = 'sk-secret-fake-a';
 const SECRET_B = 'sk-secret-fake-b';
@@ -34,8 +35,19 @@ async function setMode(request: APIRequestContext, baseUrl: string, mode: 'ok' |
   expect(res.ok()).toBeTruthy();
 }
 
-/** 通过看板页面新增一个上游：模型列表点「读取模型」从假上游读取，再从下拉里选。 */
-async function createUpstream(page: Page, name: string, baseUrl: string, secret: string) {
+/** 点开弹窗里第 index 个带这个标签的下拉。
+ *  点的是选择框本身而不是里面的搜索输入框：已经选中时，选中的标签盖在输入框上，会拦住指针事件。 */
+async function openSelect(page: Page, label: string, index: number) {
+  const input = page.getByRole('dialog').getByLabel(label, { exact: true }).nth(index);
+  await input.locator('xpath=ancestor::div[contains(@class,"ant-select-selector")]').click();
+}
+
+/** 当前展开着的下拉。下拉关掉后选项仍留在页面里（只是隐藏），所以选项要在展开的下拉里找。 */
+const openDropdown = (page: Page) => page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)');
+
+/** 通过看板页面新增一个上游：模型列表点「读取模型」从假上游读取，再从下拉里选。
+ *  withSecondModel 为真时把假上游的第二个模型也勾上（同一个上游要用两个模型加入 Token组时需要）。 */
+async function createUpstream(page: Page, name: string, baseUrl: string, secret: string, withSecondModel = false) {
   await page.getByRole('button', { name: '新增上游' }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('名称', { exact: true }).fill(name);
@@ -45,27 +57,40 @@ async function createUpstream(page: Page, name: string, baseUrl: string, secret:
   // 读取模型：假上游返回乱序且带重复项的列表，这里核对看板展示的是去重、排序后的结果。
   await dialog.getByRole('button', { name: named('读取模型') }).click();
   await expect(dialog.getByText('已读取到 2 个模型')).toBeVisible({ timeout: 10_000 });
-  await dialog.getByLabel('能提供的模型', { exact: true }).click();
+  await openSelect(page, '能提供的模型', 0);
   const options = page.getByRole('option');
   await expect(options).toHaveText(['fake-model', 'fake-model-v2']);
-  await page.getByTitle(UPSTREAM_MODEL, { exact: true }).click();
+  // 选项只在当前展开的下拉里找：已选中项的标签带着同样的 title，而且 fake-model 是 fake-model-v2 的子串。
+  await openDropdown(page)
+    .locator('.ant-select-item-option', { hasText: new RegExp(`^${UPSTREAM_MODEL}$`) })
+    .click();
+  if (withSecondModel) {
+    await openDropdown(page)
+      .locator('.ant-select-item-option', { hasText: new RegExp(`^${UPSTREAM_MODEL_V2}$`) })
+      .click();
+  }
   await page.keyboard.press('Escape'); // 只收起下拉：表单弹窗不响应 Esc，不会关闭
   await expect(dialog).toBeVisible();
   // 已选中的模型以标签形式留在输入框里。antd 另有一个供读屏软件播报的同名节点（0×0，不可见），
   // 所以认可见的标签元素本身，而不是按文本取第一个。
-  await expect(dialog.locator('.ant-select-selection-item', { hasText: UPSTREAM_MODEL })).toBeVisible();
+  const selectedModels = dialog.getByTestId('upstream-models').locator('.ant-select-selection-item');
+  await expect(selectedModels).toHaveCount(withSecondModel ? 2 : 1);
+  await expect(selectedModels.and(dialog.getByTitle(UPSTREAM_MODEL, { exact: true }))).toBeVisible();
+  if (withSecondModel) {
+    await expect(selectedModels.and(dialog.getByTitle(UPSTREAM_MODEL_V2, { exact: true }))).toBeVisible();
+  }
 
   await dialog.getByRole('button', { name: named('保存') }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByText(name).first()).toBeVisible();
 }
 
-/** 通过看板页面创建一个 token group，成员是指定的两个上游。 */
-async function createGroup(page: Page, first: string, second: string) {
+/** 通过看板页面创建一个 token group，成员是指定的两个上游（各用 UPSTREAM_MODEL）。 */
+async function createGroup(page: Page, group: string, first: string, second: string) {
   await page.getByRole('menuitem', { name: 'Token组', exact: true }).click();
   await page.getByRole('button', { name: '创建 Token组' }).click();
   const drawer = page.getByRole('dialog');
-  await drawer.getByLabel('模型名', { exact: true }).fill(GROUP);
+  await drawer.getByLabel('模型名', { exact: true }).fill(group);
   for (const [index, name] of [first, second].entries()) {
     if (index > 0) await drawer.getByRole('button', { name: '添加成员' }).click();
     await drawer.getByLabel('上游', { exact: true }).nth(index).click();
@@ -82,18 +107,18 @@ async function createGroup(page: Page, first: string, second: string) {
   }
   await drawer.getByRole('button', { name: named('保存') }).click();
   await expect(drawer).toBeHidden();
-  await expect(page.getByRole('link', { name: GROUP })).toBeVisible();
+  await expect(page.getByRole('link', { name: group })).toBeVisible();
 }
 
-/** 通过看板页面创建一个对外 Key，返回只在创建时显示一次的明文。 */
-async function createKey(page: Page): Promise<string> {
+/** 通过看板页面创建一个绑定到指定 token group 的对外 Key，返回只在创建时显示一次的明文。 */
+async function createKey(page: Page, group: string, keyName = 'e2e agent'): Promise<string> {
   await page.getByRole('menuitem', { name: '对外 Key', exact: true }).click();
   await page.getByRole('button', { name: '创建对外 Key' }).click();
   const drawer = page.getByRole('dialog');
-  await drawer.getByLabel('名称', { exact: true }).fill('e2e agent');
+  await drawer.getByLabel('名称', { exact: true }).fill(keyName);
   await drawer.getByLabel('绑定的 Token组', { exact: true }).click();
   await page
-    .locator(`.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${GROUP}"]`)
+    .locator(`.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option[title="${group}"]`)
     .click();
   await drawer.getByRole('button', { name: named('创建') }).click();
 
@@ -108,11 +133,22 @@ async function createKey(page: Page): Promise<string> {
   return key;
 }
 
-async function chat(request: APIRequestContext, key: string, stream = false) {
+/** 以对外 Key 调用网关。model 默认是主流程用的那个 token group。 */
+async function chat(
+  request: APIRequestContext,
+  key: string,
+  { model = GROUP, stream = false }: { model?: string; stream?: boolean } = {},
+) {
   return request.post('/v1/chat/completions', {
     headers: { Authorization: `Bearer ${key}` },
-    data: { model: GROUP, stream, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+    data: { model, stream, max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
   });
+}
+
+/** 点开某个下拉（第 index 个带这个标签的下拉），再点当前展开的下拉里指定标题的选项。 */
+async function pickOption(page: Page, label: string, index: number, optionTitle: string) {
+  await openSelect(page, label, index);
+  await openDropdown(page).locator(`.ant-select-item-option[title="${optionTitle}"]`).click();
 }
 
 test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外 Key → 调用 → 实时刷新', async ({ page, request }) => {
@@ -152,12 +188,12 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
   });
 
   await test.step('创建 Token组并加入两个成员', async () => {
-    await createGroup(page, 'Fake A', 'Fake B');
+    await createGroup(page, GROUP, 'Fake A', 'Fake B');
   });
 
   let key = '';
   await test.step('创建对外 Key，明文只显示一次', async () => {
-    key = await createKey(page);
+    key = await createKey(page, GROUP);
     await expect(page.locator('body')).not.toContainText(key);
   });
 
@@ -166,7 +202,7 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     expect(plain.status()).toBe(200);
     expect(await plain.text()).toContain('pong');
 
-    const streamed = await chat(request, key, true);
+    const streamed = await chat(request, key, { stream: true });
     expect(streamed.status()).toBe(200);
     const body = await streamed.text();
     expect(body).toContain('data: ');
@@ -251,6 +287,92 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     await expect(upstreamCard.getByRole('link', { name: 'Fake B' })).toBeVisible();
     await upstreamCard.getByRole('link', { name: 'Fake A' }).click();
     await expect(page).toHaveURL(/\/calls\?upstreamId=\d+/);
+  });
+});
+
+test('同一个上游可以用它的两个模型加入同一个 Token组（规格 FR-002）', async ({ page, request }) => {
+  // 与上一条用例共用同一个网关进程和数据目录，所以用不同的名字，并通过接口核对结果而不是依赖页面上的条数。
+  const group = 'e2e-same-upstream';
+  const name = 'Fake C';
+  const baseUrl = 'http://127.0.0.1:18901';
+  await page.goto('/upstreams');
+  // 读取模型后把两个模型都勾上：第二个成员要用这个上游的另一个模型。
+  await createUpstream(page, name, baseUrl, 'sk-secret-fake-c', true);
+
+  await createGroup(page, group, name, 'Fake B');
+
+  await test.step('编辑 Token组：再添加一个成员，选已经加入过的同一个上游', async () => {
+    await page.getByRole('menuitem', { name: 'Token组', exact: true }).click();
+    const row = page.locator('tr.ant-table-row', { hasText: group });
+    await row.getByRole('button', { name: named('编辑') }).click();
+    const drawer = page.getByRole('dialog');
+    // 再添加一行（第三行），然后点开它的上游下拉。
+    await drawer.getByRole('button', { name: '添加成员' }).click();
+    await expect(drawer.getByLabel('上游', { exact: true })).toHaveCount(3);
+    // 已被第一个成员选用的「Fake C」仍在选项里，没有被禁用，也没有「（已加入）」的标注。
+    await openSelect(page, '上游', 2);
+    const taken = openDropdown(page).locator(`.ant-select-item-option[title="${name}"]`);
+    await expect(taken).toBeVisible();
+    await expect(taken).not.toHaveClass(/ant-select-item-option-disabled/);
+    await expect(taken).not.toContainText('已加入');
+    await taken.click();
+    await pickOption(page, '该上游用哪个模型', 2, UPSTREAM_MODEL_V2);
+    await drawer.getByRole('button', { name: named('保存') }).click();
+    await expect(drawer).toBeHidden();
+  });
+
+  type Member = { upstreamName: string; upstreamModel: string };
+  const membersOf = async () => {
+    const groups = (await (await request.get('/api/groups')).json()) as { modelName: string; members: Member[] }[];
+    return groups.find((g) => g.modelName === group)?.members ?? [];
+  };
+
+  await test.step('接口返回的三条成员里，同一个上游出现两次、各用一个模型', async () => {
+    const members = await membersOf();
+    expect(members).toHaveLength(3);
+    expect(
+      members
+        .filter((m) => m.upstreamName === name)
+        .map((m) => m.upstreamModel)
+        .sort(),
+    ).toEqual([UPSTREAM_MODEL, UPSTREAM_MODEL_V2].sort());
+  });
+
+  await test.step('同一个上游的同一个模型重复时，保存被拦下并说明原因', async () => {
+    const row = page.locator('tr.ant-table-row', { hasText: group });
+    await row.getByRole('button', { name: named('编辑') }).click();
+    const drawer = page.getByRole('dialog');
+    // 把第三个成员的模型改回第一个成员用的那个：两条成员的上游与模型都相同。
+    await pickOption(page, '该上游用哪个模型', 2, UPSTREAM_MODEL);
+    await drawer.getByRole('button', { name: named('保存') }).click();
+    await expect(drawer.getByText('同一个上游的同一个模型只能出现一次')).toBeVisible();
+    await expect(drawer).toBeVisible();
+    expect(await membersOf()).toHaveLength(3);
+    await drawer.getByRole('button', { name: named('取消') }).click();
+    await expect(drawer).toBeHidden();
+  });
+
+  await test.step('Token组详情列出三条成员；用它调用时正常应答', async () => {
+    const key = await createKey(page, group, 'e2e same upstream');
+    const res = await chat(request, key, { model: group });
+    expect(res.status()).toBe(200);
+    expect(await res.text()).toContain('pong');
+
+    await page.getByRole('menuitem', { name: 'Token组', exact: true }).click();
+    await page.getByRole('link', { name: group }).click();
+    const detail = page.getByRole('dialog', { name: `Token组 ${group}` });
+    // 同一个上游的两条成员各占一行，不会因为行键相同而少显示一行。
+    // 抽屉里还有一张「最近事件」表，事件的对象名也是上游名，所以只认「成员」列里写着上游名与模型名的行。
+    // 上游名与「/」之间没有空格（间距由样式留出），所以匹配与比较都不依赖空白。
+    const memberCells = detail.locator('tbody tr.ant-table-row td:first-child', {
+      hasText: /Fake\s*[BC]\s*\//,
+    });
+    await expect(memberCells).toHaveCount(3);
+    const norm = (t: string) => t.replace(/\s+/g, '');
+    const texts = (await memberCells.allInnerTexts()).map(norm);
+    expect(texts.slice().sort()).toEqual(
+      [`FakeC/${UPSTREAM_MODEL}`, `FakeC/${UPSTREAM_MODEL_V2}`, `FakeB/${UPSTREAM_MODEL}`].sort(),
+    );
   });
 });
 
