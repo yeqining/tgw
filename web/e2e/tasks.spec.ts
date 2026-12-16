@@ -59,9 +59,9 @@ async function ensureUpstreamAndGroup(page: Page) {
 }
 
 test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → 暂停 → 继续 → 完成（T156）', async ({ page }, testInfo) => {
-  // 由 e2e/serve.mjs 在启动 TGW 前准备好（内含 specs/001-e2e/spec.md），退出时自动清理。
+  // 使用独立空目录，在页面上创建规范。
   const sep = testInfo.config.rootDir.includes('\\') ? '\\' : '/';
-  const workdir = `${testInfo.config.rootDir.replace(/[/\\]e2e[/\\]?$/, '')}${sep}.e2e-data${sep}workdir`;
+  const workdir = `${testInfo.config.rootDir.replace(/[/\\]e2e[/\\]?$/, '')}${sep}.e2e-data${sep}spec-assist`;
   let keyPlaintext = '';
 
   await page.goto('/');
@@ -117,6 +117,30 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     await submitDrawer.getByLabel('任务描述').fill(taskTitle);
     await submitDrawer.getByRole('radio', { name: '人工确认', exact: true }).check();
     await submitDrawer.getByLabel('人工验收标准').fill('已验证暂停与继续');
+    await submitDrawer.getByRole('button', { name: '提交任务' }).click();
+    await submitDrawer.getByRole('button', { name: '新建 SPEC' }).click();
+    const editor = page.getByRole('dialog', { name: '辅助编写 SPEC' });
+    await expect(editor.getByLabel('需求描述')).toHaveValue(taskTitle);
+    await expect(editor.getByLabel('规格验收标准')).toHaveValue('已验证暂停与继续');
+    await editor.getByLabel('Token 组', { exact: true }).click();
+    await page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)').getByTitle(GROUP_NAME).click();
+    await editor.getByLabel('范围与约束').fill('仅测试临时目录');
+    await editor.getByRole('button', { name: /生成草稿/ }).click();
+    const content = editor.getByLabel(/SPEC 正文/);
+    await expect(content).toHaveValue('pong');
+    await editor.getByLabel('规范目录标题').fill('example');
+    await content.fill('# 测试规范\n\n## 验收标准\n验证暂停与继续');
+    const viewport = page.viewportSize()!;
+    await page.setViewportSize({ width: 1440, height: 920 });
+    await editor.screenshot({ path: testInfo.outputPath('spec-editor.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await editor.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await expect(editor.getByRole('button', { name: '保存并使用规范' })).toBeInViewport();
+    await page.setViewportSize(viewport);
+    await expect(editor.getByRole('button', { name: '保存并使用规范' })).toBeInViewport();
+    await editor.getByRole('button', { name: '保存并使用规范' }).click();
+    await expect(editor).toBeHidden();
+    await expect(submitDrawer.getByLabel('规格文档路径')).toHaveValue('specs/001-example/spec.md');
     await submitDrawer.getByRole('button', { name: '提交任务' }).click();
 
     // 提交成功后自动打开详情抽屉（任务编号此时已写进地址栏）；关闭抽屉回到看板观察列变化。

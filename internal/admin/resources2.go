@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"tgw/internal/crypto"
@@ -75,7 +76,14 @@ func (a *API) groupView(ctx context.Context, snap *model.Snapshot, g *model.Toke
 func (a *API) listGroups(w http.ResponseWriter, r *http.Request) {
 	snap := a.Snap.Load()
 	out := []groupView{}
+	selectableOnly := r.URL.Query().Get("selectable") == "true"
 	for _, g := range sortedGroups(snap) {
+		if selectableOnly && !slices.ContainsFunc(g.Members, func(m model.GroupMember) bool {
+			ok, _, _ := a.Health.Selectable(m.UpstreamID)
+			return ok
+		}) {
+			continue
+		}
 		out = append(out, a.groupView(r.Context(), snap, g, false))
 	}
 	writeJSON(w, http.StatusOK, out)

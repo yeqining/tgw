@@ -9,6 +9,7 @@
 import { Alert, App, Button, Checkbox, Form, Input, Modal, Select, Space, Tag, Typography } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { AcceptanceField, cleanPlan, useProjectAcceptance } from './AcceptanceFields';
+import { TaskSpecEditor } from './TaskSpecEditor';
 import { api, ApiError, errorMessage } from '../api';
 import type {
   AcceptancePlan,
@@ -78,6 +79,7 @@ function TaskSubmitForm({
   const [form] = Form.useForm<SubmitFormValues>();
   const [cwds, setCwds] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [editor, setEditor] = useState<{ cwd: string; prompt: string; criteria: string }>();
   const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -93,6 +95,28 @@ function TaskSubmitForm({
   const { config, error } = useProjectAcceptance(selectedProjectId);
   const enabledAgents = agents.filter((a) => a.enabled);
   const initialProject = defaultProjectId ? projects.find((p) => p.id === defaultProjectId) : undefined;
+
+  const openEditor = async () => {
+    try {
+      await form.validateFields(['cwd']);
+    } catch {
+      form.scrollToField('cwd', { focus: true });
+      return;
+    }
+    const values = form.getFieldsValue();
+    const plan = cleanPlan(values.acceptance ?? config?.defaultPlan);
+    const checks = config?.presets.filter((p) => plan?.checkIds?.includes(p.id)).map((p) => p.name) ?? [];
+    setEditor({
+      cwd: values.cwd.trim(),
+      prompt: values.prompt,
+      criteria: [...(plan?.criteria ?? []), ...checks].join('\n'),
+    });
+  };
+
+  const resetSpec = () => {
+    if (form.getFieldValue('specPath')) form.setFieldsValue({ specPath: '' });
+    setSubmitErr(null);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -110,6 +134,7 @@ function TaskSubmitForm({
   }, []);
 
   const handleProjectChange = (pid: number | undefined) => {
+    resetSpec();
     setAttachments([]);
     form.setFieldValue('acceptance', null);
     if (!pid) return;
@@ -201,6 +226,9 @@ function TaskSubmitForm({
         noSpec: false,
       }}
       onFinish={handleSubmit}
+      onValuesChange={(changed) => {
+        if ('cwd' in changed) resetSpec();
+      }}
     >
       {enabledAgents.length === 0 && (
         <Alert
@@ -218,6 +246,13 @@ function TaskSubmitForm({
           showIcon
           style={{ marginBottom: 16 }}
           message={submitErr.message}
+          action={
+            submitErr.code === 'spec_missing' ? (
+              <Button size="small" onClick={openEditor}>
+                新建 SPEC
+              </Button>
+            ) : undefined
+          }
           description={
             submitErr.guide ? (
               <pre
@@ -288,7 +323,15 @@ function TaskSubmitForm({
           </Typography.Text>
           <Space size={6} wrap>
             {cwds.map((dir) => (
-              <Button key={dir} size="small" className="mono" onClick={() => form.setFieldValue('cwd', dir)}>
+              <Button
+                key={dir}
+                size="small"
+                className="mono"
+                onClick={() => {
+                  if (form.getFieldValue('cwd') !== dir) resetSpec();
+                  form.setFieldValue('cwd', dir);
+                }}
+              >
                 {dir}
               </Button>
             ))}
@@ -361,7 +404,14 @@ function TaskSubmitForm({
       <Form.Item
         name="specPath"
         label="规格文档路径"
-        extra="留空时服务端自动在工作目录的 specs/ 下查找唯一的 spec.md。"
+        extra={
+          <Space wrap size={4}>
+            留空时自动查找 specs/ 下唯一的 spec.md。
+            <Button size="small" type="link" onClick={openEditor} disabled={submitting}>
+              辅助编写 SPEC
+            </Button>
+          </Space>
+        }
       >
         <Input
           placeholder="可选：相对工作目录或绝对路径，如 specs/001-demo/spec.md"
@@ -374,6 +424,22 @@ function TaskSubmitForm({
       <Form.Item name="noSpec" valuePropName="checked" style={{ marginBottom: noSpec ? 12 : 20 }}>
         <Checkbox>跳过规格文档（不推荐）</Checkbox>
       </Form.Item>
+      {editor && (
+        <TaskSpecEditor
+          {...editor}
+          onClose={() => setEditor(undefined)}
+          onSave={(specPath, requirement) => {
+            form.setFieldsValue({
+              specPath,
+              noSpec: false,
+              ...(!editor.prompt.trim() && requirement.trim() ? { prompt: requirement } : {}),
+            });
+            setSubmitErr(null);
+            setEditor(undefined);
+            message.success('已保存规范并填入路径，请核对后提交任务');
+          }}
+        />
+      )}
 
       {noSpec && (
         <Alert

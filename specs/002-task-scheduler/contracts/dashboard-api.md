@@ -24,6 +24,8 @@
 | `POST /api/tasks` | 提交任务（命令行与看板共用） |
 | `GET /api/tasks` | 列表，支持筛选与分页 |
 | `GET /api/tasks/{id}` | 任务详情（含执行列表、事件历史、最近输出） |
+| `POST /api/tasks/spec/draft` | 看板会话内用指定组起草或修订。请求 `{groupId, requirement, constraints?, acceptance?, draft?, feedback?}`，文本字段为字符串，200 返回 `{content}`。不落盘，不创建任务。参数或组无效 422，无可用成员 503，推理失败或无有效正文 502，超时 504。 |
+| `POST /api/tasks/spec/save` | 请求 `{cwd, title, content}`，在已有工作目录下新建规范。201 返回相对路径 `{specPath}`，参数或目录无效 422，目录冲突 409，写入失败 500。禁止指定目标文件或覆盖已有目录。 |
 | `POST /api/tasks/{id}/cancel` | 取消 |
 | `POST /api/tasks/{id}/pause` | 暂停 |
 | `POST /api/tasks/{id}/resume` | 继续（对 `paused` 或 `yielding` 的任务） |

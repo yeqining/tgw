@@ -1,7 +1,7 @@
 // 任务相关的接口调用（specs/002-task-scheduler/contracts/dashboard-api.md 第 1、4 节）。
 // 由 index.ts 并入 api 对象，页面只通过 api 访问后端。
 
-import { apiGet, apiPatch, apiPost } from './client';
+import { apiGet, apiPatch, apiPost, request } from './client';
 import type {
   AcceptanceAction,
   AcceptanceDecision,
@@ -40,6 +40,19 @@ export const DEFAULT_SCHEDULE_SETTINGS: ScheduleSettings = {
 };
 
 export const taskCalls = {
+  draftTaskSpec: (
+    input: {
+      groupId: number;
+      requirement: string;
+      constraints: string;
+      acceptance: string;
+      draft: string;
+      feedback: string;
+    },
+    signal: AbortSignal,
+  ) => request<{ content: string }>('POST', '/tasks/spec/draft', { body: input, signal }),
+  saveTaskSpec: (input: { cwd: string; title: string; content: string }) =>
+    apiPost<{ specPath: string }>('/tasks/spec/save', input),
   /** 任务列表：默认隐藏到达终态超过 24 小时的任务（includeFinished=true 才包含）。 */
   listTasks: (query: TaskListQuery = {}) => apiGet<Page<Task>>('/tasks', { ...query }),
   /** 任务详情：含执行记录、事件历史、完整提示词与最近一次执行的输出。 */

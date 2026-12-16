@@ -30,6 +30,17 @@ describe('调用日志页', () => {
     expect(screen.getByText('10 / 20')).toBeInTheDocument();
   });
 
+  it('无对外 Key 的 SPEC 调用显示看板来源', async () => {
+    vi.spyOn(api, 'listCalls').mockResolvedValue({
+      items: [call({ keyId: null, keyName: '看板 · SPEC 辅助编写' })],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+    });
+    renderWith('/calls', <Calls />);
+    expect(await screen.findByText('看板 · SPEC 辅助编写')).toBeInTheDocument();
+  });
+
   it('探测记录单独标明，不属于任何 Key', async () => {
     vi.spyOn(api, 'listCalls').mockResolvedValue({
       items: [call({ isProbe: true, keyId: null, keyName: '', switched: false, converted: false })],

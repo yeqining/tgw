@@ -118,7 +118,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/groups` | 列表，每项带成员及其运行状态 |
+| `GET /api/groups` | 列表，每项带成员及其运行状态。可选 `selectable=true` 时仅返回当前至少有一个成员可参与选路的组，供看板辅助编写 SPEC 使用。调用时仍重新选路并检查阈值。 |
 | `POST /api/groups` | 新增 |
 | `GET /api/groups/{id}` | 详情，含调用量、成功率、平均耗时、P95 耗时、切换次数 |
 | `PATCH /api/groups/{id}` | 修改模型名、备注、成员 |

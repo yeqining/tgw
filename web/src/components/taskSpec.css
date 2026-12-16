@@ -1,0 +1,46 @@
+.task-spec-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 24px;
+}
+.task-spec-editor section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.task-spec-editor .ant-form-item,
+.task-spec-editor .ant-alert {
+  margin-bottom: 14px;
+}
+.spec-group-picker,
+.spec-doc-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.spec-group-picker .ant-select {
+  flex: 1;
+  min-width: 0;
+}
+.spec-doc-label {
+  margin-bottom: 8px;
+  font-weight: 500;
+}
+.task-spec-editor textarea.spec-content {
+  flex: 1;
+  line-height: 1.75;
+}
+.spec-hint {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  margin: 8px 0;
+}
+@media (max-width: 720px) {
+  .task-spec-editor {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}

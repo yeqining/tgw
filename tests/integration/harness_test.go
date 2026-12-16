@@ -68,6 +68,7 @@ func New(t *testing.T) *Env {
 	engine := threshold.New(st, clock)
 	gw := gateway.New(holder, hm, engine, st, clock, nil)
 	api := admin.New(st, holder, hm, engine, clock)
+	api.DraftSpec = gw.DraftSpec
 	api.EffectiveListen = func() (string, int) { return "127.0.0.1", 8787 }
 	prober := &probe.Prober{Store: st, Snap: holder, Health: hm, Engine: engine, Clock: clock, Shoot: gw.ProbeUpstream,
 		Notify: api.NotifyCall}

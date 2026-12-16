@@ -35,6 +35,8 @@ type API struct {
 	Clock  model.Clock
 	// Probe 执行立即检测；为空时该接口返回 503。
 	Probe ProbeFunc
+	// DraftSpec 使用所选 Token 组生成规范正文。
+	DraftSpec func(context.Context, int64, string) (string, int)
 	// FetchModels 按接口地址、协议与凭据读取上游的模型列表（新增上游时使用，凭据来自表单）。
 	// 为空时该接口返回 503。
 	FetchModels func(ctx context.Context, target ModelsTarget) ([]string, error)
@@ -126,6 +128,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks", a.listTasks)
 	mux.HandleFunc("POST /api/tasks", a.createTask)
 	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
+	mux.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
+	mux.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)
 	mux.HandleFunc("GET /api/tasks/{id}", a.getTask)
 	mux.HandleFunc("GET /api/tasks/{id}/prompt", a.getTaskPrompt)
 	mux.HandleFunc("PATCH /api/tasks/{id}", a.patchTask)

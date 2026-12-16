@@ -73,6 +73,7 @@
 ### 规格文档与默认提示词
 
 - [x] **FR-127 规格引导** — 测试 `scheduler.TestSubmitSpecRequired`、`TestFindSpec`、`cli.TestFormatSpecMissing`、`cli.TestFormatSpecAmbiguous`；看板 `taskSubmitDrawer.test.tsx`「服务端返回 spec_missing 时显示 spec kit 生成指引」「服务端返回 spec_ambiguous 时列出候选路径，点选后可重新提交」
+  看板辅助起草与本地保存见 `TestTaskSpecDraftAndSave`、`TestTaskSpecRejectInvalidResponse`、`TestTaskSpecGroupBackoff`、`TestSaveTaskSpecProtectExistingDirectory`，以及「起草使用所选组和验收条件，修订失败保留编辑，保存回填后单独提交」「无可用组时可手写规范，切换工作目录清除回填路径」。
 - [x] **FR-128 无人值守提示词** — 测试 `scheduler.TestBuildPromptOrderAndDefaultPoints`、`TestBuildPromptSubagentExpansion`；演练 `TestV2DrillRealClaudeCode`（真实环境：实际发出的提示词含全部要点与规格文档，且无子 agent 字样）
 - [x] **FR-129 模板可配置** — 测试 `scheduler.TestPrepareSubmitSubagentAndTemplateIsolation`、`V2ScheduleSettings`；看板 `settings.test.tsx`「默认提示词模板支持「恢复默认」且不直接提交（T155）」
 - [x] **FR-130 提示词可核对** — 测试 `scheduler.TestBuildPromptNoSpecAndKeyMask`、`V2TaskAPINoKeyLeak`；看板 `taskDetail.test.tsx`「展示基本信息、规格修改提示、完整提示词与可刷新的最近输出」

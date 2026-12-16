@@ -103,6 +103,7 @@ func run() int {
 	engine := threshold.New(st, clock)
 	gw := gateway.New(holder, hm, engine, st, clock, nil)
 	api := admin.New(st, holder, hm, engine, clock)
+	api.DraftSpec = gw.DraftSpec
 	api.Version = Version
 	api.Layout = layout
 	api.RAG = admin.NewRAGService(st, nil, func() string { return layout.RAGDir })

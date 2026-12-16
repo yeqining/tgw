@@ -191,6 +191,8 @@ calls：
 | input_tokens / output_tokens | INTEGER | 上游返回的用量；取不到时为空 |
 | is_probe | INTEGER | 1 表示这是探测请求 |
 
+看板辅助编写 SPEC 的调用沿用普通组调用记录、上游阈值和统计。由看板会话授权，`key_id` 为空，`key_name` 标为「看板 · SPEC 辅助编写」，不借用 agent 或对外 Key 的额度，不记录需求与正文。
+
 探测也是一条 `calls` 记录：`key_id` 为空，不对应任何对外 Key；`model_name` 写成 `(探测) <上游名称>`，
 因为它不属于任何 token group，这样在统计与调用日志里不会和真正的模型混在一起；`call_attempts` 里是那一次探测请求。
 上游的阈值已达到上限时探测不会发出，`call_attempts` 为空、`outcome` 是 `rejected_threshold`。

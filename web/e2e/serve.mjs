@@ -29,6 +29,7 @@ if (!existsSync(binary)) {
 // 每次都从空目录开始：测试会从零配置，结束后也不留下任何数据。
 rmSync(e2eRoot, { recursive: true, force: true });
 mkdirSync(dataDir, { recursive: true });
+mkdirSync(resolve(e2eRoot, 'spec-assist'), { recursive: true });
 mkdirSync(resolve(workdir, 'specs', '001-e2e'), { recursive: true });
 writeFileSync(resolve(workdir, 'specs', '001-e2e', 'spec.md'), '# E2E Task Spec\n', 'utf8');
 

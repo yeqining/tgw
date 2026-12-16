@@ -151,7 +151,7 @@ export const api = {
   fetchUpstreamModels: (query: UpstreamModelsQuery) => apiPost<UpstreamModelsResult>('/upstreams/models', query),
 
   // 模型（token group）
-  listGroups: () => apiGet<TokenGroup[]>('/groups'),
+  listGroups: (query?: { selectable: boolean }) => apiGet<TokenGroup[]>('/groups', query),
   getGroup: (id: number) => apiGet<TokenGroup>(`/groups/${id}`),
   createGroup: (input: GroupInput) => apiPost<TokenGroup>('/groups', input),
   patchGroup: (id: number, input: GroupInput) => apiPatch<TokenGroup>(`/groups/${id}`, input),

@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../../api';
-import { agent, codexAgent, project, task, taskAttachment } from '../../test/fixtures';
+import { agent, codexAgent, group, project, task, taskAttachment } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import { TaskSubmitDrawer } from '../TaskSubmitDrawer';
 
@@ -10,6 +10,77 @@ describe('创建任务抽屉（T154）', () => {
     vi.restoreAllMocks();
     vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({ presets: [], version: 0, defaultPlan: null });
     vi.spyOn(api, 'listTaskCwds').mockResolvedValue({ items: ['D:\\code\\demo', 'D:\\code\\TGW'] });
+  });
+
+  it('起草使用所选组和验收条件，修订失败保留编辑，保存回填后单独提交', async () => {
+    vi.spyOn(api, 'listGroups').mockResolvedValue([group()]);
+    const draft = vi
+      .spyOn(api, 'draftTaskSpec')
+      .mockResolvedValueOnce({ content: '# 初稿' })
+      .mockRejectedValueOnce(new Error('暂时不可用'));
+    const specPath = 'specs/001-报表/spec.md';
+    const save = vi.spyOn(api, 'saveTaskSpec').mockResolvedValue({ specPath });
+    const submit = vi.spyOn(api, 'submitTask').mockResolvedValue(task());
+    renderWith('/tasks', <TaskSubmitDrawer open agents={[agent()]} onClose={vi.fn()} onCreated={vi.fn()} />);
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'D:\\code\\demo' }));
+    fireEvent.change(within(dialog).getByLabelText('任务描述'), { target: { value: '报表' } });
+    fireEvent.click(within(dialog).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(dialog).getByLabelText('人工验收标准'), { target: { value: '保留公式' } });
+    fireEvent.click(within(dialog).getByLabelText(/跳过规格文档/));
+    fireEvent.click(within(dialog).getByText('辅助编写 SPEC'));
+    const editor = within((await screen.findByLabelText('需求描述')).closest<HTMLElement>('[role="dialog"]')!);
+    expect(editor.getByLabelText('规格验收标准')).toHaveValue('保留公式');
+    expect(draft).not.toHaveBeenCalled();
+    fireEvent.mouseDown(editor.getByLabelText('Token 组'));
+    fireEvent.click(await screen.findByTitle('coding-standard'));
+    expect(api.listGroups).toHaveBeenCalledWith({ selectable: true });
+    fireEvent.click(editor.getByText('生成草稿'));
+    expect(await editor.findByDisplayValue('# 初稿')).toBeEnabled();
+    expect(draft).toHaveBeenCalledWith(
+      expect.objectContaining({ groupId: 7, requirement: '报表', acceptance: '保留公式' }),
+      expect.any(AbortSignal),
+    );
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.change(editor.getByLabelText(/SPEC 正文/), { target: { value: '# 已审阅' } });
+    fireEvent.change(editor.getByLabelText('修订意见'), { target: { value: '加上异常场景' } });
+    fireEvent.click(editor.getByText('按意见修订'));
+    expect(await editor.findByText('暂时不可用')).toBeInTheDocument();
+    expect(draft).toHaveBeenLastCalledWith(
+      expect.objectContaining({ draft: '# 已审阅', feedback: '加上异常场景' }),
+      expect.any(AbortSignal),
+    );
+    draft.mockImplementationOnce(
+      (_input, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    fireEvent.click(editor.getByText('按意见修订'));
+    fireEvent.click(await editor.findByText('停止生成'));
+    await waitFor(() => expect(editor.getByLabelText(/SPEC 正文/)).toBeEnabled());
+    expect(editor.getByLabelText('修订意见')).toHaveValue('加上异常场景');
+    fireEvent.click(editor.getByText('保存并使用规范'));
+    await waitFor(() => expect(within(dialog).getByLabelText('规格文档路径')).toHaveValue(specPath));
+    expect(save).toHaveBeenCalledWith({ title: '报表', cwd: 'D:\\code\\demo', content: '# 已审阅' });
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '提交任务' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledWith(expect.objectContaining({ noSpec: false, specPath })));
+  });
+
+  it('无可用组时可手写规范，切换工作目录清除回填路径', async () => {
+    vi.spyOn(api, 'listGroups').mockResolvedValue([]);
+    vi.spyOn(api, 'saveTaskSpec').mockResolvedValue({ specPath: 'specs/001-demo/spec.md' });
+    renderWith('/tasks', <TaskSubmitDrawer open agents={[]} onClose={vi.fn()} onCreated={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'D:\\code\\demo' }));
+    fireEvent.click(screen.getByText('辅助编写 SPEC'));
+    expect(await screen.findByText(/暂无可用组/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('规范目录标题'), { target: { value: 'demo' } });
+    fireEvent.change(screen.getByLabelText(/SPEC 正文/), { target: { value: '# 手写' } });
+    fireEvent.click(screen.getByText('保存并使用规范'));
+    expect(await screen.findByDisplayValue('specs/001-demo/spec.md')).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'D:\\code\\TGW' }));
+    expect(screen.getByLabelText('规格文档路径')).toHaveValue('');
   });
 
   it('从最近使用目录点选填入工作目录，提交后触发 onCreated', async () => {

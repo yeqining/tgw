@@ -340,7 +340,7 @@ export default function Calls() {
         <div>
           <div>
             {row.keyId === null ? (
-              <Typography.Text type="secondary">{row.isProbe ? '探测' : '—'}</Typography.Text>
+              <Typography.Text type="secondary">{row.isProbe ? '探测' : row.keyName || '—'}</Typography.Text>
             ) : (
               <Typography.Link
                 onClick={(ev) => {
