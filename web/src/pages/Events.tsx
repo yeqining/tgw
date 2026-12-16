@@ -182,8 +182,9 @@ export default function Events() {
           </Typography.Text>
         }
       />
-      <Space style={{ marginBottom: 12 }} wrap>
+      <Space className="filters-bar" wrap>
         <Select
+          aria-label="事件时间范围"
           value={filters.range}
           options={RANGE_OPTIONS}
           onChange={(value: Range) => write(toConditions({ ...filters, range: value, page: 1 }))}
@@ -191,6 +192,7 @@ export default function Events() {
         />
         <Select
           allowClear
+          aria-label="全部事件类型"
           placeholder="全部事件类型"
           style={{ minWidth: 170 }}
           value={filters.type}
@@ -199,6 +201,7 @@ export default function Events() {
         />
         <Select
           allowClear
+          aria-label="全部对象类型"
           placeholder="全部对象类型"
           style={{ minWidth: 150 }}
           value={filters.objectType}
@@ -211,6 +214,7 @@ export default function Events() {
           allowClear
           showSearch
           optionFilterProp="label"
+          aria-label="事件对象"
           disabled={!pickObject}
           loading={objects.loading}
           placeholder={pickObject ? `全部${OBJECT_TYPE_LABEL[objectType]}` : '先选择对象类型'}
@@ -225,8 +229,14 @@ export default function Events() {
           </Button>
         )}
       </Space>
-      {list.error && <Typography.Text type="danger">无法读取事件：{list.error}</Typography.Text>}
+      {list.error && (
+        <Space wrap>
+          <Typography.Text type="danger">无法读取事件：{list.error}</Typography.Text>
+          <Button onClick={list.refresh}>重试</Button>
+        </Space>
+      )}
       <Table<EventItem>
+        scroll={{ x: 880 }}
         rowKey="id"
         size="small"
         columns={COLUMNS}
@@ -244,7 +254,7 @@ export default function Events() {
       />
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12 }}>
         「阈值本应拒绝」只出现在「仅观察」模式的阈值上：调用照常放行，但记下这次调用在拦截模式下会被拒绝。
-        事件的保留期与调用记录相同，在「设置」里调整。
+        事件的保留期与调用记录相同，在「系统设置」里调整。
       </Typography.Paragraph>
     </div>
   );

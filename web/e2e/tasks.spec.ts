@@ -115,6 +115,8 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     const submitDrawer = page.getByRole('dialog');
     await submitDrawer.getByLabel('工作目录').fill(workdir);
     await submitDrawer.getByLabel('任务描述').fill(taskTitle);
+    await submitDrawer.getByRole('radio', { name: '人工确认', exact: true }).check();
+    await submitDrawer.getByLabel('人工验收标准').fill('已验证暂停与继续');
     await submitDrawer.getByRole('button', { name: '提交任务' }).click();
 
     // 提交成功后自动打开详情抽屉（任务编号此时已写进地址栏）；关闭抽屉回到看板观察列变化。
@@ -133,6 +135,13 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
 
   await test.step('暂停 → 已暂停 → 继续 → 完成', async () => {
     const runningCol = page.getByRole('region', { name: '执行中' });
+    // 执行中表示进程已启动。等假 agent 报出会话再暂停，才能验证真正的会话续接。
+    await expect
+      .poll(async () => {
+        const response = await page.request.get('/api' + new URL(taskIdUrl).pathname);
+        return (await response.json()).sessionId;
+      })
+      .toBe('sess-e2e-1');
     const runningCard = runningCol.locator('.kanban-card', { hasText: taskTitle });
     await runningCard.getByRole('button', { name: named('暂停') }).click();
 
@@ -142,12 +151,12 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     const pausedCard = pausedCol.locator('.kanban-card', { hasText: taskTitle });
     await pausedCard.getByRole('button', { name: named('继续') }).click();
 
-    const doneCol = page.getByRole('region', { name: '已完成' });
+    const doneCol = page.getByRole('region', { name: '执行结束' });
     await expect(doneCol.getByText(taskTitle)).toBeVisible({ timeout: 15_000 });
   });
 
   await test.step('任务详情包含两次执行、无人值守提示词与续接输出，且无 Key 明文', async () => {
-    const doneCol = page.getByRole('region', { name: '已完成' });
+    const doneCol = page.getByRole('region', { name: '执行结束' });
     await doneCol.getByRole('button', { name: new RegExp(taskTitle) }).click();
 
     const detailDrawer = page.getByRole('dialog');
@@ -155,6 +164,14 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     await expect(detailDrawer.getByText('续接会话')).toBeVisible();
     await expect(detailDrawer.getByText(/【无人值守说明】/)).toBeVisible();
     await expect(detailDrawer.getByText(/resumed sess-e2e-1/)).toBeVisible();
+    const approve = detailDrawer.getByRole('button', { name: '确认通过' });
+    await expect(approve).toBeDisabled();
+    const criterion = detailDrawer.getByRole('checkbox', { name: '已验证暂停与继续' });
+    await criterion.click();
+    await expect(criterion).toBeChecked();
+    await expect(approve).toBeEnabled();
+    await approve.click();
+    await expect(detailDrawer.getByText('验收通过', { exact: true }).first()).toBeVisible();
     await expect(page.locator('body')).not.toContainText(keyPlaintext);
   });
 

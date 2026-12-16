@@ -26,12 +26,14 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '../api';
 import type { AgentProfile, MemoryFileInfo, ProjectDetail, Task, TaskPriority, TaskState } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { ProjectSpecTab } from '../components/ProjectSpecTab';
 import { RagManager } from '../components/RagManager';
+import { AcceptanceSettings } from '../components/AcceptanceSettings';
+import { AcceptanceBadge } from '../components/AcceptancePanel';
 import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
@@ -61,7 +63,15 @@ export default function ProjectDetailPage() {
     ['projects.changed', 'tasks.changed', 'system.changed', 'reconnected'],
   );
   const agentsRes = useResource(() => api.list(), [], ['config.changed', 'reconnected']);
-  const [activeTab, setActiveTab] = useState('specs');
+  const [params, setParams] = useSearchParams();
+  const requestedTab = params.get('tab') ?? '';
+  const activeTab = ['tasks', 'memory', 'rag', 'settings'].includes(requestedTab) ? requestedTab : 'specs';
+  const setActiveTab = (tab: string) => {
+    const next = new URLSearchParams(params);
+    if (tab === 'specs') next.delete('tab');
+    else next.set('tab', tab);
+    setParams(next, { replace: true });
+  };
 
   if (!validId) {
     return (
@@ -174,12 +184,33 @@ function ProjectTasksTab({
   const navigate = useNavigate();
   const { run, busy } = useAction();
   const [submitOpen, setSubmitOpen] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const pageNumber = Number(params.get('taskPage'));
+  const page = Number.isSafeInteger(pageNumber) && pageNumber > 0 ? pageNumber : 1;
   const tasksRes = useResource(
-    () => api.listTasks({ projectId: project.id, includeFinished: true, pageSize: 100 }),
-    [project.id],
+    () => api.listTasks({ projectId: project.id, includeFinished: true, pageSize: 20, page }),
+    [project.id, page],
     ['tasks.changed', 'reconnected'],
   );
   const items = tasksRes.data?.items ?? [];
+  // 由服务端统计整项目的验收数，不能只对当前页的 20 条记录求和。
+  const indicators = [
+    ['reviewing', '待我确认'],
+    ['issues', '未通过与异常'],
+    ['blocked', '等待前置'],
+    ['passed', '验收通过'],
+  ] as const;
+  const progress = useResource(
+    () =>
+      Promise.all(
+        indicators.map(async ([acceptance]) => {
+          const result = await api.listTasks({ projectId: project.id, acceptance, pageSize: 1 });
+          return result.total;
+        }),
+      ),
+    [project.id],
+    ['tasks.changed', 'reconnected'],
+  );
 
   const columns: ColumnsType<Task> = [
     {
@@ -187,7 +218,7 @@ function ProjectTasksTab({
       key: 'title',
       render: (_, t) => (
         <Space size={6} wrap>
-          <Link to={`/tasks/${t.id}`}>
+          <Link to={`/tasks/${t.id}?projectId=${project.id}`}>
             #{t.id} {t.title}
           </Link>
           {t.taskKind && t.taskKind !== 'normal' && (
@@ -208,7 +239,12 @@ function ProjectTasksTab({
       dataIndex: 'state',
       key: 'state',
       width: 100,
-      render: (s: TaskState) => <Tag color={TASK_STATE_COLOR[s]}>{TASK_STATE_LABEL[s]}</Tag>,
+      render: (s: TaskState, t) => (
+        <Space size={4} wrap>
+          <Tag color={TASK_STATE_COLOR[s]}>{s === 'done' ? '执行成功' : TASK_STATE_LABEL[s]}</Tag>
+          <AcceptanceBadge task={t} />
+        </Space>
+      ),
     },
     {
       title: '优先级',
@@ -242,7 +278,7 @@ function ProjectTasksTab({
       width: 180,
       render: (_, t) => (
         <Space size={4} wrap>
-          <Link to={`/tasks/${t.id}`}>详情</Link>
+          <Link to={`/tasks/${t.id}?projectId=${project.id}`}>详情</Link>
           {PAUSABLE.has(t.state) && (
             <Button
               type="link"
@@ -327,6 +363,25 @@ function ProjectTasksTab({
         </Button>
       }
     >
+      <div className="project-progress" aria-label="项目验收进度">
+        {indicators.map(([value, label], i) => (
+          <Link key={value} to={`/tasks?projectId=${project.id}&acceptance=${value}`}>
+            <span>{label}</span>
+            <strong>{progress.data?.[i] ?? '—'}</strong>
+          </Link>
+        ))}
+      </div>
+      {progress.error && (
+        <Alert
+          type="warning"
+          message="无法读取验收进度"
+          action={
+            <Button size="small" onClick={progress.refresh}>
+              重试
+            </Button>
+          }
+        />
+      )}
       {tasksRes.error && (
         <Alert
           type="error"
@@ -342,7 +397,19 @@ function ProjectTasksTab({
         loading={tasksRes.loading}
         columns={columns}
         dataSource={items}
-        pagination={items.length > 20 ? { pageSize: 20 } : false}
+        scroll={{ x: 1060 }}
+        pagination={{
+          pageSize: 20,
+          current: page,
+          total: tasksRes.data?.total ?? 0,
+          hideOnSinglePage: true,
+          showSizeChanger: false,
+          onChange: (p) => {
+            const next = new URLSearchParams(params);
+            next.set('taskPage', String(p));
+            setParams(next, { replace: true });
+          },
+        }}
         locale={{ emptyText: '该项目还没有任务；请在「规范与队列」生成并调度草稿，或点击右上角「提交项目任务」。' }}
       />
       <TaskSubmitDrawer
@@ -355,7 +422,7 @@ function ProjectTasksTab({
           setSubmitOpen(false);
           tasksRes.refresh();
           onChanged();
-          navigate(`/tasks/${created.id}`);
+          navigate(`/tasks/${created.id}?projectId=${project.id}`);
         }}
       />
     </Card>
@@ -673,6 +740,7 @@ function ProjectSettingsTab({
         </Form>
       </Card>
 
+      <AcceptanceSettings projectId={project.id} key={project.id} />
       <Card size="small" title="缓存清理与项目删除">
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <div>

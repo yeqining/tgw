@@ -247,7 +247,7 @@ export default memo(function SystemConfig() {
 
   return (
     <div>
-      <Card size="small" title="目录总览与磁盘占用">
+      <Card size="small" id="storage" title="目录总览与磁盘占用">
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
           管理 TGW 同级目录下的 .tgw 数据目录（数据库、记忆、知识库、日志）与 .tmp 运行缓存及大文件附件目录。
         </Typography.Paragraph>
@@ -329,6 +329,7 @@ export default memo(function SystemConfig() {
             </Descriptions>
 
             <Table<StorageDirView>
+              scroll={{ x: 720 }}
               rowKey="key"
               size="small"
               columns={dirColumns}
@@ -343,7 +344,7 @@ export default memo(function SystemConfig() {
       {data && (
         <Space direction="vertical" size={16} style={{ width: '100%', marginTop: 16 }}>
           {/* 卡片 2：自定义目录路径 */}
-          <Card size="small" title="自定义目录路径">
+          <Card size="small" id="paths" title="自定义目录路径">
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
               默认在程序同级目录创建隐藏目录 <code>.tgw</code> 与 <code>.tmp</code>。修改 <code>.tmp</code>{' '}
               路径保存后立即对新任务与新上传附件生效；修改 <code>.tgw</code> 路径会写入引导文件，重启 TGW
@@ -416,6 +417,7 @@ export default memo(function SystemConfig() {
           {/* 卡片 3：按项目 .tmp 缓存占用与清理 */}
           <Card
             size="small"
+            id="cleanup"
             title={`项目临时缓存与附件（.tmp 总计 ${fmtBytes(data.totalTmpBytes)}）`}
             extra={
               <Popconfirm
@@ -432,6 +434,7 @@ export default memo(function SystemConfig() {
             }
           >
             <Table<CacheRow>
+              scroll={{ x: 740 }}
               rowKey="key"
               size="small"
               columns={cacheColumns}
@@ -442,12 +445,14 @@ export default memo(function SystemConfig() {
           </Card>
 
           {/* 卡片 4：全局本地知识库（含嵌入与重排模型配置入口，FR-238、FR-246） */}
-          <RagManager
-            projectId={null}
-            showModelSettings
-            title="全局本地知识库（.tgw/rag/global）"
-            hint="所有项目共享的通用文档、架构规范与排障手册；项目内检索知识库时默认同时匹配这里的内容。"
-          />
+          <section id="knowledge">
+            <RagManager
+              projectId={null}
+              showModelSettings
+              title="全局本地知识库（.tgw/rag/global）"
+              hint="所有项目共享的通用文档、架构规范与排障手册；项目内检索知识库时默认同时匹配这里的内容。"
+            />
+          </section>
         </Space>
       )}
     </div>

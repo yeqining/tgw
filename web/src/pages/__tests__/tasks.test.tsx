@@ -16,6 +16,22 @@ describe('任务看板页（T152、T162）', () => {
     vi.spyOn(api, 'listTaskCwds').mockResolvedValue({ items: ['D:\\code\\demo'] });
   });
 
+  it('查看第 201 条任务并关闭详情后保留待办筛选与页码', async () => {
+    const t = task({ id: 201, title: '复核任务', state: 'done' });
+    vi.spyOn(api, 'getTask').mockResolvedValue(taskDetail(t));
+    const list = vi.spyOn(api, 'listTasks').mockResolvedValue({ pageSize: 50, page: 5, total: 201, items: [t] });
+    renderWith('/tasks?projectId=9&acceptance=reviewing&page=5', <Tasks />);
+    fireEvent.click(await screen.findByRole('button', { name: /复核任务/ }));
+    expect(list).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 9, acceptance: 'reviewing', page: 5, pageSize: 50 }),
+    );
+    expect(screen.getByTestId('location')).toHaveTextContent('/tasks/201?projectId=9&acceptance=reviewing&page=5');
+    fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
+    expect(screen.getByTestId('location')).toHaveTextContent('/tasks?projectId=9&acceptance=reviewing&page=5');
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选' }));
+    expect(screen.getByTestId('location').textContent).toBe('/tasks');
+  });
+
   it('按八列分列展示任务卡片，包含优先级、agent、时长、token、重试次数与无规格标识', async () => {
     const now = T0 + 185_000;
     vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -64,8 +80,11 @@ describe('任务看板页（T152、T162）', () => {
 
     renderWith('/tasks', <Tasks />);
 
+    await screen.findByRole('region', { name: '失败' });
+    expect(screen.queryByRole('region', { name: '已暂停' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('switch', { name: '显示全部八列' }));
     // 八列全部出现
-    for (const colName of ['排队中', '执行中', '等待额度', '让路中', '已暂停', '已完成', '失败', '已取消']) {
+    for (const colName of ['排队中', '执行中', '等待额度', '让路中', '已暂停', '执行结束', '失败', '已取消']) {
       expect(await screen.findByRole('region', { name: colName })).toBeInTheDocument();
     }
 
@@ -196,6 +215,8 @@ describe('任务看板页（T152、T162）', () => {
     const submitDrawer = await screen.findByRole('dialog');
     fireEvent.change(within(submitDrawer).getByLabelText('工作目录'), { target: { value: 'D:\\code\\demo' } });
     fireEvent.change(within(submitDrawer).getByLabelText('任务描述'), { target: { value: '刚提交的新任务' } });
+    fireEvent.click(within(submitDrawer).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(submitDrawer).getByLabelText('人工验收标准'), { target: { value: '验证运行结果' } });
     fireEvent.click(within(submitDrawer).getByRole('button', { name: '提交任务' }));
 
     // 详情抽屉自动打开并显示新任务
@@ -250,7 +271,7 @@ describe('任务看板页（T152、T162）', () => {
 
     renderWith('/tasks/abc', <Tasks />);
 
-    expect(await screen.findByRole('region', { name: '排队中' })).toBeInTheDocument();
+    expect(await screen.findByText('暂无近期任务')).toBeInTheDocument();
     expect(screen.queryByText(/^任务 #/)).not.toBeInTheDocument();
     expect(getSpy).not.toHaveBeenCalled();
   });

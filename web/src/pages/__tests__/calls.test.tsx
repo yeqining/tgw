@@ -93,6 +93,21 @@ describe('调用日志页', () => {
     expect(screen.getByText('没有发起尝试（请求在网关内被拒绝或取消）')).toBeInTheDocument();
   });
 
+  it('从任务执行查看全部时间的调用，执行编号可以单独清除', async () => {
+    vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 });
+    renderWith('/calls?taskRunId=run-42&keyId=3&range=all', <Calls />);
+    expect(await screen.findByText('执行编号 run-42')).toBeInTheDocument();
+    expect(api.listCalls).toHaveBeenCalledWith(
+      expect.objectContaining({ taskRunId: 'run-42', from: undefined, keyId: 3 }),
+    );
+    fireEvent.click(screen.getByText('执行编号 run-42').querySelector('.ant-tag-close-icon')!);
+    await waitFor(() =>
+      expect(api.listCalls).toHaveBeenLastCalledWith(
+        expect.objectContaining({ taskRunId: undefined, from: undefined, keyId: 3 }),
+      ),
+    );
+  });
+
   it('筛选条件来自地址栏并原样传给接口', async () => {
     vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 });
 

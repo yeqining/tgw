@@ -19,14 +19,50 @@ export function TrendChart({ data, height = 220 }: Props) {
   return (
     <ResponsiveContainer width="100%" height={height}>
       <ComposedChart data={rows} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" vertical={false} />
-        <XAxis dataKey="label" minTickGap={32} />
-        <YAxis allowDecimals={false} />
-        <Tooltip />
-        <Legend />
-        <Bar name="请求" dataKey="requests" fill="#1677ff" />
-        <Line name="成功" type="monotone" dataKey="success" stroke="#389e0b" dot={false} />
-        <Line name="失败" type="monotone" dataKey="failed" stroke="#cf1322" dot={false} />
+        <CartesianGrid stroke="#e1e9f0" strokeDasharray="3 3" vertical={false} />
+        <XAxis
+          dataKey="label"
+          minTickGap={32}
+          tick={{ fill: '#597088', fontSize: 11 }}
+          axisLine={false}
+          tickLine={false}
+          tickMargin={8}
+        />
+        <YAxis
+          allowDecimals={false}
+          tick={{ fill: '#597088', fontSize: 11 }}
+          width={44}
+          tickLine={false}
+          axisLine={false}
+        />
+        <Tooltip cursor={{ fill: '#eff5fc' }} contentStyle={{ borderColor: '#dae5f0', borderRadius: 9 }} />
+        <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 12, paddingTop: 10 }} />
+        <Bar
+          name="请求"
+          dataKey="requests"
+          fill="#7cafe4"
+          maxBarSize={34}
+          radius={[3, 3, 0, 0]}
+          isAnimationActive={false}
+        />
+        <Line
+          name="成功"
+          type="monotone"
+          dataKey="success"
+          stroke="#07816b"
+          strokeWidth={2}
+          isAnimationActive={false}
+          dot={false}
+        />
+        <Line
+          name="失败"
+          type="monotone"
+          dataKey="failed"
+          stroke="#d25552"
+          strokeWidth={2}
+          isAnimationActive={false}
+          dot={false}
+        />
         {hasOther && (
           <Line name="拒绝/取消" type="monotone" dataKey="other" stroke="#faad14" strokeDasharray="4 4" dot={false} />
         )}

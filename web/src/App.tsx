@@ -1,6 +1,22 @@
 // 应用外壳：左侧菜单、顶部状态条、各页面路由。
 
-import { Alert, App as AntApp, ConfigProvider, Layout, Menu, Tag, Typography } from 'antd';
+import { Alert, App as AntApp, Button, ConfigProvider, Drawer, Grid, Layout, Menu, Tag } from 'antd';
+import {
+  ApartmentOutlined,
+  ApiOutlined,
+  BarsOutlined,
+  CheckSquareOutlined,
+  CloudServerOutlined,
+  ControlOutlined,
+  DashboardOutlined,
+  FolderOpenOutlined,
+  HistoryOutlined,
+  KeyOutlined,
+  MenuOutlined,
+  RobotOutlined,
+  SettingOutlined,
+} from '@ant-design/icons';
+import { useEffect, useState } from 'react';
 import zhCN from 'antd/locale/zh_CN';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { api } from './api';
@@ -21,20 +37,40 @@ import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
 import './styles.css';
 
-const MENU = [
-  { key: '/', label: '总览' },
-  { key: '/projects', label: '项目' },
-  { key: '/tasks', label: '任务' },
-  { key: '/agents', label: 'agent' },
-  { key: '/groups', label: 'Token组' },
-  { key: '/upstreams', label: '上游' },
-  { key: '/keys', label: '对外 Key' },
-  { key: '/thresholds', label: '阈值' },
-  { key: '/calls', label: '调用日志' },
-  { key: '/events', label: '事件' },
-  // FR-237：原「设置」与「系统配置」合并为「系统设置」，/system 重定向到这里。
-  { key: '/settings', label: '系统设置' },
+const sections = [
+  {
+    label: '工作空间',
+    items: [
+      { key: '/', label: '总览', icon: <DashboardOutlined /> },
+      { key: '/projects', label: '项目', icon: <FolderOpenOutlined /> },
+      { key: '/tasks', label: '任务', icon: <CheckSquareOutlined /> },
+      { key: '/agents', label: 'agent', icon: <RobotOutlined /> },
+    ],
+  },
+  {
+    label: '网关管理',
+    items: [
+      { key: '/upstreams', label: '上游', icon: <ApiOutlined /> },
+      { key: '/groups', label: 'Token组', icon: <ApartmentOutlined /> },
+      { key: '/keys', label: '对外 Key', icon: <KeyOutlined /> },
+      { key: '/thresholds', label: '阈值', icon: <ControlOutlined /> },
+    ],
+  },
+  {
+    label: '运行与维护',
+    items: [
+      { key: '/calls', label: '调用日志', icon: <BarsOutlined /> },
+      { key: '/events', label: '事件', icon: <HistoryOutlined /> },
+      { key: '/settings', label: '系统设置', icon: <SettingOutlined /> },
+    ],
+  },
 ];
+const MENU = sections.map(({ label, items }) => ({
+  type: 'group' as const,
+  label,
+  children: items.map(({ icon, ...entry }) => ({ ...entry, icon: <span aria-hidden="true">{icon}</span> })),
+}));
+const destinations = sections.flatMap((section) => section.items);
 
 const STREAM_STATUS: Record<string, { color: string; text: string }> = {
   idle: { color: 'default', text: '未连接' },
@@ -49,42 +85,74 @@ function Shell() {
   const stream = useStreamStatus();
   // 网关重启后会话令牌会变，重连或配置变更后重新读取会话信息与重启提示。
   const session = useResource(() => api.session(), [], ['reconnected', 'config.changed', 'system.changed']);
-  const selected = MENU.find((m) => m.key !== '/' && location.pathname.startsWith(m.key))?.key ?? '/';
+  const selected = destinations.find((m) => m.key !== '/' && location.pathname.startsWith(m.key)) ?? destinations[0];
+  const desktop = Grid.useBreakpoint().lg;
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    document.title = selected.label + ' · TGW';
+  }, [selected.label]);
+  const navigation = (
+    <nav className="site-nav" aria-label="主导航">
+      <div className="brand">
+        <img src={tgwLogoUrl} alt="" className="brand-logo" />
+        <span>TGW</span>
+      </div>
+      <Menu
+        mode="inline"
+        inlineIndent={15}
+        selectedKeys={[selected.key]}
+        items={MENU}
+        onClick={({ key }) => {
+          setOpen(false);
+          navigate(key);
+          window.scrollTo({ top: 0 });
+        }}
+      />
+    </nav>
+  );
   const status = STREAM_STATUS[stream] ?? STREAM_STATUS.idle;
   const info = session.data;
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      <Layout.Sider
-        width={176}
-        theme="light"
-        breakpoint="lg"
-        collapsedWidth={0}
-        style={{ position: 'sticky', top: 0, height: '100vh' }}
-      >
-        <div className="brand">
-          <img src={tgwLogoUrl} alt="" className="brand-logo" />
-          <span>TGW</span>
-        </div>
-        <Menu
-          mode="inline"
-          selectedKeys={[selected]}
-          items={MENU}
-          onClick={({ key }) => navigate(key)}
-          style={{ borderInlineEnd: 0 }}
-        />
-      </Layout.Sider>
+      {desktop ? (
+        <Layout.Sider className="sidebar" width={206} theme="light">
+          {navigation}
+        </Layout.Sider>
+      ) : (
+        <Drawer
+          width={248}
+          title="页面导航"
+          placement="left"
+          open={open}
+          onClose={() => setOpen(false)}
+          styles={{ body: { padding: 0 } }}
+        >
+          {navigation}
+        </Drawer>
+      )}
       <Layout>
         <header className="topbar">
-          <Typography.Text strong>Token &amp; Task Gateway</Typography.Text>
-          <Tag color={status.color}>{status.text}</Tag>
-          {info && (
-            <Typography.Text type="secondary">
-              {info.listenAddress}:{info.listenPort} · v{info.version}
-            </Typography.Text>
+          {!desktop && (
+            <Button aria-label="打开导航" type="text" icon={<MenuOutlined />} onClick={() => setOpen(true)} />
           )}
-          {info && !info.isLoopback && <Tag color="warning">监听地址不是回环地址</Tag>}
-          {session.error && <Tag color="error">网关未连接</Tag>}
+          <span className="top-name">Token &amp; Task Gateway</span>
+          {info && <span className="top-version">v{info.version}</span>}
+          <div className="top-connection">
+            {info && (
+              <span className="mono">
+                <CloudServerOutlined aria-hidden /> {info.listenAddress}:{info.listenPort}
+              </span>
+            )}
+            {info && !info.isLoopback && <Tag color="warning">监听地址不是回环地址</Tag>}
+            {session.error ? (
+              <Tag color="error">网关未连接</Tag>
+            ) : (
+              <span role="status" className={'stream-state stream-' + stream}>
+                {status.text}
+              </span>
+            )}
+          </div>
         </header>
         {info?.restartRequired && (
           <Alert
@@ -98,9 +166,7 @@ function Shell() {
             banner
           />
         )}
-        <Layout.Content
-          style={{ padding: 20, maxWidth: 1280, width: '100%', margin: '0 auto', boxSizing: 'border-box' }}
-        >
+        <Layout.Content className="site-content">
           <Routes>
             <Route path="/" element={<Overview />} />
             <Route path="/projects" element={<Projects />} />
@@ -129,7 +195,50 @@ function Shell() {
 
 export default function App() {
   return (
-    <ConfigProvider locale={zhCN}>
+    <ConfigProvider
+      locale={zhCN}
+      theme={{
+        token: {
+          colorPrimary: '#1166b1',
+          colorLink: '#1166b1',
+          colorInfo: '#1166b1',
+          colorSuccess: '#098365',
+          colorError: '#c13d42',
+          colorText: '#192d44',
+          colorTextSecondary: '#52677d',
+          colorBorder: '#d1dce7',
+          colorBorderSecondary: '#e3eaf1',
+          colorBgLayout: '#f3f6fa',
+          colorFillAlter: '#f5f8fb',
+          fontFamily: "'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif",
+          borderRadius: 7,
+          controlHeight: 34,
+        },
+        components: {
+          Menu: {
+            itemSelectedBg: '#e7f1fc',
+            itemSelectedColor: '#0c5da8',
+            itemColor: '#40556b',
+            itemHeight: 41,
+            itemBorderRadius: 8,
+            groupTitleColor: '#72849a',
+            iconSize: 17,
+          },
+          Table: {
+            headerBg: '#f6f9fc',
+            headerColor: '#455b72',
+            rowHoverBg: '#f2f8fe',
+            cellPaddingBlock: 14,
+            cellPaddingBlockSM: 11,
+            cellPaddingInlineSM: 12,
+          },
+          Card: { headerFontSizeSM: 15, headerHeightSM: 48, bodyPaddingSM: 17 },
+          Statistic: { contentFontSize: 25, titleFontSize: 13 },
+          Button: { fontWeight: 500, primaryShadow: '0 2px 3px #154b7520' },
+          Tag: { defaultBg: '#f4f7fa', defaultColor: '#485f75' },
+        },
+      }}
+    >
       <AntApp>
         <BrowserRouter>
           <Shell />

@@ -42,6 +42,7 @@ export function AgentCard({
   const enabled = agent.enabled;
   return (
     <Card
+      className="agent-tile"
       size="small"
       title={
         <Space size={8} wrap>

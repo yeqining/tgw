@@ -24,8 +24,10 @@ import {
 } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { AcceptanceField, cleanPlan, modeNames, useProjectAcceptance } from './AcceptanceFields';
 import { api, errorMessage } from '../api';
 import type {
+  AcceptancePlan,
   AgentProfile,
   ProjectDetail,
   ProjectSpec,
@@ -66,6 +68,8 @@ interface ImportSpecFormValues {
 }
 
 interface DraftFormValues {
+  acceptance?: AcceptancePlan | null;
+  dependsOn?: number[];
   title: string;
   prompt: string;
   priority: TaskPriority;
@@ -75,6 +79,9 @@ interface DraftFormValues {
 export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const { message } = App.useApp();
   const { run, busy } = useAction();
+  const { config, error: configError } = useProjectAcceptance(project.id);
+  const [dispatchIds, setDispatchIds] = useState<number[]>([]);
+  const [dispatchForm] = Form.useForm<{ acceptance?: AcceptancePlan }>();
   const enabledAgents = agents.filter((a) => a.enabled);
 
   // 选中哪条规范会话
@@ -223,6 +230,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
       title: '',
       prompt: '',
       priority: project.defaultPriority,
+      acceptance: null,
+      dependsOn: [],
       agentId: project.defaultAgentId ?? undefined,
     });
     setDraftModalOpen(true);
@@ -234,6 +243,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
       title: d.title,
       prompt: d.userPrompt,
       priority: d.priority,
+      acceptance: d.acceptance ?? null,
+      dependsOn: d.dependsOn ?? [],
       agentId: d.agentId ?? undefined,
     });
     setDraftModalOpen(true);
@@ -245,6 +256,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         if (editingDraft) {
           await api.patchProjectDraft(project.id, editingDraft.id, {
             title: values.title.trim(),
+            acceptance: cleanPlan(values.acceptance) ?? null,
+            dependsOn: values.dependsOn ?? [],
             prompt: values.prompt.trim(),
             priority: values.priority,
             agentId: values.agentId ?? null,
@@ -252,6 +265,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         } else {
           await api.createProjectDraft(project.id, {
             title: values.title.trim(),
+            acceptance: cleanPlan(values.acceptance) ?? null,
+            dependsOn: values.dependsOn ?? [],
             prompt: values.prompt.trim(),
             priority: values.priority,
             agentId: values.agentId ?? null,
@@ -300,16 +315,47 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
     reorderPendingDraft(fromIndex, toIndex);
   };
 
+  const batch = pendingDrafts.filter((d) => dispatchIds.includes(d.id));
+  const draftMap = new Map(pendingDrafts.map((d) => [d.id, d]));
+  const required = new Set<number>();
+  const visiting = new Set<number>();
+  const missing = new Set<number>();
+  let cycle: number | undefined;
+  function walk(id: number) {
+    if (visiting.has(id)) {
+      cycle = id;
+      return;
+    }
+    if (required.has(id)) return;
+    required.add(id);
+    const draft = draftMap.get(id);
+    if (!draft) {
+      missing.add(id);
+      return;
+    }
+    visiting.add(id);
+    draft.dependsOn?.forEach(walk);
+    visiting.delete(id);
+  }
+  dispatchIds.forEach(walk);
+  const extra = Array.from(required).filter((id) => !dispatchIds.includes(id) && draftMap.has(id));
+  const needsPlan = batch.some((d) => !d.acceptance);
   const handleDispatch = () => {
-    const validSelected = selectedDraftIds.filter((id) => pendingDrafts.some((d) => d.id === id));
+    setDispatchIds(selectedDraftIds.length ? selectedDraftIds : pendingDrafts.map((d) => d.id));
+  };
+  const submitBatch = ({ acceptance }: { acceptance?: AcceptancePlan }) => {
+    if (!batch.length || extra.length || missing.size || cycle) return;
     void run(async () => {
-      const res = await api.dispatchProjectDrafts(project.id, validSelected);
+      const res = await api.dispatchProjectDrafts(
+        project.id,
+        batch.map((d) => d.id),
+        needsPlan ? cleanPlan(acceptance) : undefined,
+      );
       setSelectedDraftIds([]);
+      setDispatchIds([]);
       draftsRes.refresh();
       onProjectChanged();
-      message.success(
-        `已将 ${res.items.length} 条草稿转正入队，调度器开始按项目并发上限（${project.maxConcurrent}）执行`,
-      );
+      message.success(`已将 ${res.items.length} 条草稿转正入队，项目并发上限为 ${project.maxConcurrent}`);
     });
   };
 
@@ -755,6 +801,22 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                     )}
                   </div>
 
+                  {isDraft && (
+                    <Space wrap size={6} style={{ marginTop: 6 }}>
+                      <Typography.Text type="secondary">
+                        {d.acceptance
+                          ? modeNames[d.acceptance.mode]
+                          : config?.defaultPlan
+                            ? '项目默认 · ' + modeNames[config.defaultPlan.mode]
+                            : '待指定验收方式'}
+                      </Typography.Text>
+                      {d.dependsOn?.map((id) => (
+                        <Tag key={id} color="orange">
+                          等待 {draftMap.get(id)?.title ?? '已失效的草稿 #' + id}
+                        </Tag>
+                      ))}
+                    </Space>
+                  )}
                   <Typography.Paragraph
                     type="secondary"
                     style={{ fontSize: 12, margin: '6px 0 0', whiteSpace: 'pre-wrap' }}
@@ -878,6 +940,51 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         </Form>
       </Modal>
 
+      <Modal
+        {...FORM_MODAL_PROPS}
+        title={`确认调度 · ${batch.length} 项任务`}
+        open={dispatchIds.length > 0}
+        onCancel={() => setDispatchIds([])}
+        okText="确认调度"
+        onOk={() => dispatchForm.submit()}
+        confirmLoading={busy}
+        okButtonProps={{ disabled: !batch.length || !!cycle || !!extra.length || !!missing.size }}
+      >
+        <Form form={dispatchForm} layout="vertical" preserve={false} onFinish={submitBatch}>
+          {missing.size > 0 && (
+            <Alert
+              type="error"
+              message={`草稿 ${Array.from(missing)
+                .map((id) => '#' + id)
+                .join('、')} 已失效，请更新选择或依赖`}
+            />
+          )}
+          {cycle && <Alert type="error" message={`「${draftMap.get(cycle)?.title}」存在循环依赖，请编辑前置项`} />}
+          {extra.length > 0 && (
+            <Alert
+              type="warning"
+              message={'还需加入前置任务 ' + extra.map((id) => draftMap.get(id)?.title).join('、')}
+              action={<Button onClick={() => setDispatchIds([...dispatchIds, ...extra])}>补选前置</Button>}
+            />
+          )}
+          <ol style={{ paddingInlineStart: 20 }}>
+            {batch.map((d) => (
+              <li key={d.id}>
+                <strong>{d.title}</strong> · {d.acceptance ? modeNames[d.acceptance.mode] : '使用本批方案'}
+                {!!d.dependsOn?.length && (
+                  <div>前置任务 {d.dependsOn.map((id) => draftMap.get(id)?.title ?? '#' + id).join('、')}</div>
+                )}
+              </li>
+            ))}
+          </ol>
+          {needsPlan && (
+            <>
+              <Typography.Paragraph type="secondary">本批方案只应用于尚未单独指定验收方式的草稿。</Typography.Paragraph>
+              <AcceptanceField config={config} error={configError} projectId={project.id} />
+            </>
+          )}
+        </Form>
+      </Modal>
       {/* 新增 / 编辑草稿弹窗 */}
       <Modal
         {...FORM_MODAL_PROPS}
@@ -903,8 +1010,21 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             label="任务提示词"
             rules={[{ required: true, whitespace: true, message: '请填写任务提示词' }]}
           >
-            <Input.TextArea rows={6} placeholder="说明本阶段要让 agent 完成的具体任务" />
+            <Input.TextArea rows={5} placeholder="说明本阶段要让 agent 完成的具体任务" />
           </Form.Item>
+          <Form.Item name="dependsOn" label="前置任务" extra="仅在所选任务全部通过验收后执行。调整排序不会改变依赖。">
+            <Select
+              mode="multiple"
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              placeholder="独立任务，无需等待"
+              options={pendingDrafts
+                .filter((d) => d.id !== editingDraft?.id)
+                .map((d) => ({ value: d.id, label: d.title }))}
+            />
+          </Form.Item>
+          <AcceptanceField config={config} optional projectId={project.id} error={configError} />
           <Space size={12} style={{ display: 'flex' }}>
             <Form.Item name="priority" label="优先级" style={{ width: 130 }}>
               <Select options={TASK_PRIORITY_OPTIONS} />

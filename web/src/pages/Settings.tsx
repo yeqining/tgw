@@ -301,6 +301,7 @@ function ListenSection({ form, initial }: ListenProps) {
   return (
     <Card
       size="small"
+      id="listen"
       title="监听地址与端口"
       extra={
         <Typography.Text type="secondary">
@@ -441,7 +442,7 @@ function SettingsForm({ initial, onSaved }: FormProps) {
 
       <ListenSection form={form} initial={initial} />
 
-      <Card size="small" title="健康判定的全局默认值" style={{ marginBottom: 16 }}>
+      <Card size="small" id="health" title="健康判定的全局默认值" style={{ marginBottom: 16 }}>
         {HEALTH_GROUPS.map((group, index) => (
           <div key={group.title}>
             <Divider orientation="left" plain style={{ marginTop: index === 0 ? 0 : 12, marginBottom: 12 }}>
@@ -485,7 +486,7 @@ function SettingsForm({ initial, onSaved }: FormProps) {
         ))}
       </Card>
 
-      <Card size="small" title="调度" style={{ marginBottom: 16 }}>
+      <Card size="small" id="schedule" title="调度" style={{ marginBottom: 16 }}>
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
           长任务调度器的运行参数（规格
           FR-135、FR-136）。修改并发数、提示词模板等只对之后启动或受理的任务生效，不终止已在运行的执行。
@@ -575,7 +576,7 @@ function SettingsForm({ initial, onSaved }: FormProps) {
         </Form.Item>
       </Card>
 
-      <Card size="small" title="巡检" style={{ marginBottom: 16 }}>
+      <Card size="small" id="probes" title="巡检" style={{ marginBottom: 16 }}>
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
           按固定间隔对「冷却已结束、等待试探」的成员主动发一次很小的请求，发现上游恢复就让它上架。巡检默认关闭，因为每次探测都会消耗上游额度。
         </Typography.Paragraph>
@@ -597,7 +598,7 @@ function SettingsForm({ initial, onSaved }: FormProps) {
         </Row>
       </Card>
 
-      <Card size="small" title="时区与保留期" style={{ marginBottom: 16 }}>
+      <Card size="small" id="history" title="时区与保留期" style={{ marginBottom: 16 }}>
         <Row gutter={16}>
           <Col xs={24} md={12}>
             <Form.Item
@@ -626,7 +627,7 @@ function SettingsForm({ initial, onSaved }: FormProps) {
         <Alert type="error" showIcon style={{ marginBottom: 16 }} message="保存失败" description={saveError} />
       )}
 
-      <Space wrap>
+      <Space wrap id="save-config" className="settings-save">
         <Button type="primary" htmlType="submit" loading={busy}>
           保存设置
         </Button>
@@ -644,6 +645,18 @@ function SettingsForm({ initial, onSaved }: FormProps) {
   );
 }
 
+const locations = [
+  ['listen', '监听'],
+  ['health', '健康判定'],
+  ['schedule', '调度策略'],
+  ['probes', '主动巡检'],
+  ['history', '时区与记录'],
+  ['save-config', '保存更改'],
+  ['storage', '目录与容量'],
+  ['paths', '路径设置'],
+  ['cleanup', '缓存清理'],
+  ['knowledge', '全局知识库'],
+];
 export default function Settings() {
   // 只在配置变化与重连后重新读取：调用带来的刷新不应该打断正在编辑的表单。
   const settings = useResource(() => api.getSettings(), [], ['config.changed', 'reconnected']);
@@ -652,10 +665,14 @@ export default function Settings() {
 
   return (
     <div>
-      <PageTitle
-        title="系统设置"
-        hint="除了监听地址与端口需要重启进程，其余设置保存后立即对新发起的调用生效。目录、缓存与知识库在页面下方。"
-      />
+      <PageTitle title="系统设置" hint="监听地址与端口更改后需要重启。目录、缓存与知识库可在各自分区操作。" />
+      <nav className="settings-nav" aria-label="设置分区">
+        {locations.map(([id, name]) => (
+          <a key={id} href={'#' + id}>
+            {name}
+          </a>
+        ))}
+      </nav>
       {settings.error && (
         <Alert type="error" showIcon style={{ marginBottom: 16 }} message="无法读取设置" description={settings.error} />
       )}

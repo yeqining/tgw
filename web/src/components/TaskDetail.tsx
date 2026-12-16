@@ -20,6 +20,8 @@ import {
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { Link } from 'react-router-dom';
+import { AcceptancePanel } from './AcceptancePanel';
 import { useState } from 'react';
 import { api } from '../api';
 import type { Task, TaskDetail, TaskEvent, TaskPriority, TaskRun } from '../api/types';
@@ -62,9 +64,9 @@ export function TaskDetailDrawer({ taskId, onClose, onChanged }: DrawerProps) {
       onClose={onClose}
       width={760}
       title={taskId !== null ? `任务 #${taskId}` : '任务详情'}
-      destroyOnClose
+      destroyOnHidden
     >
-      {taskId !== null && <TaskDetailBody taskId={taskId} onChanged={onChanged} />}
+      {taskId !== null && <TaskDetailBody key={taskId} taskId={taskId} onChanged={onChanged} />}
     </Drawer>
   );
 }
@@ -134,7 +136,7 @@ function TaskDetailBody({ taskId, onChanged }: { taskId: number; onChanged?: () 
       busy={busy}
       tailLines={tailLines}
       onTailLinesChange={setTailLines}
-      onRefresh={() => res.refresh()}
+      onRefresh={afterAction}
       onPause={() => handlePause(detail)}
       onResume={() => handleResume(detail)}
       onRetry={() => handleRetry(detail)}
@@ -185,6 +187,7 @@ function TaskDetailContent({
           <Typography.Text strong>#{r.seq}</Typography.Text>
           {r.isAutoRetry && <Tag color="orange">自动重试</Tag>}
           {r.resumed && <Tag>续接会话</Tag>}
+          <Link to={`/calls?taskRunId=${encodeURIComponent(r.runId)}&range=all`}>调用日志</Link>
         </Space>
       ),
     },
@@ -297,7 +300,9 @@ function TaskDetailContent({
       >
         <div>
           <Space size={6} wrap style={{ marginBottom: 4 }}>
-            <Tag color={TASK_STATE_COLOR[detail.state]}>{TASK_STATE_LABEL[detail.state]}</Tag>
+            <Tag color={TASK_STATE_COLOR[detail.state]}>
+              {detail.state === 'done' ? '执行成功' : TASK_STATE_LABEL[detail.state]}
+            </Tag>
             <Tag color={TASK_PRIORITY_COLOR[detail.priority]}>优先级：{TASK_PRIORITY_LABEL[detail.priority]}</Tag>
             {detail.effectivePriority !== detail.priority && (
               <Tag color="cyan">有效优先级：{TASK_PRIORITY_LABEL[detail.effectivePriority]}（公平性提升）</Tag>
@@ -355,6 +360,7 @@ function TaskDetailContent({
         )}
       </div>
 
+      <AcceptancePanel detail={detail} onChanged={onRefresh} />
       {/* 醒目状态横幅 */}
       {detail.noSpec && (
         <Alert
@@ -475,6 +481,7 @@ function TaskDetailContent({
         rowKey="runId"
         size="small"
         columns={runColumns}
+        scroll={{ x: 630 }}
         dataSource={detail.runs}
         pagination={false}
         locale={{ emptyText: '尚未执行' }}
@@ -488,6 +495,7 @@ function TaskDetailContent({
         rowKey={(ev) => `${ev.id}-${ev.at}`}
         size="small"
         columns={eventColumns}
+        scroll={{ x: 590 }}
         dataSource={detail.events}
         pagination={false}
         locale={{ emptyText: '暂无事件' }}

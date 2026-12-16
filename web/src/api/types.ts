@@ -525,6 +525,7 @@ export interface Call {
 }
 
 export interface CallListQuery extends Partial<TimeRange> {
+  taskRunId?: string;
   keyId?: number;
   groupId?: number;
   upstreamId?: number;
@@ -649,7 +650,70 @@ export interface TaskRunRef {
 }
 
 /** 列表里的任务对象（contracts/dashboard-api.md 1.2 节；v0.3 增加项目与规范关联字段）。 */
+export type AcceptanceMode = 'manual' | 'auto' | 'both';
+export interface AcceptancePlan {
+  mode: AcceptanceMode;
+  checkIds?: string[];
+  criteria?: string[];
+}
+
+export interface CheckPreset {
+  id: string;
+  name: string;
+  program: string;
+  args: string[];
+  timeoutSec: number;
+  report?: string;
+  disabled?: boolean;
+}
+
+export interface AcceptanceConfig {
+  presets: CheckPreset[];
+  defaultPlan: AcceptancePlan | null;
+  version: number;
+}
+
+export interface CheckResult {
+  id: string;
+  name: string;
+  status: 'passed' | 'failed' | 'error';
+  summary: string;
+  durationMs: number;
+  exitCode?: number | null;
+  startedAt?: number;
+  version?: string;
+}
+
+export type AcceptanceStatus = 'pending' | 'checking' | 'reviewing' | 'passed' | 'failed' | 'error' | 'rejected';
+
+export interface AcceptanceEvidence {
+  runId?: string;
+  round: number;
+  version: number;
+  status: AcceptanceStatus;
+  reason: string;
+  results?: CheckResult[];
+  digest?: string;
+}
+
+export interface TaskAcceptance extends AcceptanceEvidence {
+  plan: AcceptancePlan;
+  source: string;
+}
+
+export type AcceptanceAction = 'approve' | 'reject' | 'rerun' | 'review' | 'redeliver' | 'rework';
+export interface AcceptanceDecision {
+  version: number;
+  requestId: string;
+  reason?: string;
+  checked?: number[];
+}
+export type AcceptanceFilter = 'reviewing' | 'issues' | 'blocked' | 'passed' | 'checking';
+
 export interface Task {
+  blockedBy?: number[];
+  acceptance?: TaskAcceptance;
+
   id: number;
   title: string;
   cwd: string;
@@ -716,6 +780,7 @@ export interface TaskEvent {
 
 /** 任务详情（GET /api/tasks/{id}）。 */
 export interface TaskDetail extends Task {
+  acceptanceHistory?: (AcceptanceEvidence & { at: number })[];
   userPrompt: string;
   fullPrompt: string;
   runs: TaskRun[];
@@ -725,6 +790,7 @@ export interface TaskDetail extends Task {
 
 /** 提交任务（POST /api/tasks）。 */
 export interface TaskSubmitInput {
+  acceptance?: AcceptancePlan;
   cwd: string;
   prompt: string;
   priority?: TaskPriority;
@@ -738,6 +804,7 @@ export interface TaskSubmitInput {
 
 /** 任务列表筛选（GET /api/tasks）。 */
 export interface TaskListQuery {
+  acceptance?: AcceptanceFilter;
   state?: TaskState | TaskState[];
   priority?: TaskPriority | TaskPriority[];
   agentId?: number | number[];
@@ -882,6 +949,8 @@ export interface ReviseSpecInput {
 }
 
 export interface TaskDraft {
+  acceptance?: AcceptancePlan | null;
+  dependsOn?: number[];
   id: number;
   projectId: number;
   specSessionId: number | null;
@@ -899,6 +968,8 @@ export interface TaskDraft {
 }
 
 export interface CreateDraftInput {
+  acceptance?: AcceptancePlan | null;
+  dependsOn?: number[];
   title: string;
   prompt?: string;
   userPrompt?: string;
@@ -910,6 +981,8 @@ export interface CreateDraftInput {
 }
 
 export interface PatchDraftInput {
+  acceptance?: AcceptancePlan | null;
+  dependsOn?: number[];
   title?: string;
   prompt?: string;
   userPrompt?: string;

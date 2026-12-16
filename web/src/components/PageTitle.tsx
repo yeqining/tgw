@@ -11,16 +11,18 @@ interface Props {
 
 export function PageTitle({ title, hint, extra }: Props) {
   return (
-    <div
-      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16, marginBottom: 16 }}
-    >
-      <div>
+    <div className="page-title">
+      <div className="page-title-copy">
         <Typography.Title level={4} style={{ marginTop: 0, marginBottom: hint ? 4 : 0 }}>
           {title}
         </Typography.Title>
         {hint && <Typography.Text type="secondary">{hint}</Typography.Text>}
       </div>
-      {extra && <Space wrap>{extra}</Space>}
+      {extra && (
+        <Space wrap className="page-actions">
+          {extra}
+        </Space>
+      )}
     </div>
   );
 }

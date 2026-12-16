@@ -77,19 +77,21 @@ function ProjectFormBody({
     setInspectErr(null);
     try {
       const res = await api.inspectProjectDir(raw);
+      // 已编辑到另一目录时，旧请求不能覆盖新输入。
+      const current = form.getFieldValue('cwd') ?? '';
+      if (current.trim() !== raw) return;
       setInspectRes(res);
-      if (res.normalizedCwd) {
-        form.setFieldValue('cwd', res.normalizedCwd);
-      }
+      const patch: Partial<FormValues> = {};
+      if (res.normalizedCwd && res.normalizedCwd !== current) patch.cwd = res.normalizedCwd;
       // 新建且项目名为空时，自动按目录名补上建议名
       const curName = (form.getFieldValue('name') ?? '').trim();
       if (!editing && !curName && res.normalizedCwd) {
         const parts = res.normalizedCwd.split(/[/\\]+/).filter(Boolean);
-        if (parts.length > 0) {
-          form.setFieldValue('name', parts[parts.length - 1]);
-        }
+        if (parts.length > 0) patch.name = parts[parts.length - 1];
       }
+      if (Object.keys(patch).length) form.setFieldsValue(patch);
     } catch (err) {
+      if ((form.getFieldValue('cwd') ?? '').trim() !== raw) return;
       setInspectErr(errorMessage(err));
       setInspectRes(null);
     } finally {
@@ -144,6 +146,12 @@ function ProjectFormBody({
               defaultPrompt: '',
             }
       }
+      onValuesChange={(changed) => {
+        if ('cwd' in changed) {
+          setInspectRes(null);
+          setInspectErr(null);
+        }
+      }}
       onFinish={handleFinish}
     >
       {saveErr && <Alert type="error" showIcon style={{ marginBottom: 16 }} message="保存失败" description={saveErr} />}
@@ -211,8 +219,8 @@ function ProjectFormBody({
         <Input.TextArea rows={2} maxLength={500} placeholder="可选：记录工程用途、技术栈或注意事项" />
       </Form.Item>
 
-      <Space size={12} style={{ display: 'flex' }} align="start">
-        <Form.Item name="defaultPriority" label="默认优先级" style={{ width: 130 }}>
+      <div className="project-run-settings">
+        <Form.Item name="defaultPriority" label="默认优先级">
           <Select options={TASK_PRIORITY_OPTIONS} />
         </Form.Item>
         <Form.Item
@@ -220,25 +228,24 @@ function ProjectFormBody({
           label="同项目并发上限"
           rules={[{ required: true, message: '请填写并发上限' }]}
           extra="默认 1（同项目串行）"
-          style={{ width: 160 }}
         >
           <InputNumber min={1} max={16} precision={0} style={{ width: '100%' }} />
         </Form.Item>
-        <Form.Item name="defaultAgentId" label="默认 agent" style={{ flex: 1 }}>
+        <Form.Item name="defaultAgentId" label="默认 agent">
           <Select
             allowClear
             placeholder="跟随全局默认"
             options={enabledAgents.map((a) => ({ value: a.id, label: `${a.name}（${a.kind}）` }))}
           />
         </Form.Item>
-      </Space>
+      </div>
 
       <Form.Item
         name="defaultPrompt"
         label="项目补充提示词（可选）"
         extra="该项目的普通任务启动时，会自动附加这段约定以及项目记忆摘要。"
       >
-        <Input.TextArea rows={4} placeholder="例如：提交前务必运行 go test ./...，接口注释使用简体中文。" />
+        <Input.TextArea rows={4} placeholder="例如：提交前运行项目测试，接口注释使用简体中文。" />
       </Form.Item>
 
       {enabledAgents.length === 0 && (

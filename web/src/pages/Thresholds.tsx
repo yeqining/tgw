@@ -32,6 +32,7 @@ import type {
   Upstream,
   WindowKind,
 } from '../api/types';
+import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { ThresholdBar } from '../components/ThresholdBar';
 import { TimeZoneSelect } from '../components/TimeZoneSelect';
@@ -543,6 +544,11 @@ export default function Thresholds() {
   const rows = (thresholds.data ?? []).filter(
     (t) => filter === null || (t.ownerType === filter.type && t.ownerId === filter.id),
   );
+  const filtered = useCollection(rows, '搜索阈值名称、对象或模式', (t) => [
+    t.name,
+    t.ownerName,
+    t.mode === 'observe' ? '仅观察' : '拦截',
+  ]);
   const filterLabel = filter
     ? `${OWNER_LABEL[filter.type]} · ${owners.find((o) => o.type === filter.type && o.id === filter.id)?.label ?? filter.id}`
     : '';
@@ -562,14 +568,14 @@ export default function Thresholds() {
           </Button>
         }
       />
-      <Space style={{ marginBottom: 12 }} wrap>
+      <Space className="filters-bar" wrap>
         <Typography.Text type="secondary">只看某个对象：</Typography.Text>
         <Select
           allowClear
           showSearch
           optionFilterProp="label"
           placeholder="全部"
-          style={{ minWidth: 280 }}
+          style={{ width: 'min(280px, 68vw)' }}
           value={filter ? ownerKey(filter) : undefined}
           onChange={(value?: string) => setFilter(value)}
           options={owners.map((o) => ({ value: ownerKey(o), label: `${OWNER_LABEL[o.type]} · ${o.label}` }))}
@@ -581,35 +587,39 @@ export default function Thresholds() {
         )}
       </Space>
       {thresholds.error && <Typography.Text type="danger">无法读取阈值：{thresholds.error}</Typography.Text>}
+      {filtered.tools}
       <Table<Threshold>
         rowKey="id"
         columns={columns}
-        dataSource={rows}
+        dataSource={filtered.matches}
         loading={thresholds.loading}
         pagination={false}
         scroll={{ x: 1240 }}
-        locale={{ emptyText: <Empty description={filter ? '这个对象上还没有阈值' : '还没有阈值'} /> }}
+        locale={{ emptyText: filtered.empty ?? <Empty description={filter ? '这个对象上还没有阈值' : '还没有阈值'} /> }}
       />
-      <Divider orientation="left" plain>
-        三种窗口语义
-      </Divider>
-      <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
-        {WINDOW_KIND_LABEL.fixed}：{WINDOW_KIND_HINT.fixed}
-      </Typography.Paragraph>
-      <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
-        {WINDOW_KIND_LABEL.sliding}：{WINDOW_KIND_HINT.sliding}
-      </Typography.Paragraph>
-      <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
-        {WINDOW_KIND_LABEL.calendar}：{WINDOW_KIND_HINT.calendar}
-      </Typography.Paragraph>
-      <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
-        计量单位「次数」：一次调用只计一次，网关内部的切换不重复计数；因组内没有可用成员而失败的调用，不占用对外 Key
-        的额度。
-      </Typography.Paragraph>
-      <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-        计量单位「流量（token）」：按窗口内上游报告的 token 用量（输入与输出之和）记账，适合按流量计费的
-        plan。用量要到响应完成后才确定，所以调用前只检查已用量是否达到上限，最后一次放行的调用可能略超上限；上游没有报告用量的调用不计入。
-      </Typography.Paragraph>
+      <details className="threshold-help">
+        <summary>如何选择时间窗口和计量单位</summary>
+        <Divider orientation="left" plain>
+          三种窗口语义
+        </Divider>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
+          {WINDOW_KIND_LABEL.fixed}：{WINDOW_KIND_HINT.fixed}
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
+          {WINDOW_KIND_LABEL.sliding}：{WINDOW_KIND_HINT.sliding}
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
+          {WINDOW_KIND_LABEL.calendar}：{WINDOW_KIND_HINT.calendar}
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
+          计量单位「次数」：一次调用只计一次，网关内部的切换不重复计数；因组内没有可用成员而失败的调用，不占用对外 Key
+          的额度。
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
+          计量单位「流量（token）」：按窗口内上游报告的 token 用量（输入与输出之和）记账，适合按流量计费的
+          plan。用量要到响应完成后才确定，所以调用前只检查已用量是否达到上限，最后一次放行的调用可能略超上限；上游没有报告用量的调用不计入。
+        </Typography.Paragraph>
+      </details>
       {draft !== undefined && (
         <ThresholdFormModal
           threshold={draft.threshold}

@@ -8,6 +8,7 @@ import { TaskSubmitDrawer } from '../TaskSubmitDrawer';
 describe('创建任务抽屉（T154）', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({ presets: [], version: 0, defaultPlan: null });
     vi.spyOn(api, 'listTaskCwds').mockResolvedValue({ items: ['D:\\code\\demo', 'D:\\code\\TGW'] });
   });
 
@@ -26,6 +27,8 @@ describe('创建任务抽屉（T154）', () => {
     fireEvent.click(await within(dialog).findByRole('button', { name: 'D:\\code\\demo' }));
     expect(within(dialog).getByLabelText('工作目录')).toHaveValue('D:\\code\\demo');
 
+    fireEvent.click(within(dialog).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(dialog).getByLabelText('人工验收标准'), { target: { value: '检查提交结果' } });
     fireEvent.change(within(dialog).getByLabelText('任务描述'), { target: { value: '补齐前端测试' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '提交任务' }));
 
@@ -34,6 +37,7 @@ describe('创建任务抽屉（T154）', () => {
         expect.objectContaining({
           cwd: 'D:\\code\\demo',
           prompt: '补齐前端测试',
+          acceptance: { mode: 'manual', criteria: ['检查提交结果'] },
           priority: 'medium',
           noSpec: false,
         }),
@@ -51,6 +55,8 @@ describe('创建任务抽屉（T154）', () => {
 
     const dialog = await screen.findByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('工作目录'), { target: { value: 'D:\\code\\demo' } });
+    fireEvent.click(within(dialog).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(dialog).getByLabelText('人工验收标准'), { target: { value: '检查提交结果' } });
     fireEvent.change(within(dialog).getByLabelText('任务描述'), { target: { value: '临时脚本修复' } });
 
     const noSpecBox = within(dialog).getByLabelText(/跳过规格文档/);
@@ -85,6 +91,8 @@ describe('创建任务抽屉（T154）', () => {
 
     const dialog = await screen.findByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('工作目录'), { target: { value: 'D:\\code\\demo' } });
+    fireEvent.click(within(dialog).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(dialog).getByLabelText('人工验收标准'), { target: { value: '检查提交结果' } });
     fireEvent.change(within(dialog).getByLabelText('任务描述'), { target: { value: '新功能' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '提交任务' }));
 
@@ -111,6 +119,8 @@ describe('创建任务抽屉（T154）', () => {
 
     const dialog = await screen.findByRole('dialog');
     fireEvent.change(within(dialog).getByLabelText('工作目录'), { target: { value: 'D:\\code\\demo' } });
+    fireEvent.click(within(dialog).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(dialog).getByLabelText('人工验收标准'), { target: { value: '检查提交结果' } });
     fireEvent.change(within(dialog).getByLabelText('任务描述'), { target: { value: '做 002 特性' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '提交任务' }));
 
@@ -161,6 +171,8 @@ describe('创建任务抽屉（T154）', () => {
     await waitFor(() => expect(uploadSpy).toHaveBeenCalledWith(4, fakeFile));
     expect(await within(dialog).findByText(/error-shot\.png/)).toBeInTheDocument();
 
+    fireEvent.click(within(dialog).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(dialog).getByLabelText('人工验收标准'), { target: { value: '检查提交结果' } });
     fireEvent.change(within(dialog).getByLabelText('任务描述'), { target: { value: '修复截图中的报错' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '提交任务' }));
 

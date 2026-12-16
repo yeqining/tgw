@@ -15,7 +15,7 @@ v0.3 引入**项目工作区、Spec Kit 三步闭环与系统目录配置**：�
 
 ## 当前阶段
 
-三个功能目录的规格、技术计划与任务清单都已成文，程序已实现：单元测试、进程内集成测试、看板的组件测试与冒烟测试、端到端的故障演练都已通过。
+当前有五个功能目录。最近一次迭代增加了任务验收、按依赖放行和全看板布局优化。
 v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项），以及 T082（把 S1 到 S12 完整走一遍并记录结果——它卡在 T079 上，
 另外 S11 里「从设置页把冷却改掉后重复 S2」当时是用接口改的设置，没有从页面操作）。
 
@@ -24,8 +24,10 @@ v0.1 的任务清单里有两条没有勾选：T079（下一段的那一项）�
 | v0.1 网关 | [`specs/001-token-gateway/`](specs/001-token-gateway/) | 12 个演练场景里 10 个通过；S9（真实 Claude Code 接入）在 2026-12-11 人工走过一遍并通过，记录在 [gateway.md](specs/001-token-gateway/checklists/gateway.md) 的「S9 实测记录」；S11 部分通过（WSL 与容器里的可达性没有验证，任务 T079）。测量结果记在 [spec.md](specs/001-token-gateway/spec.md) 的 Success Criteria 下方（「实测记录」），完整输出在 [`research/drill-2026-12-05.txt`](specs/001-token-gateway/research/drill-2026-12-05.txt)，逐个场景的结果在[需求质量清单](specs/001-token-gateway/checklists/requirements.md)的「验证结果」 |
 | v0.2 长任务调度 | [`specs/002-task-scheduler/`](specs/002-task-scheduler/) | 真实 Codex 打假上游、真实 Claude Code 与真实 Codex 打真实上游都已通过，并写成可重复运行的演练（打真实上游的那一组会消耗额度，需要手动触发），记录在 [quickstart.md](specs/002-task-scheduler/quickstart.md) 第 5、6 节；逐条的证据在[规格质量清单](specs/002-task-scheduler/checklists/requirements.md) |
 | v0.3 项目工作区与系统配置 | [`specs/003-project-workspace/`](specs/003-project-workspace/) | 单元、集成（SC-201 至 SC-208）、看板组件测试与浏览器端到端测试覆盖完整闭环；逐条证据见[规格质量清单](specs/003-project-workspace/checklists/requirements.md) |
+| 任务验收 | [004](specs/004-task-acceptance/spec.md) | 自动、人工和双重验收，受阻任务、重新交付与返工见[专项记录](specs/004-task-acceptance/checklists/requirements.md) |
+| 看板易用性 | [005](specs/005-dashboard-usability/spec.md) | 全局导航、筛选和响应式布局，Edge 覆盖桌面和窄屏入口 |
 
-仍有一项没有验证：在 WSL 或容器里的 agent 能否访问网关（任务 T079）。实现所用的机器上没有这两种环境。
+网关的 WSL 与容器可达性仍待验证（T079）。任务验收的验证范围与限制见[专项记录](specs/004-task-acceptance/checklists/requirements.md)。
 
 | 已确认事项 | 说明 |
 | --- | --- |
@@ -160,10 +162,12 @@ requires_openai_auth = false
 3. **提交任务**：在该目录下运行
 
    ```powershell
-   .\tgw.exe task submit "实现规格里的功能" --priority high --follow
+   .\tgw.exe task submit "实现规格里的功能" --priority high --acceptance manual --criteria "逐项核对规格中的验收场景" --follow
    ```
 
-   `--follow` 会一直跟着打印进度直到任务结束；不加就只打印任务编号，之后到看板的「任务」页看。
+   `--follow` 跟踪到执行结束。执行成功后仍需按提交时的方式验收。要在命令行等到验收有结论，运行 `tgw task show <id> --wait-acceptance`。仅验收通过时返回 0，待人工确认时可通过终端中的看板链接打开任务。按 Ctrl+C 只结束等待。
+
+   未选择验收方式时使用项目默认值。若无默认值，需要显式指定 `--acceptance manual` 和 `--criteria`（可重复），或用 `--acceptance auto --checks <预设ID>` 选择项目检查。多个 ID 用逗号分隔。两者都要时用 `--acceptance both` 同时提供检查与人工标准。
    其他子命令：`task list`、`task show <id>`、`task cancel|retry|pause|resume <id>`。TGW 必须正在运行，否则命令报「无法连接」并以退出码 3 结束，
    不会悄悄排队。全部选项与退出码见 [cli.md](specs/002-task-scheduler/contracts/cli.md)。
 
@@ -209,6 +213,17 @@ requires_openai_auth = false
   所以要退回 v0.1 请换回升级前的备份。
 - **对外接口不变**：v0.1 的 `/v1/chat/completions`、`/v1/messages` 行为照旧，只是多了 `/v1/responses`。
 
+## 如何验收交付
+
+1. 打开「项目 → 项目设置」配置默认验收方式。文档或设计任务可以选择人工确认，每行填写一条可核对的标准。代码任务可以登记可信的本地检查程序，逐项填写参数，再选择自动检查或双重验收。保存后提交的新任务可单独覆盖项目默认值。
+2. 在项目草稿中勾选前置任务。批量调度时预览方案，必要时点击「补选前置」。仅当前置全部验收通过，依赖它的任务才进入可执行队列。独立任务仍按原调度规则执行。
+3. 从「总览 → 任务待办」进入待确认、未通过与异常、等待前置或执行失败列表。看板默认隐藏空列，打开「显示全部八列」可切回完整布局。打开任务详情可查看验收轮次、交付版本和检查结果。
+4. 人工确认需要逐条勾选后点击「确认通过」。退回时填写原因。环境修好后可「仅重跑检查」，文件已修改时先「重新交付」，需要 agent 修改时再选「让 agent 返工」。仅返工会重新启动 agent 并可能消耗额度。
+
+自动检查从项目根目录创建临时源码副本，使用 TGW 当前用户权限。**只为可信项目登记可信程序**，不要在预设中填写凭据。副本排除依赖、缓存、构建目录和常见凭据文件。指定报告时，程序必须新生成非空报告，并用退出码表达断言结果。见[文件范围与限制](specs/004-task-acceptance/evidence.md)。
+
+升级会自动执行 SQLite 迁移 008。切换版本前停止旧实例并备份原数据，保持原来的可执行文件所在目录和数据目录参数。避免同时启动两个实例使用同一数据库。历史任务继续保留执行结果，不会被追记成已验收。
+
 ## 项目工作区与系统配置（v0.3）
 
 在 v0.2 长任务调度之上，v0.3 围绕「项目」与「目录分治」补齐日常多工程管理能力：
@@ -242,7 +257,7 @@ requires_openai_auth = false
 2. **审阅与确认**：在线预览规范原文，可提交修订意见让 agent 续接原会话修改；确认无误后点「确认规范」锁版（未确认前禁止生成待调度队列）。
 3. **草稿队列与调度**：按 `tasks.md` 的 Phase / 功能块自动拆出草稿列表，支持增删、编辑、调序与上传大文件附件到 `.tmp`，最后点「开始调度」批量转为正式任务，按项目并发上限自动执行。
 
-命令行也支持按项目提交：`tgw task submit "需求描述" --project <名称|UUID>`；省略 `--project` 时会自动按当前工作目录匹配已登记项目（支持子目录匹配）。
+已有项目默认验收方案时，可运行 `tgw task submit "需求描述" --project <名称|UUID>`；省略 `--project` 时会自动按当前工作目录匹配已登记项目（支持子目录匹配）。
 
 ### 3. 会话记忆沉淀与本地知识库（RAG）
 
@@ -304,7 +319,7 @@ requires_openai_auth = false
 
 ## 文档入口
 
-三个功能目录，各自有完整的一套文档。
+五个功能目录分别记录对应规格、设计和验证情况。
 
 **v0.1 网关**：`specs/001-token-gateway/`
 
@@ -339,10 +354,15 @@ requires_openai_auth = false
 - [任务清单](specs/003-project-workspace/tasks.md)：T201–T224 分阶段任务与完成记录。
 - [规格质量清单](specs/003-project-workspace/checklists/requirements.md)：FR-201 至 FR-236 与 SC-201 至 SC-210 逐条验证证据。
 
+**任务验收与看板迭代**
+
+- [任务验收规格](specs/004-task-acceptance/spec.md)、[接口契约](specs/004-task-acceptance/contracts/dashboard-api.md)、[验收证据](specs/004-task-acceptance/evidence.md)与[验证清单](specs/004-task-acceptance/checklists/requirements.md)。
+- [看板易用性与视觉统一](specs/005-dashboard-usability/spec.md)与[实施清单](specs/005-dashboard-usability/tasks.md)。
+
 ## 继续使用 Spec Kit
 
 项目使用 Spec Kit 1.4.0 的 Claude Code 集成：技能在 `.claude/skills/speckit-*/SKILL.md`，
-脚本在 `.specify/scripts/powershell/`。三个功能目录是 `specs/001-token-gateway`（网关）、`specs/002-task-scheduler`（长任务调度）与 `specs/003-project-workspace`（项目工作区与系统配置）；
+脚本在 `.specify/scripts/powershell/`。各功能目录见上方文档入口。
 `.specify/feature.json` 记录的是 Spec Kit 的「当前功能」，目前仍指向 001。
 改需求时从 `/speckit-specify` 或 `/speckit-clarify` 开始，规格更新后再 `/speckit-plan`、`/speckit-tasks`、`/speckit-implement`。
 

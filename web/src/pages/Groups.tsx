@@ -7,6 +7,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, rangeFromKind } from '../api';
 import type { GroupMemberInput, TokenGroup, Upstream } from '../api/types';
 import { GroupDetail } from './GroupDetail';
+import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { StateTag } from '../components/StateTag';
 import { useConfirmDelete } from '../components/ConfirmDelete';
@@ -219,6 +220,11 @@ export default function Groups() {
   const [editing, setEditing] = useState<TokenGroup | null | undefined>(undefined);
   const detail = useResource(() => (id ? api.getGroup(Number(id)) : Promise.resolve(null)), [id]);
 
+  const filtered = useCollection(groups.data ?? [], '搜索组名、成员模型或上游', (g) => [
+    g.modelName,
+    g.note,
+    ...g.members.flatMap((m) => [m.upstreamName, m.upstreamModel]),
+  ]);
   const columns: ColumnsType<TokenGroup> = [
     {
       title: 'Token组',
@@ -313,13 +319,21 @@ export default function Groups() {
         }
       />
       {groups.error && <Typography.Text type="danger">无法读取 Token组：{groups.error}</Typography.Text>}
+      {filtered.tools}
+      {upstreams.error && <Typography.Text type="danger">无法读取上游：{upstreams.error}</Typography.Text>}
+      {upstreams.data?.length === 0 && (
+        <p className="setup-hint">
+          创建 Token组需要至少一个上游。<Link to="/upstreams">前往新增上游</Link>
+        </p>
+      )}
       <Table<TokenGroup>
+        scroll={{ x: 840 }}
         rowKey="id"
         columns={columns}
-        dataSource={groups.data ?? []}
+        dataSource={filtered.matches}
         loading={groups.loading}
         pagination={false}
-        locale={{ emptyText: <Empty description="还没有 Token组" /> }}
+        locale={{ emptyText: filtered.empty ?? <Empty description="还没有 Token组" /> }}
       />
       {editing !== undefined && (
         <GroupFormModal

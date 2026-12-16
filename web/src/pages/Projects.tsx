@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, errorMessage } from '../api';
 import type { Project } from '../api/types';
+import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { ProjectFormModal } from '../components/ProjectFormModal';
 import { useResource } from '../hooks/useResource';
@@ -30,6 +31,7 @@ export default function Projects() {
 
   const projects = projectsRes.data?.items ?? [];
   const agents = agentsRes.data ?? [];
+  const projectList = useCollection(projects, '搜索项目名称、目录或描述', (p) => [p.name, p.cwd, p.description]);
   const agentNameMap = new Map(agents.map((a) => [a.id, a.name]));
 
   const openCreate = () => {
@@ -68,7 +70,7 @@ export default function Projects() {
     <div>
       <PageTitle
         title="项目"
-        hint="以本地工程目录为单位管理规范、待调度草稿队列、会话记忆、本地知识库与 .tmp 缓存；同项目默认串行执行。"
+        hint="进入项目工作台，管理规范、任务、记忆和知识库。同项目的任务默认串行执行。"
         extra={
           <Button type="primary" onClick={openCreate}>
             新建项目
@@ -86,7 +88,8 @@ export default function Projects() {
         />
       )}
 
-      {!projectsRes.loading && projects.length === 0 ? (
+      {projectList.tools}
+      {!projectsRes.loading && !projectsRes.error && projects.length === 0 ? (
         <Card>
           <Empty
             description={
@@ -105,7 +108,12 @@ export default function Projects() {
         </Card>
       ) : (
         <Row gutter={[16, 16]}>
-          {projects.map((p) => {
+          {!projectList.matches.length && projectList.empty && (
+            <Col span={24}>
+              <Card>{projectList.empty}</Card>
+            </Col>
+          )}
+          {projectList.matches.map((p) => {
             const agentLabel = p.defaultAgentId
               ? (agentNameMap.get(p.defaultAgentId) ?? `#${p.defaultAgentId}`)
               : '跟随全局默认';
@@ -113,6 +121,7 @@ export default function Projects() {
               <Col xs={24} lg={12} key={p.id}>
                 <Card
                   size="small"
+                  className="project-tile"
                   data-project-id={p.id}
                   title={
                     <Space size={8} wrap>
@@ -173,18 +182,9 @@ export default function Projects() {
                   </Space>
 
                   {/* 运行统计 */}
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
-                      gap: 8,
-                      paddingTop: 8,
-                      borderTop: '1px solid #f0f0f0',
-                      fontSize: 12,
-                    }}
-                  >
+                  <div className="project-summary">
                     <div>
-                      <Typography.Text type="secondary">任务（运行/总）</Typography.Text>
+                      <Link to={`/tasks?projectId=${p.id}`}>任务（运行/总）</Link>
                       <div>
                         <Typography.Text
                           strong={p.runningTasks > 0}

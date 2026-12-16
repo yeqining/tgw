@@ -8,13 +8,23 @@
 
 import { Alert, App, Button, Checkbox, Form, Input, Modal, Select, Space, Tag, Typography } from 'antd';
 import { useEffect, useRef, useState } from 'react';
+import { AcceptanceField, cleanPlan, useProjectAcceptance } from './AcceptanceFields';
 import { api, ApiError, errorMessage } from '../api';
-import type { AgentProfile, Project, Task, TaskAttachment, TaskPriority, TaskSubmitInput } from '../api/types';
+import type {
+  AcceptancePlan,
+  AgentProfile,
+  Project,
+  Task,
+  TaskAttachment,
+  TaskPriority,
+  TaskSubmitInput,
+} from '../api/types';
 import { fmtBytes } from '../lib/format';
 import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
 
 interface SubmitFormValues {
+  acceptance?: AcceptancePlan;
   projectId?: number;
   cwd: string;
   prompt: string;
@@ -80,6 +90,7 @@ function TaskSubmitForm({
 
   const noSpec = Form.useWatch('noSpec', form) ?? false;
   const selectedProjectId = Form.useWatch('projectId', form);
+  const { config, error } = useProjectAcceptance(selectedProjectId);
   const enabledAgents = agents.filter((a) => a.enabled);
   const initialProject = defaultProjectId ? projects.find((p) => p.id === defaultProjectId) : undefined;
 
@@ -100,6 +111,7 @@ function TaskSubmitForm({
 
   const handleProjectChange = (pid: number | undefined) => {
     setAttachments([]);
+    form.setFieldValue('acceptance', null);
     if (!pid) return;
     const proj = projects.find((p) => p.id === pid);
     if (!proj) return;
@@ -139,6 +151,7 @@ function TaskSubmitForm({
     setSubmitting(true);
     setSubmitErr(null);
     const input: TaskSubmitInput = {
+      acceptance: cleanPlan(values.acceptance),
       cwd: values.cwd.trim(),
       prompt: values.prompt,
       priority: values.priority,
@@ -291,6 +304,7 @@ function TaskSubmitForm({
         <Input.TextArea rows={5} placeholder="说明要让 agent 无人值守完成的任务内容" />
       </Form.Item>
 
+      <AcceptanceField config={config} projectId={selectedProjectId} error={error} />
       {selectedProjectId && (
         <Form.Item
           label="大文件附件（存入 .tmp 缓存目录）"
@@ -330,7 +344,7 @@ function TaskSubmitForm({
         </Form.Item>
       )}
 
-      <Space size={12} style={{ display: 'flex' }} align="start">
+      <Space size={12} wrap style={{ display: 'flex' }} align="start">
         <Form.Item name="priority" label="优先级" style={{ width: 140 }}>
           <Select options={TASK_PRIORITY_OPTIONS} />
         </Form.Item>
@@ -372,7 +386,7 @@ function TaskSubmitForm({
       )}
 
       <Space>
-        <Button type="primary" htmlType="submit" loading={submitting}>
+        <Button type="primary" htmlType="submit" loading={submitting} disabled={uploading || !enabledAgents.length}>
           提交任务
         </Button>
         <Button onClick={onClose} disabled={submitting}>

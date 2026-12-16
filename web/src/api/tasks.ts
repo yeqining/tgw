@@ -3,6 +3,8 @@
 
 import { apiGet, apiPatch, apiPost } from './client';
 import type {
+  AcceptanceAction,
+  AcceptanceDecision,
   Page,
   ScheduleSettings,
   Task,
@@ -48,7 +50,9 @@ export const taskCalls = {
   /** 最近使用过的工作目录（最多 20 个，按最近使用降序；不提供目录树浏览，FR-138）。 */
   listTaskCwds: () => apiGet<{ items: string[] }>('/tasks/cwds'),
   /** 提交任务（202 受理）。 */
-  submitTask: (input: TaskSubmitInput) => apiPost<Task>('/tasks', input),
+  submitTask: (input: TaskSubmitInput) => apiPost<Task>('/tasks', { ...input, requireAcceptance: true }),
+  decideAcceptance: (id: number, action: AcceptanceAction, decision: AcceptanceDecision) =>
+    apiPost<Task>(`/tasks/${id}/acceptance/${action}`, decision),
   /** 取消任务（任意非终态；202）。 */
   cancelTask: (id: number) => apiPost<Task>(`/tasks/${id}/cancel`),
   /** 暂停任务（queued / running / waiting_quota / yielding；202）。 */

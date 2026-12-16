@@ -4,10 +4,12 @@
 import { Alert, Button, Card, Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api, isRegistered } from '../api';
 import type { AgentFound, AgentProfile, AgentScanResult } from '../api/types';
 import { AgentCard, type TierName } from '../components/AgentCard';
 import { EnableAgentDialog, ParamsDialog, TierDialog } from '../components/AgentDialogs';
+import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
@@ -27,6 +29,12 @@ export default function Agents() {
 
   const groupList = groups.data ?? [];
   const list = agents.data ?? [];
+  const filtered = useCollection(
+    list,
+    '搜索 agent、路径或模型',
+    (a) => [a.name, a.kind, a.exePath, a.main?.modelName ?? '', a.subagent?.modelName ?? ''],
+    <span>已启用 {list.filter((a) => a.enabled).length} 台</span>,
+  );
 
   const doScan = async () => {
     setScanning(true);
@@ -114,23 +122,35 @@ export default function Agents() {
 
       {agents.error && <Typography.Text type="danger">无法读取 agent：{agents.error}</Typography.Text>}
 
-      {groupList.length === 0 && !groups.loading && (
+      {filtered.tools}
+      {groups.error && (
+        <Alert
+          type="error"
+          message="无法读取 Token组"
+          description={groups.error}
+          action={<Button onClick={groups.refresh}>重试</Button>}
+        />
+      )}
+      {groups.data && groupList.length === 0 && (
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
           message="还没有 Token组，agent 暂时不能启用"
           description="启用 agent 时要为它选定主配置使用的 token group。先到「Token组」页建一个。"
+          action={<Link to="/groups">前往 Token组</Link>}
         />
       )}
 
       <Space direction="vertical" size={12} style={{ width: '100%' }}>
-        {list.length === 0 && !agents.loading ? (
+        {list.length === 0 && !agents.loading && !agents.error ? (
           <Card size="small">
             <Typography.Text type="secondary">还没有登记 agent。点右上角的「扫描本机」开始。</Typography.Text>
           </Card>
+        ) : !filtered.matches.length ? (
+          filtered.empty
         ) : (
-          list.map((a) => (
+          filtered.matches.map((a) => (
             <AgentCard
               key={a.id}
               agent={a}
@@ -158,6 +178,7 @@ export default function Agents() {
           style={{ marginTop: 16 }}
         >
           <Table<AgentFound>
+            scroll={{ x: 660 }}
             rowKey={(row) => `${row.kind}:${row.exePath}`}
             columns={columns}
             dataSource={scan.result.found}

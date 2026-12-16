@@ -8,6 +8,7 @@ import { Link } from 'react-router-dom';
 import { api } from '../api';
 import type { CreatedKey, IssuedKey, TokenGroup } from '../api/types';
 import { KeyConnectInfo, CopyButton } from '../components/KeyConnectInfo';
+import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { ThresholdBar } from '../components/ThresholdBar';
 import { useAction } from '../hooks/useAction';
@@ -125,6 +126,12 @@ export default function Keys() {
   const [created, setCreated] = useState<CreatedKey | null>(null);
   const [connect, setConnect] = useState<IssuedKey | null>(null);
 
+  const filtered = useCollection(keys.data ?? [], '搜索 Key 名称、掩码或 Token组', (k) => [
+    k.name,
+    k.keyHint,
+    KEY_STATUS_LABEL[k.status],
+    ...k.groups.map((g) => g.modelName),
+  ]);
   const columns: ColumnsType<IssuedKey> = [
     {
       title: '名称',
@@ -263,14 +270,22 @@ export default function Keys() {
         }
       />
       {keys.error && <Typography.Text type="danger">无法读取对外 Key：{keys.error}</Typography.Text>}
+      {filtered.tools}
+      {groups.error && <Typography.Text type="danger">无法读取 Token组：{groups.error}</Typography.Text>}
+      {groups.data?.length === 0 && (
+        <p className="setup-hint">
+          签发 Key 前请先配置可绑定的模型。<Link to="/groups">前往创建 Token组</Link>
+        </p>
+      )}
       <Table<IssuedKey>
+        scroll={{ x: 900 }}
         rowKey="id"
         columns={columns}
-        dataSource={keys.data ?? []}
+        dataSource={filtered.matches}
         loading={keys.loading}
         pagination={false}
         locale={{
-          emptyText: <Typography.Text type="secondary">还没有对外 Key。先创建 Token组，再创建 Key。</Typography.Text>,
+          emptyText: filtered.empty ?? <Typography.Text type="secondary">还没有对外 Key。</Typography.Text>,
         }}
       />
       {editing !== undefined && (

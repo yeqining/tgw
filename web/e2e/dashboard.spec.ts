@@ -279,6 +279,9 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
 
     await page.getByRole('menuitem', { name: '总览', exact: true }).click();
     await expect(page.getByText('按 Token组 的调用情况')).toBeVisible();
+    await page.getByText('最近 7 天', { exact: true }).click();
+    await expect(page.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls?range=7d');
+    await page.getByText('最近 24 小时', { exact: true }).click();
     await expect(page.getByText('(模型列表)')).toBeVisible();
     await expect(page.getByText('按上游的调用情况')).toBeVisible();
 
@@ -288,6 +291,21 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     await upstreamCard.getByRole('link', { name: 'Fake A' }).click();
     await expect(page).toHaveURL(/\/calls\?upstreamId=\d+/);
   });
+});
+
+test('窄屏可打开导航、搜索上游并定位系统设置', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/upstreams');
+  const search = page.getByRole('textbox', { name: '搜索上游、模型、组名或状态' });
+  await search.fill('找不到的上游名称');
+  await expect(page.getByText('没有匹配的内容')).toBeVisible();
+  await page.getByRole('button', { name: '清除搜索' }).click();
+  await expect(page.locator('tr.ant-table-row').first()).toBeVisible();
+  await page.getByRole('button', { name: '打开导航' }).click();
+  await page.getByRole('menuitem', { name: '系统设置', exact: true }).click();
+  await expect(page.locator('#knowledge')).toBeVisible();
+  await page.getByRole('link', { name: '全局知识库', exact: true }).click();
+  await expect(page.locator('#knowledge')).toBeInViewport();
 });
 
 test('同一个上游可以用它的两个模型加入同一个 Token组（规格 FR-002）', async ({ page, request }) => {

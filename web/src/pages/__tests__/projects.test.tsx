@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../../api';
 import {
@@ -38,6 +38,41 @@ describe('项目列表页（T220 / T222）', () => {
     expect(screen.getByText('Spec Kit')).toBeInTheDocument();
     expect(screen.getByText('并发上限 1')).toBeInTheDocument();
     expect(screen.getByText('2.0 KB')).toBeInTheDocument();
+  });
+
+  it('等待探测时更换目录，旧结果不会覆盖新路径或建议名称', async () => {
+    vi.spyOn(api, 'listProjects').mockResolvedValue({ items: [] });
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const inspect = vi.spyOn(api, 'inspectProjectDir').mockImplementation(async () => {
+      await pending;
+      return {
+        exists: true,
+        isDir: true,
+        normalizedCwd: '/demo/first',
+        hasAgentsMd: true,
+        agentsMdPath: '/demo/first/AGENTS.md',
+        hasSpecify: true,
+        specs: [],
+      };
+    });
+    renderWith('/projects', <Projects />);
+    fireEvent.click(await screen.findByRole('button', { name: '新建项目' }));
+    const modal = within(await screen.findByRole('dialog'));
+    const cwd = modal.getByLabelText('本地工程目录');
+    fireEvent.change(cwd, { target: { value: '/demo/first' } });
+    fireEvent.click(modal.getByRole('button', { name: '探测目录' }));
+    expect(inspect).toHaveBeenCalledWith('/demo/first');
+    fireEvent.change(cwd, { target: { value: '/demo/second' } });
+    await act(async () => {
+      finish();
+      await pending;
+    });
+    expect(cwd).toHaveValue('/demo/second');
+    expect(modal.getByLabelText('项目名称')).toHaveValue('');
+    expect(modal.queryByText(/目录可用/)).not.toBeInTheDocument();
   });
 
   it('新建项目时可先探测本地目录并自动填入建议名后提交', async () => {
@@ -114,6 +149,7 @@ describe('项目详情工作台（T220 / T222）', () => {
     vi.restoreAllMocks();
     vi.spyOn(api, 'list').mockResolvedValue([agent()]);
     vi.spyOn(api, 'getProject').mockResolvedValue(projectDetail());
+    vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({ version: 0, presets: [], defaultPlan: null });
     vi.spyOn(api, 'getProjectSpec').mockResolvedValue(projectSpecDetail({ status: 'reviewing' }));
     vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
       items: [
@@ -171,7 +207,41 @@ describe('项目详情工作台（T220 / T222）', () => {
     await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [102, 101]));
 
     fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
-    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledWith(1, []));
+    const modal = await screen.findByRole('dialog');
+    fireEvent.click(within(modal).getByRole('radio', { name: '人工确认' }));
+    fireEvent.change(within(modal).getByLabelText('人工验收标准'), { target: { value: '审阅代码' } });
+    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
+    await waitFor(() =>
+      expect(dispatchSpy).toHaveBeenCalledWith(1, [101, 102], { mode: 'manual', criteria: ['审阅代码'] }),
+    );
+  });
+
+  it('从项目工作台第六页读取第 101 条任务，刷新后仍在任务页签', async () => {
+    const list = vi
+      .spyOn(api, 'listTasks')
+      .mockResolvedValue({ items: [task({ id: 101, title: '第六页任务' })], total: 101, page: 6, pageSize: 20 });
+    renderWith('/projects/1?tab=tasks&taskPage=6', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText(/第六页任务/)).toBeInTheDocument();
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ page: 6, pageSize: 20, projectId: 1 }));
+  });
+  it('调度选择可补齐遗漏的前置项，已有项目默认时沿用该方案', async () => {
+    vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({
+      version: 1,
+      presets: [],
+      defaultPlan: { mode: 'manual', criteria: ['审阅交付'] },
+    });
+    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
+      items: [taskDraft({ id: 1, title: '准备数据' }), taskDraft({ id: 2, title: '生成报告', dependsOn: [1] })],
+    });
+    const dispatch = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({ items: [] });
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+    fireEvent.click(await screen.findByLabelText('选择草稿 生成报告'));
+    fireEvent.click(screen.getByRole('button', { name: /开始调度所选/ }));
+    const modal = within(await screen.findByRole('dialog'));
+    expect(modal.getByRole('button', { name: '确认调度' })).toBeDisabled();
+    fireEvent.click(modal.getByRole('button', { name: '补选前置' }));
+    fireEvent.click(modal.getByRole('button', { name: '确认调度' }));
+    await waitFor(() => expect(dispatch).toHaveBeenCalledWith(1, [1, 2], undefined));
   });
 
   it('待调度草稿支持拖拽排序并调用 reorderProjectDrafts（FR-215）', async () => {

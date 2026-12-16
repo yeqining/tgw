@@ -3,11 +3,28 @@
 // 八列展示全部任务：排队中、执行中、等待额度、让路中、已暂停、已完成、失败、已取消。
 // 通过 SSE 的 tasks.changed 事件自动刷新，任务状态变化在 5 秒内反映到页面。
 
-import { Alert, App, Button, Card, Input, Popconfirm, Select, Space, Switch, Tag, Typography } from 'antd';
+import { PlusOutlined, SearchOutlined } from '@ant-design/icons';
+import { AcceptanceBadge } from '../components/AcceptancePanel';
+import {
+  Alert,
+  App,
+  Button,
+  Card,
+  Empty,
+  Input,
+  Pagination,
+  Popconfirm,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Tag,
+  Typography,
+} from 'antd';
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
-import type { Task, TaskListQuery, TaskPriority, TaskState } from '../api/types';
+import type { Task, AcceptanceFilter, TaskPriority, TaskState } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { TaskDetailDrawer } from '../components/TaskDetail';
 import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
@@ -44,11 +61,35 @@ function detailIdFromPath(pathname: string): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function projectIdFromSearch(search: string): number | undefined {
-  const raw = new URLSearchParams(search).get('projectId');
-  if (!raw) return undefined;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+const PAGE_SIZE = 50;
+const acceptanceOptions: { value: AcceptanceFilter; label: string }[] = [
+  { value: 'reviewing', label: '待我确认' },
+  { value: 'issues', label: '未通过与异常' },
+  { value: 'blocked', label: '等待前置' },
+  { value: 'checking', label: '检查中' },
+  { value: 'passed', label: '验收通过' },
+];
+function positiveId(n: number) {
+  return Number.isSafeInteger(n) && n > 0;
+}
+function parseFilters(search: string) {
+  const params = new URLSearchParams(search);
+  const states = TASK_STATE_ORDER.filter((v) => params.getAll('state').includes(v));
+  const priorities = TASK_PRIORITY_OPTIONS.map((o) => o.value).filter((v) => params.getAll('priority').includes(v));
+  const agentIds = params.getAll('agentId').map(Number).filter(positiveId);
+  const pid = Number(params.get('projectId'));
+  const n = Number(params.get('page'));
+  return {
+    q: params.get('q') ?? '',
+    state: states.length ? states : undefined,
+    priority: priorities.length ? priorities : undefined,
+    agentId: agentIds.length ? agentIds : undefined,
+    projectId: positiveId(pid) ? pid : undefined,
+    acceptance: acceptanceOptions.find((o) => o.value === params.get('acceptance'))?.value,
+    includeFinished: params.get('history') === '1',
+    page: positiveId(n) ? n : 1,
+    pageSize: PAGE_SIZE,
+  };
 }
 
 export default function Tasks() {
@@ -57,38 +98,44 @@ export default function Tasks() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  // 筛选条件
-  const [q, setQ] = useState('');
-  const [states, setStates] = useState<TaskState[]>([]);
-  const [priorities, setPriorities] = useState<TaskPriority[]>([]);
-  const [agentIds, setAgentIds] = useState<number[]>([]);
-  const [projectId, setProjectId] = useState<number | undefined>(() => projectIdFromSearch(location.search));
-  const [includeFinished, setIncludeFinished] = useState(false);
-
+  // 列表和详情共用筛选地址，避免打开详情后丢失查询条件。
+  const [params, setParams] = useSearchParams();
+  const filters = useMemo(() => parseFilters(location.search), [location.search]);
+  const {
+    q,
+    state: states,
+    priority: priorities,
+    agentId: agentIds,
+    projectId,
+    includeFinished,
+    acceptance,
+    page,
+  } = filters;
+  const allColumns = params.get('columns') === 'all';
+  const filtered = Boolean(q || states || priorities || agentIds || projectId || includeFinished || acceptance);
+  const update = (key: string, value?: string | number | string[] | number[]) => {
+    const next = new URLSearchParams(params);
+    if (key !== 'columns') next.delete('page');
+    next.delete(key);
+    for (const v of Array.isArray(value) ? value : [value]) if (v) next.append(key, String(v));
+    setParams(next, { replace: true });
+  };
+  const clear = () => setParams(allColumns ? { columns: 'all' } : {}, { replace: true });
   // 抽屉状态。详情抽屉打开哪个任务由地址栏决定（见 detailIdFromPath）。
   const detailId = detailIdFromPath(location.pathname);
-  const openDetail = (id: number) => navigate(`/tasks/${id}`);
-  const closeDetail = () => navigate('/tasks');
+  const openDetail = (id: number) => navigate(`/tasks/${id}${location.search}`);
+  const closeDetail = () => navigate(`/tasks${location.search}`, { replace: true });
   const [submitOpen, setSubmitOpen] = useState(false);
   const [pausingAll, setPausingAll] = useState(false);
 
   // 用于推进卡片上「已运行 / 已等待 / 已让路」的时长显示
   const [now, setNow] = useState(() => Date.now());
 
-  const query = useMemo<TaskListQuery>(
-    () => ({
-      q: q.trim() || undefined,
-      state: states.length > 0 ? states : undefined,
-      priority: priorities.length > 0 ? priorities : undefined,
-      agentId: agentIds.length > 0 ? agentIds : undefined,
-      projectId,
-      includeFinished,
-      pageSize: 200,
-    }),
-    [q, states, priorities, agentIds, projectId, includeFinished],
+  const tasksRes = useResource(
+    () => api.listTasks({ ...filters, q: q.trim() || undefined }),
+    [filters],
+    ['tasks.changed', 'reconnected'],
   );
-
-  const tasksRes = useResource(() => api.listTasks(query), [query], ['tasks.changed', 'reconnected']);
   const agentsRes = useResource(() => api.list(), [], ['config.changed', 'reconnected']);
   const projectsRes = useResource(
     () => api.listProjects().catch(() => ({ items: [] })),
@@ -187,7 +234,7 @@ export default function Tasks() {
     <div>
       <PageTitle
         title="任务"
-        hint="按状态分列展示全部长任务，状态变化在 5 秒内自动更新。点击卡片标题查看详情与输出。"
+        hint="点击任务标题查看执行记录与验收证据。状态变化会在 5 秒内更新。"
         extra={
           <Space size={12} wrap>
             <Space size={6}>
@@ -202,7 +249,7 @@ export default function Tasks() {
                 onChange={togglePauseAll}
               />
             </Space>
-            <Button type="primary" onClick={() => setSubmitOpen(true)}>
+            <Button type="primary" icon={<PlusOutlined aria-hidden />} onClick={() => setSubmitOpen(true)}>
               提交任务
             </Button>
           </Space>
@@ -231,84 +278,144 @@ export default function Tasks() {
 
       {/* 筛选栏 */}
       <Card size="small" style={{ marginBottom: 14 }}>
-        <Space size={10} wrap align="center">
+        <div className="task-query">
           <Input
             allowClear
+            prefix={<SearchOutlined aria-hidden />}
             placeholder="搜索标题或工作目录"
+            aria-label="搜索标题或工作目录"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
-            style={{ width: 220 }}
+            onChange={(e) => update('q', e.target.value)}
           />
           <Select<TaskState[]>
             mode="multiple"
             allowClear
+            aria-label="按状态筛选"
             placeholder="按状态筛选"
-            options={TASK_STATE_OPTIONS}
+            options={TASK_STATE_OPTIONS.map((o) => (o.value === 'done' ? { ...o, label: '执行结束' } : o))}
             value={states}
-            onChange={setStates}
-            style={{ minWidth: 160 }}
+            onChange={(v) => update('state', v)}
             maxTagCount="responsive"
           />
           <Select<TaskPriority[]>
             mode="multiple"
             allowClear
+            aria-label="按优先级筛选"
             placeholder="按优先级筛选"
             options={TASK_PRIORITY_OPTIONS}
             value={priorities}
-            onChange={setPriorities}
-            style={{ minWidth: 140 }}
+            onChange={(v) => update('priority', v)}
             maxTagCount="responsive"
           />
           <Select<number[]>
             mode="multiple"
             allowClear
+            aria-label="按 agent 筛选"
             placeholder="按 agent 筛选"
             options={agentList.map((a) => ({ value: a.id, label: a.name }))}
             value={agentIds}
-            onChange={setAgentIds}
-            style={{ minWidth: 160 }}
+            onChange={(v) => update('agentId', v)}
             maxTagCount="responsive"
           />
-          {projectList.length > 0 && (
+          {(projectList.length > 0 || projectId) && (
             <Select<number>
               allowClear
               placeholder="按项目筛选"
               aria-label="按项目筛选"
               options={projectList.map((p) => ({ value: p.id, label: p.name }))}
               value={projectId}
-              onChange={setProjectId}
-              style={{ minWidth: 160 }}
+              onChange={(v) => update('projectId', v)}
             />
           )}
-          <Space size={6}>
-            <Switch aria-label="显示已完成" checked={includeFinished} onChange={setIncludeFinished} size="small" />
-            <Typography.Text type="secondary" style={{ fontSize: 13 }}>
-              显示超过 24 小时的历史终态任务
-            </Typography.Text>
+          <Select
+            allowClear
+            placeholder="全部验收状态"
+            aria-label="按验收筛选"
+            options={acceptanceOptions}
+            value={acceptance}
+            onChange={(v) => update('acceptance', v)}
+          />
+        </div>
+        <div className="task-filter-meta">
+          <Space wrap size={16}>
+            <Space size={6}>
+              <Switch
+                aria-label="显示已完成"
+                checked={includeFinished || !!states || !!acceptance}
+                disabled={!!states || !!acceptance}
+                onChange={(v) => update('history', v ? '1' : undefined)}
+                size="small"
+              />
+              <Typography.Text type="secondary">
+                {states || acceptance ? '按状态筛选时包含全部历史' : '包含 24 小时前的历史任务'}
+              </Typography.Text>
+            </Space>
+            <Space size={6}>
+              <Switch
+                aria-label="显示全部八列"
+                size="small"
+                checked={allColumns}
+                onChange={(v) => update('columns', v ? 'all' : undefined)}
+              />
+              <Typography.Text type="secondary">显示全部八列</Typography.Text>
+            </Space>
           </Space>
-          {total > items.length && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              当前显示 {items.length} / {total} 条
-            </Typography.Text>
+          {filtered && (
+            <Button type="link" size="small" onClick={clear}>
+              清除筛选
+            </Button>
           )}
-        </Space>
+        </div>
       </Card>
 
-      {/* 八列看板 */}
+      {tasksRes.loading ? (
+        <Spin />
+      ) : (
+        <div className="task-paging">
+          <Typography.Text type="secondary">
+            共 {total} 条任务{total > PAGE_SIZE ? ' · 列计数仅含本页' : ''}
+          </Typography.Text>
+          {(total > PAGE_SIZE || page > 1) && (
+            <Pagination
+              size="small"
+              current={page}
+              pageSize={PAGE_SIZE}
+              total={total}
+              showSizeChanger={false}
+              onChange={(p) => update('page', p === 1 ? undefined : p)}
+            />
+          )}
+        </div>
+      )}
+      {!items.length && !tasksRes.loading && !tasksRes.error && !allColumns && (
+        <Card>
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={page > 1 ? '本页已没有任务' : filtered ? '没有符合筛选条件的任务' : '暂无近期任务'}
+          >
+            {page > 1 ? (
+              <Button onClick={() => update('page')}>回到第一页</Button>
+            ) : !filtered ? (
+              <Button onClick={() => update('history', '1')}>查看全部历史</Button>
+            ) : null}
+          </Empty>
+        </Card>
+      )}
+
       <div className="kanban-board">
-        {TASK_STATE_ORDER.map((state) => {
+        {TASK_STATE_ORDER.filter((state) => allColumns || byState[state].length).map((state) => {
           const colTasks = byState[state];
           return (
             <section
               key={state}
               role="region"
-              aria-label={TASK_STATE_LABEL[state]}
+              aria-label={state === 'done' ? '执行结束' : TASK_STATE_LABEL[state]}
               data-state={state}
               className="kanban-col"
             >
               <div className="kanban-col-head">
                 <Tag color={TASK_STATE_COLOR[state]} style={{ margin: 0 }}>
-                  {TASK_STATE_LABEL[state]}
+                  {state === 'done' ? '执行结束' : TASK_STATE_LABEL[state]}
                 </Tag>
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                   {colTasks.length}
@@ -389,8 +496,8 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
           textAlign: 'left',
           cursor: 'pointer',
           fontWeight: 600,
-          fontSize: 13,
-          color: '#1677ff',
+          fontSize: 14,
+          color: 'var(--ink,#143459)',
           lineHeight: 1.4,
           wordBreak: 'break-word',
         }}
@@ -400,6 +507,7 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
 
       {/* 优先级、公平性提升、项目、任务种类、无规格警告、agent */}
       <Space size={4} wrap>
+        <AcceptanceBadge task={task} />
         <Tag color={TASK_PRIORITY_COLOR[task.priority]} style={{ margin: 0 }}>
           {TASK_PRIORITY_LABEL[task.priority]}
         </Tag>
@@ -486,6 +594,11 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
           <span />
         )}
         <Space size={2} wrap>
+          {task.state === 'done' && (
+            <Button type="link" size="small" onClick={onOpen}>
+              {task.acceptance?.status === 'reviewing' ? '去确认' : task.acceptance ? '验收详情' : '查看记录'}
+            </Button>
+          )}
           {canPause && (
             <Button type="link" size="small" style={{ padding: '0 4px' }} disabled={busy} onClick={onPause}>
               暂停

@@ -23,6 +23,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errorMessage } from '../api';
 import type { ProbeResult, QuotaRuleInput, Upstream, UpstreamInput, UpstreamProtocol } from '../api/types';
+import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { StateTag } from '../components/StateTag';
 import { ThresholdBar } from '../components/ThresholdBar';
@@ -326,6 +327,14 @@ export default function Upstreams() {
 
   const openCreate = () => setEditing(null);
 
+  const filtered = useCollection(upstreams.data ?? [], '搜索上游、模型、组名或状态', (u) => [
+    u.name,
+    u.note,
+    STATE_LABEL[u.runtime.effectiveState],
+    u.runtime.needsManual ? '需人工处理' : '',
+    ...u.models,
+    ...u.groups.map((g) => g.modelName),
+  ]);
   const columns: ColumnsType<Upstream> = [
     {
       title: '名称',
@@ -545,13 +554,15 @@ export default function Upstreams() {
         }
       />
       {upstreams.error && <Typography.Text type="danger">无法读取上游：{upstreams.error}</Typography.Text>}
+      {filtered.tools}
       <Table<Upstream>
+        scroll={{ x: 1080 }}
         rowKey="id"
         columns={columns}
-        dataSource={upstreams.data ?? []}
+        dataSource={filtered.matches}
         loading={upstreams.loading}
         pagination={false}
-        locale={{ emptyText: <Empty description="还没有上游。点击「新增上游」开始。" /> }}
+        locale={{ emptyText: filtered.empty ?? <Empty description="还没有上游。点击「新增上游」开始。" /> }}
       />
       {editing !== undefined && (
         <UpstreamFormModal upstream={editing} onClose={() => setEditing(undefined)} onSaved={upstreams.refresh} />

@@ -112,7 +112,7 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
         <Link to={`/calls?groupId=${group.id}`}>查看调用日志</Link>
       </Space>
       {group.note && <Typography.Paragraph type="secondary">{group.note}</Typography.Paragraph>}
-      <Space size="large" wrap style={{ marginBottom: 12 }}>
+      <div className="group-stats">
         <Statistic title="请求数" value={stats?.requests ?? 0} />
         <Statistic title="成功率" value={stats ? fmtPercent(stats.success, stats.success + stats.failed) : '—'} />
         <Statistic title="切换次数" value={stats?.switched ?? 0} />
@@ -122,10 +122,15 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
           title="token 用量"
           value={stats ? `${fmtTokens(stats.inputTokens)} / ${fmtTokens(stats.outputTokens)}` : '—'}
         />
-      </Space>
-      <TrendChart data={series.data} />
+      </div>
+      {series.error ? (
+        <Typography.Text type="danger">无法读取调用趋势：{series.error}</Typography.Text>
+      ) : (
+        <TrendChart data={series.data} />
+      )}
       <Typography.Title level={5}>成员</Typography.Title>
       <Table<GroupMember>
+        scroll={{ x: 520 }}
         rowKey={(row) => `${row.upstreamId}\u0000${row.upstreamModel}`}
         size="small"
         pagination={false}
@@ -134,6 +139,7 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
       />
       <Typography.Title level={5}>最近事件</Typography.Title>
       <Table<EventItem>
+        scroll={{ x: 520 }}
         rowKey="id"
         size="small"
         pagination={false}

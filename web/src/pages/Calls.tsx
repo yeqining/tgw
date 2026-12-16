@@ -43,6 +43,7 @@ const REFRESH_MS = 30_000;
 
 interface Filters {
   range: Range;
+  taskRunId?: string;
   keyId?: number;
   groupId?: number;
   upstreamId?: number;
@@ -64,6 +65,7 @@ function readFilters(params: URLSearchParams): Filters {
   const probe = params.get('probe');
   return {
     range: range === '1h' || range === '24h' || range === '7d' || range === 'all' ? range : '24h',
+    taskRunId: params.get('taskRunId')?.trim() || undefined,
     keyId: id('keyId'),
     groupId: id('groupId'),
     upstreamId: id('upstreamId'),
@@ -77,6 +79,7 @@ function readFilters(params: URLSearchParams): Filters {
 function toConditions(f: Filters): Record<string, string | undefined> {
   return {
     range: f.range === '24h' ? undefined : f.range,
+    taskRunId: f.taskRunId,
     keyId: optionalId(f.keyId),
     groupId: optionalId(f.groupId),
     upstreamId: optionalId(f.upstreamId),
@@ -90,6 +93,7 @@ function toConditions(f: Filters): Record<string, string | undefined> {
 function queryOf(f: Filters): CallListQuery {
   return {
     from: f.range === 'all' ? undefined : rangeFromKind(f.range).from,
+    taskRunId: f.taskRunId,
     keyId: f.keyId,
     groupId: f.groupId,
     upstreamId: f.upstreamId,
@@ -275,6 +279,7 @@ export default function Calls() {
 
   const hasFilter =
     filters.range !== '24h' ||
+    filters.taskRunId !== undefined ||
     filters.keyId !== undefined ||
     filters.groupId !== undefined ||
     filters.upstreamId !== undefined ||
@@ -284,7 +289,7 @@ export default function Calls() {
 
   const rows = list.data?.items ?? [];
   const selectedRow = selected === null ? undefined : rows.find((c) => c.requestId === selected);
-  const selectedCall = detail.data ?? selectedRow ?? null;
+  const selectedCall = detail.data?.requestId === selected ? detail.data : (selectedRow ?? null);
 
   /** 改一个筛选条件：回到第一页，其余条件保持不变。 */
   const narrow = (patch: Partial<Filters>) => write(toConditions({ ...filters, ...patch, page: 1 }));
@@ -302,9 +307,16 @@ export default function Calls() {
         <div>
           <div>{fmtTime(row.startedAt)}</div>
           <div className="mono">
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <button
+              type="button"
+              className="request-link"
+              onClick={(event) => {
+                event.stopPropagation();
+                setSelected(row.requestId);
+              }}
+            >
               {row.requestId}
-            </Typography.Text>
+            </button>
           </div>
         </div>
       ),
@@ -414,8 +426,21 @@ export default function Calls() {
           </Typography.Text>
         }
       />
-      <Space style={{ marginBottom: 12 }} wrap>
+      <Space className="filters-bar" wrap>
+        {filters.taskRunId && (
+          <Tag
+            color="blue"
+            closable
+            onClose={(event) => {
+              event.preventDefault();
+              narrow({ taskRunId: undefined });
+            }}
+          >
+            执行编号 {filters.taskRunId}
+          </Tag>
+        )}
         <Select
+          aria-label="调用时间范围"
           value={filters.range}
           options={RANGE_OPTIONS}
           onChange={(value: Range) => narrow({ range: value })}
@@ -425,6 +450,7 @@ export default function Calls() {
           allowClear
           showSearch
           optionFilterProp="label"
+          aria-label="全部 Key"
           placeholder="全部 Key"
           style={{ minWidth: 150 }}
           value={filters.keyId}
@@ -435,6 +461,7 @@ export default function Calls() {
           allowClear
           showSearch
           optionFilterProp="label"
+          aria-label="全部模型"
           placeholder="全部模型"
           style={{ minWidth: 150 }}
           value={filters.groupId}
@@ -445,6 +472,7 @@ export default function Calls() {
           allowClear
           showSearch
           optionFilterProp="label"
+          aria-label="全部上游"
           placeholder="全部上游"
           style={{ minWidth: 150 }}
           value={filters.upstreamId}
@@ -453,6 +481,7 @@ export default function Calls() {
         />
         <Select
           allowClear
+          aria-label="全部结果"
           placeholder="全部结果"
           style={{ minWidth: 170 }}
           value={filters.outcome}
@@ -461,6 +490,7 @@ export default function Calls() {
         />
         <Select
           allowClear
+          aria-label="探测记录：全部"
           placeholder="探测记录：全部"
           style={{ minWidth: 150 }}
           value={filters.probe}
@@ -479,8 +509,14 @@ export default function Calls() {
           </Button>
         )}
       </Space>
-      {list.error && <Typography.Text type="danger">无法读取调用日志：{list.error}</Typography.Text>}
+      {list.error && (
+        <Space wrap>
+          <Typography.Text type="danger">无法读取调用日志：{list.error}</Typography.Text>
+          <Button onClick={list.refresh}>重试</Button>
+        </Space>
+      )}
       <Table<Call>
+        className="call-table"
         rowKey="requestId"
         size="small"
         columns={columns}

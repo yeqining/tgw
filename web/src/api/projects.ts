@@ -3,6 +3,8 @@
 
 import { apiDelete, apiGet, apiPatch, apiPost, apiPostForm, apiPut } from './client';
 import type {
+  AcceptancePlan,
+  AcceptanceConfig,
   CreateDraftInput,
   CreateRAGInput,
   CreateSpecInput,
@@ -32,6 +34,9 @@ import type {
 } from './types';
 
 export const projectCalls = {
+  getProjectAcceptance: (id: number) => apiGet<AcceptanceConfig>(`/projects/${id}/acceptance`),
+  putProjectAcceptance: (id: number, config: AcceptanceConfig) =>
+    apiPut<AcceptanceConfig>(`/projects/${id}/acceptance`, config),
   // 项目 CRUD 与目录探测
   listProjects: () => apiGet<{ items: Project[] }>('/projects'),
   inspectProjectDir: (cwd: string) => apiPost<ProjectInspectResult>('/projects/inspect', { cwd }),
@@ -65,8 +70,12 @@ export const projectCalls = {
     apiDelete<{ status: string }>(`/projects/${projectId}/drafts/${draftId}`),
   reorderProjectDrafts: (projectId: number, ids: number[]) =>
     apiPost<{ items: TaskDraft[] }>(`/projects/${projectId}/drafts/reorder`, { ids }),
-  dispatchProjectDrafts: (projectId: number, draftIds: number[] = []) =>
-    apiPost<{ items: Task[] }>(`/projects/${projectId}/drafts/dispatch`, { draftIds }),
+  dispatchProjectDrafts: (projectId: number, draftIds: number[] = [], acceptance?: AcceptancePlan) =>
+    apiPost<{ items: Task[] }>(`/projects/${projectId}/drafts/dispatch`, {
+      draftIds,
+      acceptance,
+      requireAcceptance: true,
+    }),
 
   // 附件（落盘在 .tmp/<uuid>/attachments/）
   listProjectAttachments: (projectId: number, query: { draftId?: number; taskId?: number } = {}) =>
