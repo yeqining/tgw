@@ -17,7 +17,11 @@ TGW 在本机运行，把多家大模型 API 接到一个地址，也能调度 C
 
 ## 快速开始
 
-以下示例使用 Windows PowerShell。准备好 Git、Go 1.26.11 或更高版本，以及带 npm 的 Node.js（推荐 22.13+ 的 22.x 或 24.x）。
+准备好 Git、Go 1.26.11 或更高版本，以及带 npm 的 Node.js（推荐 22.13+ 的 22.x 或 24.x）。按系统选择 [Windows](#windows) 或 [macOS](#macos) 的命令。已有源码时，在仓库根目录跳过前两行。
+
+### Windows
+
+在 PowerShell 中运行构建脚本。首次构建会自动安装看板依赖。
 
 ```powershell
 git clone https://github.com/yeqining/tgw.git
@@ -26,7 +30,24 @@ cd tgw
 .\tgw.exe
 ```
 
-首次构建会安装看板依赖，并将前端静态文件嵌入 `tgw.exe`。启动后保持终端打开，浏览器会自动进入[本机看板](http://127.0.0.1:8787)。已有源码时，从仓库根目录执行最后两行即可。
+### macOS
+
+在「终端」中依次构建看板和网关。Apple Silicon 和 Intel Mac 使用相同的命令，Go 默认按本机架构编译。
+
+```sh
+git clone https://github.com/yeqining/tgw.git
+cd tgw
+npm --prefix web ci
+npm --prefix web run build
+go build -ldflags '-s -w' -o ./tgw ./cmd/tgw
+./tgw
+```
+
+看板已嵌入可执行文件，下次在仓库根目录运行 `./tgw` 即可。若只想启动服务，使用 `./tgw --no-browser`。
+
+### 打开看板
+
+启动后保持终端打开。若浏览器没有自动打开，请访问[本机看板](http://127.0.0.1:8787)。在运行服务的终端按 `Ctrl+C` 可停止 TGW。
 
 > [!WARNING]
 > **看板没有登录保护。** 请保留默认的本机监听地址。能打开看板的人可以创建对外 Key、使用上游额度。

@@ -34,6 +34,7 @@ coverage/
 *.log
 
 # 编译出的可执行文件
+/tgw
 tgw.exe
 *.exe
 # 目标文件正在运行时 go build 无法覆盖，会把旧文件改名为 *.exe~ 再写新文件
