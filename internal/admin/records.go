@@ -38,7 +38,8 @@ func optBoolPtr(v string) *bool {
 func (a *API) listCalls(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := store.CallFilter{
-		From: derefInt(q.Get("from")), To: derefInt(q.Get("to")),
+		TaskRunID: q.Get("taskRunId"),
+		From:      derefInt(q.Get("from")), To: derefInt(q.Get("to")),
 		KeyID: optInt64Ptr(q.Get("keyId")), GroupID: optInt64Ptr(q.Get("groupId")),
 		UpstreamID: optInt64Ptr(q.Get("upstreamId")), Outcome: q.Get("outcome"),
 		Switched: optBoolPtr(q.Get("switched")), Probe: optBoolPtr(q.Get("probe")),

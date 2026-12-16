@@ -143,9 +143,10 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 // renderTaskTable 按 contracts/cli.md 4.2 节打印固定宽度 UTF-8 表格。
 func renderTaskTable(w io.Writer, items []taskItem, nowMS int64) {
-	fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s  %s\n",
+	fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s  %s  %s\n",
 		padRight("ID", 4),
 		padRight("状态", 8),
+		padRight("验收", 10),
 		padRight("优先级", 6),
 		padRight("agent", 12),
 		padRight("标题", 30),
@@ -163,9 +164,10 @@ func renderTaskTable(w io.Writer, items []taskItem, nowMS int64) {
 		if t.Effective != "" && t.Effective != t.Priority {
 			prio = fmt.Sprintf("%s↑", prio)
 		}
-		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s  %d/%d\n",
+		fmt.Fprintf(w, "%s  %s  %s  %s  %s  %s  %s  %s  %d/%d\n",
 			padRight(strconv.FormatInt(t.ID, 10), 4),
 			padRight(stateLabel(t.State), 8),
+			padRight(acceptanceLabel(t), 10),
 			padRight(prio, 6),
 			padRight(agentDisplayName(t), 12),
 			padRight(t.Title, 30),

@@ -265,7 +265,7 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 	if proj != nil {
 		out.FullPrompt += s.projectContext(proj)
 	}
-	return out, nil
+	return s.prepareAcceptance(ctx, out, proj)
 }
 
 // 项目工作区环境变量的名字（FR-231）：启动项目任务的进程时注入，提示词的目录指引也引用它们，

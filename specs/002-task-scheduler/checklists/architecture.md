@@ -163,3 +163,7 @@
 - 清单里出现的测试名都对照过仓库里真实存在的函数；文档链接都核对过目标存在。
 - 第一节的两个 `[~]` 不是新发现的问题：上游凭据无测试是规格 FR-137 写了而实现选择「靠架构保证」的结果；
   阈值不分档是规格 Assumptions 里写明的限制。是否接受由评审者判断。
+
+## 2026-12-16 · 验收写入边界
+
+[调度器](../../../internal/scheduler/acceptance.go)串行处理验收决定与检查回报。检查协程生成证据，任务写入、版本比较和放行使用同库事务。`TestAcceptanceBatchDependencies` 验证全局暂停下的放行，`TestAcceptanceCancelledPrerequisite` 验证重启后的阻塞。见[004 方案](../../004-task-acceptance/plan.md)。

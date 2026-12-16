@@ -125,14 +125,14 @@ func TestV2DrillCLI(t *testing.T) {
 
 	// 3. 缺规格文档且不带 --no-spec → 退出码 2 + spec kit 引导
 	noSpecDir := t.TempDir()
-	code, _, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "缺规格的任务", "--cwd", noSpecDir, "--agent", okName, "--url", gw.base)
+	code, _, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "--acceptance", "manual", "--criteria", "核对任务执行结果", "缺规格的任务", "--cwd", noSpecDir, "--agent", okName, "--url", gw.base)
 	if code != 2 || !strings.Contains(errOut, "/speckit.specify") || !strings.Contains(errOut, "--no-spec") {
 		t.Errorf("缺规格文档应退出码 2 并给引导，得到 code=%d err=%q", code, errOut)
 	}
 
 	// 4. 正常提交并 --follow 到完成（退出码 0）
 	cwd := makeSpecWorkdir(t)
-	code, out, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "命令行正常任务", "--cwd", cwd, "--agent", okName, "--priority", "high", "--url", gw.base)
+	code, out, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "--acceptance", "manual", "--criteria", "核对任务执行结果", "命令行正常任务", "--cwd", cwd, "--agent", okName, "--priority", "high", "--url", gw.base)
 	if code != 0 {
 		t.Fatalf("正常提交应退出码 0，得到 code=%d out=%q err=%q", code, out, errOut)
 	}
@@ -151,14 +151,14 @@ func TestV2DrillCLI(t *testing.T) {
 	}
 
 	// 5. 提交必然失败的任务并 --follow → 以退出码 1 退出
-	code, out, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "必败任务", "--cwd", makeSpecWorkdir(t), "--agent", failName, "--follow", "--url", gw.base)
+	code, out, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "--acceptance", "manual", "--criteria", "核对任务执行结果", "必败任务", "--cwd", makeSpecWorkdir(t), "--agent", failName, "--follow", "--url", gw.base)
 	if code != 1 {
 		t.Errorf("必然失败的任务 --follow 应退出码 1，得到 code=%d out=%q err=%q", code, out, errOut)
 	}
 
 	// 6. 长任务：后台 --follow，另起子进程 cancel → cancel 退出 0，follow 退出 1；期间 list 含中文状态名
 	slowDir := makeSpecWorkdir(t)
-	code, out, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "待取消任务", "--cwd", slowDir, "--agent", slowName, "--url", gw.base)
+	code, out, errOut, _ = runTGWCLI(ctx, nil, "task", "submit", "--acceptance", "manual", "--criteria", "核对任务执行结果", "待取消任务", "--cwd", slowDir, "--agent", slowName, "--url", gw.base)
 	if code != 0 {
 		t.Fatalf("提交慢任务失败：code=%d err=%q", code, errOut)
 	}
@@ -240,7 +240,7 @@ func TestV2DrillCLISubmitLatency(t *testing.T) {
 	idleSamples := make([]time.Duration, 0, 30)
 	for i := 0; i < 30; i++ {
 		code, out, errOut, d := runTGWCLI(ctx, nil,
-			"task", "submit", fmt.Sprintf("延迟采样-%d", i+1),
+			"task", "submit", "--acceptance", "manual", "--criteria", "核对任务执行结果", fmt.Sprintf("延迟采样-%d", i+1),
 			"--cwd", cwd, "--agent", holdName, "--json", "--url", gw.base,
 		)
 		if code != 0 {
@@ -285,7 +285,7 @@ func TestV2DrillCLISubmitLatency(t *testing.T) {
 	busySamples := make([]time.Duration, 0, 10)
 	for i := 0; i < 10; i++ {
 		code, out, errOut, d := runTGWCLI(ctx, nil,
-			"task", "submit", fmt.Sprintf("忙时采样-%d", i+1),
+			"task", "submit", "--acceptance", "manual", "--criteria", "核对任务执行结果", fmt.Sprintf("忙时采样-%d", i+1),
 			"--cwd", cwd, "--agent", holdName, "--json", "--url", gw.base,
 		)
 		if code != 0 {

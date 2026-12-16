@@ -1,15 +1,15 @@
-# 验收设计评审清单
+# 任务验收验证清单
 
-设计稿 · 所有条目待验证。通过后在 [实施清单](../tasks.md) 记录可复现证据，不能用模拟交互代替程序测试。
+2026-12-16，集成用例均在 [v4_acceptance_test.go](../../../tests/integration/v4_acceptance_test.go)。数字见[实测记录](../spec.md)。
 
-| 需求 | 评审问题 | 拟核对的成功标准 |
-| --- | --- | --- |
-| FR-301、FR-302 | 表单、草稿和 CLI 是否一致解析默认值？缺条件是否阻止提交？旧数据能否保持原意？ | SC-301、SC-305 |
-| FR-303、FR-304 | 是否保留执行真实结果？检查未启动、空报告、超时和失败时能否明确区分？ | SC-301、SC-307 |
-| FR-305 | 清单未全部确认、证据已变化、旧窗口重复点击是否都不能通过？ | SC-301、SC-304 |
-| FR-306、FR-307 | 重跑和返工是否分开计数？返工前是否确认？原始退回意见是否保留？ | SC-302、SC-304 |
-| FR-308、FR-309 | 依赖能否预览？是否拒绝环、缺前置和半批写入？独立任务能否照常挑选？ | SC-303、SC-304 |
-| FR-310 | 进程重启、检查中断、迟到回调与并发操作能否保证同一决定只生效一次？ | SC-304 |
-| FR-311 | 看板、项目、CLI 和记忆中是否都能区分已执行、已验收和未验收？待办能否完整翻阅？ | SC-305、SC-306、SC-307 |
+| 验收项 | 可复核证据 |
+| --- | --- |
+| SC-301 · 提交与验收条件 | `TestAcceptanceAutomaticAndCombined` 核对自动、双重及缺报告。`TestAcceptanceReviewReworkAndStaleEvidence` 覆盖人工标准、过期决定与 24 小时待办。检查器的 `TestCheckIncompleteEvidence`、`TestCheckRejectsInvalidPlan` 核对异常与无效方案。 |
+| SC-302 · 仅重跑和返工 | `TestAcceptanceFailedCheckRetryThenRework` 验证非零退出、修复环境、仅重跑、人工退回、返工、旧证据与实际执行次数。 |
+| SC-303 · 依赖 | `TestAcceptanceBatchDependencies` 覆盖遗漏前置、环、独立任务、返工、全局暂停、重启和多前置。`TestAcceptanceCancelledPrerequisite` 验证取消不级联。 |
+| SC-304 · 一致性 | `TestAcceptanceRestartAndConcurrentDecision` 覆盖两次重启、检查中断、待确认保留和互斥决定。`TestAcceptanceReviewReworkAndStaleEvidence` 验证重复请求、文件变化和重新交付。 |
+| SC-305 · 兼容 | [命令行单测](../../../internal/cli/acceptance_test.go)中的 `TestSubmitAcceptanceContract`、`TestWaitAcceptanceResult`、`TestWaitAcceptanceFollowsReview` 和演练 `TestV2DrillCLI`。存量无验收行的记录保留原执行状态。 |
+| SC-306 · 分页及交互 | 组件用例「查看第 201 条任务并关闭详情后保留待办筛选与页码」「从项目工作台第六页读取第 101 条任务，刷新后仍在任务页签」「按八列分列展示任务卡片，包含优先级、agent、时长、token、重试次数与无规格标识」。 |
+| SC-307 · 证据范围 | [执行器单测](../../../internal/acceptance/check_test.go)中的 `TestCheckIsolatedAndRedacted`、`TestFingerprintDeliveryScope` 和 `TestCheckRejectsChangedDelivery` 覆盖受限环境、合成标记与副本一致性。 |
 
-评审依据为[功能规格](../spec.md)和[技术方案](../plan.md)。本清单不代表功能已上线。
+尚未将以下场景作为一组完整演练验证。使用真实旧版二进制原地升级、跨进程注入旧轮次回调、同一敏感标记贯穿所有事件与记忆。分页边界采用组件测试数据，重启在同一测试库上重建调度器。检查副本无操作系统级权限隔离，范围见[证据说明](../evidence.md)。

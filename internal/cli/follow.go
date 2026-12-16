@@ -12,12 +12,13 @@ import (
 	"time"
 )
 
-// followTask 持续跟随任务直到到达终态（tasks.md T127；contracts/cli.md 第 4.1、4.3、5 节）：
+// followTask 默认跟随到执行终态，--wait-acceptance 再等验收决定：
 //   - 订阅 GET /api/stream，收到 tasks.changed 且含本任务时重新拉取详情；
 //   - 追加打印新出现的输出行，并在状态变化时打印 `[HH:MM:SS] 状态：A → B（原因）`；
 //   - 到达终态后按结果码退出：done → 0，failed / cancelled → 1；
 //   - ctx 被取消（Ctrl+C）时立即断开跟随、返回退出码 130，不向服务端发取消请求。
-func followTask(ctx context.Context, client *Client, id int64, jsonMode bool, stdout, stderr io.Writer) int {
+func followTask(ctx context.Context, client *Client, o showOpts, stdout, stderr io.Writer) int {
+	id, jsonMode := o.ID, o.JSON
 	fetch := func() (*taskDetail, []byte, error) {
 		raw, err := client.Get(ctx, fmt.Sprintf("/api/tasks/%d?tailLines=2000", id))
 		if err != nil {
@@ -39,13 +40,24 @@ func followTask(ctx context.Context, client *Client, id int64, jsonMode bool, st
 	var lastRunID = latestRunID(cur)
 	var printedLines = splitLines(cur.OutputTail)
 	if !jsonMode {
-		renderTaskDetail(stdout, cur, 40, time.Now().UnixMilli())
+		renderTaskDetail(stdout, cur, o.Tail, time.Now().UnixMilli())
 	}
-	if isTerminalState(cur.State) {
-		if jsonMode {
+	// 每次进入待确认时给出直达看板的链接。JSON 模式只向标准输出发送最终详情。
+	var reviewShown bool
+	evaluate := func(d *taskDetail, raw []byte) (bool, int) {
+		reviewing := d.Acceptance != nil && d.Acceptance.Status == "reviewing"
+		if reviewing && !reviewShown && !jsonMode {
+			fmt.Fprintf(stdout, "请在看板确认：%s/tasks/%d\n", client.BaseURL, id)
+		}
+		reviewShown = reviewing
+		done, code := followResult(&d.taskItem, o.WaitAcceptance)
+		if done && jsonMode {
 			writeJSONLine(stdout, raw)
 		}
-		return terminalExitCode(cur.State)
+		return done, code
+	}
+	if done, code := evaluate(cur, raw); done {
+		return code
 	}
 
 	// 启动 SSE 订阅协程，把包含本任务的推送转为信号；同时有 2 秒兜底定时器防止极短窗口漏事件
@@ -86,18 +98,16 @@ func followTask(ctx context.Context, client *Client, id int64, jsonMode bool, st
 					fmt.Fprintf(stdout, "[%s] 状态：%s → %s\n", ts, stateLabel(lastState), stateLabel(d.State))
 				}
 			}
+			if acceptanceLabel(&cur.taskItem) != acceptanceLabel(&d.taskItem) || !slices.Equal(cur.BlockedBy, d.BlockedBy) {
+				renderAcceptance(stdout, &d.taskItem)
+			}
 		}
+		cur = d
 		lastState = d.State
 		lastRunID = runID
 		printedLines = newLines
 
-		if isTerminalState(d.State) {
-			if jsonMode {
-				writeJSONLine(stdout, rawNext)
-			}
-			return true, terminalExitCode(d.State)
-		}
-		return false, ExitOK
+		return evaluate(d, rawNext)
 	}
 
 	for {
@@ -125,11 +135,25 @@ func followTask(ctx context.Context, client *Client, id int64, jsonMode bool, st
 	}
 }
 
-func terminalExitCode(state string) int {
-	if state == "done" {
-		return ExitOK
+func followResult(t *taskItem, waitAcceptance bool) (bool, int) {
+	if t.State == "failed" || t.State == "cancelled" {
+		return true, ExitTaskFailed
 	}
-	return ExitTaskFailed
+	if !waitAcceptance {
+		return isTerminalState(t.State), ExitOK
+	}
+	if t.Acceptance == nil {
+		return true, ExitTaskFailed
+	}
+	switch t.Acceptance.Status {
+	case "passed":
+		if t.State == "done" {
+			return true, ExitOK
+		}
+	case "pending", "checking", "reviewing":
+		return false, ExitOK
+	}
+	return true, ExitTaskFailed
 }
 
 // watchTaskStream 订阅 /api/stream，每收到含 taskID 的 tasks.changed 就发信号到 changed。

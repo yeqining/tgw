@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"tgw/internal/model"
 )
 
 // submitOpts 是 parseSubmitArgs 的解析结果（拆出来便于 T121 单测参数校验）。
 type submitOpts struct {
+	Acceptance *model.AcceptancePlan
 	Prompt     string
 	PromptFile string
 	Cwd        string
@@ -30,6 +33,9 @@ type submitOpts struct {
 }
 
 var submitValueFlags = map[string]bool{
+	"acceptance":  true,
+	"criteria":    true,
+	"checks":      true,
 	"cwd":         true,
 	"priority":    true,
 	"agent":       true,
@@ -46,6 +52,17 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	var o submitOpts
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	var plan model.AcceptancePlan
+	fs.StringVar(&plan.Mode, "acceptance", "", "验收方式")
+	fs.Var((*stringSliceFlag)(&plan.CheckIDs), "checks", "检查预设 ID，按逗号分隔")
+	fs.Func("criteria", "逐行人工标准，可重复指定", func(value string) error {
+		for line := range strings.SplitSeq(value, "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				plan.Criteria = append(plan.Criteria, line)
+			}
+		}
+		return nil
+	})
 	fs.StringVar(&o.Cwd, "cwd", "", "工作目录，默认当前目录")
 	fs.StringVar(&o.Priority, "priority", "medium", "优先级：high | medium | low")
 	fs.StringVar(&o.Agent, "agent", "", "指定 agent")
@@ -100,6 +117,30 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	if o.NoSpec && strings.TrimSpace(o.Spec) != "" {
 		return o, fmt.Errorf("--spec 与 --no-spec 不能同时使用")
 	}
+	explicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "acceptance" || f.Name == "criteria" || f.Name == "checks" {
+			explicit = true
+		}
+	})
+	if explicit {
+		plan.Mode = strings.ToLower(strings.TrimSpace(plan.Mode))
+		switch plan.Mode {
+		case "manual", "auto", "both":
+		default:
+			return o, fmt.Errorf("请用 --acceptance 指定 manual、auto 或 both")
+		}
+		if plan.Mode != "auto" && len(plan.Criteria) == 0 {
+			return o, fmt.Errorf("人工验收需要至少一条 --criteria 标准")
+		}
+		if plan.Mode != "manual" && len(plan.CheckIDs) == 0 {
+			return o, fmt.Errorf("自动检查需要至少一个 --checks 预设 ID")
+		}
+		if plan.Mode == "auto" && len(plan.Criteria) > 0 || plan.Mode == "manual" && len(plan.CheckIDs) > 0 {
+			return o, fmt.Errorf("同时指定 --criteria 与 --checks 时请选择 --acceptance both")
+		}
+		o.Acceptance = &plan
+	}
 
 	if strings.TrimSpace(o.Cwd) == "" {
 		if getwd == nil {
@@ -133,10 +174,14 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	client := NewClient(baseURL)
 
 	req := map[string]any{
-		"cwd":      o.Cwd,
-		"prompt":   o.Prompt,
-		"priority": o.Priority,
-		"noSpec":   o.NoSpec,
+		"requireAcceptance": true,
+		"cwd":               o.Cwd,
+		"prompt":            o.Prompt,
+		"priority":          o.Priority,
+		"noSpec":            o.NoSpec,
+	}
+	if o.Acceptance != nil {
+		req["acceptance"] = o.Acceptance
 	}
 	if strings.TrimSpace(o.Spec) != "" {
 		req["specPath"] = o.Spec
@@ -212,7 +257,7 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if !o.Follow {
 		return ExitOK
 	}
-	return followTask(ctx, client, created.ID, o.JSON, stdout, stderr)
+	return followTask(ctx, client, showOpts{ID: created.ID, JSON: o.JSON, Tail: 40}, stdout, stderr)
 }
 
 const submitUsage = `用法：tgw task submit [任务描述] [选项]
@@ -226,6 +271,9 @@ const submitUsage = `用法：tgw task submit [任务描述] [选项]
   --no-spec              跳过规格文档引导
   --prompt-file <PATH>   从文件读任务描述；与位置参数互斥
   --title <TEXT>         标题；默认取任务描述的第一行
+  --acceptance <MODE>    manual 人工确认 | auto 自动检查 | both 两者都要，省略则使用项目默认
+  --criteria <TEXT>      人工标准，逐行填写或重复指定
+  --checks <ID,...>      项目检查预设 ID，逗号分隔
   --follow               提交后跟随执行直到终态
   --json                 以 JSON 输出
   --url <URL>            指定 TGW 地址

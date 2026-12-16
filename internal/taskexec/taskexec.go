@@ -73,16 +73,46 @@ func Start(_ context.Context, spec Spec) (Process, error) {
 		stdoutPipe.Close()
 		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
 	}
+	return start(cmd, stdoutPipe, stderrPipe)
+}
+
+// RunCheck 执行一次独立检查。Env 是完整白名单，不继承父进程环境。
+// 标准流均接空设备，进程产生的文本不会进入任务输出或日志。
+func RunCheck(ctx context.Context, spec Spec) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	cmd := exec.Command(spec.Exe, spec.Args...)
+	cmd.Dir = spec.Cwd
+	cmd.Env = append([]string{}, spec.Env...)
+	p, err := start(cmd, nil, nil)
+	if err != nil {
+		return -1, err
+	}
+	select {
+	case <-ctx.Done():
+		p.Terminate()
+		_, _ = p.Wait()
+		return -1, ctx.Err()
+	case <-p.Done():
+		return p.Wait()
+	}
+}
+
+func start(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser) (Process, error) {
 	configureCmd(cmd)
 	if err := cmd.Start(); err != nil {
-		stdoutPipe.Close()
-		stderrPipe.Close()
+		if stdoutPipe != nil {
+			stdoutPipe.Close()
+			stderrPipe.Close()
+		}
 		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
 	}
 	p := &proc{cmd: cmd, stdout: stdoutPipe, stderr: stderrPipe, done: make(chan struct{})}
 	if err := p.afterStart(); err != nil {
 		p.Terminate()
-		_, _ = p.Wait()
+		// 等待协程尚未启动，直接回收进程，避免等待永远不会关闭的 done。
+		p.wait()
 		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
 	}
 	go p.wait()
@@ -118,12 +148,11 @@ func (p *proc) PID() int              { return p.cmd.Process.Pid }
 // Terminate 终止整个进程树。可重复调用；进程已结束时不做事。
 func (p *proc) Terminate() {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.terminated {
-		p.mu.Unlock()
 		return
 	}
 	p.terminated = true
-	p.mu.Unlock()
 	select {
 	case <-p.done:
 		return // 已结束
@@ -142,8 +171,6 @@ func (p *proc) Wait() (int, error) {
 
 // wait 在后台等进程结束并关闭管道、释放平台资源。
 func (p *proc) wait() {
-	defer close(p.done)
-	defer p.release()
 	err := p.cmd.Wait()
 	code := p.cmd.ProcessState.ExitCode()
 	if err != nil {
@@ -153,13 +180,15 @@ func (p *proc) wait() {
 		}
 	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	defer close(p.done)
+	defer p.release()
 	p.waitErr = err
 	if p.terminated {
 		p.exitCode = -1
 	} else {
 		p.exitCode = code
 	}
-	p.mu.Unlock()
 }
 
 // Lines 把一个读取器按行读成通道（适配器消费输出流用）。行很长（工具结果）时也要能读完。

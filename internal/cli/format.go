@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	"unicode"
@@ -41,6 +42,51 @@ func priorityLabel(p string) string {
 
 func isTerminalState(s string) bool {
 	return s == "done" || s == "failed" || s == "cancelled"
+}
+
+func acceptanceLabel(t *taskItem) string {
+	if len(t.BlockedBy) > 0 {
+		return "等待前置"
+	}
+	if t.Acceptance == nil {
+		return "未验收"
+	}
+	switch t.Acceptance.Status {
+	case "pending":
+		return "未开始"
+	case "checking":
+		return "检查中"
+	case "reviewing":
+		return "待确认"
+	case "passed":
+		return "已通过"
+	case "failed":
+		return "检查未通过"
+	case "rejected":
+		return "已退回"
+	case "error":
+		return "检查异常"
+	}
+	return "未知"
+}
+
+func renderAcceptance(w io.Writer, t *taskItem) {
+	fmt.Fprintf(w, "验收：%s", acceptanceLabel(t))
+	if t.Acceptance != nil {
+		fmt.Fprintf(w, "（第 %d 轮）", t.Acceptance.Round)
+		if t.Acceptance.Reason != "" {
+			fmt.Fprint(w, "  ", t.Acceptance.Reason)
+		}
+	}
+	for _, id := range t.BlockedBy {
+		fmt.Fprintf(w, "  #%d", id)
+	}
+	fmt.Fprintln(w)
+	if t.Acceptance != nil {
+		for _, result := range t.Acceptance.Results {
+			fmt.Fprintf(w, "  %s · %s（%d ms）\n", result.Name, result.Summary, result.DurationMS)
+		}
+	}
 }
 
 func agentDisplayName(t *taskItem) string {

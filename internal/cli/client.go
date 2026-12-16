@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"tgw/internal/model"
 )
 
 // 退出码（contracts/cli.md 第 5 节）。
@@ -233,32 +235,34 @@ type taskRunRef struct {
 }
 
 type taskItem struct {
-	ID               int64       `json:"id"`
-	Title            string      `json:"title"`
-	Cwd              string      `json:"cwd"`
-	Priority         string      `json:"priority"`
-	Effective        string      `json:"effectivePriority"`
-	AgentID          *int64      `json:"agentId"`
-	Agent            *agentRef   `json:"agent"`
-	SpecPath         *string     `json:"specPath"`
-	NoSpec           bool        `json:"noSpec"`
-	SpecModifiedAt   *int64      `json:"specModifiedAt"`
-	State            string      `json:"state"`
-	SessionID        *string     `json:"sessionId"`
-	QueuedAt         int64       `json:"queuedAt"`
-	StateSince       int64       `json:"stateSince"`
-	NextRetryAt      *int64      `json:"nextRetryAt"`
-	WaitQuotaMS      int64       `json:"waitQuotaMs"`
-	YieldMS          int64       `json:"yieldMs"`
-	YieldingTo       *int64      `json:"yieldingTo"`
-	YieldSince       *int64      `json:"yieldSince"`
-	AutoRetryCount   int         `json:"autoRetryCount"`
-	ManualRetryCount int         `json:"manualRetryCount"`
-	FailureReason    *string     `json:"failureReason"`
-	InputTokens      int64       `json:"inputTokens"`
-	OutputTokens     int64       `json:"outputTokens"`
-	CreatedAt        int64       `json:"createdAt"`
-	CurrentRun       *taskRunRef `json:"currentRun"`
+	Acceptance       *model.Acceptance `json:"acceptance"`
+	BlockedBy        []int64           `json:"blockedBy"`
+	ID               int64             `json:"id"`
+	Title            string            `json:"title"`
+	Cwd              string            `json:"cwd"`
+	Priority         string            `json:"priority"`
+	Effective        string            `json:"effectivePriority"`
+	AgentID          *int64            `json:"agentId"`
+	Agent            *agentRef         `json:"agent"`
+	SpecPath         *string           `json:"specPath"`
+	NoSpec           bool              `json:"noSpec"`
+	SpecModifiedAt   *int64            `json:"specModifiedAt"`
+	State            string            `json:"state"`
+	SessionID        *string           `json:"sessionId"`
+	QueuedAt         int64             `json:"queuedAt"`
+	StateSince       int64             `json:"stateSince"`
+	NextRetryAt      *int64            `json:"nextRetryAt"`
+	WaitQuotaMS      int64             `json:"waitQuotaMs"`
+	YieldMS          int64             `json:"yieldMs"`
+	YieldingTo       *int64            `json:"yieldingTo"`
+	YieldSince       *int64            `json:"yieldSince"`
+	AutoRetryCount   int               `json:"autoRetryCount"`
+	ManualRetryCount int               `json:"manualRetryCount"`
+	FailureReason    *string           `json:"failureReason"`
+	InputTokens      int64             `json:"inputTokens"`
+	OutputTokens     int64             `json:"outputTokens"`
+	CreatedAt        int64             `json:"createdAt"`
+	CurrentRun       *taskRunRef       `json:"currentRun"`
 }
 
 type taskRunDetail struct {

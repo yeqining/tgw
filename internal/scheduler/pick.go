@@ -165,6 +165,9 @@ func (s *Scheduler) slot(profs []*model.AgentProfile) Slot {
 	}
 	byAgent := make(map[int64]int, len(s.running))
 	busy := make(map[string]bool, len(s.running))
+	for _, cwd := range s.checking {
+		busy[cwd] = true
+	}
 	byProject := make(map[int64]int, len(s.running))
 	for _, rt := range s.running {
 		if rt.task.AgentID != nil {

@@ -106,6 +106,7 @@ func redactHint(s string) string {
 
 // CallFilter 是调用日志的筛选条件。From、To 为 Unix 毫秒。
 type CallFilter struct {
+	TaskRunID                  string
 	From, To                   int64
 	KeyID, GroupID, UpstreamID *int64
 	Outcome                    string
@@ -147,6 +148,10 @@ func (f *CallFilter) where() (string, []any) {
 	if f.Outcome != "" {
 		conds = append(conds, "c.outcome = ?")
 		args = append(args, f.Outcome)
+	}
+	if f.TaskRunID != "" {
+		conds = append(conds, "c.task_run_id = ?")
+		args = append(args, f.TaskRunID)
 	}
 	if f.Switched != nil {
 		conds = append(conds, "c.switched = ?")

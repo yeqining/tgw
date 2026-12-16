@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -14,17 +15,21 @@ import (
 // 本文件是项目的草稿任务队列与「开始调度」接口（contracts/dashboard-api.md 第 3 节；tasks.md T216）。
 
 type createDraftReq struct {
-	Title         string             `json:"title"`
-	Prompt        string             `json:"prompt"`
-	UserPrompt    string             `json:"userPrompt"`
-	Priority      model.TaskPriority `json:"priority"`
-	AgentID       *int64             `json:"agentId"`
-	SpecSessionID *int64             `json:"specSessionId"`
-	SpecPath      *string            `json:"specPath"`
-	NoSpec        bool               `json:"noSpec"`
+	Acceptance    *model.AcceptancePlan `json:"acceptance"`
+	DependsOn     []int64               `json:"dependsOn"`
+	Title         string                `json:"title"`
+	Prompt        string                `json:"prompt"`
+	UserPrompt    string                `json:"userPrompt"`
+	Priority      model.TaskPriority    `json:"priority"`
+	AgentID       *int64                `json:"agentId"`
+	SpecSessionID *int64                `json:"specSessionId"`
+	SpecPath      *string               `json:"specPath"`
+	NoSpec        bool                  `json:"noSpec"`
 }
 
 type patchDraftReq struct {
+	Acceptance json.RawMessage    `json:"acceptance"`
+	DependsOn  []int64            `json:"dependsOn"`
 	Title      *string            `json:"title"`
 	Prompt     *string            `json:"prompt"`
 	UserPrompt *string            `json:"userPrompt"`
@@ -37,7 +42,9 @@ type reorderDraftsReq struct {
 }
 
 type dispatchDraftsReq struct {
-	DraftIDs []int64 `json:"draftIds"`
+	Acceptance        *model.AcceptancePlan `json:"acceptance"`
+	RequireAcceptance bool                  `json:"requireAcceptance"`
+	DraftIDs          []int64               `json:"draftIds"`
 }
 
 // listProjectDrafts 处理 GET /api/projects/{id}/drafts。
@@ -122,7 +129,11 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{
+	if err := validateDraftOptions(req.Acceptance, req.DependsOn); err != nil {
+		fail(w, err)
+		return
+	}
+	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{Acceptance: req.Acceptance, DependsOn: req.DependsOn,
 		Title:      req.Title,
 		UserPrompt: prompt,
 		Priority:   priority,
@@ -184,7 +195,21 @@ func (a *API) patchProjectDraft(w http.ResponseWriter, r *http.Request) {
 			agentID = req.AgentID.value
 		}
 	}
-	updated, err := a.Store.UpdateDraft(ctx, draftID, title, prompt, priority, agentID)
+	if req.Acceptance != nil {
+		cur.Acceptance = nil
+		if err := json.Unmarshal(req.Acceptance, &cur.Acceptance); err != nil {
+			fail(w, model.Invalid("验收格式无效"))
+			return
+		}
+	}
+	if req.DependsOn != nil {
+		cur.DependsOn = req.DependsOn
+	}
+	if err := validateDraftOptions(cur.Acceptance, cur.DependsOn); err != nil {
+		fail(w, err)
+		return
+	}
+	updated, err := a.Store.UpdateDraft(ctx, draftID, title, prompt, priority, agentID, cur)
 	if err != nil {
 		fail(w, err)
 		return
@@ -323,7 +348,12 @@ func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 	for i, d := range targets {
 		atts, _ := a.Store.ListAttachments(ctx, store.AttachmentFilter{DraftID: &d.ID})
 		promptWithAtts := appendAttachmentsToPrompt(d.UserPrompt, atts, a.Layout)
-		prepared, err := a.Scheduler.PrepareSubmit(ctx, store.TaskInput{
+		plan, source := d.Acceptance, "draft"
+		if plan == nil && req.Acceptance != nil {
+			plan = req.Acceptance
+			source = "batch"
+		}
+		prepared, err := a.Scheduler.PrepareSubmit(ctx, store.TaskInput{Acceptance: plan, AcceptanceSource: source, RequireAcceptance: req.RequireAcceptance,
 			Cwd:           proj.Cwd,
 			Priority:      d.Priority,
 			AgentID:       d.AgentID,
@@ -341,14 +371,14 @@ func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 		preparedList[i] = prepared
 	}
 
-	// 阶段 2：按顺序原子转正写入 tasks 表，并唤醒调度器挑选执行。
-	views := make([]*taskView, 0, len(targets))
-	for i, d := range targets {
-		task, err := a.Store.DispatchDraftPrepared(ctx, d.ID, preparedList[i])
-		if err != nil {
-			fail(w, err)
-			return
-		}
+	// 阶段 2：整批转正和依赖关系原子提交后再通知。
+	tasks, err := a.Store.DispatchBatch(ctx, targets, preparedList)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	views := make([]*taskView, 0, len(tasks))
+	for _, task := range tasks {
 		a.NotifyTask(task.ID)
 		views = append(views, a.taskView(ctx, task))
 	}

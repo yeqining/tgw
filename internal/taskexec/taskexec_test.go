@@ -2,6 +2,7 @@ package taskexec
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +34,38 @@ func TestMain(m *testing.M) {
 		fmt.Printf("PARENT=%s CHILD=%s OVERRIDE=%s\n", os.Getenv("TGW_ENV_PARENT"), os.Getenv("TGW_ENV_CHILD"), os.Getenv("TGW_ENV_OVERRIDE"))
 	default:
 		os.Exit(m.Run())
+	}
+}
+
+// 检查进程没有输出管道，取消后仍需等待整个进程树退出。
+func TestRunCheckCancellation(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	spec := helperSpec(t, pidFile)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := RunCheck(ctx, spec)
+		result <- err
+	}()
+	pid, err := readPID(pidFile)
+	cancel()
+	select {
+	case runErr := <-result:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("检查取消返回 %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("检查未响应取消")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100 && alive(pid); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if alive(pid) {
+		t.Fatalf("取消检查后子进程 %d 仍在运行", pid)
 	}
 }
 

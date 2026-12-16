@@ -145,3 +145,7 @@ Phase 9（知识库语义检索）的边界：
 - 清单里出现的测试名都对照过仓库里真实存在的函数（Go 用 `grep "^func Test"`，看板用 `it(...)` 的标题原文或其起始部分）。
   `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在这台机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，3.02 秒）。
 - 本清单不替评审者做决定：第一、二节里所有 `[x]` 表示「有证据」，第四节的客观边界是否可以接受，由评审者判断。
+
+## 2026-12-16 · 项目默认验收和草稿前置
+
+`TestAcceptanceAutomaticAndCombined` 验证项目默认和任务覆盖，`TestAcceptanceBatchDependencies` 验证缺前置与循环时整批拒绝、独立项仍可运行。组件用例「调度选择可补齐遗漏的前置项，已有项目默认时沿用该方案」覆盖补选和默认方案。详见[004 验证清单](../../004-task-acceptance/checklists/requirements.md)。

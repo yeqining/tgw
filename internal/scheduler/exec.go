@@ -97,6 +97,9 @@ func (s *Scheduler) maybeFinishShutdown() {
 //
 // 必须在 Start 之前调用（循环还没起来，不存在并发）。
 func (s *Scheduler) Recover(ctx context.Context) error {
+	if err := s.store.InterruptChecks(ctx); err != nil {
+		return err
+	}
 	open, err := s.store.OpenRuns(ctx)
 	if err != nil {
 		return err

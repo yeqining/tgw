@@ -21,6 +21,8 @@ const (
 
 // taskView 是任务对象（contracts 2.2 节的 1.2）。在 model.Task 之上补服务端现算或 join 来的字段。
 type taskView struct {
+	Acceptance *model.Acceptance `json:"acceptance,omitempty"`
+	BlockedBy  []int64           `json:"blockedBy,omitempty"`
 	*model.Task
 	// EffectivePriority 由服务端现算（data-model 3.2 节），看板直接显示。
 	EffectivePriority model.TaskPriority `json:"effectivePriority"`
@@ -46,6 +48,7 @@ type taskRunRef struct {
 
 // taskDetailView 是任务详情（contracts 1.4 节）：任务对象另加执行列表、事件历史与输出末尾。
 type taskDetailView struct {
+	AcceptanceHistory []*model.Acceptance `json:"acceptanceHistory,omitempty"`
 	*taskView
 	UserPrompt string            `json:"userPrompt"`
 	FullPrompt string            `json:"fullPrompt"`
@@ -59,6 +62,13 @@ func (a *API) taskView(ctx context.Context, t *model.Task) *taskView {
 	v := &taskView{
 		Task:              t,
 		EffectivePriority: t.EffectivePriority(a.Clock.Now(), settings.Schedule.LowMaxWaitMS),
+	}
+	v.Acceptance, _ = a.Store.Acceptance(ctx, t.ID)
+	if !t.State.Terminal() {
+		v.BlockedBy, _ = a.Store.BlockedBy(ctx, t.ID)
+		if len(v.BlockedBy) > 0 {
+			v.EffectivePriority = t.Priority
+		}
 	}
 	if t.AgentID != nil {
 		ref := &taskAgentRef{ID: *t.AgentID}
@@ -91,7 +101,7 @@ func (a *API) schedulerLowMaxWait() int64 {
 // listTasks 处理 GET /api/tasks（contracts 1.3 节）。
 func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	f := store.TaskFilter{
+	f := store.TaskFilter{Acceptance: q.Get("acceptance"),
 		Cwd:          q.Get("cwd"),
 		Q:            q.Get("q"),
 		IncludeOld:   isTrue(q.Get("includeFinished")),
@@ -176,7 +186,12 @@ func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []model.TaskEvent{}
 	}
-	writeJSON(w, http.StatusOK, &taskDetailView{
+	history, err := a.Store.AcceptanceHistory(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, &taskDetailView{AcceptanceHistory: history,
 		taskView:   a.taskView(r.Context(), t),
 		UserPrompt: model.MaskKeyInText(t.UserPrompt),
 		FullPrompt: model.MaskKeyInText(t.FullPrompt),

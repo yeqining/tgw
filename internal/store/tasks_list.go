@@ -15,9 +15,10 @@ const TerminalHideAfter = 24 * time.Hour
 // 状态、优先级、agent 各有两种写法：单值（State/Priority/AgentID）与多值（States/Priorities/AgentIDs，
 // 对应接口上可重复的查询参数）。两者都给时取并集；多值为空数组表示「这一项不筛选」。
 type TaskFilter struct {
-	State    model.TaskState
-	Priority model.TaskPriority
-	AgentID  *int64
+	Acceptance string
+	State      model.TaskState
+	Priority   model.TaskPriority
+	AgentID    *int64
 	// States、Priorities、AgentIDs 是可重复的取值（contracts/dashboard-api.md 第 1.3 节）。
 	States     []model.TaskState
 	Priorities []model.TaskPriority
@@ -99,9 +100,11 @@ func (f *TaskFilter) where(now int64) (string, []any) {
 	}
 	// 默认排除 24 小时前的终态。按状态筛选时不按时间裁剪（使用者明确点了「已完成」这一列，
 	// 想看的就是全部已完成的）；只有不带任何状态条件的列表才隐藏它们。
-	if !f.IncludeOld && len(f.States) == 0 {
+	if filter := acceptanceFilter(f.Acceptance); filter != "" {
+		conds = append(conds, filter)
+	} else if !f.IncludeOld && len(f.States) == 0 {
 		cutoff := now - TerminalHideAfter.Milliseconds()
-		conds = append(conds, "(state NOT IN ('done', 'failed', 'cancelled') OR state_since >= ?)")
+		conds = append(conds, "(state NOT IN ('done', 'failed', 'cancelled') OR state_since >= ? OR id IN (SELECT task_id FROM task_acceptance WHERE status IN ('reviewing','failed','error','rejected','checking')))")
 		args = append(args, cutoff)
 	}
 	if len(conds) == 0 {
@@ -129,7 +132,7 @@ func effRankSQL(lowMaxWaitMS int64) string {
 	if lowMaxWaitMS <= 0 {
 		return base
 	}
-	return "CASE WHEN priority = 'low' AND (? - queued_at - yield_ms_since_queue) > ? THEN 2 ELSE " + base + " END"
+	return "CASE WHEN priority = 'low' AND NOT " + blockedSQL + " AND (? - queued_at - yield_ms_since_queue) > ? THEN 2 ELSE " + base + " END"
 }
 
 // terminalSQL 判断一行是否是终态任务。
@@ -214,7 +217,7 @@ func (s *Store) RecentCwds(ctx context.Context, limit int, now int64) ([]string,
 // PickableTasks 返回全部 queued 的任务，按（queued_at 升序）排列，供调度器挑选时现算有效优先级。
 func (s *Store) PickableTasks(ctx context.Context) ([]*model.Task, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskColumns+
-		" FROM tasks WHERE state = 'queued' ORDER BY queued_at, id")
+		" FROM tasks WHERE state = 'queued' AND NOT "+blockedSQL+" ORDER BY queued_at, id")
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +236,7 @@ func (s *Store) PickableTasks(ctx context.Context) ([]*model.Task, error) {
 // ActiveTasks 返回全部非终态的任务（让路重算的输入）。
 func (s *Store) ActiveTasks(ctx context.Context) ([]*model.Task, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+taskColumns+
-		" FROM tasks WHERE state NOT IN ('done', 'failed', 'cancelled') ORDER BY queued_at, id")
+		" FROM tasks WHERE state NOT IN ('done', 'failed', 'cancelled') AND NOT "+blockedSQL+" ORDER BY queued_at, id")
 	if err != nil {
 		return nil, err
 	}

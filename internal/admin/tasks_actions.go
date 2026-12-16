@@ -24,15 +24,17 @@ func errSchedulerOff() error {
 
 // submitReq 是 POST /api/tasks 的请求体（contracts 1.1 节；v0.3 扩展 projectId 与 attachmentIds）。
 type submitReq struct {
-	Cwd           string             `json:"cwd"`
-	Prompt        string             `json:"prompt"`
-	Priority      model.TaskPriority `json:"priority"`
-	AgentID       *int64             `json:"agentId"`
-	SpecPath      string             `json:"specPath"`
-	NoSpec        bool               `json:"noSpec"`
-	Title         string             `json:"title"`
-	ProjectID     *int64             `json:"projectId"`
-	AttachmentIDs []int64            `json:"attachmentIds"`
+	Acceptance        *model.AcceptancePlan `json:"acceptance"`
+	RequireAcceptance bool                  `json:"requireAcceptance"`
+	Cwd               string                `json:"cwd"`
+	Prompt            string                `json:"prompt"`
+	Priority          model.TaskPriority    `json:"priority"`
+	AgentID           *int64                `json:"agentId"`
+	SpecPath          string                `json:"specPath"`
+	NoSpec            bool                  `json:"noSpec"`
+	Title             string                `json:"title"`
+	ProjectID         *int64                `json:"projectId"`
+	AttachmentIDs     []int64               `json:"attachmentIds"`
 }
 
 // createTask 处理 POST /api/tasks：校验 → 组装完整提示词 → 递交调度器 → 202。
@@ -69,7 +71,7 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 		projID = req.ProjectID
 	}
 	task, err := a.SubmitTask(ctx, store.TaskInput{
-		Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
+		Acceptance: req.Acceptance, RequireAcceptance: req.RequireAcceptance, Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
 		UserPrompt: prompt, NoSpec: req.NoSpec, ProjectID: projID,
 	}, req.SpecPath)
 	if err != nil {

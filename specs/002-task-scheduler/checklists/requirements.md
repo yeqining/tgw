@@ -166,3 +166,7 @@
   并修复了命令行打印的看板链接，**最后一次全量运行的结果记在 [tasks.md](../tasks.md) 的 T166**，以它为准。
 - 清单里出现的测试名都对照过仓库里真实存在的函数（2026-12-13 用脚本逐一核对）。看板用例写的是 `it(...)` 的标题原文或其起始部分。
 - 本清单不替评审者做决定：第一、二节里所有 `[x]` 表示「有证据」，第三节列出的三处取舍与第一、四节的缺口是否可以接受，由评审者判断。
+
+## 2026-12-16 · 执行成功与验收通过
+
+[004 验证清单](../../004-task-acceptance/checklists/requirements.md)补充原执行标准。`TestAcceptanceFailedCheckRetryThenRework` 区分非零检查、重跑与 agent 返工。`TestAcceptanceRestartAndConcurrentDecision` 覆盖重启与并发决定。`TestWaitAcceptanceFollowsReview` 覆盖等待验收。

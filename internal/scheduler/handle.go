@@ -11,6 +11,11 @@ import (
 // handle 在循环 goroutine 里处理一个事件。每个分支自己把结果送回 reply（有则必送，且只送一次）。
 func (s *Scheduler) handle(ev event) {
 	switch ev.kind {
+	case evAcceptance:
+		task, err := s.decide(ev.taskID, ev.arg.(decision))
+		ev.reply <- reply{task, err}
+	case evEvidence:
+		s.finishChecks(ev.arg.(checkReport))
 	case evSubmit:
 		task, err := s.submit(ev.arg.(SubmitInput))
 		ev.reply <- reply{task, err}

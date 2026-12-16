@@ -85,9 +85,10 @@ func (s *Scheduler) recordSession(taskID int64, sessionID string) {
 
 // finishExtra 是 conclude 需要的、判定之外的事实。
 type finishExtra struct {
-	tokens store.TokenSum
-	exit   *int
-	tail   string
+	pendingAcceptance bool
+	tokens            store.TokenSum
+	exit              *int
+	tail              string
 	// wasBlocked 表示这次执行启动前任务在阻塞集合里（启动时 quota_blocked 被置 0，所以要事先记下）。
 	wasBlocked bool
 	// sessionID 是适配器从这次执行的输出流里取到的会话标识；空串表示没取到。
@@ -159,6 +160,7 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	enterMono := s.clock.Mono()
 
 	// 一次事务：结束执行记录 + 迁移任务 + 累计用量 + 会话标识（data-model.md 第 5 节：迁移与字段修改、事件插入同一个事务）
+	var evidence *model.Acceptance
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{
 			EndReason:    v.EndReason,
@@ -176,6 +178,13 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		if err := s.store.AddTaskTokensTx(ctx, tx, t.ID, ex.tokens); err != nil {
 			return err
 		}
+		if next == model.TaskDone {
+			var e error
+			evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID)
+			if e != nil {
+				return e
+			}
+		}
 		return s.writeSessionTx(ctx, tx, t, run, ex)
 	})
 	if err != nil {
@@ -184,7 +193,11 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 	}
 	// 先完成善后（归档记忆、回调规范状态、清理空运行目录）再发通知，保证订阅方收到任务终态通知时
 	// 记忆文件与规范会话状态已同步落盘/落库，不会读到短暂的旧状态。
+	ex.pendingAcceptance = evidence != nil
 	s.afterRun(t, run, next, reason, ex)
+	if evidence != nil {
+		s.startChecks(t, evidence)
+	}
 	s.notify(t.ID)
 
 	if next == model.TaskDone || next == model.TaskCancelled {

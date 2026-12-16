@@ -56,7 +56,7 @@ const taskUsage = `用法：tgw task <子命令> [参数与选项]
 子命令：
   submit [任务描述] [选项]     提交一个任务
   list [选项]                  列出任务（默认只列非终态，--all 含终态）
-  show <id> [选项]             查看任务概况与输出末尾（--follow 跟随直到终态）
+  show <id> [选项]             查看任务与验收（--follow 等执行结束，--wait-acceptance 等验收）
   cancel <id>                  取消任务
   retry <id>                   重试失败的任务，或立即重试等待额度的任务
   pause <id>                   暂停任务

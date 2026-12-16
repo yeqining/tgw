@@ -120,6 +120,9 @@ func (a *API) Handler() http.Handler {
 
 	// 任务（contracts/dashboard-api.md 第 1 节、第 4 节）。cwds 是字面量段，比 {id} 更具体，
 	// 所以 GET /api/tasks/cwds 不会被 GET /api/tasks/{id} 接走。
+	mux.HandleFunc("GET /api/projects/{id}/acceptance", a.acceptanceConfig)
+	mux.HandleFunc("PUT /api/projects/{id}/acceptance", a.acceptanceConfig)
+	mux.HandleFunc("POST /api/tasks/{id}/acceptance/{action}", a.decideAcceptance)
 	mux.HandleFunc("GET /api/tasks", a.listTasks)
 	mux.HandleFunc("POST /api/tasks", a.createTask)
 	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)

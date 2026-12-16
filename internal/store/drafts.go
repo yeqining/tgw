@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 
 	"tgw/internal/model"
@@ -11,6 +13,8 @@ import (
 
 // DraftInput 是生成一条草稿的输入。
 type DraftInput struct {
+	Acceptance *model.AcceptancePlan
+	DependsOn  []int64
 	Title      string
 	UserPrompt string
 	Priority   model.TaskPriority
@@ -22,15 +26,22 @@ type DraftInput struct {
 }
 
 const draftColumns = `id, project_id, spec_session_id, sort_order, title, user_prompt, priority, agent_id,
-	spec_path, no_spec, status, task_id, created_at, updated_at`
+	spec_path, no_spec, status, task_id, created_at, updated_at, acceptance,depends_on`
 
 func scanDraft(sc rowScanner, d *model.TaskDraft) error {
 	var specSession, agent, task sql.NullInt64
 	var specPath sql.NullString
 	var noSpec int64
+	var plan, deps string
 	if err := sc.Scan(&d.ID, &d.ProjectID, &specSession, &d.SortOrder, &d.Title, &d.UserPrompt, &d.Priority, &agent,
-		&specPath, &noSpec, &d.Status, &task, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		&specPath, &noSpec, &d.Status, &task, &d.CreatedAt, &d.UpdatedAt, &plan, &deps); err != nil {
 		return mapErr(err)
+	}
+	if err := json.Unmarshal([]byte(plan), &d.Acceptance); err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(deps), &d.DependsOn); err != nil {
+		return err
 	}
 	d.SpecSessionID = ptrI64(specSession)
 	d.AgentID = ptrI64(agent)
@@ -70,7 +81,7 @@ func (s *Store) ReplaceDrafts(ctx context.Context, specSessionID int64, items []
 				title = firstLine(in.UserPrompt)
 			}
 			d := &model.TaskDraft{
-				ProjectID:     projectID,
+				ProjectID: projectID, Acceptance: in.Acceptance, DependsOn: in.DependsOn,
 				SpecSessionID: &specSessionID,
 				SortOrder:     i,
 				Title:         title,
@@ -84,10 +95,10 @@ func (s *Store) ReplaceDrafts(ctx context.Context, specSessionID int64, items []
 				UpdatedAt:     now,
 			}
 			res, err := tx.ExecContext(ctx, `INSERT INTO task_drafts (project_id, spec_session_id, sort_order, title,
-				user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at,acceptance,depends_on)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
 				d.ProjectID, specSessionID, d.SortOrder, d.Title, d.UserPrompt, d.Priority, nullInt64(d.AgentID),
-				nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt)
+				nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt, acceptanceJSON(d.Acceptance), acceptanceJSON(d.DependsOn))
 			if err != nil {
 				return mapErr(err)
 			}
@@ -125,7 +136,7 @@ func (s *Store) CreateDraft(ctx context.Context, projectID int64, specSessionID 
 	}
 	now := s.Now()
 	d := &model.TaskDraft{
-		ProjectID:     projectID,
+		ProjectID: projectID, Acceptance: in.Acceptance, DependsOn: in.DependsOn,
 		SpecSessionID: specSessionID,
 		SortOrder:     nextOrder,
 		Title:         title,
@@ -139,10 +150,10 @@ func (s *Store) CreateDraft(ctx context.Context, projectID int64, specSessionID 
 		UpdatedAt:     now,
 	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO task_drafts (project_id, spec_session_id, sort_order, title,
-		user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at,acceptance,depends_on)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		d.ProjectID, nullInt64(d.SpecSessionID), d.SortOrder, d.Title, d.UserPrompt, d.Priority, nullInt64(d.AgentID),
-		nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt)
+		nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt, acceptanceJSON(d.Acceptance), acceptanceJSON(d.DependsOn))
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -218,16 +229,21 @@ func (s *Store) ReorderDrafts(ctx context.Context, projectID int64, orderedIDs [
 }
 
 // UpdateDraft 修改一条尚未转正的草稿。
-func (s *Store) UpdateDraft(ctx context.Context, id int64, title, userPrompt string, priority model.TaskPriority, agentID *int64) (*model.TaskDraft, error) {
+func (s *Store) UpdateDraft(ctx context.Context, id int64, title, userPrompt string, priority model.TaskPriority, agentID *int64, options ...*model.TaskDraft) (*model.TaskDraft, error) {
 	if priority != "" && !priority.Valid() {
 		return nil, model.Invalid("优先级只能是 high、medium 或 low")
 	}
 	if strings.TrimSpace(userPrompt) == "" {
 		return nil, model.Invalid("任务描述不能为空")
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE task_drafts SET title = ?, user_prompt = ?, priority = ?, agent_id = ?, updated_at = ?
+	var plan, deps any
+	if len(options) > 0 {
+		plan = acceptanceJSON(options[0].Acceptance)
+		deps = acceptanceJSON(options[0].DependsOn)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE task_drafts SET acceptance=COALESCE(?,acceptance),depends_on=COALESCE(?,depends_on),title = ?, user_prompt = ?, priority = ?, agent_id = ?, updated_at = ?
 		WHERE id = ? AND status = 'draft'`,
-		strings.TrimSpace(title), userPrompt, priority, nullInt64(agentID), s.Now(), id)
+		plan, deps, strings.TrimSpace(title), userPrompt, priority, nullInt64(agentID), s.Now(), id)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -279,6 +295,91 @@ func (s *Store) DispatchDraftPrepared(ctx context.Context, draftID int64, prepar
 	if d.Status == model.DraftStatusDispatched {
 		return nil, ErrDraftDispatched
 	}
+	tasks, err := s.DispatchBatch(ctx, []*model.TaskDraft{d}, []TaskInput{prepared})
+	if err != nil {
+		return nil, err
+	}
+	return tasks[0], nil
+}
+
+// DispatchBatch 在写锁内复核草稿，全部任务和依赖一次提交，防止任务先于依赖生效。
+func (s *Store) DispatchBatch(ctx context.Context, drafts []*model.TaskDraft, inputs []TaskInput) ([]*model.Task, error) {
+	if len(drafts) == 0 || len(drafts) != len(inputs) {
+		return nil, model.Invalid("草稿批次无效")
+	}
+	index := map[int64]int{}
+	for i, d := range drafts {
+		if d.ProjectID != drafts[0].ProjectID {
+			return nil, model.Invalid("仅支持同一项目的依赖")
+		}
+		index[d.ID] = i
+	}
+	visited := map[int64]bool{}
+	var visit func(int64) error
+	visit = func(id int64) error {
+		i, ok := index[id]
+		if !ok {
+			return model.Invalid("需同时调度前置草稿 #%d", id)
+		}
+		if done, seen := visited[id]; seen {
+			if !done {
+				return model.Invalid("草稿 #%d 存在循环依赖", id)
+			}
+			return nil
+		}
+		visited[id] = false
+		for _, p := range drafts[i].DependsOn {
+			if err := visit(p); err != nil {
+				return err
+			}
+			if inputs[index[p]].Acceptance == nil {
+				return model.Invalid("前置草稿 #%d 缺少验收方案", p)
+			}
+		}
+		visited[id] = true
+		return nil
+	}
+	for _, d := range drafts {
+		if err := visit(d.ID); err != nil {
+			return nil, err
+		}
+	}
+	tasks := make([]*model.Task, len(drafts))
+	err := s.InTx(ctx, func(tx *sql.Tx) error {
+		for i, d := range drafts {
+			current := &model.TaskDraft{}
+			if err := scanDraft(tx.QueryRowContext(ctx, "SELECT "+draftColumns+" FROM task_drafts WHERE id=?", d.ID), current); err != nil {
+				return err
+			}
+			if current.Status != model.DraftStatusDraft {
+				return ErrDraftDispatched
+			}
+			if !reflect.DeepEqual(current, d) {
+				return ErrAcceptanceConflict
+			}
+			task, err := s.dispatchOne(ctx, tx, d, inputs[i])
+			if err != nil {
+				return err
+			}
+			tasks[i] = task
+		}
+		for i, d := range drafts {
+			for _, pre := range d.DependsOn {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO task_dependencies(task_id,prerequisite) VALUES(?,?)", tasks[i].ID, tasks[index[pre]].ID); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
+func (s *Store) dispatchOne(ctx context.Context, tx *sql.Tx, d *model.TaskDraft, prepared TaskInput) (*model.Task, error) {
+	draftID := d.ID
 	priority := prepared.Priority
 	if priority == "" {
 		priority = d.Priority
@@ -295,52 +396,48 @@ func (s *Store) DispatchDraftPrepared(ctx context.Context, draftID int64, prepar
 	if strings.TrimSpace(userPrompt) == "" {
 		userPrompt = d.UserPrompt
 	}
-	var task *model.Task
-	err = s.InTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE task_drafts SET status = 'dispatched', updated_at = ? WHERE id = ? AND status = 'draft'`,
-			s.Now(), draftID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return ErrDraftDispatched
-		}
-		now := s.Now()
-		prompt := model.MaskKeyInText(userPrompt)
-		title := firstLine(model.MaskKeyInText(d.Title + "\n" + prompt))
-		if strings.TrimSpace(d.Title) != "" {
-			title = firstLine(model.MaskKeyInText(d.Title))
-		}
-		insert, err := tx.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
+	res, err := tx.ExecContext(ctx, `UPDATE task_drafts SET status = 'dispatched', updated_at = ? WHERE id = ? AND status = 'draft'`,
+		s.Now(), draftID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrDraftDispatched
+	}
+	now := s.Now()
+	prompt := model.MaskKeyInText(userPrompt)
+	title := firstLine(model.MaskKeyInText(d.Title + "\n" + prompt))
+	if strings.TrimSpace(d.Title) != "" {
+		title = firstLine(model.MaskKeyInText(d.Title))
+	}
+	insert, err := tx.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
 			spec_path, spec_no_spec, state, queued_at, state_since, created_at, project_id, spec_session_id, task_kind)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, 'normal')`,
-			title, prepared.Cwd, priority, nullInt64(agentID), prompt, model.MaskKeyInText(prepared.FullPrompt),
-			nullStr(specPath), d.NoSpec, now, now, now, d.ProjectID, nullInt64(d.SpecSessionID))
-		if err != nil {
-			return mapErr(err)
-		}
-		taskID, _ := insert.LastInsertId()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
-			VALUES (?, ?, '', 'queued', '从草稿转正', 'user')`, taskID, now); err != nil {
-			return err
-		}
-		// 挂在这条草稿上的附件改挂到任务上
-		if _, err := tx.ExecContext(ctx, "UPDATE task_attachments SET task_id = ? WHERE draft_id = ? AND task_id IS NULL",
-			taskID, draftID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE task_drafts SET task_id = ? WHERE id = ?", taskID, draftID); err != nil {
-			return err
-		}
-		task = &model.Task{
-			ID: taskID, Title: title, Cwd: prepared.Cwd, Priority: priority, AgentID: agentID,
-			UserPrompt: prompt, FullPrompt: model.MaskKeyInText(prepared.FullPrompt), SpecPath: specPath, NoSpec: d.NoSpec,
-			State: model.TaskQueued, QueuedAt: now, StateSince: now, ProjectID: &d.ProjectID, SpecSessionID: d.SpecSessionID,
-			TaskKind: model.TaskKindNormal, CreatedAt: now,
-		}
-		return nil
-	})
+		title, prepared.Cwd, priority, nullInt64(agentID), prompt, model.MaskKeyInText(prepared.FullPrompt),
+		nullStr(specPath), d.NoSpec, now, now, now, d.ProjectID, nullInt64(d.SpecSessionID))
 	if err != nil {
+		return nil, mapErr(err)
+	}
+	taskID, _ := insert.LastInsertId()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
+			VALUES (?, ?, '', 'queued', '从草稿转正', 'user')`, taskID, now); err != nil {
+		return nil, err
+	}
+	// 挂在这条草稿上的附件改挂到任务上
+	if _, err := tx.ExecContext(ctx, "UPDATE task_attachments SET task_id = ? WHERE draft_id = ? AND task_id IS NULL",
+		taskID, draftID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE task_drafts SET task_id = ? WHERE id = ?", taskID, draftID); err != nil {
+		return nil, err
+	}
+	task := &model.Task{
+		ID: taskID, Title: title, Cwd: prepared.Cwd, Priority: priority, AgentID: agentID,
+		UserPrompt: prompt, FullPrompt: model.MaskKeyInText(prepared.FullPrompt), SpecPath: specPath, NoSpec: d.NoSpec,
+		State: model.TaskQueued, QueuedAt: now, StateSince: now, ProjectID: &d.ProjectID, SpecSessionID: d.SpecSessionID,
+		TaskKind: model.TaskKindNormal, CreatedAt: now,
+	}
+	if err := insertAcceptance(ctx, tx, task.ID, now, &prepared); err != nil {
 		return nil, err
 	}
 	return task, nil

@@ -325,3 +325,7 @@ agent 的种类不支持子 agent 配置时（v0.2 只有 Claude Code 支持；C
 任务每次状态迁移、优先级修改、执行结束、token 用量更新后发出；每秒合并一次（与 v0.1 的 `calls.changed` 相同）。
 agent 的扫描、启用、停用、参数修改用 v0.1 已有的 `config.changed`（`type = "agent"`）；调度设置的修改用 `config.changed`（`type = "settings"`）。
 规格 FR-134 要求的 5 秒内可见由「事件推送 + 收到即拉取」保证。
+
+## 任务验收扩展（2026-12-16）
+
+受管任务的提交、验收动作、详情与筛选以 [004 契约](../../004-task-acceptance/contracts/dashboard-api.md) 为准。保留八种执行状态，done 表示执行成功。验收通过独立计数。

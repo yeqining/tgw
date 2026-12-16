@@ -24,13 +24,17 @@ const DefaultRetryIntervalMS = 1_800_000
 
 // TaskInput 是受理一个任务时的输入。FullPrompt 由接口层用 model.BuildFullPrompt 生成并固定。
 type TaskInput struct {
-	Cwd        string
-	Priority   model.TaskPriority
-	AgentID    *int64
-	UserPrompt string
-	FullPrompt string
-	SpecPath   *string
-	NoSpec     bool
+	Acceptance        *model.AcceptancePlan
+	RequireAcceptance bool
+	AcceptanceSource  string
+	Checks            []model.CheckPreset
+	Cwd               string
+	Priority          model.TaskPriority
+	AgentID           *int64
+	UserPrompt        string
+	FullPrompt        string
+	SpecPath          *string
+	NoSpec            bool
 	// v0.3：任务所属的项目与规范会话（data-model 2.6 节）。都不填时是 v0.2 的普通任务。
 	ProjectID     *int64
 	SpecSessionID *int64
@@ -97,19 +101,25 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 		TaskKind:      kind,
 		CreatedAt:     now,
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
+	err = s.InTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `INSERT INTO tasks (title, cwd, priority, agent_id, user_prompt, full_prompt,
 		spec_path, spec_no_spec, state, session_id, queued_at, state_since, created_at, project_id, spec_session_id, task_kind)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		task.Title, task.Cwd, task.Priority, nullInt64(task.AgentID), task.UserPrompt, task.FullPrompt,
-		nullStr(task.SpecPath), task.NoSpec, task.State, nullStr(task.SessionID), task.QueuedAt, task.StateSince, task.CreatedAt,
-		nullInt64(task.ProjectID), nullInt64(task.SpecSessionID), task.TaskKind)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	task.ID, _ = res.LastInsertId()
-	// 迁移表第一行「（新提交）→ queued」也记一条事件：from_state 留空，状态历史有起点
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
+			task.Title, task.Cwd, task.Priority, nullInt64(task.AgentID), task.UserPrompt, task.FullPrompt,
+			nullStr(task.SpecPath), task.NoSpec, task.State, nullStr(task.SessionID), task.QueuedAt, task.StateSince, task.CreatedAt,
+			nullInt64(task.ProjectID), nullInt64(task.SpecSessionID), task.TaskKind)
+		if err != nil {
+			return mapErr(err)
+		}
+		task.ID, _ = res.LastInsertId()
+		// 迁移表第一行「（新提交）→ queued」也记一条事件：from_state 留空，状态历史有起点
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
 		VALUES (?, ?, '', ?, ?, ?)`, task.ID, now, model.TaskQueued, "受理", model.SourceUser); err != nil {
+			return err
+		}
+		return insertAcceptance(ctx, tx, task.ID, now, in)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return task, nil
@@ -267,6 +277,15 @@ func transitionTx(ctx context.Context, tx *sql.Tx, id int64, to model.TaskState,
 	}
 	if cur.State == to {
 		return cur, nil
+	}
+	if to == model.TaskRunning {
+		var blocked bool
+		if err := tx.QueryRowContext(ctx, "SELECT "+blockedSQL+" FROM tasks WHERE id=?", id).Scan(&blocked); err != nil {
+			return nil, err
+		}
+		if blocked {
+			return nil, ErrInvalidTransition
+		}
 	}
 	if !transitionAllowed(cur, to, source) {
 		return nil, fmt.Errorf("%w：%s → %s", ErrInvalidTransition, cur.State, to)

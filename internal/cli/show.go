@@ -11,12 +11,13 @@ import (
 )
 
 type showOpts struct {
-	ID      int64
-	Tail    int
-	Follow  bool
-	JSON    bool
-	URL     string
-	DataDir string
+	ID             int64
+	Tail           int
+	Follow         bool
+	WaitAcceptance bool
+	JSON           bool
+	URL            string
+	DataDir        string
 }
 
 var showValueFlags = map[string]bool{
@@ -31,6 +32,7 @@ func parseShowArgs(args []string) (showOpts, error) {
 	fs.SetOutput(io.Discard)
 	fs.IntVar(&o.Tail, "tail", 40, "显示最近 N 行输出（1 到 2000）")
 	fs.BoolVar(&o.Follow, "follow", false, "持续跟随直到任务到达终态")
+	fs.BoolVar(&o.WaitAcceptance, "wait-acceptance", false, "等待任务验收")
 	fs.BoolVar(&o.JSON, "json", false, "以 JSON 输出")
 	fs.StringVar(&o.URL, "url", "", "TGW 地址")
 	fs.StringVar(&o.DataDir, "data-dir", "", "数据目录")
@@ -40,6 +42,9 @@ func parseShowArgs(args []string) (showOpts, error) {
 	}
 	if fs.NArg() != 1 {
 		return o, fmt.Errorf("请指定一个任务编号：tgw task show <id>")
+	}
+	if o.Follow && o.WaitAcceptance {
+		return o, fmt.Errorf("--follow 与 --wait-acceptance 不能同时使用")
 	}
 	rawID := fs.Arg(0)
 	if o.Tail < 1 || o.Tail > 2000 {
@@ -69,8 +74,8 @@ func runShow(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	baseURL := ResolveEndpoint(EndpointOpts{FlagURL: o.URL, FlagDataDir: o.DataDir})
 	client := NewClient(baseURL)
 
-	if o.Follow {
-		return followTask(ctx, client, o.ID, o.JSON, stdout, stderr)
+	if o.Follow || o.WaitAcceptance {
+		return followTask(ctx, client, o, stdout, stderr)
 	}
 
 	raw, err := client.Get(ctx, fmt.Sprintf("/api/tasks/%d?tailLines=%d", o.ID, o.Tail))
@@ -104,6 +109,7 @@ func renderTaskDetail(w io.Writer, d *taskDetail, tailLines int, nowMS int64) {
 		prioText += "（有效：" + priorityLabel(d.Effective) + "）"
 	}
 	fmt.Fprintf(w, "状态：%s    优先级：%s    agent：%s\n", stateText, prioText, agentDisplayName(&d.taskItem))
+	renderAcceptance(w, &d.taskItem)
 	fmt.Fprintf(w, "工作目录：%s\n", d.Cwd)
 	if d.NoSpec {
 		fmt.Fprintln(w, "规格文档：无（--no-spec）")
@@ -153,6 +159,7 @@ const showUsage = `用法：tgw task show <id> [选项]
 选项：
   --tail <N>         显示最近 N 行输出（默认 40，上限 2000）
   --follow           持续跟随，直到任务到达终态（Ctrl+C 断开但不取消任务）
+  --wait-acceptance  等待验收，仅验收通过返回 0。不能与 --follow 同用
   --json             以 JSON 输出
   --url <URL>        指定 TGW 地址
   --data-dir <DIR>   指定数据目录

@@ -66,12 +66,17 @@ type SubmitInput = store.TaskInput
 
 // Scheduler 是调度器。
 type Scheduler struct {
-	opts      Options
-	store     *store.Store
-	clock     model.Clock
-	startFn   func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
-	adapterFn func(kind model.AgentKind) (agent.Adapter, bool)
-	tailLine  int
+	checkCtx   context.Context
+	stopChecks context.CancelFunc
+	checkSlots chan struct{}
+	checking   map[int64]string
+	checkWG    sync.WaitGroup
+	opts       Options
+	store      *store.Store
+	clock      model.Clock
+	startFn    func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	adapterFn  func(kind model.AgentKind) (agent.Adapter, bool)
+	tailLine   int
 
 	events    chan event
 	done      chan struct{}
@@ -199,6 +204,8 @@ type eventKind int
 
 const (
 	evSubmit eventKind = iota
+	evAcceptance
+	evEvidence
 	evCancel
 	evPause
 	evResume
@@ -225,7 +232,8 @@ func New(o Options) *Scheduler {
 	if o.TailLines <= 0 {
 		o.TailLines = DefaultTailLines
 	}
-	return &Scheduler{
+	checkCtx, cancel := context.WithCancel(context.Background())
+	return &Scheduler{checkCtx: checkCtx, stopChecks: cancel, checkSlots: make(chan struct{}, 2), checking: map[int64]string{},
 		opts:         o,
 		store:        o.Store,
 		clock:        o.Clock,
@@ -405,6 +413,8 @@ func (s *Scheduler) Close() error {
 			return // 已关闭（或从未启动后又被关闭）：循环退出时已关 closed
 		}
 		<-s.closed
+		s.stopChecks()
+		s.checkWG.Wait()
 	})
 	return nil
 }
@@ -421,6 +431,8 @@ func (s *Scheduler) Abandon() {
 			<-s.closed
 		}
 	})
+	s.stopChecks()
+	s.checkWG.Wait()
 	s.killRunning()
 }
 

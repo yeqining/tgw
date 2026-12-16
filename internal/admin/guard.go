@@ -131,6 +131,8 @@ func fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "记录不存在")
+	case errors.Is(err, store.ErrAcceptanceConflict):
+		writeError(w, http.StatusConflict, "acceptance_conflict", err.Error())
 	case errors.Is(err, store.ErrDraftDispatched):
 		writeError(w, http.StatusConflict, "draft_dispatched", "这条草稿已经转正入队，不能再修改或重复调度")
 	case errors.Is(err, store.ErrConflict):

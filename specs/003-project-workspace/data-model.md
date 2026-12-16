@@ -165,3 +165,7 @@
 - `task_kind TEXT NOT NULL DEFAULT 'normal' CHECK (task_kind IN ('normal', 'spec_gen', 'spec_revise'))`
 
 旧 v0.2 任务迁移后：`project_id = NULL`、`spec_session_id = NULL`、`task_kind = 'normal'`，行为完全不变。
+
+## 任务验收扩展（2026-12-16）
+
+迁移 008 为 task_drafts 新增验收方案与依赖的 JSON 字段，项目验收默认值与预设以项目为主键单独版本化存放。正式任务依赖在批量转正时统一生成，参见 [004](../004-task-acceptance/plan.md)。

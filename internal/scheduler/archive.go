@@ -22,7 +22,7 @@ import (
 // afterRun 在收尾事务提交后调用。next 是任务最终进入的状态，reason 是写进事件的说明。
 func (s *Scheduler) afterRun(t *model.Task, run *model.TaskRun, next model.TaskState, reason string, ex finishExtra) {
 	s.removeRunDir(ex.runDir)
-	if next.Terminal() {
+	if next.Terminal() && !ex.pendingAcceptance {
 		s.archiveMemory(t, next, reason, ex)
 	}
 	if t.TaskKind == model.TaskKindSpecGen || t.TaskKind == model.TaskKindSpecRevise {

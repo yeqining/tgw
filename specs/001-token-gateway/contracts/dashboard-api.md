@@ -189,7 +189,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/calls?from&to&keyId&groupId&upstreamId&outcome&switched&probe&page&pageSize` | 调用日志，按开始时间倒序 |
+| `GET /api/calls?from&to&keyId&groupId&upstreamId&taskRunId&outcome&switched&probe&page&pageSize` | 调用日志，按开始时间倒序。可选字符串 taskRunId 按单次任务执行编号精确匹配，与其他筛选取交集 |
 | `GET /api/calls/{requestId}` | 详情，含每次尝试与阈值扣减 |
 | `GET /api/events?from&to&type&objectType&objectId&page&pageSize` | 事件视图 |
 

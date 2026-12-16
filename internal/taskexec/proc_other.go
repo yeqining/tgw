@@ -24,4 +24,9 @@ func (p *proc) terminateTree() {
 }
 
 // release 在进程结束后释放平台资源。
-func (p *proc) release() {}
+func (p *proc) release() {
+	// 检查的标准流接空设备。即使父进程正常退出，也不留后台子进程继续改副本。
+	if p.stdout == nil && !p.terminated {
+		p.terminateTree()
+	}
+}
