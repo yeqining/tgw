@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo/tgw-logo.svg" width="108" alt="TGW">
+  <img src="assets/logo/tgw-readme.png" width="192" alt="TGW 项目标志">
 </p>
 
-# TGW · Token & Task Gateway
+<h1 align="center">TGW · Token &amp; Task Gateway</h1>
 
 TGW 在本机运行，把多家大模型 API 接到一个地址，也能调度 Claude Code 和 Codex 在本地项目中执行任务。你可以只用网关，也可以在同一个看板里管理任务、查看调用记录和验收交付。
 
