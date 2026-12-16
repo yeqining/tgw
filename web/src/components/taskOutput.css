@@ -1,0 +1,67 @@
+.task-output {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 14px;
+  overflow-wrap: anywhere;
+}
+.output-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.output-raw,
+.output-body {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+  max-height: 360px;
+  line-height: 1.75;
+  font-size: 14px;
+}
+.output-raw {
+  background: #142638;
+  color: #e6eff7;
+  padding: 12px;
+  font-size: 13px;
+  border-radius: 6px;
+}
+.output-entry {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #f5f8fc;
+}
+.output-entry[data-kind='result'] {
+  background: #f0f9f7;
+}
+.output-entry strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 5px;
+  color: var(--muted);
+}
+.output-entry[data-kind='result'] strong {
+  color: var(--sea);
+}
+.task-output summary {
+  cursor: pointer;
+  color: var(--brand);
+  font-size: 13px;
+}
+.output-history {
+  margin-top: 10px;
+}
+.output-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 320px;
+  overflow: auto;
+  gap: 8px;
+  margin-top: 8px;
+}
+.task-output .ant-alert-content {
+  min-width: 0;
+}

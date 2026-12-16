@@ -188,6 +188,13 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     await expect(detailDrawer.getByText('续接会话')).toBeVisible();
     await expect(detailDrawer.getByText(/【无人值守说明】/)).toBeVisible();
     await expect(detailDrawer.getByText(/resumed sess-e2e-1/)).toBeVisible();
+    const output = detailDrawer.getByRole('region', { name: '最近一次执行的输出' });
+    await expect(output.getByText('done', { exact: true })).toBeVisible();
+    await output.screenshot({ path: testInfo.outputPath('task-output.png') });
+    await expect(output).not.toContainText('is_error');
+    await output.getByText('原始输出').click();
+    await expect(output).toContainText('is_error');
+    await output.getByText('可读输出').click();
     const approve = detailDrawer.getByRole('button', { name: '确认通过' });
     await expect(approve).toBeDisabled();
     const criterion = detailDrawer.getByRole('checkbox', { name: '已验证暂停与继续' });
@@ -206,5 +213,31 @@ test('agent 扫描并启用 + 任务看板：提交 → 5 秒内执行中 → �
     await expect(detailDrawer.getByText(taskTitle).first()).toBeVisible({ timeout: 10_000 });
     await expect(detailDrawer.getByText('续接会话')).toBeVisible();
     await expect(page.locator('body')).not.toContainText(keyPlaintext);
+  });
+
+  await test.step('用 Claude 错误事件验证刷新后能直接看见 502 和原因', async () => {
+    const outputTail = [
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '正在核对工作表中的数据。' }] } }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: true,
+        api_error_status: 502,
+        num_turns: 21,
+        duration_ms: 483944,
+        modelUsage: { inputTokens: 640050 },
+        result: 'API Error: 502 尝试过的上游都失败了，请稍后重试。',
+      }),
+    ].join('\n');
+    await page.route('**/api' + new URL(taskIdUrl).pathname + '?*', async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), outputTail } });
+    });
+    const output = page.getByRole('region', { name: '最近一次执行的输出' });
+    await output.getByRole('button', { name: '刷新输出' }).click();
+    await expect(output.getByText(/错误信息 · HTTP 502/)).toBeVisible();
+    await expect(output.getByText(/尝试过的上游都失败了/)).toBeVisible();
+    await expect(output).not.toContainText('modelUsage');
+    await output.screenshot({ path: testInfo.outputPath('task-error.png') });
   });
 });

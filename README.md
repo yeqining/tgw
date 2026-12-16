@@ -171,7 +171,9 @@ requires_openai_auth = false
    其他子命令：`task list`、`task show <id>`、`task cancel|retry|pause|resume <id>`。TGW 必须正在运行，否则命令报「无法连接」并以退出码 3 结束，
    不会悄悄排队。全部选项与退出码见 [cli.md](specs/002-task-scheduler/contracts/cli.md)。
 
-没有装任何 agent 时调度功能用不了，网关部分不受影响。
+没有装任何 agent 时仍可编写规范和使用网关，执行任务需要启用 agent。
+
+在任务详情中，「最近一次执行的输出」默认突出结果或错误。展开「执行过程」查看工具、消息和普通日志，切到「原始输出」核对已掩码的事件。输出中的单次调用错误和任务的最终状态分别展示。
 
 ### 无人值守的含义与风险
 

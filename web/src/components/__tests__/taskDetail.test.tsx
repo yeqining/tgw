@@ -10,6 +10,43 @@ describe('任务详情抽屉（T153、T162）', () => {
     vi.restoreAllMocks();
   });
 
+  it('优先呈现 Claude 的 502 错误，原始输出可切换', async () => {
+    const outputTail = [
+      JSON.stringify({ type: 'system', subtype: 'init', session_id: 'hidden-session' }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [
+            { type: 'text', text: '正在检查表格' },
+            { type: 'tool_use', name: 'Read', input: { file_path: 'test.xlsx' } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: true,
+        api_error_status: 502,
+        duration_ms: 483944,
+        num_turns: 21,
+        result: 'API Error: 502 尝试过的上游都失败了，请稍后重试。',
+        modelUsage: { inputTokens: 640050 },
+      }),
+    ].join('\n');
+    vi.spyOn(api, 'getTask').mockResolvedValue(taskDetail({ outputTail, state: 'waiting_quota' }));
+    renderWith('/tasks', <TaskDetailDrawer taskId={7} onClose={vi.fn()} />);
+    const output = await screen.findByRole('region', { name: '最近一次执行的输出' });
+    expect(output).toHaveTextContent('错误信息 · HTTP 502 · 8 分 3 秒 · 21 轮');
+    expect(output).toHaveTextContent('尝试过的上游都失败了');
+    expect(output).toHaveTextContent('正在检查表格');
+    expect(output).toHaveTextContent('Read · test.xlsx');
+    expect(output).not.toHaveTextContent('modelUsage');
+    fireEvent.click(within(output).getByText('原始输出'));
+    expect(output.querySelector('pre')?.textContent).toBe(outputTail);
+    fireEvent.click(within(output).getByText('可读输出'));
+    expect(output).not.toHaveTextContent('hidden-session');
+  });
+
   it('展示基本信息、规格修改提示、完整提示词与可刷新的最近输出', async () => {
     const getSpy = vi.spyOn(api, 'getTask').mockResolvedValue(
       taskDetail({

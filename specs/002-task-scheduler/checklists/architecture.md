@@ -102,8 +102,9 @@
 
 实现之后的证据：
 
-- **看板覆盖**：任务看板 `tasks.test.tsx`（8 个用例）、任务详情 `taskDetail.test.tsx`（4 个）、agent 配置页 `agents.test.tsx`（15 个）、
-  调度设置 `settings.test.tsx`（10 个，其中 3 个是调度分组）、调用记录 `calls.test.tsx`（6 个）、提交抽屉 `taskSubmitDrawer.test.tsx`（4 个）。
+- **看板覆盖**：任务看板 `tasks.test.tsx`、任务详情 `taskDetail.test.tsx`、agent 配置页 `agents.test.tsx`、
+  调度设置 `settings.test.tsx`、调用记录 `calls.test.tsx`、提交弹窗 `taskSubmitDrawer.test.tsx`。
+  `TestTaskSpecDraftAndSave` 验证辅助起草和保存需要看板会话，组调用不借用 agent 的 Key，看板请求头不传到上游。调用来源见「无对外 Key 的 SPEC 调用显示看板来源」。输出解析仅用于显示，保留原始脱敏事件，见「优先呈现 Claude 的 502 错误，原始输出可切换」。
 - **配置变更不重启即生效**：调度设置经看板接口读写（`V2ScheduleSettings`），改完立即被调度器采用——
   `V2ConcurrencyDefaultIsThree` 把并发数改为 2 之后，新提交的任务按 2 个执行位运行；
   看板 `settings.test.tsx`「保存时把界面上的秒换算成毫秒，时区与保留期原样提交」。

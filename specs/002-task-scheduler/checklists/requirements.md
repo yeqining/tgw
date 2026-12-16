@@ -83,7 +83,7 @@
 - [x] **FR-131 任务看板** — 看板 `tasks.test.tsx`（8 个用例：八列与卡片字段、公平性提升、全部暂停、卡片操作、提交后自动打开详情、
   直接打开 `/tasks/<编号>`、点卡片把编号写进地址栏、非法编号忽略）；端到端 `web/e2e/tasks.spec.ts`（单独运行：真实浏览器里提交 → 执行中 → 暂停 → 继续 → 完成，
   并整页重新打开命令行打印的链接直达详情）
-- [x] **FR-132 任务详情** — 看板 `taskDetail.test.tsx`（4 个用例）；集成 `V2TaskAPIDetail`
+- [x] **FR-132 任务详情** — 看板 `taskDetail.test.tsx`「优先呈现 Claude 的 502 错误，原始输出可切换」、`taskOutput.test.ts`「提取 Codex 消息、命令和错误并保留混合日志」，集成 `TestV2TaskAPIDetail`。
 - [x] **FR-133 agent 配置页** — 看板 `agents.test.tsx`（15 个用例）
 - [x] **FR-134 实时刷新** — 集成 `V2StreamTaskChangedOnEveryChange`、`V2StreamTaskChangedCarriesIDs`、`V2StreamTaskChangedCoalesced`、`scheduler.TestSessionRecordedNotifiesDashboard`；端到端 `web/e2e/tasks.spec.ts`（单独运行：真实浏览器里「执行中」5 秒内可见）
 - [x] **FR-135 设置** — 集成 `V2ScheduleSettings`；看板 `settings.test.tsx`（10 个用例，其中 3 个是调度分组）

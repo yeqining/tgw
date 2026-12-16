@@ -21,6 +21,7 @@ import {
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Link } from 'react-router-dom';
+import { TaskOutput } from './TaskOutput';
 import { AcceptancePanel } from './AcceptancePanel';
 import { useState } from 'react';
 import { api } from '../api';
@@ -39,12 +40,6 @@ import {
   TASK_STATE_COLOR,
   TASK_STATE_LABEL,
 } from '../lib/labels';
-
-const TAIL_OPTIONS = [
-  { value: 200, label: '最近 200 行' },
-  { value: 500, label: '最近 500 行' },
-  { value: 2000, label: '最近 2000 行' },
-];
 
 const PAUSABLE = new Set(['queued', 'running', 'waiting_quota', 'yielding']);
 const RESUMABLE = new Set(['paused', 'yielding']);
@@ -157,6 +152,22 @@ interface ContentProps {
   onRetry: () => void;
   onCancel: () => void;
   onPriority: (p: TaskPriority) => void;
+}
+
+// 调度器在失败原因后附上若干行原始日志，可能包含很长的事件 JSON。
+function TaskReason({ reason }: { reason: string }) {
+  const marker = '；输出末尾：';
+  const index = reason.indexOf(marker);
+  if (index < 0) return reason || '—';
+  return (
+    <>
+      {reason.slice(0, index)}
+      <details>
+        <summary style={{ cursor: 'pointer' }}>查看当时的输出末尾</summary>
+        <pre className="mono output-raw">{reason.slice(index + marker.length)}</pre>
+      </details>
+    </>
+  );
 }
 
 function TaskDetailContent({
@@ -272,7 +283,7 @@ function TaskDetailContent({
       title: '原因',
       dataIndex: 'reason',
       key: 'reason',
-      render: (reason: string) => reason || '—',
+      render: (reason: string) => <TaskReason reason={reason || ''} />,
     },
     {
       title: '来源',
@@ -394,8 +405,15 @@ function TaskDetailContent({
       )}
 
       {detail.state === 'failed' && detail.failureReason && (
-        <Alert type="error" showIcon message="任务失败" description={detail.failureReason} />
+        <Alert type="error" showIcon message="任务失败" description={<TaskReason reason={detail.failureReason} />} />
       )}
+
+      <TaskOutput
+        raw={detail.outputTail}
+        tailLines={tailLines}
+        onTailLinesChange={onTailLinesChange}
+        onRefresh={onRefresh}
+      />
 
       {/* 基本信息 */}
       <Descriptions
@@ -521,41 +539,6 @@ function TaskDetailContent({
         }}
       >
         {detail.fullPrompt || '（空）'}
-      </pre>
-
-      {/* 最近一次执行的输出 */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-        <Typography.Text strong>最近一次执行的输出</Typography.Text>
-        <Space size={8}>
-          <Select<number>
-            size="small"
-            aria-label="输出行数"
-            value={tailLines}
-            options={TAIL_OPTIONS}
-            onChange={onTailLinesChange}
-            style={{ width: 128 }}
-          />
-          <Button size="small" onClick={onRefresh}>
-            刷新输出
-          </Button>
-        </Space>
-      </div>
-      <pre
-        className="mono"
-        style={{
-          margin: 0,
-          padding: 12,
-          background: '#141414',
-          color: '#e8e8e8',
-          borderRadius: 6,
-          fontSize: 12,
-          whiteSpace: 'pre-wrap',
-          wordBreak: 'break-word',
-          maxHeight: 320,
-          overflow: 'auto',
-        }}
-      >
-        {detail.outputTail || '（暂无输出）'}
       </pre>
     </Space>
   );
