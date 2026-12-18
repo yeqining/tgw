@@ -103,7 +103,9 @@ go build -ldflags '-s -w' -o ./tgw ./cmd/tgw
 
 Copyright 2026 yeqining
 
-TGW 采用 [Apache License 2.0](LICENSE)，允许在遵守许可条款的前提下商用、修改和再分发。第三方组件及资料按各自的许可条款使用。
+TGW 采用 [Apache License 2.0](LICENSE)，允许在遵守许可条款的前提下商用、修改和再分发。第三方组件及资料按各自的许可条款使用，详见[第三方组件与版权声明](THIRD_PARTY_NOTICES.md)。
+
+构建脚本只生成可执行文件。打包发布时，请将 `LICENSE`、`THIRD_PARTY_NOTICES.md` 和完整的 [licenses/](licenses/) 目录与 `tgw.exe` 一起分发。
 
 > **软件按现状提供，不提供担保。除适用法律要求或另有书面约定外，作者及其他贡献者不对使用或无法使用本软件造成的直接、间接或其他损失承担赔偿责任。**
 >
