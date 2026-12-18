@@ -159,3 +159,17 @@ uvx --from 'specify-cli==1.4.0' specify --version
 
 OpenAI Responses 入站（让 Codex 直接接入）、Gemini 协议、按 token 或金额的阈值、多实例部署。
 这些都需要先修订或另立规格。
+
+## 许可证与责任限制
+
+Copyright 2026 yeqining
+
+TGW 采用 [Apache License 2.0](LICENSE)，允许在遵守许可条款的前提下商用、修改和再分发。第三方组件及资料按各自的许可条款使用，详见[第三方组件与版权声明](THIRD_PARTY_NOTICES.md)。
+
+构建脚本只生成可执行文件。打包发布时，请将 `LICENSE`、`THIRD_PARTY_NOTICES.md` 和完整的 [licenses/](licenses/) 目录与 `tgw.exe` 一起分发。
+
+> **软件按现状提供，不提供担保。除适用法律要求或另有书面约定外，作者及其他贡献者不对使用或无法使用本软件造成的直接、间接或其他损失承担赔偿责任。**
+>
+> 再分发者如自行提供担保或承担额外责任，只能代表自己，并须就由此引起的责任或索赔为各贡献者提供抗辩、赔偿并使其免受损害。
+
+以上为中文摘要，完整条款见 [LICENSE 第 7 至 9 条](LICENSE#L143-L175)。
