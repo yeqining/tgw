@@ -64,6 +64,16 @@ class ProbeTest(unittest.TestCase):
         self.path.write_text(json.dumps(obj), encoding="utf-8")
         self.assertFalse(self.check.scan("sample")[1])
 
+    def test_corr_prefix_and_missing_file(self):
+        # T503 的控制通道叫 corr-<标签>；两种前缀都没有时按缺失处理，不算通过。
+        self.assertFalse(self.check.scan("sample")[1])
+        corr = self.root / "out" / "corr-sample.stdout.ndjson"
+        corr.write_bytes(b'{"type":"session","sessionId":"s"}\n')
+        msg, passed = self.check.scan("sample")
+        self.assertTrue(passed, msg)
+        corr.write_bytes(b'{"type":"x","text":"Bearer probe-sentinel"}\n')
+        self.assertFalse(self.check.scan("sample")[1])
+
     def test_evidence_only_prints_counts_and_hashes(self):
         evidence = load("evidence")
         evidence.ROOT = self.root
@@ -106,6 +116,11 @@ class ProbeTest(unittest.TestCase):
                 with client.open(base + "/__calls", timeout=5) as response:
                     calls = json.load(response)
                 self.assertEqual(calls, [{"body": {"messages": []}, "has_run_header": True}])
+                with client.open(base + "/__info", timeout=5) as response:
+                    info = json.load(response)
+                # 身份端点只报脚本名、进程号与调用数，不带任何请求内容。
+                self.assertEqual(sorted(info), ["calls", "pid", "script"])
+                self.assertEqual((info["script"], info["calls"]), ("", 1))
             finally:
                 server.shutdown()
                 thread.join(timeout=5)

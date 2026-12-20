@@ -14,7 +14,7 @@
 
 - [x] T501 无前置。按方案第 2 节固定源码、锁和双 release 构建，跑无工具回环，留存 ping-42、正常关闭、退出码和摘要。
 - [x] T502 依赖 T501。经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算。
-- [ ] T503 依赖 T502。按契约第 4 节验证事件与回调乱序关联、待批重启换 runId、拒绝、取消、选项回答和脱敏，缺映射执行 0 次。
+- [x] T503 依赖 T502。按契约第 4 节验证事件与回调乱序关联、待批重启换 runId、拒绝、取消、选项回答和脱敏，缺映射执行 0 次。
 
 通过条件是从干净构建区留存至少一次真实引擎经 TGW 完成文件交付、一次覆盖中断后续接和一次关联异常拒绝的证据。旧记录的 5 次请求、500/100 用量及续接 3+2 次为对照值，不能硬编码进桥接。若 SDK 无法在执行前关联，先做最小补丁重验。未通过禁止接入真实写工具。
 
@@ -146,6 +146,70 @@ T504 依赖 T503，受管 kind、单主组、扫描与风险确认在 T503 之�
 
 **已知副作用**：换列后 `kind` 排到 `agent_profiles` 的最后一列。仓库对这张表的查询都用显式列名，不依赖列的顺序。这张表目前没有索引和触发器；将来加的话，再次换列前要先 `DROP INDEX`。
 
+### T503 · SDK 事件与应用回调的关联门（2026-12-21，完成）
+
+**对应**：契约第 4 节「应用回调放行条件」；FR-511、SC-508 的前置。
+
+**完成条件与证据**：「按契约第 4 节验证事件与回调乱序关联、待批重启换 runId、拒绝、取消、选项回答和脱敏，缺映射执行 0 次」。八项都有实测，逐项见下表。
+
+**验证程序**。历史桥接程序忽略 `ToolContext`，按到达顺序批准，证明不了执行前关联。新增 `ow-corr.exe`：在归档 bridge 包里加的第二个 bin，由[关联门补丁](research/probe/patches/0003-corr-gate.patch)引入（清单加一个 `rusqlite` 直接依赖、锁文件里 `ow-bridge` 条目加一行、新增 `src/bin/corr.rs`；补丁 42,807 字节、1001 行，其中 `corr.rs` 976 行。补丁在归档原件上 `git apply --check`、`apply`、`--reverse --check` 三步通过；去掉本机 `git apply` 在仓库外裸文件上写出的 CR 后与应用结果逐字节相同）。`rusqlite` 本来就是 `harness-sdk` 的依赖，`--locked` 仍成立。构建命令与 T501 相同的低内存参数，用时 10 分 24 秒；产物 25,846,784 字节（SHA-256 `ED38685E9AB4DACEA10E618C11CB8A165F413F97E390A266C78D65C6684E6C9A`）。设计见[复现说明的 T503 一节](research/probe/README.md)，要点：
+
+- 决定**之前**记下「已决定的调用」：SDK 交互号 →（当时的 turn、规范化参数）。记录在前、投递在后。
+- 独立的事件消费者只读打开会话库，从 `tool_started` 建立 `(session, turn, call_id) → 交互号`。这是唯一带交互号的可信来源：SDK 的 `RunEvent::ToolStarted` 不带它（`session.rs:242-254`），而 `tool_started` 在回调派发之前就已落库（`runtime.rs:5237` 先 `save` 再执行）。
+- 回调用 `ToolContext` 的联合键查表：映射恰好一条、交互号是已决定的那个、决定时的 turn 就是现在的 turn、工具名相符（`app__read` 对 `app.read`）、事件里的参数 / 决定时的参数 / 回调带来的参数三份规范化后相同、这个调用键没放行过，才执行。回调先到时暂存并限时补读（5 秒），不阻塞消费者。
+
+**运行方式**：`ow-corr.exe` 直连回环假上游（关联门与网关无关），`pwsh -NoProfile -File run-corr.ps1 -Scenarios base,delayed,nomapping,tamper,replay,cross-turn,reused-id,multi,crash,resume,cancel,deny,question -Port 19770`（脚本不入库）。每场景独立的进程、状态目录、工作目录与假上游；`crash` 与 `resume` 共用状态、工作目录和同一个不重启的假上游。
+
+| 场景 | 注入 | 终态 | 映射 / 决定 / 放行 / 执行 | 证明的事 |
+| --- | --- | --- | --- | --- |
+| `base` | 无 | `Completed` | 4 / 4 / 4 / 4 | 正常路径：每次执行前都对上了 `tool_started` 与决定 |
+| `delayed` | 消费者推迟 60 秒 | `Completed` | 4 / 4 / 4 / 4 | 回调先到：四次都是第一次判定 `Retry`、自己补读后放行（各 `attempts=2`、`waited_ms=2`） |
+| `nomapping` | 不建映射 | `Failed` | 0 / 1 / 0 / **0** | 等满时限（215 次尝试、5017 毫秒）后执行 0 次，本轮结束 |
+| `tamper` | 回调参数被换 | `Failed` | 1 / 1 / 0 / **0** | 参数冲突：执行 0 次，本轮结束 |
+| `replay` | 同一调用键再过一次门 | `Completed` | 4 / 4 / 4 / **4** | 4 次重复回调全被拒（`duplicate_callback`），执行体没有多跑 |
+| `cross-turn` | 第二回合读同一个文件 | `Completed` | 2 / 2 / 2 / 2 | 不同 turn、不同 callId、相同工具与参数：各对各的映射（事件 17 与 43），第二次没有命中第一次的许可 |
+| `reused-id` | 第二回合复用 callId | `Failed` | 1 / 1 / 1 / 1 | 引擎在授权前拒绝（见下） |
+| `multi` | 一个回合两次调用 | `Completed` | 2 / 2 / 2 / 2 | 各自独立关联（事件 17 与 22） |
+| `crash` → `resume` | 等覆盖的批准时 `exit 23` | `Interrupted` | 3 / 1 / 1 / **1** | 见下 |
+| `cancel` | 待办不答直接取消 | — | 0 / 0 / 0 / **0** | 引擎 `tool_started=0`、`tool_finished=0`、`turn_cancelling=1` |
+| `deny` | 拒绝 | `Completed` | 0 / 0 / 0 / **0** | 引擎 `tool_finished{executed:false, result.denied:true}`；`tool_started=0` |
+| `question` | 模型先提问 | `Completed` | 4 / 4 / 4 / 4 | 按给定选项回答（两个选项里的第一个）后继续，四次工具各放行一次 |
+
+**正常路径的逐次记录**（`base` 的 `gateLog`）：每次都是 `decision` → `mapped` → `joined` → `released`。批准时的参数摘要与 `tool_started` 事件里的参数摘要逐次相同（`b16333f7…`、`07c11fce…`、`cc14c70d…`、`c4cd57b9…`），事件编号 17、29、41、53 与会话库的 `tool_started` 行一致，工具名由 `app__read` 对到 `app.read`。`delayed` 场景用时 60.94 秒——末尾是在等睡着的消费者醒来，回调本身 2 毫秒就放行了。
+
+**待批重启换 runId**。`crash` 段读到覆盖 `summary.md` 的审批时不答复，保存待办的引用后 `exit 23`，不走正常关闭；此时假上游 3 次、两次读已执行、覆盖未执行。`resume` 段是**新进程**，用同一个状态目录、同一个假上游续接：
+
+| 项 | 实测 |
+| --- | --- |
+| 运行号 | 前段 `corr-crash`，后段 `corr-resume`，不同 |
+| turn | `…e81ea615`，前后相同 |
+| 保存的待办 | `i_…c0264628`（`app__overwrite`）；续接后 `resume()` 直接返回 `Interrupted`，待办里是同一个交互号 |
+| 恢复 | `turn_recovered{automatic_replay:false, outcome_unknown_count:0}`；假上游没有重发初始任务（后段只多了 1 次请求） |
+| 决定与执行 | 只决定保存的那一个，`interaction_resolved` 里覆盖那一步只有 1 条；`tool_started`、`tool_finished` 各 1 条 |
+| 文件 | `summary.md` 由 12 字节的旧版本变为 45 字节，回执带 `previous_bytes:12`；续接进程重新读入了会话库的历史映射（映射 3），放行的只有覆盖 |
+| 终态 | `Interrupted`——后续回读的审批按设计留着不答 |
+
+**引擎拒绝重复的 callId**（`reused-id`）。第二回合的模型输出复用第一回合的 `callId` 时，引擎记 `provider_error{category:invalid_response, retryable:false}`、第二回合 `turn_completed{status:failed}`，没有中断，到不了执行路径。来源是 `model.rs:1430` 的 `validate_new_call_ids`：模型输出的调用号与保留上下文里任何一条调用相同即拒绝，注释写明「不把重复的号解释为重试许可」。复现说明原先要求「复用不同 turn 的 callId」，在固定源码上无法构造，改为用 `cross-turn` 验证「不按名称或相同参数挑许可」；[契约第 1 节](contracts/execution.md)与第 4 节已按实测修订。
+
+**两条写回契约的引擎约束**：
+
+1. 关联门拒绝不能用 `ToolFailure`。那是「工具跑了但没做成」的声明，引擎会把原因回给模型并继续本轮，终态仍是 `Completed`。首次实现用 `ToolFailure` 时实测：参数冲突注入 4 次，引擎记 4 条 `tool_finished{executed:true, isError:true}` 后报 `Completed`。改为未声明的失败后，引擎直接结束本轮、不再发模型请求（`tamper`：假上游 1 次、`tool_finished=0`）。
+2. `tool_finished.executed` 只表示「调用获得过批准」（`response != "deny"`，`runtime.rs:4971`），不表示宿主真的执行了。工具是否执行只认宿主自己的回执。
+
+**脱敏**。关联程序 stdout 共 73 帧（十三个场景）加 60 秒延迟那次的 7 帧，用 [check-secrets.py](research/probe/check-secrets.py) 扫描未命中（检查器本次增加了对 `corr-` 前缀的支持与自测）。另对六组运行目录（`run-corr7`、`run-corr8`、`run-direct`、`run-bridge-inj`、`run-bridge-v2`、`run`）下的 527 个文件、14.8 MB 做字节扫描，范围包括桥接输出、stderr、摘要、引擎会话库与 TGW 数据目录，形态为 `bearer`、`authorization`、`sk-…`、`api_key`、占位 Key 的字面值。唯一命中是 `state-deny/runtime.sqlite3` 里两处英文单词 `authorization`——引擎拒绝时回给模型的固定提示语（"…not new instructions or authorization. Do not retry this action…"），不是凭据或请求头。`gateLog` 只含调用键、尝试次数、等待毫秒与参数摘要，不含参数正文。
+
+**过程中的三次假结果**（都由运行脚本的缺陷造成，与关联门无关，已修并写进复现说明）：
+
+- `Stop-Proc` 取错了属性名，假上游没被停掉。Windows 上第二个进程绑同一端口不报错，之后每个请求被哪个进程接并不确定；十一个场景全打到了第一个假上游的脚本上（脚本早已走完），结果是清一色的 `Failed`。给假上游加了 `GET /__info`，运行脚本在启动前查端口上有没有监听者、启动后核对应答的是新进程。
+- 重放注入最初写成了「执行体多跑几遍」，测不到关联门。改为同一个调用键再过一次门。
+- 事件消费者被推迟后，主循环仍在决定之后补读日志，回调并没有先到。改为延迟模式下主循环不补读。
+
+**遗留**：强杀（不是 `exit 23` 自行退出）后的行为属于 T508；五个崩溃窗口只验证了「等批准」一处。关联门是验证用的，正式桥接（T505）按同一规则实现并复用这些场景。
+
+**环境**：与 T501 相同；`ow-corr.exe` 与 `openworker-harness.exe`（`2934F265…E62E2`）配合运行。两项构建偏离（`codegen-units=1`、宿主与 runner 依赖版本不同）同 T501。
+
+**证据位置**（不入库）：`D:\tmp\tgw-ow-build\run-corr7\out\` 下的 `summary-<场景>.json`、`corr-<场景>.stdout.ndjson`、`corr-<场景>.stderr.log`，各场景的 `state-<场景>\runtime.sqlite3`，`state-crash\pending-interruption.json`；60 秒延迟那次在 `run-corr8\out\`；`out\run-corr7.log`、`out\check-secrets-corr7.log`、`out\check-secrets-corr8.log`、`out\corr-build.log`。
+
 ### T501 · 固定源码、双 release 构建与无工具回环（2026-12-20 首次构建，2026-12-21 补齐 strip，完成）
 
 **对应**：SC-501、SC-502 的前置。
@@ -188,7 +252,7 @@ SHUTDOWN_OK
 
 **补救**（已完成）：新增 [loop 的 release profile 补丁](research/probe/patches/0002-loop-release-profile.patch)，给 `loop/Cargo.toml` 补 `[profile.release]`（`lto = "thin"`、`strip = true`）。归档原件不动、摘要表不变。补丁 355 字节、LF、无 BOM，在「归档原件还原出的 `loop/Cargo.toml`」上 `git apply --check -p1` 与 `--reverse --check` 都通过。[复现说明](research/probe/README.md)第 1 节已补上这一步，并记下 `git apply` 在 `core.autocrlf=true` 的机器上会对仓库外的裸文件写出 CRLF 的坑。
 
-**重建**（2026-12-21）。把 `loop/Cargo.toml` 恢复成归档原件（摘要与上表相同）后，在副本根依次执行 `git apply --check -p1`、`git apply -p1`、`git apply --reverse --check -p1`，三步都通过；应用后 475 字节、仍是 LF（0 个 CR），SHA-256 `7a8669554e2302132f8124e5f38b4ba7d849b8eac5628280ad49f67eb4989240`。构建命令同上（低内存参数），依赖已在 `hosts-target` 里，只重编 `ow-loop` 本体与 LTO 链接，用时 10 分 13 秒。产物 25,622,528 字节，比首次构建小 23.2 MB，调试目录为空、COFF 符号表指针与计数都是 0。
+**重建**（2026-12-21）。把 `loop/Cargo.toml` 恢复成归档原件（摘要与上表相同）后，在副本根依次执行 `git apply --check -p1`、`git apply -p1`、`git apply --reverse --check -p1`，三步都通过。应用后的清单 457 字节、SHA-256 `3ADA7E197F0950F996E737B7E03CD695843D81F62D7CDCDF91A8DA484AAF59BE`。首次应用时本机 `core.autocrlf=true` 让 `git apply` 写出了 CRLF（475 字节），当时用 `grep -c $'\r'` 检查得 0 个 CR，这个读数是假的（Git Bash 里它对纯 LF 文件也报行数）；2026-12-21 按字节核对后转回 LF，用 LF 的清单重新执行构建：`Finished release in 1.92s`，cargo 按指纹判定清单内容未变、不重编，产物仍是 25,622,528 字节、`8AE7D696…ECF9D`——行尾不影响产物，此前用 CRLF 清单构建出的那个可执行文件与它逐字节相同。构建命令同上（低内存参数），依赖已在 `hosts-target` 里，只重编 `ow-loop` 本体与 LTO 链接，用时 10 分 13 秒。产物 25,622,528 字节，比首次构建小 23.2 MB，调试目录为空、COFF 符号表指针与计数都是 0。
 
 **用新产物重跑回环**（命令同上，`-Port 19411 -Tag loop2`）：
 

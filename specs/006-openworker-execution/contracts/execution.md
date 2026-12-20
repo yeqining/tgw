@@ -9,7 +9,7 @@
 | `taskId / round` | 任务编号保持不变。round 是执行轮次，用户确认返工才开启新轮，验收重新登记只改变验收轮次。 |
 | `runId / generation` | 每次启动受管进程分配新执行编号和递增代次。旧进程的回调无权修改新执行。 |
 | `sessionId / submissionId / turnId` | 会话可跨进程。TGW 在首次发送前持久化逻辑提交号，断线核对同一提交。已结束的失败回合需要继续时生成新的续作提交号，只传已核实进度和剩余目标。SDK 回报 turnId。 |
-| `interactionId / callId` | 前者标识待办，另存 SDK 原交互号，后者标识工具调用。同一会话不同 turn 可复用 callId。两者不可直接等同。 |
+| `interactionId / callId` | 前者标识待办，另存 SDK 原交互号，后者标识工具调用。固定源码的引擎拒绝同一会话里重复的 callId：模型输出的调用号与保留上下文里任何一条调用相同时，在授权之前就按 `invalid_response` 结束回合（`model.rs:1430` 的 `validate_new_call_ids`，注释写明「不把重复的号解释为重试许可」；2026-12-21 实测）。关联键仍然带 turn：这是防御性的，不依赖引擎这一条校验，SDK 也把 callId 定义为 turn 内有效。两者不可直接等同。 |
 
 ## 2. 受管进程协议 v1
 
@@ -70,7 +70,8 @@
 
 1. 在决定之前，按绑定、会话、turn、SDK 交互号保存规范化审批对象。参数按工具封闭结构校验，规范路径后由 Go 服务端以确定性字段顺序编码 UTF-8 JSON，使用 SHA-256 摘要。绑定目标身份、写前版本（新建用 `absent`）、拟写摘要与策略版本。显式批准和预授权均生成独立一次许可。
 2. 独立事件消费者从可信 SDK 日志读取 `tool_started`，建立 `(sessionId,turnId,callId) → sdkInteractionId`。回调从 `ToolContext` 取得前者和工具名，验证事件、审批、实际参数和当前运行全部一致。回调先到时暂存并并行补读日志，不能阻塞事件消费者。限时 30 秒或更早的剩余时限。`tool_finished` 只作事后核对。
-3. 未匹配、缺失字段、一对多、跨轮或参数冲突均不执行，记录证据转待核对。已明确拒绝的仅记录未执行。SDK 如不能在回调前提供映射，在固定源码副本用补丁传递同一标识，并重跑乱序、冲突和恢复测试。任何路径都不能按名称或相同参数挑选许可。
+3. 未匹配、缺失字段、一对多、跨轮或参数冲突均不执行，记录证据转待核对。已明确拒绝的仅记录未执行。SDK 如不能在回调前提供映射，在固定源码副本用补丁传递同一标识，并重跑乱序、冲突和恢复测试。任何路径都不能按名称或相同参数挑选许可。「跨轮」在固定源码上无法用重复的 callId 构造（引擎在授权前就拒绝，见第 1 节），改用**不同 turn、不同 callId、相同工具与相同参数**验证：两个回合各对各的映射，第二次不会命中第一次的许可（2026-12-21 实测，两回合各放行一次、各执行一次）。
+4. 关联门拒绝时不能用「声明的工具失败」答复 SDK。回调以 `ToolFailure` 结束时，引擎把它当作「工具跑了但没做成」：把原因回给模型、继续本轮，终态仍是 Completed（2026-12-21 实测，参数冲突注入 4 次，引擎记 4 条 `tool_finished{executed:true, isError:true}` 后报 Completed）。拒绝必须以未声明的失败结束回调，引擎随即结束本轮、不再发模型请求，由 TGW 按第 3 节转待核对。
 
 ### 五个强杀窗口的预期
 
@@ -127,6 +128,7 @@
 | --- | --- | --- |
 | 工具回调与审批的关联 | `tool_started` / `tool_finished` 事件带 `interaction_id`，与 `interaction_required` 的编号相同 | 关联事件与回调须用 session、turn、call 联合键，再核对交互号，见第 4 节 |
 | 工具失败时的终态 | 部分工具 `isError: true` 时引擎仍返回 Completed 和一句总结 | 终帧的 `status` 不能单独决定成功，必须结合工具回执与交付核对 |
+| `tool_finished.executed` 的含义 | 这个字段只表示「调用获得过批准」（`response != "deny"`，`runtime.rs:4971`），不表示宿主真的执行了。宿主拒绝执行或执行前崩溃时它仍是 true | 工具是否执行只认宿主自己的回执（`tool.result`）。会话库里的 `tool_started` 数、`executed` 数都不能当作执行次数 |
 | 失败终态的粒度 | `RunResult.status` 在 429、503、流中断下都是 `Failed("failed")`；分类在 `turn_completed` 事件的 `provider_error` 里（`category`、`retryable`、`http_status`、`code`） | 终帧要带上 `provider_error`；额度判定只看网关调用记录，引擎文案与分类都不参与定性 |
 | 同一次生成的重试 | 上游主循环默认至多尝试 3 次；`tgw-single-attempt` 补丁后为 1 次 | 正式桥接工程必须开启这个特性构建 |
 | 模型请求前的预算 | 引擎自带步数上限在请求前生效，超限工具记 `executed:false, code:turn_limit_exceeded` | TGW 侧的预扣仍要实现（`model.reserve / model.permit`），两者不是一回事 |

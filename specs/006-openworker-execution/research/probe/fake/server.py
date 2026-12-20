@@ -1,18 +1,21 @@
 # 可脚本化的假上游：按调用顺序返回预设的 Chat Completions 流式响应。
 # 用途：验证 OpenWorker 引擎的工具往返、故障注入与重试计数。
 import json
+import os
 import sys
 import time
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT = {}
+SCRIPT_PATH = ""
 CALLS = []
 LOCK = threading.Lock()
 
 
 def load_script(path):
-    global SCRIPT
+    global SCRIPT, SCRIPT_PATH
+    SCRIPT_PATH = path
     with open(path, encoding="utf-8") as f:
         SCRIPT = {int(k): v for k, v in json.load(f).items()}
 
@@ -131,6 +134,14 @@ class H(BaseHTTPRequestHandler):
             pass
 
     def do_GET(self):
+        if self.path == "/__info":
+            # 只报自己的身份，不含任何请求内容：调用方用它核对「应答的是我刚启动的那个进程」。
+            # 2026-12-21 的教训：旧进程没被停掉时，新进程起在同一端口上会绑定失败并退出，
+            # 而调用方照样连得上旧进程，十一个场景全打到了第一个假上游上，脚本早已走完。
+            with LOCK:
+                info = {"script": os.path.basename(SCRIPT_PATH), "pid": os.getpid(), "calls": len(CALLS)}
+            self._send_json(200, info)
+            return
         if self.path == "/__calls":
             with LOCK:
                 data = json.dumps(CALLS, ensure_ascii=False).encode("utf-8")

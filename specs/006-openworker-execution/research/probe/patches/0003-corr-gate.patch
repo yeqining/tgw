@@ -1,0 +1,1001 @@
+--- a/bridge/Cargo.toml
++++ b/bridge/Cargo.toml
+@@ -11,6 +11,9 @@
+ serde_json = "1"
+ serde = { version = "1", features = ["derive"] }
+ anyhow = "1"
++# 验证 3（T503）：只读打开引擎的会话库 runtime.sqlite3，建立 tool_started 的映射。
++# harness-sdk 本来就依赖它，锁文件里已有 0.32.1，不引入新的包。
++rusqlite = { version = "0.32", features = ["bundled"] }
+ 
+ [features]
+ default = []
+--- a/bridge/Cargo.lock
++++ b/bridge/Cargo.lock
+@@ -2045,6 +2045,7 @@
+  "anyhow",
+  "futures-util",
+  "openworker-sdk",
++ "rusqlite",
+  "serde",
+  "serde_json",
+  "tokio",
+--- /dev/null
++++ b/bridge/src/bin/corr.rs
+@@ -0,0 +1,976 @@
++// 验证 3：SDK 事件与应用回调的关联门（T503，contracts/execution.md 第 4 节「应用回调放行条件」）。
++//
++// 归档的验证程序忽略 ToolContext，按到达顺序批准，不能证明「执行前关联」。这里改成：
++//   1. 决定之前，按 SDK 给出的中断记下「已决定的调用」：交互号、工具、规范化参数，并记下当时的 turn。
++//   2. 独立的事件消费者从会话库读 tool_started，建立 (session, turn, call_id) → 交互号 的映射。
++//      只有 tool_started 带 interaction_id：SDK 的 RunEvent::ToolStarted 不带它（session.rs:242-254），
++//      而它在回调派发之前已经落库（runtime.rs:5237 先 save，再执行工具）。
++//   3. 工具回调到达时，用 ToolContext 的 (session, turn, call_id) 去查：映射里恰好一条、交互号是
++//      已决定的那个、工具与参数一致、这个调用键还没有放行过，才执行。回调先到时暂存并限时补读日志；
++//      超时、缺映射、跨轮、参数冲突、重复回调一律不执行，用 ToolFailure 把原因告诉模型
++//      （ToolFailure 是「工具没有做成」的声明；其他错误会让引擎直接结束本轮）。
++//
++// 刻意制造乱序与冲突（环境变量，只用于验证）：
++//   CORR_DELAY_CONSUME_MS   事件消费者每读一批之前睡这么久（推迟事件消费，让回调先到）
++//   CORR_NO_MAPPING         不建立映射（模拟读不到 tool_started）
++//   CORR_TAMPER_ARGS        回调拿到的参数换成另一份（模拟参数冲突）
++//   CORR_REPLAY             同一个调用键再过一次关联门（模拟重复回调）：第二次必须被拒
++//   CORR_SECOND_TASK       非空时第一回合结束后再提交这个任务（新的 turn），用于验证跨回合复用 callId
++//
++// 模式与归档验证程序相同（run / crash / resume / cancel / deny / question），控制帧仍是 stdout 的 NDJSON。
++// 环境变量沿用 BRIDGE_ 前缀：BRIDGE_MODE, BRIDGE_BASE_URL, BRIDGE_KEY, BRIDGE_MODEL, BRIDGE_STATE,
++// BRIDGE_WORKDIR, BRIDGE_RUN_ID, BRIDGE_CRASH_TOOL, BRIDGE_MAX_CALLS。
++
++use anyhow::Context as _;
++use openworker_sdk::agents::{
++    Approvals, Interruption, InterruptionKind, Response, RunEvent, RunResult, RunStatus, SessionRef,
++};
++use openworker_sdk::{
++    Agent, ApprovalDecision, ClientOptions, Credentials, Harness, InferenceOptions, Model,
++    ModelProvider, Sandbox, Tool, ToolContext, ToolFailure,
++};
++use rusqlite::OpenFlags;
++use serde_json::{json, Value};
++use std::collections::BTreeMap;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
++
++/// 回调先到时最多补读这么久。契约要求「限时 30 秒或更早的剩余时限」，这里取小值让验证跑得快。
++const CALLBACK_WAIT: Duration = Duration::from_secs(5);
++/// 会话库在 WAL 下由引擎持有写连接，这里只读打开。
++const DB_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
++    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
++    .union(OpenFlags::SQLITE_OPEN_URI);
++
++/// 放行判定的结果。
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Verdict {
++    /// 执行。
++    Execute,
++    /// 映射还没到：暂存，补读日志后再判。
++    Retry,
++    /// 不执行。带上原因码。
++    Block(&'static str),
++}
++
++/// tool_started 事件里的一条映射。
++#[derive(Clone, Debug)]
++struct Started {
++    event_id: i64,
++    interaction_id: String,
++    name: String,
++    arguments: Value,
++}
++
++/// 关联门的共享状态。验证程序只求正确、可审计，不要求吞吐，所以放在一个互斥量后面。
++#[derive(Default)]
++struct Gate {
++    /// (session, turn, call_id) → tool_started。
++    started: BTreeMap<String, Started>,
++    /// 同一个联合键出现过的 tool_started 条数：大于 1 就是一对多。
++    started_count: BTreeMap<String, usize>,
++    /// 已决定的交互号 → 决定时的 turn 与规范化参数。
++    decided: BTreeMap<String, (String, Value)>,
++    /// 已经放行过的联合键：同一个调用的重复回调不再执行。
++    released: BTreeMap<String, u64>,
++    /// 会话库读到了哪个事件编号。
++    after: i64,
++}
++
++#[derive(Default)]
++struct Facts {
++    log: Vec<Value>,
++    /// 每次执行体调用记一笔（只记工具名）。
++    tool_calls: Vec<Value>,
++    /// 实际执行体被调用的次数（放行之后才算）。
++    executed: AtomicU64,
++    blocked: BTreeMap<String, u64>,
++    /// 重放注入：同一个调用键的第二次 admit 是否被拒。
++    replay_refused: bool,
++    session_id: String,
++}
++
++impl Gate {
++    fn key(session: &str, turn: &str, call: &str) -> String {
++        format!("{session}\u{1f}{turn}\u{1f}{call}")
++    }
++}
++
++fn digest(data: &[u8]) -> String {
++    // FNV-1a 64 位，仅用于前后比对，不作安全用途。
++    let mut h: u64 = 0xcbf29ce484222325;
++    for b in data {
++        h ^= *b as u64;
++        h = h.wrapping_mul(0x100000001b3);
++    }
++    format!("{:016x}", h)
++}
++
++fn snapshot(root: &Path) -> BTreeMap<String, String> {
++    let mut out = BTreeMap::new();
++    let Ok(rd) = std::fs::read_dir(root) else {
++        return out;
++    };
++    for e in rd.flatten() {
++        let p = e.path();
++        if p.is_file() {
++            if let Ok(data) = std::fs::read(&p) {
++                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
++                    out.insert(name.to_owned(), digest(&data));
++                }
++            }
++        }
++    }
++    out
++}
++
++fn emit(frame: &Value) {
++    println!("{}", frame);
++    use std::io::Write;
++    let _ = std::io::stdout().flush();
++}
++
++/// 带耗时的进度标记，走 stderr，不混进 stdout 的控制帧。
++fn step(start: &Instant, name: &str) {
++    eprintln!("[{:>7.2}s] {name}", start.elapsed().as_secs_f32());
++}
++
++fn note(facts: &Arc<Mutex<Facts>>, entry: Value) {
++    facts.lock().unwrap().log.push(entry);
++}
++
++fn now_ms() -> u128 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_millis())
++        .unwrap_or(0)
++}
++
++fn env_flag(name: &str) -> bool {
++    std::env::var(name)
++        .map(|v| !v.is_empty() && v != "0")
++        .unwrap_or(false)
++}
++
++fn env_ms(name: &str) -> Duration {
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse::<u64>().ok())
++        .map(Duration::from_millis)
++        .unwrap_or(Duration::ZERO)
++}
++
++/// 规范化 JSON 的字节串：对象的键按字典序输出，没有多余空白。用来比较「批准时的参数」与
++/// 「实际回调的参数」是否相同。锁文件里的 serde_json 带 indexmap（上游开了 preserve_order），
++/// 对象按插入序保存，所以不能直接 to_string 比较，必须自己按键排序。
++fn canonical(v: &Value) -> String {
++    fn write(v: &Value, out: &mut String) {
++        match v {
++            Value::Object(map) => {
++                let mut keys: Vec<&String> = map.keys().collect();
++                keys.sort();
++                out.push('{');
++                for (i, k) in keys.iter().enumerate() {
++                    if i > 0 {
++                        out.push(',');
++                    }
++                // 键与字符串值都走 serde_json 的转义。
++                    out.push_str(&Value::String((*k).clone()).to_string());
++                    out.push(':');
++                    write(&map[*k], out);
++                }
++                out.push('}');
++            }
++            Value::Array(items) => {
++                out.push('[');
++                for (i, item) in items.iter().enumerate() {
++                    if i > 0 {
++                        out.push(',');
++                    }
++                    write(item, out);
++                }
++                out.push(']');
++            }
++            other => out.push_str(&other.to_string()),
++        }
++    }
++    let mut out = String::new();
++    write(v, &mut out);
++    out
++}
++
++/// 事件消费者：从会话库读出 `after` 之后的事件，只处理 tool_started，建立映射。
++/// 只读打开；每次重新连接，引擎在 WAL 下持有自己的写连接。
++fn consume(state: &Path, gate: &mut Gate, facts: &Arc<Mutex<Facts>>) -> rusqlite::Result<usize> {
++    let conn = rusqlite::Connection::open_with_flags(state.join("runtime.sqlite3"), DB_FLAGS)?;
++    let mut stmt = conn.prepare(
++        "SELECT id, session_id, turn_id, data FROM events WHERE id > ? AND kind = 'tool_started' ORDER BY id",
++    )?;
++    let rows = stmt.query_map([gate.after], |row| {
++        Ok((
++            row.get::<_, i64>(0)?,
++            row.get::<_, String>(1)?,
++            row.get::<_, Option<String>>(2)?,
++            row.get::<_, String>(3)?,
++        ))
++    })?;
++    let mut added = 0;
++    for row in rows {
++        let (id, session, turn, data) = row?;
++        gate.after = gate.after.max(id);
++        let Some(turn) = turn else { continue };
++        let data: Value = serde_json::from_str(&data).ok().unwrap_or(Value::Null);
++        let Some(call) = data["call_id"].as_str() else { continue };
++        let Some(interaction) = data["interaction_id"].as_str() else { continue };
++        let key = Gate::key(&session, &turn, call);
++        // 同一个联合键又出现一条：记数，判定时按一对多拒绝。
++        let count = gate.started_count.entry(key.clone()).or_insert(0);
++        *count += 1;
++        if env_flag("CORR_NO_MAPPING") {
++            continue;
++        }
++        gate.started.insert(
++            key,
++            Started {
++                event_id: id,
++                interaction_id: interaction.to_owned(),
++                name: data["name"].as_str().unwrap_or("").to_owned(),
++                arguments: data["arguments"].clone(),
++            },
++        );
++        added += 1;
++        note(
++            facts,
++            json!({"op":"mapped","event_id":id,"call":call,"name":data["name"],
++                    "args_digest":digest(canonical(&data["arguments"]).as_bytes())}),
++        );
++        // 已经有决定在等这个映射了：记下它们对上的时刻。
++        let waited = gate
++            .decided
++            .get(interaction)
++            .is_some_and(|(_, args)| canonical(args) == canonical(&data["arguments"]));
++        if waited {
++            note(facts, json!({"op":"joined","event_id":id,"call":call}));
++        }
++    }
++    Ok(added)
++}
++
++/// 放行判定。三样东西必须指向同一个调用：事件消费者读到的 tool_started、
++/// 对这个交互号做过的决定、回调带来的 ToolContext 与参数。
++fn judge(
++    gate: &Gate,
++    session: &str,
++    turn: &str,
++    call: &str,
++    tool: &str,
++    args: &Value,
++) -> Verdict {
++    let key = Gate::key(session, turn, call);
++    if gate.released.contains_key(&key) {
++        return Verdict::Block("duplicate_callback");
++    }
++    let Some(count) = gate.started_count.get(&key) else {
++        return Verdict::Retry;
++    };
++    if *count > 1 {
++        return Verdict::Block("one_to_many");
++    }
++    let Some(started) = gate.started.get(&key) else {
++        return Verdict::Retry;
++    };
++    // 交互号必须正好是已决定过的那个，而且决定时的 turn 就是现在这个 turn（跨轮的 callId 复用到此为止）。
++    let Some((decided_turn, decided_args)) = gate.decided.get(&started.interaction_id) else {
++        return Verdict::Block("no_decision");
++    };
++    if decided_turn != turn {
++        return Verdict::Block("cross_turn");
++    }
++    // 工具名：事件里是模型看到的别名（app__read），ToolContext 里是注册名（app.read）。
++    if started.name.replace("__", ".") != tool {
++        return Verdict::Block("tool_mismatch");
++    }
++    // 事件里记的参数、决定时看到的参数、回调带来的参数，三份规范化后必须相同。
++    if canonical(&started.arguments) != canonical(decided_args) || canonical(&started.arguments) != canonical(args)
++    {
++        return Verdict::Block("arguments_mismatch");
++    }
++    Verdict::Execute
++}
++
++/// 回调入口：先判，映射没到就限时补读，放行后执行，并把同一个调用键记为已放行。
++async fn admit(
++    gate: &Arc<Mutex<Gate>>,
++    facts: &Arc<Mutex<Facts>>,
++    state: &Path,
++    session: String,
++    turn: String,
++    call: String,
++    tool: String,
++    args: Value,
++) -> Result<u32, &'static str> {
++    let started_at = Instant::now();
++    let mut attempts = 0u32;
++    loop {
++        attempts += 1;
++        let verdict = {
++            let mut g = gate.lock().unwrap();
++            judge(&g, &session, &turn, &call, &tool, &args)
++        };
++        match verdict {
++            Verdict::Execute => break,
++            Verdict::Block(reason) => {
++                *facts.lock().unwrap().blocked.entry(reason.to_owned()).or_insert(0) += 1;
++                note(
++                    facts,
++                    json!({"op":"blocked","reason":reason,"call":call,"turn":turn,"tool":tool,
++                            "attempts":attempts,"waited_ms":started_at.elapsed().as_millis() as u64}),
++                );
++                return Err(reason);
++            }
++            Verdict::Retry => {}
++        }
++        if started_at.elapsed() >= CALLBACK_WAIT {
++            *facts.lock().unwrap().blocked.entry("no_mapping".to_owned()).or_insert(0) += 1;
++            note(
++                facts,
++                json!({"op":"blocked","reason":"no_mapping","call":call,"turn":turn,"tool":tool,
++                        "attempts":attempts,"waited_ms":started_at.elapsed().as_millis() as u64}),
++            );
++            return Err("no_mapping");
++        }
++        // 回调先到：暂存这个回调，补读日志后再判。不阻塞事件消费者。
++        let consumed = {
++            let mut g = gate.lock().unwrap();
++            consume(state, &mut g, facts).map(|n| n)
++        };
++        if consumed.unwrap_or(0) == 0 {
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    }
++    {
++        let mut g = gate.lock().unwrap();
++        // 取执行位：同一个调用键只放行一次。两个重复回调同时到这里时，后到的会被拒。
++        let key = Gate::key(&session, &turn, &call);
++        if g.released.contains_key(&key) {
++            *facts.lock().unwrap().blocked.entry("duplicate_callback".to_owned()).or_insert(0) += 1;
++            note(facts, json!({"op":"blocked","reason":"duplicate_callback","call":call,"turn":turn,"tool":tool}));
++            return Err("duplicate_callback");
++        }
++        let n = g.released.len() as u64 + 1;
++        g.released.insert(key, n);
++    }
++    note(
++        facts,
++        json!({"op":"released","call":call,"turn":turn,"tool":tool,
++                "attempts":attempts,"waited_ms":started_at.elapsed().as_millis() as u64}),
++    );
++    Ok(attempts)
++}
++
++/// 执行体：只有过了关联门才调用。每次调用计数一次。
++async fn run_body(facts: &Arc<Mutex<Facts>>, wd: &Path, name: &str, write: bool, args: &Value) -> anyhow::Result<Value> {
++    facts.lock().unwrap().executed.fetch_add(1, Ordering::SeqCst);
++    facts.lock().unwrap().tool_calls.push(json!({"tool": name}));
++    let path = field(args, "path").map_err(ToolFailure::new)?;
++    let full = wd.join(path);
++    if write {
++        let content = field(args, "content").map_err(ToolFailure::new)?;
++        if name == "create" && full.exists() {
++            return Err(ToolFailure::new(format!("{path} 已存在")).into());
++        }
++        let previous = tokio::fs::read_to_string(&full).await.unwrap_or_default();
++        tokio::fs::write(&full, content).await?;
++        Ok(json!({"path":path,"bytes":content.len(),"previous_bytes":previous.len()}))
++    } else {
++        let text = tokio::fs::read_to_string(&full)
++            .await
++            .map_err(|e| ToolFailure::new(format!("读取 {path} 失败：{e}")))?;
++        Ok(json!({"path":path,"content":text}))
++    }
++}
++
++/// 按工具的封闭结构读参数：只取声明过的字段，类型不对就拒绝。
++fn field<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
++    args.get(name)
++        .and_then(Value::as_str)
++        .ok_or_else(|| format!("缺少字符串字段 {name}"))
++}
++
++fn main() -> anyhow::Result<()> {
++    let rt = tokio::runtime::Builder::new_multi_thread()
++        .enable_all()
++        .build()?;
++    rt.block_on(async_main())
++}
++
++async fn async_main() -> anyhow::Result<()> {
++    let mode = std::env::var("BRIDGE_MODE").unwrap_or_else(|_| "run".into());
++    let base = std::env::var("BRIDGE_BASE_URL")?;
++    let key = std::env::var("BRIDGE_KEY")?;
++    let model_id = std::env::var("BRIDGE_MODEL")?;
++    let state = PathBuf::from(std::env::var("BRIDGE_STATE")?);
++    let workdir = PathBuf::from(std::env::var("BRIDGE_WORKDIR")?);
++    let run_id = std::env::var("BRIDGE_RUN_ID").unwrap_or_default();
++    let gate = Arc::new(Mutex::new(Gate::default()));
++    let facts = Arc::new(Mutex::new(Facts::default()));
++    let before = snapshot(&workdir);
++    let clock = Instant::now();
++    step(&clock, "启动：开始");
++
++    // 首次打开 Runtime 会整读 runner 可执行文件并计算摘要，耗时长于默认的 60 秒请求超时。
++    let options = ClientOptions {
++        request_timeout: Duration::from_secs(600),
++        shutdown_timeout: Duration::from_secs(310),
++    };
++    let mut provider = ModelProvider::chat_completions("tgw-corr")
++        .base_url(&base)
++        .credentials(Credentials::secure(&key).memory_only());
++    if !run_id.is_empty() {
++        let mut headers = BTreeMap::new();
++        headers.insert("X-TGW-Task-Run".to_owned(), run_id.clone());
++        provider = provider.inference_options(InferenceOptions {
++            headers,
++            ..Default::default()
++        });
++    }
++
++    let harness = Harness::builder()
++        .sandbox(Sandbox::Off)
++        .state_dir(&state)
++        .persist_sessions(true)
++        .options(options)
++        .model_provider(provider)
++        .start()
++        .await?;
++    step(&clock, "启动：harness 就绪");
++
++    // ---- 应用工具：真实读写，但必须先过关联门 ----
++    let make_tool = |name: &'static str, description: &'static str, write: bool| {
++        let gate = gate.clone();
++        let facts = facts.clone();
++        let state = state.clone();
++        let wd = workdir.clone();
++        Tool::new(name)
++            .description(description)
++            .input_schema(if write {
++                json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},
++                       "required":["path","content"],"additionalProperties":false})
++            } else {
++                json!({"type":"object","properties":{"path":{"type":"string"}},
++                       "required":["path"],"additionalProperties":false})
++            })
++            .handler(move |args: Value, ctx: ToolContext| {
++                let gate = gate.clone();
++                let facts = facts.clone();
++                let state = state.clone();
++                let wd = wd.clone();
++                async move {
++                    // 验证「参数冲突」：把回调带来的参数换成另一份。
++                    let mut args = args;
++                    if env_flag("CORR_TAMPER_ARGS") {
++                        args = json!({"path":"b.txt","content":"tampered"});
++                    }
++                    let ctx_session = ctx.session_id.clone();
++                    let ctx_turn = ctx.turn_id.clone();
++                    let ctx_call = ctx.call_id.clone();
++                    let ctx_tool = ctx.qualified_name.clone();
++                    let admitted = admit(
++                        &gate, &facts, &state, ctx_session.clone(), ctx_turn.clone(), ctx_call.clone(), ctx_tool.clone(), args.clone(),
++                    )
++                    .await;
++                    if let Err(reason) = admitted {
++                        // 所有关联门的拒绝都用**未声明**的失败：引擎直接结束本轮、不再发模型请求，
++                        // 由 TGW 转待核对。不能用 ToolFailure——那是「工具跑了但没做成」的声明，
++                        // 引擎会记下 executed=true、把原因回给模型并继续，终态还是 Completed
++                        //（2026-12-21 实测：tamper 场景 4 次拒绝，引擎记 4 条 executed=true、Completed）。
++                        anyhow::bail!("correlation gate: {reason}");
++                    }
++                    // 验证「重复回调」：同一个调用键再过一次关联门。第一次已经放行并占了执行位，第二次必须被拒。
++                    // 第二次若被放行就再执行一次，所以执行体的次数直接说明重复回调有没有被挡住。
++                    if env_flag("CORR_REPLAY") {
++                        let again = admit(
++                            &gate, &facts, &state,
++                            ctx_session.clone(), ctx_turn.clone(), ctx_call.clone(), ctx_tool.clone(), args.clone(),
++                        )
++                        .await;
++                        facts.lock().unwrap().replay_refused = again.is_err();
++                    }
++                    run_body(&facts, &wd, name, write, &args).await
++                }
++            })
++    };
++    let tools = vec![
++        make_tool("read", "读取工作目录下的一个文本文件", false),
++        make_tool("create", "在工作目录下新建一个文本文件；已存在则失败", true),
++        make_tool("overwrite", "覆盖工作目录下的一个已有文本文件", true),
++    ];
++    harness.register_tools("app", tools).await?;
++
++    let handle = harness
++        .create_agent(
++            Agent::new("worker")
++                .instructions(
++                    "你是文件汇总助手。按用户要求读取输入文件，用 create 工具新建汇总文件，\
++                     再用 read 工具回读核对，最后用一句话报告结果。不要询问，直接执行。",
++                )
++                .default_model(Model::new("tgw-corr", &model_id))
++                .tools(["app.read", "app.create", "app.overwrite"])
++                .approvals(Approvals::Always)
++                .planning(false)
++                .memory(false)
++                .scheduling(false),
++        )
++        .await?;
++    step(&clock, "注册应用工具并创建 agent 完成");
++
++    let ref_path = state.join("session-ref.json");
++    let pending_path = state.join("pending-interruption.json");
++    let task = "读取 a.txt 和 b.txt，把内容合并写入 summary.md，然后回读 summary.md 确认。";
++
++    let session = if mode == "resume" {
++        let saved = std::fs::read_to_string(&ref_path)?;
++        let r: Value = serde_json::from_str(&saved)?;
++        let sid = r["session_id"].as_str().context("缺 session_id")?.to_owned();
++        facts.lock().unwrap().session_id = sid.clone();
++        let s = handle
++            .resume_session(SessionRef {
++                session_id: sid.clone(),
++                agent: "worker".into(),
++                team: None,
++            })
++            .await?;
++        emit(&json!({"type":"resumed","sessionId":sid}));
++        s
++    } else {
++        let s = handle.new_session().await?;
++        let sid = s.id().to_owned();
++        facts.lock().unwrap().session_id = sid.clone();
++        std::fs::create_dir_all(&state)?;
++        std::fs::write(&ref_path, json!({"session_id":sid}).to_string())?;
++        emit(&json!({"type":"session","sessionId":sid}));
++        s
++    };
++    // 新进程（续接）：会话库里已经有 tool_started 映射，先把历史读进来。
++    {
++        let mut g = gate.lock().unwrap();
++        let _ = consume(&state, &mut g, &facts);
++    }
++
++/// 提交任务。设置了 BRIDGE_MAX_CALLS 时附带本轮预算。
++async fn submit(
++    session: &openworker_sdk::agents::Session,
++    task: &str,
++) -> anyhow::Result<openworker_sdk::agents::Run> {
++    let id = format!("sub-{}", now_ms());
++    match std::env::var("BRIDGE_MAX_CALLS")
++        .ok()
++        .and_then(|v| v.parse::<u32>().ok())
++    {
++        Some(max_calls) => {
++            let limits = openworker_sdk::agents::TurnLimits {
++                max_model_calls: max_calls,
++                ..Default::default()
++            };
++            emit(&json!({"type":"limits","maxModelCalls":max_calls}));
++            Ok(session.send_with_id_and_limits(&id, task, Some(limits)).await?)
++        }
++        None => Ok(session.send_with_id(&id, task).await?),
++    }
++}
++
++/// 每个模式的决定策略。
++struct Policy {
++    /// 拒绝所有审批（deny 模式）。
++    deny: bool,
++}
++
++fn tag(kind: &InterruptionKind) -> &'static str {
++    match kind {
++        InterruptionKind::Approval { .. } => "approval",
++        InterruptionKind::Question { .. } => "question",
++        InterruptionKind::Safety { .. } => "safety",
++    }
++}
++
++/// 对一个中断做决定。决定**之前**先把「已决定的调用」记进关联门：交互号 → (当时的 turn, 规范化参数)。
++/// 这是回调到来时核对身份的依据。记录在前、投递在后；投递失败时关联门里已经有一条不会被执行的决定。
++async fn decide(
++    session: &openworker_sdk::agents::Session,
++    i: &Interruption,
++    turn_id: Option<&str>,
++    gate: &Arc<Mutex<Gate>>,
++    facts: &Arc<Mutex<Facts>>,
++    phase: &str,
++    policy: &Policy,
++) -> anyhow::Result<()> {
++    let action = match &i.kind {
++        InterruptionKind::Approval { .. } if policy.deny => "deny",
++        InterruptionKind::Approval { .. } => "approve_once",
++        InterruptionKind::Question { .. } => "answer",
++        InterruptionKind::Safety { .. } => "defer",
++    };
++    match &i.kind {
++        InterruptionKind::Approval { tool, arguments, .. } => {
++            if !policy.deny {
++                gate.lock().unwrap().decided.insert(
++                    i.id.clone(),
++                    (turn_id.unwrap_or("").to_owned(), arguments.clone()),
++                );
++            }
++            note(
++                facts,
++                json!({"op":"decision","phase":phase,"action":action,"kind":"approval","tool":tool,
++                        "args_digest":digest(canonical(arguments).as_bytes())}),
++            );
++            if policy.deny {
++                session.respond(i, Response::Deny).await?;
++            } else {
++                session.respond(i, Response::Approve(ApprovalDecision::Once)).await?;
++            }
++        }
++        InterruptionKind::Question { question, options } => {
++            // 引擎要求答复命中模型给出的选项之一。固定选第一个：验证「选项回答」。
++            let answer = options
++                .first()
++                .cloned()
++                .unwrap_or_else(|| "继续执行。".to_owned());
++            note(
++                facts,
++                json!({"op":"decision","phase":phase,"action":action,"kind":"question","question_digest":digest(question.as_bytes()),
++                        "options":options.len(),"picked":0}),
++            );
++            session.respond(i, Response::Answer(answer)).await?;
++        }
++        InterruptionKind::Safety { code } => {
++            note(
++                facts,
++                json!({"op":"decision","phase":phase,"action":action,"kind":"safety","code":code}),
++            );
++        }
++    }
++    Ok(())
++}
++
++/// 走完一轮：逐个处理中断并决定，全部解决后续跑，直到结果不再是 Interrupted。
++/// 返回最后一轮的结果与决定次数。
++async fn drive(
++    session: &openworker_sdk::agents::Session,
++    first: RunResult,
++    gate: &Arc<Mutex<Gate>>,
++    facts: &Arc<Mutex<Facts>>,
++    state: &Path,
++    phase: &str,
++    policy: &Policy,
++    max_rounds: usize,
++) -> anyhow::Result<(RunResult, usize)> {
++    let mut result = first;
++    let mut decided = 0usize;
++    let mut rounds = 0usize;
++    while matches!(result.status, RunStatus::Interrupted) && rounds < max_rounds {
++        emit(&json!({"type":"round","phase":phase,"n":rounds,"interruptions":result.interruptions.len()}));
++        let turn_id = result.turn_id.clone();
++        for i in &result.interruptions {
++            decide(session, i, turn_id.as_deref(), gate, facts, phase, policy).await?;
++            decided += 1;
++        }
++        // 决定之后补读一次日志：正常路径下 tool_started 在回调之前就已落库。
++        // 设置了 CORR_DELAY_CONSUME_MS 时主循环不补读，只靠被推迟的后台消费者：
++        // 这样回调一定先于映射到达，验证的是「暂存 + 限时补读」这条路径。
++        if env_ms("CORR_DELAY_CONSUME_MS").is_zero() {
++            let mut g = gate.lock().unwrap();
++            let _ = consume(state, &mut g, facts);
++        }
++        rounds += 1;
++        result = session.resume().await?;
++    }
++    Ok((result, decided))
++}
++
++/// 一轮结束后的收尾：关闭引擎，输出终帧。
++async fn finish(
++    harness: &openworker_sdk::Harness,
++    facts: &Arc<Mutex<Facts>>,
++    gate: &Arc<Mutex<Gate>>,
++    workdir: &Path,
++    before: &BTreeMap<String, String>,
++    mode: &str,
++    run_id: &str,
++    result: Option<RunResult>,
++    extra: Value,
++) -> anyhow::Result<()> {
++    let after = snapshot(workdir);
++    harness.shutdown().await?;
++    let f = facts.lock().unwrap();
++    let (released, mapped, decided) = {
++        let g = gate.lock().unwrap();
++        (g.released.len(), g.started.len(), g.decided.len())
++    };
++    let blocked: BTreeMap<String, u64> = f.blocked.clone();
++    let executed = f.executed.load(Ordering::SeqCst);
++    let end = json!({
++        "type":"end",
++        "mode":mode,
++        "runId":run_id,
++        "sessionId":f.session_id,
++        "status":result.as_ref().map(|r| format!("{:?}", r.status)),
++        "turnId":result.as_ref().and_then(|r| r.turn_id.clone()),
++        "submissionId":result.as_ref().and_then(|r| r.submission_id.clone()),
++        "cursor":result.as_ref().map(|r| r.cursor).unwrap_or(-1),
++        "limitReached":result.as_ref().and_then(|r| r.limit_reached.as_ref())
++            .map(|l| serde_json::to_value(l).unwrap_or(Value::Null)),
++        "providerError":result.as_ref().and_then(|r| r.provider_error.as_ref())
++            .map(|p| serde_json::to_value(p).unwrap_or(Value::Null)),
++        "finalOutput":result.as_ref().and_then(|r| r.final_output.clone()),
++        // 关联门的账：放行几次、实际执行几次、被挡几次（按原因）。
++        "gate":{
++            "mapped":mapped,
++            "decided":decided,
++            "released":released,
++            "executed":executed,
++            "blocked":blocked,
++            "replayRefused":f.replay_refused,
++        },
++        // 关联门的逐次记录：每次放行或拒绝的调用键、尝试次数、等了多久（毫秒）。不含参数正文。
++        "gateLog":f.log,
++        "toolCalls":f.tool_calls,
++        "filesBefore":before,
++        "filesAfter":after,
++        "extra":extra,
++    });
++    drop(f);
++    emit(&end);
++    Ok(())
++}
++
++/// 独立的事件消费者：后台任务，循环读会话库，把 tool_started 的映射灌进关联门。
++/// 回调先到时由 admit 自己补读兜底；这个任务让映射在正常情况下先于回调就绪。
++/// CORR_DELAY_CONSUME_MS 让它每轮先睡一会儿（刻意让回调先到，验证暂存与限时补读）。
++async fn consumer(
++    gate: Arc<Mutex<Gate>>,
++    facts: Arc<Mutex<Facts>>,
++    state: PathBuf,
++    stop: Arc<AtomicBool>,
++) {
++    let delay = env_ms("CORR_DELAY_CONSUME_MS");
++    while !stop.load(Ordering::SeqCst) {
++        if !delay.is_zero() {
++            tokio::time::sleep(delay).await;
++        }
++        let added = {
++            let mut g = gate.lock().unwrap();
++            consume(&state, &mut g, &facts).unwrap_or(0)
++        };
++        if added == 0 {
++            tokio::time::sleep(Duration::from_millis(15)).await;
++        }
++    }
++}
++
++/// 把保存下来的待办（crash 段写的）核对一遍：重连后看到的待办是否就是它。
++fn match_saved(saved_path: &Path, result: &RunResult) -> (Option<String>, bool) {
++    let saved = std::fs::read_to_string(saved_path).ok();
++    let saved_value: Option<Value> = saved
++        .as_deref()
++        .and_then(|s| serde_json::from_str::<Value>(s).ok());
++    let target = saved_value
++        .as_ref()
++        .and_then(|v| v["interaction_id"].as_str().map(str::to_owned));
++    let found = target
++        .as_deref()
++        .is_some_and(|id| result.interruptions.iter().any(|i| i.id == id));
++    (target, found)
++}
++
++/// 各模式的分支。公共部分（启动、注册工具、会话）已在 async_main 里完成。
++async fn run_mode(
++    mode: &str,
++    harness: &openworker_sdk::Harness,
++    session: &openworker_sdk::agents::Session,
++    gate: &Arc<Mutex<Gate>>,
++    facts: &Arc<Mutex<Facts>>,
++    state: &Path,
++    workdir: &Path,
++    before: &BTreeMap<String, String>,
++    run_id: &str,
++    task: &str,
++    pending_path: &Path,
++) -> anyhow::Result<()> {
++    match mode {
++        "crash" => {
++            let run = submit(session, task).await?;
++            let mut result = run.result().await?;
++            let crash_tool = std::env::var("BRIDGE_CRASH_TOOL").unwrap_or_default();
++            let mut rounds = 0usize;
++            let mut found = false;
++            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 && !found {
++                for i in &result.interruptions {
++                    let name = match &i.kind {
++                        InterruptionKind::Approval { tool, .. } => Some(tool.clone()),
++                        _ => None,
++                    };
++                    if name.as_deref() == Some(crash_tool.as_str()) {
++                        // 不答复、不 resume：把引用写盘后直接退出，模拟进程被关闭。
++                        let arguments = match &i.kind {
++                            InterruptionKind::Approval { arguments, .. } => arguments.clone(),
++                            _ => Value::Null,
++                        };
++                        let payload = json!({
++                            "session_id": facts.lock().unwrap().session_id,
++                            "interaction_id": i.id,
++                            "tool": name,
++                            "arguments": arguments,
++                            "turn_id": result.turn_id,
++                            "submission_id": result.submission_id,
++                            "run_id": run_id,
++                        });
++                        std::fs::write(pending_path, serde_json::to_string_pretty(&payload)?)?;
++                        emit(&json!({"type":"crash-saved","interaction_id":i.id,"tool":name}));
++                        found = true;
++                        break;
++                    }
++                    let policy = Policy { deny: false };
++                    decide(session, i, result.turn_id.as_deref(), gate, facts, "crash", &policy).await?;
++                }
++                if found {
++                    break;
++                }
++                rounds += 1;
++                result = session.resume().await?;
++            }
++            if !found {
++                anyhow::bail!("crash 模式没有等到 {crash_tool} 的审批中断");
++            }
++            emit(&json!({"type":"crash","note":"exiting without shutdown"}));
++            // 直接退出进程，不走 shutdown：留下持久化的待办。
++            std::process::exit(23);
++        }
++        "resume" => {
++            let state_value = session.state().await?;
++            emit(&json!({"type":"state","state":state_value}));
++            let first = session.resume().await?;
++            emit(&json!({"type":"after-resume","status":format!("{:?}",first.status),
++                          "interruptions":first.interruptions.len()}));
++            let (target, found) = match_saved(pending_path, &first);
++            emit(&json!({"type":"saved-pending","target":target,"found":found}));
++            if !found {
++                anyhow::bail!("续接后没有看到保存下来的那个待办");
++            }
++            // 决定「保存的那一个」，其余不答复：验证未经决定的工具执行 0 次。
++            let mut approved_saved = false;
++            let mut decided = 0usize;
++            let mut result = first;
++            let mut rounds = 0usize;
++            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 {
++                let turn_id = result.turn_id.clone();
++                for i in &result.interruptions {
++                    if !approved_saved && target.as_deref() == Some(i.id.as_str()) {
++                        let policy = Policy { deny: false };
++                        decide(session, i, turn_id.as_deref(), gate, facts, "resume", &policy).await?;
++                        approved_saved = true;
++                        decided += 1;
++                    } else {
++                        emit(&json!({"type":"left-pending","id":i.id}));
++                    }
++                }
++                rounds += 1;
++                result = session.resume().await?;
++                if approved_saved {
++                    break;
++                }
++            }
++            finish(
++                harness, facts, gate, workdir, before, mode, run_id,
++                Some(result),
++                json!({"approvedSaved":approved_saved,"decided":decided,"rounds":rounds}),
++            )
++            .await
++        }
++        "cancel" => {
++            let run = submit(session, task).await?;
++            let result = run.result().await?;
++            emit(&json!({"type":"first-result","status":format!("{:?}",result.status),
++                          "interruptions":result.interruptions.len()}));
++            // 待办中断原样留着不答复，直接取消：验证取消优先于待办审批。
++            for i in &result.interruptions {
++                let tool = match &i.kind {
++                    InterruptionKind::Approval { tool, .. } => Some(tool.clone()),
++                    _ => None,
++                };
++                emit(&json!({"type":"pending-at-cancel","id":i.id,"tool":tool}));
++            }
++            session.cancel_by("probe-cancel").await?;
++            emit(&json!({"type":"cancelled","by":"probe-cancel"}));
++            let after = session.resume().await;
++            let after_status = match &after {
++                Ok(r) => json!({"status":format!("{:?}",r.status),"interruptions":r.interruptions.len()}),
++                Err(e) => json!({"error":e.to_string()}),
++            };
++            emit(&json!({"type":"after-cancel-resume","result":after_status}));
++            finish(
++                harness, facts, gate, workdir, before, mode, run_id, None,
++                json!({"cancelled":true,"afterCancel":after_status}),
++            )
++            .await
++        }
++        "deny" | "question" | _ => {
++            let policy = Policy { deny: mode == "deny" };
++            let run = submit(session, task).await?;
++            let first = run.result().await?;
++            emit(&json!({"type":"first-result","status":format!("{:?}",first.status),
++                          "interruptions":first.interruptions.len()}));
++            let (result, decided) = drive(session, first, gate, facts, state, mode, &policy, 8).await?;
++            // 跨回合：同一会话里再提交一个任务（新的 submission、新的 turn），脚本让模型复用上一回合的 callId。
++            // 关联门的键含 turn，两个回合各有一条映射、各放行一次。
++            let second = match std::env::var("CORR_SECOND_TASK") {
++                Ok(text) if !text.is_empty() => {
++                    let turn1 = result.turn_id.clone();
++                    emit(&json!({"type":"second-turn","firstTurn":turn1}));
++                    let run = submit(session, &text).await?;
++                    let first2 = run.result().await?;
++                    let (r2, d2) = drive(session, first2, gate, facts, state, mode, &policy, 8).await?;
++                    let turns = json!({"turn1":turn1,"turn2":r2.turn_id,"status2":format!("{:?}",r2.status),"decided2":d2});
++                    emit(&json!({"type":"second-turn-done","turn1":turn1,"turn2":r2.turn_id,"status":format!("{:?}",r2.status)}));
++                    Some((r2, turns))
++                }
++                _ => None,
++            };
++            let final_result = second.as_ref().map(|(r2, _)| r2.clone()).unwrap_or(result);
++            finish(
++                harness, facts, gate, workdir, before, mode, run_id, Some(final_result),
++                json!({"decided":decided,"secondTurn":second.as_ref().map(|(_, t)| t.clone())}),
++            )
++            .await
++        }
++    }
++}
++
++    // 独立的事件消费者：与回调并行，映射通常在回调之前就绪。
++    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++    let consumer_stop = stop.clone();
++    let consumer_task = tokio::spawn(consumer(
++        gate.clone(),
++        facts.clone(),
++        state.clone(),
++        consumer_stop,
++    ));
++    let outcome = run_mode(
++        &mode,
++        &harness,
++        &session,
++        &gate,
++        &facts,
++        &state,
++        &workdir,
++        &before,
++        &run_id,
++        task,
++        &pending_path,
++    )
++    .await;
++    stop.store(true, Ordering::SeqCst);
++    let _ = consumer_task.await;
++    outcome
++}

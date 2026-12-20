@@ -1,0 +1,8 @@
+{
+  "1": {"kind": "tool", "calls": [
+    {"id": "call-read-a", "name": "app__read", "args": {"path": "a.txt"}},
+    {"id": "call-read-b", "name": "app__read", "args": {"path": "b.txt"}}
+  ]},
+  "2": {"kind": "text", "text": "已在一个回合里读取 a.txt 和 b.txt。"},
+  "3": {"kind": "text", "text": "已在一个回合里读取 a.txt 和 b.txt。"}
+}

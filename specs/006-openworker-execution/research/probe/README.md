@@ -11,7 +11,7 @@
 1. 按[方案第 2 节](../../plan.md)从批准的上游固定提交准备原始快照，记录来源、SHA、根许可和文件摘要。复现用另一份可写副本，根下保留 `harness/` 及相对引用。上游原始完整工作区使用自带锁文件。历史探针曾裁为 10 个成员，若复核裁剪结果，按[实测第 2 节](../2026-12-18-engine-probe.md)另做裁剪，核对共同包版本、来源和校验和，不能把全量与裁剪构建数字混记。
 2. 在副本根创建与 `harness/` 同级的 `loop/`、`bridge/`。把下面对应的历史入口、清单、锁文件分别恢复到每个目录的 `src/main.rs`、`Cargo.toml`、`Cargo.lock`。文本为 LF，SHA-256 记录于下表。改动源码只在独立副本进行并保留补丁。还原后核对摘要；**只拷贝，不要用 `git apply` 之外的 `git` 命令碰这些文件**——在 `core.autocrlf=true` 的机器上，`git apply` 对仓库之外的裸文件会写出 CRLF（2026-12-20 实测：LF 的 271 字节文件应用补丁后变成 475 字节、全 CRLF）。
 3. 在副本根按顺序对[单次尝试补丁](patches/0001-tgw-single-attempt.patch)执行 `git apply --check -p1` 与 `git apply -p1`，路径参数用该补丁的绝对路径。开关默认关闭。核对完成前不得构建。原版对照使用补丁已应用但特性关闭的桥接，实验组显式打开。不要在 TGW 根对该补丁执行 apply。
-4. 对[loop 的 release profile 补丁](patches/0002-loop-release-profile.patch)做同样的 `--check` 与 apply。归档的 [loop 清单](reference/loop/Cargo.toml.txt)缺 `[profile.release]`，而 `loop` 是独立 workspace、不继承上游 profile，照原样构建出来的是无 LTO、无 strip 的默认 release（2026-12-20 实测 48,861,696 字节、符号表 77,752 条；加了 profile 后见下表）。`ow-loop` 不注册应用工具，引擎启动时不整读宿主，所以这不影响启动耗时，只影响体积与「release 加 strip」的一致性。归档原件保持不动，摘要表不变；应用后的清单摘要记在 [T501 的完成记录](../../tasks.md)里。应用后若文件是 CRLF，说明上一步的 autocrlf 坑又踩到了，重来。
+4. 对[loop 的 release profile 补丁](patches/0002-loop-release-profile.patch)做同样的 `--check` 与 apply。归档的 [loop 清单](reference/loop/Cargo.toml.txt)缺 `[profile.release]`，而 `loop` 是独立 workspace、不继承上游 profile，照原样构建出来的是无 LTO、无 strip 的默认 release（2026-12-20 实测 48,861,696 字节、符号表 77,752 条；加了 profile 后见下表）。`ow-loop` 不注册应用工具，引擎启动时不整读宿主，所以这不影响启动耗时，只影响体积与「release 加 strip」的一致性。归档原件保持不动，摘要表不变；应用后的清单摘要记在 [T501 的完成记录](../../tasks.md)里。**应用后先核对行尾**：2026-12-21 实测，本机 `core.autocrlf=true` 时 `git apply` 把 LF 的清单写成了 CRLF（271 字节变 457 字节 LF → 475 字节 CRLF），编译不受影响，但清单的摘要对不上。核对用字节计数，不要用 `grep -c $'\r'`（Git Bash 里它对纯 LF 文件也报行数）：`python -c "import pathlib;print(pathlib.Path('loop/Cargo.toml').read_bytes().count(13))"` 应为 0。不为 0 就把 CRLF 转回 LF 再构建，并记下 LF 版本的摘要。
 5. 加载本机工具链，确认当前路径为刚准备的副本根。每条命令检查退出码和新产物，失败停止依赖步骤。以下示例针对 Windows GNU，若自定义了 Cargo target 目录，按 cargo 输出定位产物。
 
 ```powershell
@@ -47,8 +47,38 @@ cargo build --manifest-path bridge/Cargo.toml --locked --release -j 1 --features
 | [预算](fake/script-budget.json) | run，`BRIDGE_MAX_CALLS=1` | 工作请求一次，原生收尾请求一次，受限工具未执行。 |
 | [覆盖](fake/script-overwrite.json) | crash，`BRIDGE_CRASH_TOOL=app__overwrite`，再用新运行号 resume | 首段 exit 23、旧文件不变，后段同一 turn、仅一次覆盖。保持假上游不重启。单独恢复假上游才用[后半段](fake/script-overwrite-resume.json)。 |
 | [取消](fake/script-cancel.json)、[拒绝](fake/script-deny.json)、[提问](fake/script-question.json) | cancel、deny、question | 分别验证取消后待办消失、被拒调用执行 0 次、选择原选项后继续。 |
+| [跨回合](fake/script-crossturn.json) | run，`CORR_SECOND_TASK` | 两个 turn 用不同的 callId、相同的工具与参数（都读 `a.txt`）：各对各的映射，不按名称或相同参数挑许可。 |
+| [重复 callId](fake/script-crossturn-reused.json) | run，`CORR_SECOND_TASK` | 第二回合复用第一回合的 callId：引擎在授权前按 `invalid_response` 拒绝，到不了执行路径。 |
+| [同回合多工具](fake/script-multi.json) | run | 一次生成里有两次工具调用，各自独立关联。 |
 
-历史桥接程序忽略 ToolContext，不能直接证明执行前关联。T503 在可写副本以独立补丁接入[双向关联](../../contracts/execution.md)，刻意推迟事件消费、复用不同 turn 的 callId，校验缺映射时零写入，保存脱敏后的动作键和决定次数。正式桥接另行实现。
+### T503：关联门
+
+历史桥接程序（`ow-bridge.exe`）忽略 ToolContext，按到达顺序批准，不能证明执行前关联。关联验证用 `ow-corr.exe`：在归档 bridge 包里新增的第二个 bin，由[关联门补丁](patches/0003-corr-gate.patch)引入（清单加一个 `rusqlite` 直接依赖、锁文件里 `ow-bridge` 条目加一行、新增 `src/bin/corr.rs`）。`rusqlite` 本来就是 `harness-sdk` 的依赖（0.32.1，`bundled`），`--locked` 仍然成立。
+
+它做三件事，其余与归档程序相同（模式、环境变量、控制帧）：
+
+1. **决定之前**把「已决定的调用」记进关联门：SDK 交互号 →（当时的 turn、规范化参数）。
+2. **独立的事件消费者**只读打开会话库 `runtime.sqlite3`，从 `tool_started` 建立 `(session, turn, call_id) → 交互号` 的映射。SDK 的 `RunEvent::ToolStarted` 不带交互号，会话库是唯一带它的可信来源；`tool_started` 在回调派发之前已经落库。
+3. **回调**用 `ToolContext` 的 `(session, turn, call_id, qualified_name)` 查表：映射恰好一条、交互号是已决定的那个、决定时的 turn 就是现在的 turn、工具名与参数三份一致、这个调用键没放行过，才执行。回调先到时暂存并限时补读（默认 5 秒），不阻塞消费者。
+
+拒绝一律以**未声明的失败**结束回调，引擎随即结束本轮——不能用 `ToolFailure`（见[契约第 4 节](../../contracts/execution.md)第 4 条）。终帧的 `gate` 给出映射、决定、放行、执行、被挡（按原因）五个计数，`gateLog` 给出逐次记录（调用键、尝试次数、等待毫秒、参数摘要），不含参数正文。
+
+| 场景 | 环境变量 | 目标 |
+| --- | --- | --- |
+| `base` | 无 | 正常路径：每个工具执行前都对上了 `tool_started` 与决定 |
+| `delayed` | `CORR_DELAY_CONSUME_MS=60000` | 事件消费者被推迟到整个运行期间一次都读不到：回调先到，暂存后自己补读会话库再放行 |
+| `nomapping` | `CORR_NO_MAPPING=1` | 读不到 `tool_started`：等满补读时限后执行 0 次，本轮结束 |
+| `tamper` | `CORR_TAMPER_ARGS=1` | 回调参数与批准的不一致：执行 0 次，本轮结束 |
+| `replay` | `CORR_REPLAY=1` | 同一个调用键再过一次门：第二次被拒，执行体不多跑 |
+| `cross-turn` | `CORR_SECOND_TASK` | 不同 turn、不同 callId、相同工具与参数：各对各的映射 |
+| `reused-id` | `CORR_SECOND_TASK` | 不同 turn 复用同一个 callId：引擎在授权前拒绝（见[契约第 1 节](../../contracts/execution.md)） |
+| `multi` | — | 同一回合两次工具调用：各自独立关联 |
+| `cancel`、`deny`、`question` | `BRIDGE_MODE` | 关联门的账为 0（被拒与被取消的调用没有决定，也就没有放行）；按给定选项回答后 4 次工具各放行一次 |
+| `crash` → `resume` | — | 等覆盖的批准时进程被关闭；新进程、新运行号续接，只决定保存的那个待办 |
+
+`crash` 与 `resume` 是同一续接场景的前后两段，共用状态目录、工作目录与**同一个不重启的假上游**（调用编号接着往下）。`resume` 段只决定保存下来的那个待办，其余留着不答，所以终态是 `Interrupted`；覆盖恰好执行一次，运行号是新的、turn 不变。
+
+假上游另有 `GET /__info`，只返回脚本名、进程号与调用数。运行脚本启动它之前先确认端口上没有监听者，启动之后用这个端点核对应答的就是新进程。原因见 2026-12-21 的实测：Windows 上第二个进程绑同一端口不会报错，之后每个请求被哪个进程接并不确定；旧进程没被停掉时，十一个场景全打到了第一个假上游的脚本上，结果是假的失败。
 
 ## 3. 本地核对
 

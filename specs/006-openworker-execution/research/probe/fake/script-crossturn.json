@@ -1,0 +1,10 @@
+{
+  "1": {"kind": "tool", "calls": [
+    {"id": "call-turn1", "name": "app__read", "args": {"path": "a.txt"}}
+  ]},
+  "2": {"kind": "text", "text": "第一回合已读取 a.txt。"},
+  "3": {"kind": "tool", "calls": [
+    {"id": "call-turn2", "name": "app__read", "args": {"path": "a.txt"}}
+  ]},
+  "4": {"kind": "text", "text": "第二回合又读取了 a.txt。"}
+}

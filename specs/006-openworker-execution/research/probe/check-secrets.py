@@ -75,7 +75,10 @@ def validate(line):
 def scan(tag):
     if not re.fullmatch(r"[\w-]+", tag) or SENSITIVE.search(tag):
         return "标签无效", False
-    path = ROOT / "out" / f"bridge-{tag}.stdout.ndjson"
+    # 控制通道按程序命名：bridge-<标签>（归档桥接与 loop）、corr-<标签>（T503 的关联门）。
+    path = next((ROOT / "out" / f"{prefix}-{tag}.stdout.ndjson" for prefix in ("bridge", "corr")
+                 if (ROOT / "out" / f"{prefix}-{tag}.stdout.ndjson").is_file()),
+                ROOT / "out" / f"bridge-{tag}.stdout.ndjson")
     frames = 0
     try:
         with path.open("rb") as stream:
