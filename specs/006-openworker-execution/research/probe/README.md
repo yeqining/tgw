@@ -9,9 +9,10 @@
 以下是 T501 至 T503 的复现步骤。仅整理规格时无需引入上游或构建 Rust。当前仓库不含 OpenWorker 上游原文。
 
 1. 按[方案第 2 节](../../plan.md)从批准的上游固定提交准备原始快照，记录来源、SHA、根许可和文件摘要。复现用另一份可写副本，根下保留 `harness/` 及相对引用。上游原始完整工作区使用自带锁文件。历史探针曾裁为 10 个成员，若复核裁剪结果，按[实测第 2 节](../2026-12-18-engine-probe.md)另做裁剪，核对共同包版本、来源和校验和，不能把全量与裁剪构建数字混记。
-2. 在副本根创建与 `harness/` 同级的 `loop/`、`bridge/`。把下面对应的历史入口、清单、锁文件分别恢复到每个目录的 `src/main.rs`、`Cargo.toml`、`Cargo.lock`。文本为 LF，SHA-256 记录于下表。改动源码只在独立副本进行并保留补丁。
+2. 在副本根创建与 `harness/` 同级的 `loop/`、`bridge/`。把下面对应的历史入口、清单、锁文件分别恢复到每个目录的 `src/main.rs`、`Cargo.toml`、`Cargo.lock`。文本为 LF，SHA-256 记录于下表。改动源码只在独立副本进行并保留补丁。还原后核对摘要；**只拷贝，不要用 `git apply` 之外的 `git` 命令碰这些文件**——在 `core.autocrlf=true` 的机器上，`git apply` 对仓库之外的裸文件会写出 CRLF（2026-12-20 实测：LF 的 271 字节文件应用补丁后变成 475 字节、全 CRLF）。
 3. 在副本根按顺序对[单次尝试补丁](patches/0001-tgw-single-attempt.patch)执行 `git apply --check -p1` 与 `git apply -p1`，路径参数用该补丁的绝对路径。开关默认关闭。核对完成前不得构建。原版对照使用补丁已应用但特性关闭的桥接，实验组显式打开。不要在 TGW 根对该补丁执行 apply。
-4. 加载本机工具链，确认当前路径为刚准备的副本根。每条命令检查退出码和新产物，失败停止依赖步骤。以下示例针对 Windows GNU，若自定义了 Cargo target 目录，按 cargo 输出定位产物。
+4. 对[loop 的 release profile 补丁](patches/0002-loop-release-profile.patch)做同样的 `--check` 与 apply。归档的 [loop 清单](reference/loop/Cargo.toml.txt)缺 `[profile.release]`，而 `loop` 是独立 workspace、不继承上游 profile，照原样构建出来的是无 LTO、无 strip 的默认 release（2026-12-20 实测 48,861,696 字节、符号表 77,752 条；加了 profile 后见下表）。`ow-loop` 不注册应用工具，引擎启动时不整读宿主，所以这不影响启动耗时，只影响体积与「release 加 strip」的一致性。归档原件保持不动，摘要表不变；应用后的清单摘要记在 [T501 的完成记录](../../tasks.md)里。应用后若文件是 CRLF，说明上一步的 autocrlf 坑又踩到了，重来。
+5. 加载本机工具链，确认当前路径为刚准备的副本根。每条命令检查退出码和新产物，失败停止依赖步骤。以下示例针对 Windows GNU，若自定义了 Cargo target 目录，按 cargo 输出定位产物。
 
 ```powershell
 cargo build --manifest-path harness/Cargo.toml --locked --release -j 1 -p openworker-sdk --bin openworker-harness

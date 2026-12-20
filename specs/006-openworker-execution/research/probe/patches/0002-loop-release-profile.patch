@@ -1,0 +1,12 @@
+--- a/loop/Cargo.toml
++++ b/loop/Cargo.toml
+@@ -10,3 +10,9 @@ tokio = { version = "1", features = ["full"] }
+ futures-util = "0.3"
+ serde_json = "1"
+ anyhow = "1"
++
++# 引擎在 runtime.rs:494 会整读 current_exe() 算摘要，体积直接决定启动耗时。
++# 与 harness 保持一致：lto + strip。
++[profile.release]
++lto = "thin"
++strip = true

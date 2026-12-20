@@ -12,7 +12,7 @@
 
 2026-12-18 的[原始记录](research/2026-12-18-engine-probe.md)保留。T501 当时只有工作日志，T503 只做到事后关联与自行退出，按本次加强的条件重新打开。T502 的 TGW 请求前预扣移入 T505b，Phase 1 仅验证 SDK 原生上限及辅助请求，避免依赖后续实现。使用[探针复现说明](research/probe/README.md)和独立构建区，不能直接运行调研目录内的程序。
 
-- [ ] T501 无前置。按方案第 2 节固定源码、锁和双 release 构建，跑无工具回环，留存 ping-42、正常关闭、退出码和摘要。
+- [x] T501 无前置。按方案第 2 节固定源码、锁和双 release 构建，跑无工具回环，留存 ping-42、正常关闭、退出码和摘要。
 - [ ] T502 依赖 T501。经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算。
 - [ ] T503 依赖 T502。按契约第 4 节验证事件与回调乱序关联、待批重启换 runId、拒绝、取消、选项回答和脱敏，缺映射执行 0 次。
 
@@ -146,7 +146,7 @@ T504 依赖 T503，受管 kind、单主组、扫描与风险确认在 T503 之�
 
 **已知副作用**：换列后 `kind` 排到 `agent_profiles` 的最后一列。仓库对这张表的查询都用显式列名，不依赖列的顺序。这张表目前没有索引和触发器；将来加的话，再次换列前要先 `DROP INDEX`。
 
-### T501 · 固定源码、双 release 构建与无工具回环（2026-12-20，有缺陷，不勾选）
+### T501 · 固定源码、双 release 构建与无工具回环（2026-12-20 首次构建，2026-12-21 补齐 strip，完成）
 
 **对应**：SC-501、SC-502 的前置。
 
@@ -158,14 +158,20 @@ T504 依赖 T503，受管 kind、单主组、扫描与风险确认在 T503 之�
 
 | 产物 | 大小 | SHA-256 | 用时 | strip |
 | --- | --- | --- | --- | --- |
-| `openworker-harness.exe`（runner） | 29,223,936 | `2934F265C021630E42C34A495A612EF9E01655935A19EAA302F48031191E62E2` | 41 分 57 秒 | 是（符号表 0 条） |
-| `ow-loop.exe`（宿主，无工具） | 48,861,696 | `7A71F73E530299C170E2DE605B4B1226842027B9EB040CB8220472C1DB87A551` | 41 分 47 秒 | **否（符号表 77,752 条）** |
-| `ow-bridge.exe`（宿主，对照组） | 25,779,200 | `30B6A26793ABCD884F2C639C47B9F66E4D9BF977E32BBF2EF7DA82BB1F874580` | 40 分 34 秒 | 是（符号表 0 条） |
+strip 的判定依据是 PE 头：调试目录为空、COFF 符号表的指针与计数都是 0。
 
-**两项偏离，上述哈希不能作为发行哈希**：
+| 产物 | 大小 | SHA-256 | 用时 | strip |
+| --- | --- | --- | --- | --- |
+| `openworker-harness.exe`（runner） | 29,223,936 | `2934F265C021630E42C34A495A612EF9E01655935A19EAA302F48031191E62E2` | 41 分 57 秒 | 是 |
+| `ow-loop.exe`（宿主，无工具），首次构建 | 48,861,696 | `7A71F73E530299C170E2DE605B4B1226842027B9EB040CB8220472C1DB87A551` | 41 分 47 秒 | **否**，见下方第 2 项 |
+| `ow-loop.exe`（宿主，无工具），应用补丁 0002 后重建 | 25,622,528 | `8AE7D696BB5B198D6CD0BA4C5FAE1C5A832E704713288066E4081936756ECF9D` | 10 分 13 秒 | 是 |
+| `ow-bridge.exe`（宿主，对照组） | 25,779,200 | `30B6A26793ABCD884F2C639C47B9F66E4D9BF977E32BBF2EF7DA82BB1F874580` | 40 分 34 秒 | 是 |
+| `ow-bridge.exe`（实验组，打开 `tgw-single-attempt`） | 25,779,200 | `8153FED435180E151F6D1C8A584D47DA479FDC868B7D1BA6EAAD2D59276892AC` | — | 是 |
+
+**两项偏离，上述哈希不能作为发行哈希**（第 2 项已由补丁 0002 消除）：
 
 1. **构建命令不是规格规定的**。plan 第 2 节要求 `cargo build --locked --release`；本机内存被防护服务占用，默认并行编译以 `memory allocation of 81920 bytes failed` 失败，改用 `-j 1 --config 'profile.release.codegen-units=1'`。`--locked` 仍固定依赖版本与校验和，但代码生成单元数改变了产物：runner 因此是 29.2 MB，历史记录（按规格命令）是 37.4 MB。T505a 的正式产物须等内存充足时按原命令重建。
-2. **`ow-loop.exe` 没有 strip**。归档的 [loop 清单](research/probe/reference/loop/Cargo.toml.txt)缺少 `[profile.release]`（`lto = "thin"`、`strip = true`），而 [bridge 清单](research/probe/reference/bridge/Cargo.toml.txt)有。`loop` 是独立 workspace，不继承上游 profile，所以是无 LTO、无 strip 的默认 release，比带工具的桥接还大 23 MB。方案第 2 节的硬要求「都必须 release 加 strip」对它不成立。T501 的功能结论不受影响（不注册应用工具时引擎不整读宿主），但它不是规格要求的构建产物。
+2. **`ow-loop.exe` 没有 strip**。归档的 [loop 清单](research/probe/reference/loop/Cargo.toml.txt)缺少 `[profile.release]`（`lto = "thin"`、`strip = true`），而 [bridge 清单](research/probe/reference/bridge/Cargo.toml.txt)有。`loop` 是独立 workspace，不继承上游 profile，所以首次构建是无 LTO、无 strip 的默认 release，比带工具的桥接还大 23 MB，不满足方案第 2 节「都必须 release 加 strip」。已由下文的补丁消除。
 
 **无工具回环**（命令：`pwsh -NoProfile -File run-loop.ps1`，脚本在 `D:\tmp\tgw-ow-build\`，不入库；`ow-loop.exe` 直连回环假上游，脚本是仓库里的 [script-loop.json](research/probe/fake/script-loop.json)）：
 
@@ -180,8 +186,60 @@ SHUTDOWN_OK
 
 五项判定（退出码 0、Completed、最终文本 `ping-42`、关闭标志、恰好 1 次调用）全部成立。这是 T501 第一次有原运行输出留档（此前只有工作日志）。stderr 为空；stdout 与调用摘要里没有凭据形态；引擎状态目录（`model-connections.sqlite` 等）里没有一次性测试 Key 的明文（`Credentials::memory_only()` 不落盘）。一次性测试 Key 由脚本在内存里生成，未写入任何文件。
 
-**不勾选的原因**：`ow-loop.exe` 未 strip，不满足「双 release 构建」里对 release 加 strip 的要求。补救是给归档的 `loop/Cargo.toml` 补上三行 profile 并重建（约 40 分钟、磁盘约 2 GB），改动归档文件须同步更新复现说明里的摘要表。
+**补救**（已完成）：新增 [loop 的 release profile 补丁](research/probe/patches/0002-loop-release-profile.patch)，给 `loop/Cargo.toml` 补 `[profile.release]`（`lto = "thin"`、`strip = true`）。归档原件不动、摘要表不变。补丁 355 字节、LF、无 BOM，在「归档原件还原出的 `loop/Cargo.toml`」上 `git apply --check -p1` 与 `--reverse --check` 都通过。[复现说明](research/probe/README.md)第 1 节已补上这一步，并记下 `git apply` 在 `core.autocrlf=true` 的机器上会对仓库外的裸文件写出 CRLF 的坑。
+
+**重建**（2026-12-21）。把 `loop/Cargo.toml` 恢复成归档原件（摘要与上表相同）后，在副本根依次执行 `git apply --check -p1`、`git apply -p1`、`git apply --reverse --check -p1`，三步都通过；应用后 475 字节、仍是 LF（0 个 CR），SHA-256 `7a8669554e2302132f8124e5f38b4ba7d849b8eac5628280ad49f67eb4989240`。构建命令同上（低内存参数），依赖已在 `hosts-target` 里，只重编 `ow-loop` 本体与 LTO 链接，用时 10 分 13 秒。产物 25,622,528 字节，比首次构建小 23.2 MB，调试目录为空、COFF 符号表指针与计数都是 0。
+
+**用新产物重跑回环**（命令同上，`-Port 19411 -Tag loop2`）：
+
+```text
+退出码=0  用时=0.54s
+STATUS=Completed
+FINAL=Some("ping-42")
+SHUTDOWN_OK
+假上游请求数 = 1
+```
+
+五项判定全部成立。stderr 为空。原始输出在 `D:\tmp\tgw-ow-build\out\run-loop2.log` 与 `run\out\loop2.*`。
 
 **环境**：Windows Server 2022 Standard 10.0.20348 amd64，Rust `1.96.0 (ac68faa20 2026-05-25)`，cargo `1.96.0 (30a34c682 2026-05-25)`，Python 3.12。物理内存 32 GB，可用提交内存 1.2–3.8 GB。
 
-**证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\runner-lowmem.log`、`out\loop.log`、`out\bridge.log`、`out-run-loop.log`；`D:\tmp\tgw-ow-build\run\out\loop.stdout.log`、`loop.calls.json`。
+**证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\runner-lowmem.log`、`out\loop.log`、`out\bridge.log`、`out\build-loop2.log`、`out\run-loop.log`、`out\run-loop2.log`；`D:\tmp\tgw-ow-build\run\out\loop.stdout.log`、`loop.calls.json`、`loop2.stdout.log`、`loop2.calls.json`。
+
+### T502 · 经真实 TGW 的工具往返、用量对账与原生预算（2026-12-20，未完成：缺补丁前后的故障注入对比）
+
+**不勾选的原因**：完成条件是「经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算」。前三项与原生预算有实测证据；**补丁前后的 429、503、断流三种注入尚未运行**（实验组桥接还在构建），见本节末尾。
+
+**对应**：SC-502；SC-501 的前置。
+
+**运行方式**。`pwsh -NoProfile -File run-bridge.ps1 -Scenarios run,budget -Keep -Root D:\tmp\tgw-ow-build\run-bridge-v2`（脚本不入库）。链路：`ow-bridge.exe`（内嵌引擎，归档的验证程序）→ `http://127.0.0.1:19500/v1`（真实的 TGW 测试实例）→ 回环假上游。TGW 用当前代码构建（工作区含迁移 009 与 T504a 的修复，`-ldflags '-s -w'`，29,214,208 字节，SHA-256 `816D49870376D960E8031A1EDA7FF8CE5A50DA43A70EB224E7CF8662AFE90F20`），独立数据目录、非 8787 的端口、`TGW_NO_BROWSER=1`，没有碰使用者正在运行的实例。经看板接口登记 OpenAI 协议的假上游、`fake-model` 组和只绑定该组的临时对外 Key；Key 明文只在脚本进程与子进程环境里，运行后从环境清除，未写入任何文件。
+
+**正常链路 `run`**（[script-run.json](research/probe/fake/script-run.json)：读 `a.txt`、读 `b.txt`、新建 `summary.md`、回读、总结）。
+
+| 核对项 | 实测 |
+| --- | --- |
+| 退出码 / 用时 / 终态 | 0 / 2.41 秒 / `Completed` |
+| 假上游请求数 | 5，消息数依次 2、4、6、8、10，工具结果数依次 0、1、2、3、4 |
+| 同体重复请求 | 0 |
+| 网关调用（按 `taskRunId`） | 5 条，全部 `success`、HTTP 200、`attemptCount=1`、未切换，属于同一个执行编号 |
+| 用量对账 | 网关记录合计输入 500、输出 100；引擎 `model_usage` 事件 5 次，合计输入 500、输出 100 |
+| 引擎事件 | `model_request=5`、`model_retrying=0`、`provider_error=0`、`interaction_required=4`、`interaction_resolved=4`、`tool_started=4`、`tool_finished=4` |
+| 工具调用 | `read a.txt`、`read b.txt`、`create summary.md`、`read summary.md` |
+| 交付 | `summary.md` 45 字节（新建）；`a.txt` 6 字节、`b.txt` 5 字节，前后摘要不变 |
+
+分步计时（桥接 stderr）：harness 就绪 0.21 秒，创建 agent 完成 0.63 秒，四次续跑各约 0.30 秒，引擎关闭 0.01 秒——与实测记录第 3 节「两个都是 release」的量级一致。
+
+**SDK 原生预算 `budget`**（`BRIDGE_MAX_CALLS=1`，[script-budget.json](research/probe/fake/script-budget.json)）。假上游 2 次 = 1 次工作请求 + 1 次收尾摘要请求；引擎 `model_request=2`、`turn_budget_exceeded=1`（`reason=model_call_limit`、`modelCalls=1`、`summaryTokens=512`）、`tool_started=0`、`tool_finished=1`（未执行的那一次）；网关 2 条，用量 200 / 40，与引擎一致；`summary.md` 未创建。这复核了实测记录第 8 节的两条：引擎自带的步数上限在模型请求前生效，超限的工具不执行；预算耗尽时引擎另发一次不带工具的收尾摘要请求，这一次也经网关、也计入用量。
+
+**假上游收到的运行头**：`has_run_header` 全部为假。网关不把 `X-TGW-Task-Run` 透传给上游，与实测记录第 10 节一致，符合既有设计；执行归属以网关调用记录的 `task_run_id` 为准。
+
+**脱敏**：输出文件（摘要 JSON、桥接 stdout、各日志）按 `bearer`、`authorization`、`sk-…`、`api_key` 四种形态扫描，未命中。假上游的调用记录在脚本里只保留消息数、角色序列与工具结果数，不保留报文正文与请求头。
+
+**尚未完成**：
+
+- 补丁前后的故障注入对比（429、503、断流各一次，对照组与实验组各三个场景）。实验组桥接正在构建；对照组的桥接已就绪。
+- T502 的 TGW 请求前预算预扣不在本任务（tasks.md 已把它移到 T505b）。
+
+**环境**：Windows Server 2022 Standard 10.0.20348 amd64，Rust `1.96.0-x86_64-pc-windows-gnu`，Go 1.26.11，Python 3.12。构建产物见 T501 的表；与 T501 相同的两项偏离（构建命令含 `codegen-units=1`、宿主与 runner 依赖版本不同）适用于本次运行。
+
+**证据位置**（不入库）：`D:\tmp\tgw-ow-build\run-bridge-v2\out\` 下的 `summary-run.json`、`summary-budget.json`、`bridge-run.stdout.ndjson`、`bridge-run.stderr.log`；TGW 数据目录 `run-bridge-v2\tgw-data-run\tgw.db`（`calls` 表 5 行）。
