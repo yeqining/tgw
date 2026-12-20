@@ -13,7 +13,7 @@
 2026-12-18 的[原始记录](research/2026-12-18-engine-probe.md)保留。T501 当时只有工作日志，T503 只做到事后关联与自行退出，按本次加强的条件重新打开。T502 的 TGW 请求前预扣移入 T505b，Phase 1 仅验证 SDK 原生上限及辅助请求，避免依赖后续实现。使用[探针复现说明](research/probe/README.md)和独立构建区，不能直接运行调研目录内的程序。
 
 - [x] T501 无前置。按方案第 2 节固定源码、锁和双 release 构建，跑无工具回环，留存 ping-42、正常关闭、退出码和摘要。
-- [ ] T502 依赖 T501。经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算。
+- [x] T502 依赖 T501。经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算。
 - [ ] T503 依赖 T502。按契约第 4 节验证事件与回调乱序关联、待批重启换 runId、拒绝、取消、选项回答和脱敏，缺映射执行 0 次。
 
 通过条件是从干净构建区留存至少一次真实引擎经 TGW 完成文件交付、一次覆盖中断后续接和一次关联异常拒绝的证据。旧记录的 5 次请求、500/100 用量及续接 3+2 次为对照值，不能硬编码进桥接。若 SDK 无法在执行前关联，先做最小补丁重验。未通过禁止接入真实写工具。
@@ -206,9 +206,9 @@ SHUTDOWN_OK
 
 **证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\runner-lowmem.log`、`out\loop.log`、`out\bridge.log`、`out\build-loop2.log`、`out\run-loop.log`、`out\run-loop2.log`；`D:\tmp\tgw-ow-build\run\out\loop.stdout.log`、`loop.calls.json`、`loop2.stdout.log`、`loop2.calls.json`。
 
-### T502 · 经真实 TGW 的工具往返、用量对账与原生预算（2026-12-20，未完成：缺补丁前后的故障注入对比）
+### T502 · 经真实 TGW 的工具往返、用量对账与原生预算（2026-12-20 主链路与预算，2026-12-21 故障注入对比，完成）
 
-**不勾选的原因**：完成条件是「经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算」。前三项与原生预算有实测证据；**补丁前后的 429、503、断流三种注入尚未运行**（实验组桥接还在构建），见本节末尾。
+**完成条件与证据**：「经真实 TGW 和假上游验证读两份、生成及回读，核对五次调用、补丁前后故障重发和 SDK 原生预算」。主链路与原生预算经真实 TGW（下文前两节）；补丁前后的故障重发用**直连假上游**隔离 SDK 的重发数（「故障注入对比」一节），另把同一组注入经 TGW 跑了一遍，观察网关内的行为。
 
 **对应**：SC-502；SC-501 的前置。
 
@@ -235,11 +235,39 @@ SHUTDOWN_OK
 
 **脱敏**：输出文件（摘要 JSON、桥接 stdout、各日志）按 `bearer`、`authorization`、`sk-…`、`api_key` 四种形态扫描，未命中。假上游的调用记录在脚本里只保留消息数、角色序列与工具结果数，不保留报文正文与请求头。
 
-**尚未完成**：
+**故障注入对比**（2026-12-21）。按复现说明第 2 节「三种故障用独立假上游直连探针以隔离 SDK 重发数」：`ow-bridge.exe` 直接指向回环假上游的 `/v1`，不经 TGW。对照组是补丁已应用到源码、但特性关闭的构建；实验组显式打开 `tgw-single-attempt`。两种构建的哈希见 T501 的表。每个场景一个新进程、新状态目录、新工作目录，假上游重启（调用编号从 1 开始，与脚本对齐）。命令：`pwsh -NoProfile -File run-direct.ps1 -Port 19600`（脚本不入库）。
 
-- 补丁前后的故障注入对比（429、503、断流各一次，对照组与实验组各三个场景）。实验组桥接正在构建；对照组的桥接已就绪。
-- T502 的 TGW 请求前预算预扣不在本任务（tasks.md 已把它移到 T505b）。
+| 注入 | 构建 | 假上游请求数 | `model_request` | `model_retrying` | `attempts` | 终态 | 同体重发 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 429 | 对照组 | 6 | 6 | 1 | 6 | `Completed` | **1 次**（第 2 个请求与第 1 个的消息数相同，都带工具定义、没有工具结果） |
+| 503 | 对照组 | 6 | 6 | 1 | 6 | `Completed` | **1 次** |
+| 断流 | 对照组 | 6 | 6 | 1 | 6 | `Completed` | **1 次** |
+| 429 | 实验组 | **1** | 1 | **0** | 1 | `Failed("failed")` | **0 次** |
+| 503 | 实验组 | **1** | 1 | **0** | 1 | `Failed("failed")` | **0 次** |
+| 断流 | 实验组 | **1** | 1 | **0** | 1 | `Failed("failed")` | **0 次** |
+
+对照组重发成功后走完五步流程，`summary.md` 生成；实验组停在第一次失败，`summary.md` 不存在，`a.txt`、`b.txt` 不变。两种构建都在会话库里记下同一条 `provider_error`，分类与复现说明的预期一致：
+
+| 注入 | `category` | `http_status` | `code` | `retryable` |
+| --- | --- | --- | --- | --- |
+| 429 | `rate_limit` | 429 | `rate_limit_exceeded` | true |
+| 503 | `transient` | 503 | `server_error` | true |
+| 断流 | `transport` | 无 | 无 | true |
+
+**结论**：上游默认行为下，可重试的错误会让引擎对同一次生成再试一次；打开补丁后每组实际请求 1 次、额外重发 0 次。三种注入一致，进程退出码都是 0，终态取自 `RunResult` 而不是退出码，与契约第 3 节「SDK 报错文案及 HTTP 429 本身均不足以定性」一致。
+
+**同一组注入经 TGW**（观察，不是本项的判定依据）。命令：`run-bridge.ps1 -Scenarios inj-429-plain,… -Port 19520 -Root D:\tmp\tgw-ow-build\run-bridge-inj`。第一次我误把这一组当作对照来跑，结果与直连不对称，原因是网关自己会改写上游状态：
+
+- **429**：假上游回 429 后该上游被网关下架，引擎收到的是 503 `no_upstream_available`。对照组重试 1 次仍未恢复（网关 2 条：503、502），实验组 1 次（502）。假上游两种构建都只收到 1 次。
+- **503**：对照组 `Completed`、假上游 6 次、1 次重试；实验组 `Failed`、1 次。对照组第 1 个请求被网关记为 502，重试到了脚本第 2 步才成功，所以之后一路走完。
+- **断流**：两种构建都是 1 次、`Failed`、0 次重试。网关回 200 并在中途结束，流已经交给调用方，网关不切换也不重发。
+
+也就是说经网关时，「引擎重发几次」与「上游被打到几次」是两件事，中间隔着网关的切换与下架规则。T505b 做请求前预扣时按这一事实设计：预扣点必须在引擎的请求边界，额度判定只看网关调用记录。
+
+**脱敏**（两组）：直连那组桥接 stdout 共 36 帧，用 [check-secrets.py](research/probe/check-secrets.py) 扫描未命中；桥接 stderr、摘要 JSON、日志按 `bearer`、`authorization`、`sk-…`、`api_key`、占位 Key 的字面值扫描未命中。
+
+**不在本任务**：TGW 请求前预算预扣（T505b）。
 
 **环境**：Windows Server 2022 Standard 10.0.20348 amd64，Rust `1.96.0-x86_64-pc-windows-gnu`，Go 1.26.11，Python 3.12。构建产物见 T501 的表；与 T501 相同的两项偏离（构建命令含 `codegen-units=1`、宿主与 runner 依赖版本不同）适用于本次运行。
 
-**证据位置**（不入库）：`D:\tmp\tgw-ow-build\run-bridge-v2\out\` 下的 `summary-run.json`、`summary-budget.json`、`bridge-run.stdout.ndjson`、`bridge-run.stderr.log`；TGW 数据目录 `run-bridge-v2\tgw-data-run\tgw.db`（`calls` 表 5 行）。
+**证据位置**（不入库）：`D:\tmp\tgw-ow-build\run-bridge-v2\out\` 下的 `summary-run.json`、`summary-budget.json`、`bridge-run.stdout.ndjson`、`bridge-run.stderr.log`；TGW 数据目录 `run-bridge-v2\tgw-data-run\tgw.db`（`calls` 表 5 行）。故障注入：`run-direct\out\summary-<注入>-<构建>.json`、`bridge-<注入>-<构建>.stdout.ndjson`，各场景的 `state-<名>\runtime.sqlite3`；经 TGW 的那组在 `run-bridge-inj\out\`。
