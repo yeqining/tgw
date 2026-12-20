@@ -20,7 +20,7 @@
 
 ## Phase 2 · US1 / US2，接入正式任务链路
 
-- [ ] T504a 无前置。按 002 FR-142 修复 scheduler 与 store 启动即清阻塞的偏差，验证运行中持续让路、多级释放与重启，复跑 SC-111。
+- [x] T504a 无前置。按 002 FR-142 修复 scheduler 与 store 启动即清阻塞的偏差，验证运行中持续让路、多级释放与重启，复跑 SC-111。
 - [ ] T504 依赖 T503。按数据模型迁移 009（`agent_profiles.kind` 与草稿的执行策略列；`worker_*` 表留给 T505 起的迁移），接入受管 kind、单主组、扫描与风险确认，验证旧库升级、中断回退、重复启动及自检失败禁用。
 - [ ] T505a 依赖 T504。按方案第 2 节导入固定快照、清单、补丁和自有桥接工程，双 release 加 strip，锁定构建、自检、许可与哈希可复核。
 - [ ] T505 依赖 T505a、T504a。按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消。
@@ -52,9 +52,9 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。其余任务尚未实施。
 
-### T504a · FR-142 重试运行期间持续让路（2026-12-20，未完成：缺「重启」的真实进程演练）
+### T504a · FR-142 重试运行期间持续让路（2026-12-20，完成）
 
-**不勾选的原因**：完成条件是「验证运行中持续让路、多级释放与重启，复跑 SC-111」。运行中持续让路、多级释放、SC-111 复跑都有实测证据；**重启一项只有单元与集成层的断言，没有带阻塞标记运行中重启 TGW 的真实进程演练**（见本节末尾）。补上之前不勾选。
+**完成条件与证据**：运行中持续让路（`TestV2DrillFR142YieldPersistsDuringRetry`）、多级释放（同演练的「H 暂停后 B 解除让路」一段）、重启（`TestV2DrillFR142YieldPersistsAcrossRestart`）、SC-111 复跑（121.95 秒）都有实测证据，两条新演练在修复前的 `78ef15b` 上都失败、修复后都通过。
 
 **对应**：002 FR-142、FR-141、SC-111；006 SC-505 的前置。
 
@@ -67,7 +67,7 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 后果：阻塞任务一启动，低优先级任务就被解除让路并启动；阻塞任务再次受阻时它又回到让路中，最终状态看起来正常，所以只断言最终状态的测试发现不了。
 
-**修复**（未提交）：`internal/store/tasks.go`（启动时保留标记、终态清零两个标记、`writeTransition` 写回 `yield_pause_done`）、`internal/scheduler/yield.go`（`blockingSet` 收 `running` 与 `TaskView.AgentDisabled`、`applyYield` 喂入停用状态）。
+**修复**：`internal/store/tasks.go`（启动时保留标记、终态清零两个标记、`writeTransition` 写回 `yield_pause_done`）、`internal/scheduler/yield.go`（`blockingSet` 收 `running` 与 `TaskView.AgentDisabled`、`applyYield` 喂入停用状态）。
 
 **先失败、后通过的断言**（修复前先改旧断言确认它失败）：
 
@@ -88,6 +88,13 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 演练覆盖的四段：H 重试并再次受阻后 B 启动 0 次；H 真正运行期间 10 次重新调度后 B 仍为 `yielding`、启动增量 0；H 手动暂停后 B 解除让路并恰好启动 1 次；H 继续后完成，A 解除让路后续接原会话、恰好两次执行（`yielded` + 续接 `success`）。
 
+**重启演练**：`TestV2DrillFR142YieldPersistsAcrossRestart`（同一文件）。布局与上面相同：A 占住唯一额度、H 受阻、B 让路、A 被让路暂停、额度清掉、H 真正运行——此时强杀 `tgw.exe` 并在同一数据目录、同一端口重启。断言：重启后直到 H 完成，B 始终让路、启动 0 次；H 被强杀的那条执行记录补写 `restart`，之后恰好一次续接执行并成功，不消耗自动或手动重试；H 完成后 B 才启动，A 解除让路后续接完成。
+
+| 代码 | 结果 | 耗时 |
+| --- | --- | --- |
+| 修复前（`78ef15b`，独立工作树，只拷入演练文件） | **失败**：`H 重试并再次受阻后，B 不应被启动：state=yielding runs=1` | 60.78 秒 |
+| 修复后 | **通过**：`H 带阻塞标记运行中重启 TGW，恢复后观察到 148 次 H 排队或运行，B 启动增量 0；H 完成后 B 才启动` | 181.15 秒 |
+
 **其余已跑**：`go test -p 1 -count=1 ./internal/store/ ./internal/scheduler/`（通过）、`./tests/integration/`（通过，108.65 秒）。
 
 **SC-111 复跑**（T504a 修复后，2026-12-20）。命令同上，`-run 'TestV2DrillSC111HighPriorityYieldsLowFiveRounds|TestV2DrillSC112NoYieldWithoutPressure|TestV2DrillSC113YieldTimeNotCountedAsQuotaWait|TestV2DrillSC110WaitAndFinishUnattended'`，四个演练全部通过，共 334.256 秒。
@@ -99,19 +106,23 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 | `TestV2DrillSC113YieldTimeNotCountedAsQuotaWait` | `让路 13.02 小时后解除并经历等待额度检查，waitQuotaMs=60001ms（上限 12h），未被判失败并最终完成` | 120.63 秒 | — |
 | `TestV2DrillSC112NoYieldWithoutPressure` | `高、中、低各 10 个共 30 个任务全部完成，没有一个进入让路中` | 2.94 秒 | 零让路 |
 
+**完整验证**（2026-12-21，工作区含 T504a 修复与迁移 009）。`scripts/check.ps1 -WithDrill` 六步全部通过、退出码 0。因上一次 `tests/drill` 命中缓存，另跑一次不带缓存的全量演练：`GOFLAGS=-p=1 go test -p 1 -count=1 -v -timeout 20m ./tests/drill/`，`ok tgw/tests/drill 927.886s`，退出码 0；顶层测试 35 个，27 通过、0 失败、3 个按预期跳过（`TestV2DrillRealScan`、`TestV2DrillRealClaudeCode`、`TestV2DrillRealCodex`，需 `TGW_T163_*` 才运行，消耗真实额度，不作通过依据）。其中两条新演练 152.88 秒、181.16 秒，`TestV2DrillSC111HighPriorityYieldsLowFiveRounds` 122.11 秒。原始输出留在本机 `D:\tmp\tgw-ow-build\out\drill-all.log`（不入库）。
+
 SC-111 的耗时与修复前的历史记录只差 0.01 秒：修复没有改变这条演练的行为，只补上了它原先漏掉的窗口。
 
-**仓库检查**：`scripts/check.ps1 -GoOnly`（`GOFLAGS=-p=1`）全部通过——gofmt、vet、26 个 Go 包的测试（`tests/integration` 105.375 秒）。看板的 lint 与测试没有在这次改动里重跑：本次没有改看板代码，且 Rust 构建与它们不能叠加内存。完整的 `check.ps1 -WithDrill`（全部演练约 15 分钟）未运行，见下。
+**仓库检查**：`scripts/check.ps1 -WithDrill`（仓库对调度器改动的规定验证；`GOFLAGS=-p=1`）**全部通过**——gofmt、vet、26 个 Go 包的测试（含 `tests/drill` 全部演练）、看板 lint、Prettier、看板测试（21 个文件、144 个用例）。
+
+第一次运行报「检查未通过」，原因不在代码：启动时刚用追加方式写入的重启演练还没有 `gofmt`，`gofmt -l` 列出了它。那次我还把输出截成最后 60 行，失败那一步的输出没有留下。格式化后重跑通过，输出逐行完整落盘。
 
 **002 两份清单已同步**：`checklists/requirements.md` 的 FR-142（`[x]`）与 SC-111（`[x] 通过（2026-12-20 复验）`）、`checklists/architecture.md` 的「v0.4 复核补充」。清单里引用的测试名已逐个 `grep` 核对存在，无一含 `t.Skip`。
 
-**仍然缺的，留给后续**：
+**仍然缺的**：
 
-- 完整的 `scripts/check.ps1 -WithDrill` 未运行。本次只跑了点名的那几个演练（新的 FR-142 一个，加 SC-110 到 SC-113 四个），其余演练（重启恢复、真实 Codex、v0.1、v0.3）没有在修复后重跑。
+- `check.ps1 -WithDrill` 通过的那次，`tests/drill` 的结果是缓存命中（上一轮已通过），演练的原始 `SC-` 行没有随这次输出留存。下面「证据位置」里的演练输出来自单独运行的点名演练；全部演练不带缓存的完整输出另跑一次留档（见记录末尾）。
 
 **环境**：Windows Server 2022 Standard 10.0.20348 amd64，Go 1.26.11。物理内存 32 GB，可用提交内存 1.3–3.8 GB。**构建偏离**：内存不足使默认并行编译失败（`VirtualAlloc … errno=1455`），Go 一律加 `-p 1`；演练的 `TestMain` 自行调用 `go build`，靠环境变量 `GOFLAGS=-p=1` 约束，仓库脚本未改。
 
-**证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\drill-fr142.log`（修复后）、`drill-fr142-prefix.log`（修复前）。
+**证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\` 下的 `drill-fr142.log`（修复后）、`drill-fr142-prefix.log`（修复前）、`drill-fr142-restart.log`（修复后）、`drill-fr142-restart-prefix.log`（修复前）、`drill-sc-yield.log`（SC-110 到 SC-113 复跑）。
 
 ### T501 · 固定源码、双 release 构建与无工具回环（2026-12-20，有缺陷，不勾选）
 

@@ -359,8 +359,9 @@ func applyTransition(cur, next *model.Task, to model.TaskState, reason, source s
 		}
 
 	case model.TaskRunning:
-		// 被调度器启动：quota_blocked 置 0
-		next.QuotaBlocked = false
+		// 被调度器启动：保留 quota_blocked（3.1 节；FR-142 要求阻塞任务在重试运行期间继续阻塞低优先级任务）。
+		// 标记只在执行终态清零（见下方 failed / done / cancelled）。旧实现在此清零，使阻塞任务一启动
+		// 就让低优先级任务被解除让路，是 T504a 修正的偏差。
 
 	case model.TaskWaitingQuota:
 		next.QuotaBlocked = true
@@ -385,14 +386,19 @@ func applyTransition(cur, next *model.Task, to model.TaskState, reason, source s
 	case model.TaskFailed:
 		next.FailureReason = &reason
 		next.QuotaBlocked = false
+		// 升级标记随本次额度阻塞解除而清零（3.3 节）：下次它再进入 waiting_quota 时重新做「暂停低优先级」。
+		// 旧实现从不清零，任务失败后被手动重试就永远不会再触发这一步。
+		next.YieldPauseDone = false
 		next.NextRetryAt = nil
 
 	case model.TaskDone:
 		next.QuotaBlocked = false
+		next.YieldPauseDone = false
 		next.NextRetryAt = nil
 
 	case model.TaskCancelled:
 		next.QuotaBlocked = false
+		next.YieldPauseDone = false
 		next.NextRetryAt = nil
 		next.FailureReason = nil
 	}
@@ -773,10 +779,10 @@ func addTaskEventTx(ctx context.Context, tx *sql.Tx, id int64, reason string, no
 func writeTransition(ctx context.Context, tx *sql.Tx, t *model.Task) error {
 	_, err := tx.ExecContext(ctx, `UPDATE tasks SET state = ?, state_since = ?, next_retry_at = ?, wait_quota_ms = ?,
 		yield_ms = ?, yielding_to = ?, yield_since = ?, quota_blocked = ?, resume_state = ?, yield_ms_since_queue = ?,
-		auto_retry_count = ?, manual_retry_count = ?, queued_at = ?, failure_reason = ?
+		auto_retry_count = ?, manual_retry_count = ?, queued_at = ?, failure_reason = ?, yield_pause_done = ?
 		WHERE id = ?`,
 		t.State, t.StateSince, nullInt64(t.NextRetryAt), t.WaitQuotaMS, t.YieldMS, nullInt64(t.YieldingTo),
 		nullInt64(t.YieldSince), t.QuotaBlocked, t.ResumeState, t.YieldMSinceQueue,
-		t.AutoRetryCount, t.ManualRetryCount, t.QueuedAt, nullStr(t.FailureReason), t.ID)
+		t.AutoRetryCount, t.ManualRetryCount, t.QueuedAt, nullStr(t.FailureReason), t.YieldPauseDone, t.ID)
 	return err
 }

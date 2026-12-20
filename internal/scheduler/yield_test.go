@@ -123,23 +123,85 @@ func TestYieldMultipleBlockers(t *testing.T) {
 	assertYield(t, EvaluateYield(in), map[int64]string{1: "release"})
 }
 
-// 阻塞集合只含 waiting_quota 与 queued 且 quota_blocked = 1 的任务：running / yielding / paused / 终态的不算。
+// 阻塞集合（002 data-model 3.3 节）= quota_blocked = 1 且 state ∈ {waiting_quota, queued, running} 且 agent 未停用的任务。
+// running 必须在里面：阻塞任务到期排队、重试运行、安全失败自动重排、重启恢复期间都保留标记（FR-142），
+// 否则它一启动，低优先级任务就被解除让路，在它拿到成果之前重新抢额度。
+// 不在集合里的：yielding、paused、终态、quota_blocked = 0 的 running，以及已停用 agent 的任务。
 func TestBlockingSetMembership(t *testing.T) {
 	b := blockingSet([]TaskView{
 		view(1, model.TaskWaitingQuota, model.TaskHigh, blocked),
-		view(2, model.TaskQueued, model.TaskHigh, blocked), // 到了重试时刻刚转回排队，仍在集合里
-		view(3, model.TaskRunning, model.TaskHigh, blocked),
+		view(2, model.TaskQueued, model.TaskHigh, blocked),  // 到了重试时刻刚转回排队，仍在集合里
+		view(3, model.TaskRunning, model.TaskHigh, blocked), // 重试运行期间：仍阻塞（旧实现在此把它排除）
 		view(4, model.TaskYielding, model.TaskHigh, blocked),
-		view(5, model.TaskPaused, model.TaskHigh, blocked),
-		view(6, model.TaskWaitingQuota, model.TaskHigh), // quota_blocked = 0
+		view(5, model.TaskPaused, model.TaskHigh, blocked), // 手动暂停：退出有效集合
+		view(6, model.TaskWaitingQuota, model.TaskHigh),    // quota_blocked = 0
+		view(7, model.TaskRunning, model.TaskHigh),         // 普通 running：没带标记，不阻塞
+		view(8, model.TaskRunning, model.TaskHigh, blocked, agentOff),
+		view(9, model.TaskQueued, model.TaskHigh, blocked, agentOff),
 	})
 	ids := make([]int64, len(b))
 	for i, v := range b {
 		ids[i] = v.ID
 	}
-	if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
-		t.Fatalf("阻塞集合应为 [1 2]，得到 %v", ids)
+	if len(ids) != 3 || ids[0] != 1 || ids[1] != 2 || ids[2] != 3 {
+		t.Fatalf("阻塞集合应为 [1 2 3]，得到 %v", ids)
 	}
+}
+
+func agentOff(v *TaskView) { v.AgentDisabled = true }
+
+// 重试运行期间让路持续：带标记的 high 阻塞任务在 running，低优先级的 queued / waiting_quota 必须转 yielding
+// （旧实现把 running 排除在阻塞集合之外，这里会让它们全部不被改动）。
+// 任务 6 自己的 agent 已停用：它不能当阻塞者，但作为 x 仍按规则让路（3.3 节第 1 条「无论 x 自己是不是阻塞任务」）。
+func TestYieldPersistsWhileBlockerRuns(t *testing.T) {
+	in := []TaskView{
+		view(10, model.TaskRunning, model.TaskHigh, blocked, since(100)),
+		view(1, model.TaskQueued, model.TaskLow),
+		view(2, model.TaskWaitingQuota, model.TaskLow),
+		view(3, model.TaskRunning, model.TaskLow), // 正在跑的不在这里暂停（FR-141 是事件驱动的）
+		view(4, model.TaskQueued, model.TaskMedium),
+		view(5, model.TaskQueued, model.TaskHigh), // 同级不互让
+		view(6, model.TaskQueued, model.TaskLow, agentOff),
+	}
+	assertYield(t, EvaluateYield(in), map[int64]string{
+		1: "yield:10", 2: "yield:10", 4: "yield:10", 6: "yield:10",
+	})
+	// 已在让路的任务：阻塞任务仍在运行，保持让路，不解除
+	in = []TaskView{
+		view(10, model.TaskRunning, model.TaskHigh, blocked, since(100)),
+		view(1, model.TaskYielding, model.TaskLow, yieldingTo(10)),
+	}
+	assertYield(t, EvaluateYield(in), map[int64]string{})
+	// 阻塞任务重试后再次受阻、回到等待额度：仍然阻塞
+	in = []TaskView{
+		view(10, model.TaskWaitingQuota, model.TaskHigh, blocked, since(300)),
+		view(1, model.TaskYielding, model.TaskLow, yieldingTo(10)),
+	}
+	assertYield(t, EvaluateYield(in), map[int64]string{})
+	// 阻塞任务手动暂停或 agent 被停用：退出有效集合，让路解除
+	for _, mod := range []func(*TaskView){
+		func(v *TaskView) { v.State = model.TaskPaused },
+		agentOff,
+	} {
+		b := view(10, model.TaskWaitingQuota, model.TaskHigh, blocked, since(300))
+		mod(&b)
+		assertYield(t, EvaluateYield([]TaskView{b, view(1, model.TaskYielding, model.TaskLow, yieldingTo(10))}),
+			map[int64]string{1: "release"})
+	}
+}
+
+// 普通 running 的任务（没带阻塞标记）不阻塞任何人。
+// 让路中的任务自己也不在集合里：没有更高阻塞者时它被解除，下一轮回到 waiting_quota / queued 后重新成为阻塞者
+// （3.3 节末尾说明的两轮行为）。
+func TestYieldRunningWithoutFlagNeverBlocks(t *testing.T) {
+	assertYield(t, EvaluateYield([]TaskView{
+		view(10, model.TaskRunning, model.TaskHigh, since(100)),
+		view(1, model.TaskQueued, model.TaskLow),
+	}), map[int64]string{})
+	assertYield(t, EvaluateYield([]TaskView{
+		view(10, model.TaskYielding, model.TaskHigh, blocked, since(100)),
+		view(1, model.TaskQueued, model.TaskLow),
+	}), map[int64]string{10: "release"})
 }
 
 // 场景 11 的前提：paused 的任务不被让路规则改动。
