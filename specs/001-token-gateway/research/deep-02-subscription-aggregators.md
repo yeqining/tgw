@@ -1,7 +1,7 @@
 # deep-02：订阅账号 / 订阅 Key 聚合网关深读笔记（CLIProxyAPI / sub2api / claude-relay-service）
 
 - 调研日期：2026-12-05
-- 源码副本：`d:/code/TGW/.research-scratch/repos/`，commit 见 `.research-scratch/repos/MANIFEST.txt`：
+- 源码副本：`.research-scratch/repos/`，commit 见 `.research-scratch/repos/MANIFEST.txt`：
   - `cliproxyapi` ← router-for-me/CLIProxyAPI `dbe641f286a489ecb39e3c041c554371e6add864`
   - `sub2api` ← Wei-Shaw/sub2api `cd3a998434e104d250c7339536f781c662137517`
   - `claude-relay-service` ← Wei-Shaw/claude-relay-service `71117dda85eb49c218bfc0809dc39451ebe64fac`（`VERSION` 文件 `1.1.316`）

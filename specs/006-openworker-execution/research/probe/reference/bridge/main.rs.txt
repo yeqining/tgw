@@ -1,0 +1,554 @@
+// 验证 2：带工具往返的完整链路（T502 / T503）。
+//
+// 每次进程启动只做一件事，由 BRIDGE_MODE 决定：
+//   run       新建会话，发送任务，逐个批准中断，交付文件
+//   crash     新建会话，发送任务；遇到 BRIDGE_CRASH_TOOL 指定的审批时保存中断引用后
+//             直接退出进程（不优雅关闭），模拟覆盖触发中断后进程被关闭
+//   resume    重新打开会话，核对原中断，批准一次并完成（跨进程续接）
+//   cancel    新建会话，发送任务，在首个中断处取消
+//   deny      新建会话，发送任务，拒绝首个审批，观察引擎后续
+//   question  新建会话，发送任务，回答模型的提问后继续
+//
+// 工具回调由本进程实现：读写真实文件，不伪造结果。
+// 控制帧走 stdout 的 NDJSON；诊断走 stderr。
+//
+// 环境变量：
+//   BRIDGE_RUN_ID        本次执行的运行编号；非空时作为 X-TGW-Task-Run 头发给网关
+//   BRIDGE_CRASH_TOOL    crash 模式下触发保存并退出的工具别名（如 app__overwrite）
+//   BRIDGE_MAX_CALLS     非空时作为本轮的模型调用上限（TurnLimits.maxModelCalls），
+//                        用于验证「模型请求前预算控制」；同时要求输出总预算足够小以尽快触发
+
+use anyhow::Context as _;
+use openworker_sdk::agents::{
+    Approvals, Interruption, InterruptionKind, Response, RunResult, RunStatus, SessionRef,
+};
+use openworker_sdk::{
+    Agent, ApprovalDecision, ClientOptions, Credentials, Harness, InferenceOptions, Model,
+    ModelProvider, Sandbox, Tool,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Facts {
+    tool_calls: Vec<Value>,
+    decisions: Vec<Value>,
+    session_id: String,
+}
+
+fn digest(data: &[u8]) -> String {
+    // FNV-1a 64 位，仅用于前后比对，不作安全用途。
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn snapshot(root: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            if let Ok(data) = std::fs::read(&p) {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    out.insert(name.to_owned(), digest(&data));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn emit(frame: &Value) {
+    println!("{}", frame);
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
+/// 带耗时的进度标记，走 stderr，不混进 stdout 的 NDJSON 控制帧。
+fn step(start: &Instant, name: &str) {
+    eprintln!("[{:>7.2}s] {name}", start.elapsed().as_secs_f32());
+}
+
+fn main() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
+    let mode = std::env::var("BRIDGE_MODE").unwrap_or_else(|_| "run".into());
+    let base = std::env::var("BRIDGE_BASE_URL")?;
+    let key = std::env::var("BRIDGE_KEY")?;
+    let model_id = std::env::var("BRIDGE_MODEL")?;
+    let state = PathBuf::from(std::env::var("BRIDGE_STATE")?);
+    let workdir = PathBuf::from(std::env::var("BRIDGE_WORKDIR")?);
+    let facts = Arc::new(Mutex::new(Facts::default()));
+    let before = snapshot(&workdir);
+    let clock = Instant::now();
+    step(&clock, "启动：开始");
+
+    // 首次打开 Runtime 会整读 runner 可执行文件并计算摘要，耗时长于默认的 60 秒
+    // 请求超时；放宽到 SDK 允许的上限（driver.rs:21-22 限制 600 秒）。
+    let options = ClientOptions {
+        request_timeout: Duration::from_secs(600),
+        shutdown_timeout: Duration::from_secs(310),
+    };
+
+    // 运行编号放在非秘密头里（研究记录：X-TGW-Task-Run 未被引擎的保留头校验排除）。
+    let run_id = std::env::var("BRIDGE_RUN_ID").unwrap_or_default();
+    let mut provider = ModelProvider::chat_completions("tgw-bridge")
+        .base_url(&base)
+        .credentials(Credentials::secure(&key).memory_only());
+    if !run_id.is_empty() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("X-TGW-Task-Run".to_owned(), run_id.clone());
+        provider = provider.inference_options(InferenceOptions {
+            headers,
+            ..Default::default()
+        });
+    }
+
+    let harness = Harness::builder()
+        .sandbox(Sandbox::Off)
+        .state_dir(&state)
+        .persist_sessions(true)
+        .options(options)
+        .model_provider(provider)
+        .start()
+        .await?;
+    step(&clock, "启动：harness 就绪");
+
+    // ---- 应用工具：真实读写 ----
+    let wd = workdir.clone();
+    let f = facts.clone();
+    let read_tool = Tool::new("read")
+        .description("读取工作目录下的一个文本文件")
+        .input_schema(json!({"type":"object","properties":{
+            "path":{"type":"string","description":"相对工作目录的路径"}
+        },"required":["path"],"additionalProperties":false}))
+        .handler(move |args: Value, _ctx: openworker_sdk::ToolContext| {
+            let wd = wd.clone();
+            let f = f.clone();
+            async move {
+                let path = args["path"].as_str().unwrap_or("").to_owned();
+                f.lock().unwrap().tool_calls.push(json!({"tool":"read","path":path}));
+                match tokio::fs::read_to_string(wd.join(&path)).await {
+                    Ok(text) => Ok(json!({"path":path,"content":text})),
+                    Err(e) => Err(openworker_sdk::ToolFailure::new(format!("读取 {} 失败：{}", path, e)).into()),
+                }
+            }
+        });
+
+    let wd = workdir.clone();
+    let f = facts.clone();
+    let create_tool = Tool::new("create")
+        .description("在工作目录下新建一个文本文件；已存在则失败")
+        .input_schema(json!({"type":"object","properties":{
+            "path":{"type":"string"},
+            "content":{"type":"string"}
+        },"required":["path","content"],"additionalProperties":false}))
+        .handler(move |args: Value, _ctx: openworker_sdk::ToolContext| {
+            let wd = wd.clone();
+            let f = f.clone();
+            async move {
+                let path = args["path"].as_str().unwrap_or("").to_owned();
+                let content = args["content"].as_str().unwrap_or("").to_owned();
+                f.lock().unwrap().tool_calls.push(json!({"tool":"create","path":path}));
+                let full = wd.join(&path);
+                if full.exists() {
+                    return Err(openworker_sdk::ToolFailure::new(format!("{} 已存在", path)).into());
+                }
+                if let Some(parent) = full.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                tokio::fs::write(&full, &content).await?;
+                Ok(json!({"path":path,"bytes":content.len()}))
+            }
+        });
+
+    // 覆盖写：T503 要把「创建」换成「覆盖」，触发真实的中断并保存引用。
+    let wd = workdir.clone();
+    let f = facts.clone();
+    let overwrite_tool = Tool::new("overwrite")
+        .description("覆盖工作目录下的一个已有文本文件")
+        .input_schema(json!({"type":"object","properties":{
+            "path":{"type":"string"},
+            "content":{"type":"string"}
+        },"required":["path","content"],"additionalProperties":false}))
+        .handler(move |args: Value, _ctx: openworker_sdk::ToolContext| {
+            let wd = wd.clone();
+            let f = f.clone();
+            async move {
+                let path = args["path"].as_str().unwrap_or("").to_owned();
+                let content = args["content"].as_str().unwrap_or("").to_owned();
+                f.lock().unwrap().tool_calls.push(json!({"tool":"overwrite","path":path}));
+                let full = wd.join(&path);
+                let previous = tokio::fs::read_to_string(&full).await.unwrap_or_default();
+                tokio::fs::write(&full, &content).await?;
+                Ok(json!({"path":path,"bytes":content.len(),"previous_bytes":previous.len()}))
+            }
+        });
+
+    // 应用工具必须先注册，再创建 agent：agent 定义在创建时就解析工具名。
+    harness.register_tools("app", vec![read_tool, create_tool, overwrite_tool]).await?;
+    step(&clock, "注册应用工具完成");
+
+    let handle = harness
+        .create_agent(
+            Agent::new("worker")
+                .instructions(
+                    "你是文件汇总助手。按用户要求读取输入文件，用 create 工具新建汇总文件，\
+                     再用 read 工具回读核对，最后用一句话报告结果。不要询问，直接执行。",
+                )
+                .default_model(Model::new("tgw-bridge", &model_id))
+                .tools(["app.read", "app.create", "app.overwrite"])
+                .approvals(Approvals::Always)
+                .planning(false)
+                .memory(false)
+                .scheduling(false),
+        )
+        .await?;
+    step(&clock, "创建 agent 完成");
+
+    let ref_path = state.join("session-ref.json");
+    let pending_path = state.join("pending-interruption.json");
+    let task = "读取 a.txt 和 b.txt，把内容合并写入 summary.md，然后回读 summary.md 确认。";
+
+    let session = if mode == "resume" {
+        let saved = std::fs::read_to_string(&ref_path)?;
+        let r: Value = serde_json::from_str(&saved)?;
+        let sid = r["session_id"].as_str().context("缺 session_id")?.to_owned();
+        facts.lock().unwrap().session_id = sid.clone();
+        let s = handle
+            .resume_session(SessionRef { session_id: sid.clone(), agent: "worker".into(), team: None })
+            .await?;
+        emit(&json!({"type":"resumed","sessionId":sid}));
+        s
+    } else {
+        let s = handle.new_session().await?;
+        let sid = s.id().to_owned();
+        facts.lock().unwrap().session_id = sid.clone();
+        std::fs::create_dir_all(&state)?;
+        std::fs::write(&ref_path, json!({"session_id":sid}).to_string())?;
+        emit(&json!({"type":"session","sessionId":sid}));
+        step(&clock, "新建会话完成");
+        s
+    };
+
+    let result: Option<RunResult> = match mode.as_str() {
+        "resume" => {
+            let st = session.state().await?;
+            emit(&json!({"type":"state","state":st}));
+            let mut result = session.resume().await?;
+            emit(&json!({"type":"after-resume","status":format!("{:?}",result.status),
+                          "interruptions":result.interruptions.len()}));
+            // 跨进程续接：先核对重启后看到的待办就是保存下来的那一个，
+            // 只批准它一次，其余原样留着。
+            let saved = std::fs::read_to_string(&pending_path).ok();
+            let saved_value: Option<Value> = saved
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let target: Option<String> = saved_value
+                .as_ref()
+                .and_then(|v| v["interaction_id"].as_str().map(str::to_owned));
+            emit(&json!({"type":"saved-pending","saved":saved_value,"target":target}));
+            let mut approved_saved = false;
+            let mut rounds = 0;
+            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 {
+                emit(&json!({"type":"pending","round":rounds,"count":result.interruptions.len(),
+                              "items":result.interruptions.iter().map(|i| json!({
+                                  "id":i.id,
+                                  "kind":format!("{:?}",i.kind),
+                                  "tool":match &i.kind { InterruptionKind::Approval{tool,..} => Some(tool.clone()), _ => None }
+                              })).collect::<Vec<_>>()}));
+                let mut approved_any = false;
+                for i in &result.interruptions {
+                    if !approved_saved && target.as_deref() == Some(i.id.as_str()) {
+                        emit(&json!({"type":"matched","id":i.id,"note":"与保存的中断一致，批准一次"}));
+                        approve_one(&session, i, &facts, "resume").await?;
+                        approved_saved = true;
+                        approved_any = true;
+                    } else if approved_saved {
+                        // 保存的中断已批准过；后续出现的新审批按正常流程逐个批准
+                        approve_one(&session, i, &facts, "resume-followup").await?;
+                        approved_any = true;
+                    } else {
+                        emit(&json!({"type":"unexpected-interruption","id":i.id,"kind":format!("{:?}",i.kind)}));
+                    }
+                }
+                if !approved_any {
+                    break;
+                }
+                rounds += 1;
+                result = session.resume().await?;
+            }
+            emit(&json!({"type":"resume-summary","approvedSaved":approved_saved,"rounds":rounds}));
+            Some(result)
+        }
+        "crash" => {
+            let run = submit(&session, task).await?;
+            step(&clock, "已提交任务，等待首个结果");
+            let mut result = run.result().await?;
+            step(&clock, "首个结果返回");
+            let crash_tool = std::env::var("BRIDGE_CRASH_TOOL").unwrap_or_default();
+            let mut rounds = 0;
+            let mut found = false;
+            // 中断逐个出现：先批准目标工具之前的审批，轮到目标工具时保存引用并退出
+            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 {
+                emit(&json!({"type":"round","n":rounds,"interruptions":result.interruptions.len()}));
+                for i in &result.interruptions {
+                    let name = match &i.kind {
+                        InterruptionKind::Approval { tool, .. } => Some(tool.clone()),
+                        _ => None,
+                    };
+                    if name.as_deref() == Some(crash_tool.as_str()) {
+                        // 不答复、不 resume：把引用写盘后直接退出，模拟进程被关闭
+                        let arguments = match &i.kind {
+                            InterruptionKind::Approval { arguments, .. } => arguments.clone(),
+                            _ => Value::Null,
+                        };
+                        let payload = json!({
+                            "session_id": facts.lock().unwrap().session_id,
+                            "interaction_id": i.id,
+                            "tool": name,
+                            "arguments": arguments,
+                            "turn_id": result.turn_id,
+                            "submission_id": result.submission_id,
+                            "run_id": run_id,
+                        });
+                        std::fs::write(&pending_path, serde_json::to_string_pretty(&payload)?)?;
+                        emit(&json!({"type":"crash-saved","path":pending_path,"interaction_id":i.id,"tool":name}));
+                        found = true;
+                        break;
+                    }
+                    approve_one(&session, i, &facts, "crash").await?;
+                }
+                if found {
+                    break;
+                }
+                rounds += 1;
+                result = session.resume().await?;
+            }
+            if !found {
+                anyhow::bail!("crash 模式没有等到 {} 的审批中断", crash_tool);
+            }
+            // 直接退出进程，不走 shutdown：留下持久化的待办
+            emit(&json!({"type":"crash","note":"exiting without shutdown"}));
+            std::process::exit(23);
+        }
+        "question" => {
+            let run = submit(&session, task).await?;
+            let mut result = run.result().await?;
+            emit(&json!({"type":"first-result","status":format!("{:?}",result.status),
+                          "interruptions":result.interruptions.len()}));
+            let mut rounds = 0;
+            let mut answered = 0;
+            // 回答提问、批准后续审批，让任务跑完：验证「回答后引擎继续」
+            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 {
+                emit(&json!({"type":"round","n":rounds,"interruptions":result.interruptions.len()}));
+                let mut acted = false;
+                for i in &result.interruptions {
+                    if matches!(i.kind, InterruptionKind::Question { .. }) {
+                        answered += 1;
+                        approve_one(&session, i, &facts, "question").await?;
+                        acted = true;
+                    } else if matches!(i.kind, InterruptionKind::Approval { .. }) {
+                        approve_one(&session, i, &facts, "question-followup").await?;
+                        acted = true;
+                    } else {
+                        emit(&json!({"type":"unexpected-interruption","id":i.id,"kind":format!("{:?}",i.kind)}));
+                    }
+                }
+                if !acted {
+                    break;
+                }
+                rounds += 1;
+                result = session.resume().await?;
+            }
+            emit(&json!({"type":"question-summary","answered":answered,"rounds":rounds}));
+            Some(result)
+        }
+        "cancel" => {
+            let run = submit(&session, task).await?;
+            let result = run.result().await?;
+            emit(&json!({"type":"first-result","status":format!("{:?}",result.status),
+                          "interruptions":result.interruptions.len()}));
+            // 待办中断原样留着不答复，直接取消：验证取消优先于待办审批
+            for i in &result.interruptions {
+                let tool = match &i.kind {
+                    InterruptionKind::Approval { tool, .. } => Some(tool.clone()),
+                    _ => None,
+                };
+                emit(&json!({"type":"pending-at-cancel","id":i.id,"tool":tool}));
+            }
+            session.cancel_by("probe-cancel").await?;
+            emit(&json!({"type":"cancelled","by":"probe-cancel"}));
+            // 取消后再 resume 一次：被取消的 turn 不应继续，待办也不应再弹出
+            let after = session.resume().await;
+            match after {
+                Ok(r) => emit(&json!({"type":"after-cancel-resume","status":format!("{:?}",r.status),
+                                      "interruptions":r.interruptions.len()})),
+                Err(e) => emit(&json!({"type":"after-cancel-resume","error":e.to_string()})),
+            }
+            let st = session.state().await?;
+            emit(&json!({"type":"after-cancel","state":st}));
+            None
+        }
+        "deny" => {
+            let run = submit(&session, task).await?;
+            let mut result = run.result().await?;
+            emit(&json!({"type":"first-result","status":format!("{:?}",result.status),
+                          "interruptions":result.interruptions.len()}));
+            // 逐轮拒绝所有审批：验证拒绝结果会回给模型，且被拒的工具从未执行
+            let mut rounds = 0;
+            let mut denied = 0;
+            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 {
+                emit(&json!({"type":"round","n":rounds,"interruptions":result.interruptions.len()}));
+                for i in &result.interruptions {
+                    match &i.kind {
+                        InterruptionKind::Approval { tool, arguments, .. } => {
+                            denied += 1;
+                            facts.lock().unwrap().decisions.push(json!({
+                                "phase":"deny","id":i.id,"kind":"approval","tool":tool,
+                                "arguments":arguments,"action":"deny"
+                            }));
+                            emit(&json!({"type":"decision","id":i.id,"tool":tool,"arguments":arguments,"action":"deny"}));
+                            session.respond(i, Response::Deny).await?;
+                        }
+                        _ => {
+                            emit(&json!({"type":"unexpected-interruption","id":i.id,"kind":format!("{:?}",i.kind)}));
+                        }
+                    }
+                }
+                rounds += 1;
+                result = session.resume().await?;
+            }
+            emit(&json!({"type":"deny-summary","denied":denied,"rounds":rounds}));
+            Some(result)
+        }
+        _ => {
+            let run = submit(&session, task).await?;
+            step(&clock, "已提交任务，等待首个结果");
+            let mut result = run.result().await?;
+            step(&clock, "首个结果返回");
+            let mut rounds = 0;
+            while matches!(result.status, RunStatus::Interrupted) && rounds < 8 {
+                emit(&json!({"type":"round","n":rounds,"interruptions":result.interruptions.len()}));
+                for i in &result.interruptions {
+                    approve_one(&session, i, &facts, "run").await?;
+                }
+                rounds += 1;
+                step(&clock, "本轮中断已全部批准，续跑");
+                result = session.resume().await?;
+                step(&clock, "本轮续跑返回");
+            }
+            Some(result)
+        }
+    };
+
+    let after = snapshot(&workdir);
+    let f = facts.lock().unwrap();
+    let status = result.as_ref().map(|r| format!("{:?}", r.status));
+    let final_output = result.as_ref().and_then(|r| r.final_output.clone());
+    let turn_id = result.as_ref().and_then(|r| r.turn_id.clone());
+    let submission_id = result.as_ref().and_then(|r| r.submission_id.clone());
+    let limit_reached = result
+        .as_ref()
+        .and_then(|r| r.limit_reached.as_ref())
+        .map(|l| serde_json::to_value(l).unwrap_or(Value::Null));
+    let cursor = result.as_ref().map(|r| r.cursor).unwrap_or(-1);
+    drop(f);
+    step(&clock, "开始关闭引擎");
+    harness.shutdown().await?;
+    step(&clock, "引擎已关闭");
+
+    emit(&json!({
+        "type":"end",
+        "mode":mode,
+        "runId":run_id,
+        "sessionId":facts.lock().unwrap().session_id,
+        "turnId":turn_id,
+        "submissionId":submission_id,
+        "cursor":cursor,
+        "status":status,
+        "limitReached":limit_reached,
+        "finalOutput":final_output,
+        "toolCalls":facts.lock().unwrap().tool_calls,
+        "decisions":facts.lock().unwrap().decisions,
+        "filesBefore":before,
+        "filesAfter":after,
+    }));
+    Ok(())
+}
+
+/// 提交任务。设置了 BRIDGE_MAX_CALLS 时附带本轮预算（验证模型请求前的预算控制）。
+async fn submit(
+    session: &openworker_sdk::agents::Session,
+    task: &str,
+) -> anyhow::Result<openworker_sdk::agents::Run> {
+    let id = format!("sub-{}", now_ms());
+    match std::env::var("BRIDGE_MAX_CALLS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        Some(max_calls) => {
+            let limits = openworker_sdk::agents::TurnLimits {
+                max_model_calls: max_calls,
+                ..Default::default()
+            };
+            emit(&json!({"type":"limits","maxModelCalls":max_calls}));
+            Ok(session.send_with_id_and_limits(&id, task, Some(limits)).await?)
+        }
+        None => Ok(session.send_with_id(&id, task).await?),
+    }
+}
+
+async fn approve_one(
+    session: &openworker_sdk::agents::Session,
+    i: &Interruption,
+    facts: &Arc<Mutex<Facts>>,
+    phase: &str,
+) -> anyhow::Result<()> {
+    match &i.kind {
+        InterruptionKind::Approval { tool, arguments, .. } => {
+            facts.lock().unwrap().decisions.push(json!({
+                "phase":phase,"id":i.id,"kind":"approval","tool":tool,
+                "arguments":arguments,"action":"approve_once"
+            }));
+            emit(&json!({"type":"decision","id":i.id,"tool":tool,"arguments":arguments,"action":"approve_once"}));
+            session.respond(i, Response::Approve(ApprovalDecision::Once)).await?;
+        }
+        InterruptionKind::Question { question, options } => {
+            // 引擎要求答复必须命中模型给出的选项之一（Answer must match an offered option）
+            let answer = options
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "继续执行。".to_owned());
+            facts.lock().unwrap().decisions.push(json!({
+                "phase":phase,"id":i.id,"kind":"question","question":question,
+                "options":options,"action":"answer","answer":answer
+            }));
+            emit(&json!({"type":"decision","id":i.id,"question":question,
+                          "options":options,"action":"answer","answer":answer}));
+            session.respond(i, Response::Answer(answer)).await?;
+        }
+        InterruptionKind::Safety { code } => {
+            emit(&json!({"type":"safety","id":i.id,"code":code}));
+        }
+    }
+    Ok(())
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}

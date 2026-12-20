@@ -1,7 +1,7 @@
 # deep-01：QuantumNous/new-api 深读笔记（渠道健康 / 重试 / 选路 / 多 Key / Token / 看板 / 限流）
 
 - 调研日期：2026-12-05
-- 源码副本：`d:/code/TGW/.research-scratch/repos/new-api`，commit `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`（见 `.research-scratch/repos/MANIFEST.txt`）。`VERSION` 文件为空，`common/constants.go:14` 写死 `var Version = "v0.0.0"`（构建时替换），`go.mod` 声明 `go 1.26.10`，`web/package.json` version `1.0.0`。
+- 源码副本：`.research-scratch/repos/new-api`，commit `04dfcbb7128982d78b63a2ecb15f6d20c7305f44`（见 `.research-scratch/repos/MANIFEST.txt`）。`VERSION` 文件为空，`common/constants.go:14` 写死 `var Version = "v0.0.0"`（构建时替换），`go.mod` 声明 `go 1.26.10`，`web/package.json` version `1.0.0`。
 - 对照组：`songquanpeng/one-api` commit `8df4a2670b98266bd287c698243fff327d9748cf`，只在必要处对比。
 - 取证规则：下文所有「源码确认」均来自本次用 Read/Grep 实际打开的文件；行号以该 commit 的副本为准。标 **unverified** 的是没有在源码里找到直接证据、或只从结构推断的点。
 - 全文只用只读工具阅读，未执行仓库内任何脚本/构建。

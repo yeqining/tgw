@@ -1,7 +1,7 @@
 # deep-04：基础设施型网关深读笔记（Higress / APISIX / Envoy AI Gateway / Kong）
 
 - 调研日期：2026-12-05
-- 源码副本：`d:/code/TGW/.research-scratch/repos/`（稀疏克隆、已去掉 .git；commit 见 `.research-scratch/repos/MANIFEST.txt`）：
+- 源码副本：`.research-scratch/repos/`（稀疏克隆、已去掉 .git；commit 见 `.research-scratch/repos/MANIFEST.txt`）：
   - `higress`：alibaba/higress `e41d82d23e099b823cbdb4fc041cfc5fe26b5a3f`
   - `apisix`：apache/apisix `eb836dbf0efd55dd101a62ac634955c8c0cbae03`
   - `envoy-ai-gateway`：envoyproxy/ai-gateway `e9d8099a569fcd703d319d2ae9f3ffdadf919075`

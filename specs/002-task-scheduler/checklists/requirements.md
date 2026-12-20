@@ -54,9 +54,9 @@
 - [x] **FR-118 紧急停止** — 测试 `scheduler.TestPickPauseAll`；看板 `tasks.test.tsx`「页面顶部的「全部暂停」开关调用 PUT /api/settings 更新 schedule.pauseAll」
 - [x] **FR-140 让路的触发** — 测试 `scheduler.TestYieldLowersYieldRunningUntouched`、`TestYieldMediumBlocksOnlyLow`、`TestBlockingSetMembership`；集成 `V2TaskAPIYieldPauseResume`
 - [x] **FR-141 让路的升级** — 演练 `TestV2DrillSC111HighPriorityYieldsLowFiveRounds`（5 轮，全部自动暂停运行中的低优先级任务）；单元 `TestPausedUntouched`
-- [x] **FR-142 让路的解除** — 测试 `scheduler.TestYieldNoBlocker`、`TestYieldReprioritizedBlocker`、`TestCrashReassessesYield`；集成 `V2TaskAPIYieldPauseResume`
+- [x] **FR-142 让路的解除** — 2026-12-20 由 [T504a](../../006-openworker-execution/tasks.md) 修复并复测：阻塞任务重试运行期间持续让路。单元 `scheduler.TestBlockingSetMembership`（改写：带标记的 `running` 纳入阻塞集合）、`TestYieldPersistsWhileBlockerRuns`、`TestYieldRunningWithoutFlagNeverBlocks`；存储 `store.TestQuotaBlockedKeptWhileRetrying`、`TestTransitionQuotaAndRetry`（升级标记终态清零）；演练 `TestV2DrillFR142YieldPersistsDuringRetry`（修复前失败、修复后通过）。既有测试 `scheduler.TestYieldNoBlocker`、`TestYieldReprioritizedBlocker`、`TestCrashReassessesYield`；集成 `V2TaskAPIYieldPauseResume`。记录在 [006 tasks.md](../../006-openworker-execution/tasks.md) 的 T504a 一节。
 - [x] **FR-143 让路的恢复与重启** — 测试 `V2RestartYieldingReassessed`、`V2TaskAPIYieldPauseResume`（手动继续后再次让路）；看板 `tasks.test.tsx`「继续（让路中仍被阻塞时提示）」
-- [x] **FR-144 非额度失败自动重试一次** — 测试 `scheduler.TestAutoRetry*`（`TestAutoRetryOnceAfterCrash`、`TestAutoRetrySecondFailureFails`、`TestAutoRetryExhaustedFailsDirectly`、`TestAutoRetryQuotaDoesNotConsume`、`TestAutoRetryManualRetryResets`、`TestAutoRetrySurvivesRestart`、`TestAutoRetryTwiceTimeoutFails`、`TestAutoRetryStartFailed`、`TestAutoRetryStartFailedWithoutExternalKick`、`TestAutoRetryStartFailedTwice`，共 10 个）、`V2TaskAPIRetry`；演练 `TestV2DrillRealClaudeCode`（真实环境：超时两次后转「失败」）
+- [x] **FR-144 非额度失败自动重试一次** — 测试 `TestAutoRetryOnceAfterCrash`、`TestAutoRetrySecondFailureFails`、`TestAutoRetryExhaustedFailsDirectly`、`TestAutoRetryQuotaDoesNotConsume`、`TestAutoRetryManualRetryResets`、`TestAutoRetrySurvivesRestart`、`TestAutoRetryTwiceTimeoutFails`、`TestAutoRetryStartFailed`、`TestAutoRetryStartFailedWithoutExternalKick`、`TestAutoRetryStartFailedTwice`，共 10 个，`V2TaskAPIRetry`；演练 `TestV2DrillRealClaudeCode`（真实环境：超时两次后转「失败」）
 
 ### 额度不足与重试
 
@@ -106,7 +106,7 @@
 ### 网关的 Responses 入站端点
 
 - [x] **FR-147 接受 Responses 入站** — 集成 `TestV2ResponsesHappyPath`（两种上游 × 流式纯文本、流式工具调用、非流式）、`TestV2ResponsesFailoverBeforeContent`、
-  `TestV2ResponsesSessionAffinity`、`TestV2ResponsesTaskRunHeader`（执行标识请求头）、`TestV2ResponsesStreamOptionsRetry*`（3 个）；
+  `TestV2ResponsesSessionAffinity`、`TestV2ResponsesTaskRunHeader`（执行标识请求头）、`TestV2ResponsesStreamOptionsRetry`、`TestV2StreamOptionsRetrySameProtocolKept`、`TestV2ResponsesStreamOptionsRetryGivesUp`；
   演练 `TestV2DrillCodex`（真实 Codex 打假上游，两种上游协议）、`TestV2DrillRealCodex`（真实环境）。
   三个入站端点读同一个执行标识请求头的对照用例：`TestV2TaskRunHeaderRecorded`
 - [x] **FR-148 Responses 的响应与错误** — 集成 `TestV2ResponsesGatewayErrors`（401、404、429、502、503 的错误体与调用记录）、`TestV2ResponsesMethodNotAllowed`、
@@ -129,7 +129,7 @@
 | SC-108 默认提示词到位 | [x] 通过 | 演练 `TestV2DrillRealClaudeCode`（真实环境）：实际发出的提示词含 FR-128 六个要件与规格文档路径 |
 | SC-109 凭据不泄露 | [x] 通过 | 范围按原文是**对外 Key 的明文**（沿用 v0.1 的 SC-010）：集成 `V2TaskAPINoKeyLeak`（13 个任务相关接口的原始响应体与库里三列）、`store.TestCreateTaskMasksKeyOnWrite`；看板 `taskDetail.test.tsx`；端到端 `web/e2e/tasks.spec.ts`（单独运行）：启用 agent 后页面上不出现 Key 明文。上游凭据不在 SC-109 的范围里，它的缺口记在 FR-137 |
 | SC-110 睡一觉能跑完 | [x] 通过 | 演练 `TestV2DrillSC110WaitAndFinishUnattended`：1 分钟窗口 + 1 分钟重试间隔，零人工介入，2 次执行后完成（60.46 秒） |
-| SC-111 额度不够时高优先级能继续跑 | [x] 通过 | 演练 `TestV2DrillSC111HighPriorityYieldsLowFiveRounds`：5 轮，低优先级被自动暂停、高优先级完成后自动恢复并续接原会话，零人工介入（121.96 秒） |
+| SC-111 额度不够时高优先级能继续跑 | [x] 通过（2026-12-20 复验） | 演练 `TestV2DrillSC111HighPriorityYieldsLowFiveRounds`：5 轮，全部自动完成「高优先级受阻 → 暂停运行中的低优先级 → 高优先级完成 → 低优先级自动恢复并续接原会话」，共 121.95 秒，零人工介入。这是 T504a 修复 FR-142 之后的复跑，与修复前的历史记录 121.96 秒一致。高优先级重试运行期间的时序另由 `TestV2DrillFR142YieldPersistsDuringRetry` 单独验证：H 运行期间触发 10 次重新调度，低优先级启动增量 0（152.74 秒） |
 | SC-112 让路不影响无额度压力时的运行 | [x] 通过 | 演练 `TestV2DrillSC112NoYieldWithoutPressure`：高、中、低各 10 个共 30 个任务，零让路（2.51 秒） |
 | SC-113 让路时间不算等待 | [x] 通过 | 演练 `TestV2DrillSC113YieldTimeNotCountedAsQuotaWait`：让路 13.02 小时后 `waitQuotaMs=60001`，未被判为额度不足失败并完成（120.69 秒） |
 | SC-114 非额度失败只自动重试一次 | [x] 通过 | 单元 `TestAutoRetryOnceAfterCrash` 等 10 个；演练 `TestV2DrillRealClaudeCode`（真实环境）：两次 `timeout`，第二次标明自动重试且续接会话，之后转「失败」 |

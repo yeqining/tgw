@@ -27,6 +27,12 @@
 4. [任务受理](../../../internal/admin/tasks_actions.go) 先提交后绑定附件。[规范生成](../../../internal/admin/specs.go) 将目标目录写入提示词。新引擎必须在可调度前持久化附件授权和规范目标，不从提示词提取权限。
 5. [验收快照](../../../internal/acceptance/snapshot.go) 排除敏感文件和部分构建目录，对文件数与字节数有限制。[预设检查](../../../internal/acceptance/check.go) 在副本上运行。自动验收的必交物不能落在快照排除范围，副本自身也不能隔离任意程序。
 
-## 必须实测才能定案
+## 实测之后的更新（2026-12-18 晚）
 
-当前 shell 未找到 `cargo` 和 `rustc`。实施时在独立构建目录用锁定工具链验证 Windows 构建、SDK 应用工具审批参数能否精确关联回调、持久会话跨进程重接、变更运行头后的请求归属、强杀后未完成工具的行为，以及本机 Chat Completions 流式工具往返。发现 API 不满足时先记录复现和最小补丁，再更新 006。
+上表与下面第 1 到 5 条是静态阅读结论，当天写的。同日稍后已在真实引擎上做了 Phase 1 的实测，结果在[引擎接入实测](../../006-openworker-execution/research/2026-12-18-engine-probe.md)。下面三条静态阅读时期的判断需要更正：
+
+- [ToolContext](https://github.com/andrewyng/openworker/blob/5cc16c23c8dd9f196f26d341b825fac956fc9e7a/harness/harness-sdk/src/application_tools.rs#L81-L94) 没有 `interaction_id`，且应用回调可能先于日志消费。[tool_started](https://github.com/andrewyng/openworker/blob/5cc16c23c8dd9f196f26d341b825fac956fc9e7a/harness/runtime/src/runtime.rs#L4697) 和[已执行工具的完成事件](https://github.com/andrewyng/openworker/blob/5cc16c23c8dd9f196f26d341b825fac956fc9e7a/harness/runtime/src/runtime.rs#L4961) 同时携带 `interaction_id` 与 `call_id`。实测支持事后对账。执行前依赖日志与回调的双向核对，必须按 [006 第 4 节](../../006-openworker-execution/contracts/execution.md) 验证乱序和冲突，不能预先断定无需补丁。
+- 「必须实测才能定案」里的 Windows 构建：已在开发所用的机器上用 `1.96.0-x86_64-pc-windows-gnu` 加 MinGW-w64 构建通过。上游只声明支持 MSVC，GNU 路线可用但有构建参数限制，见实测记录第 2 节。
+- 「当前 shell 未找到 `cargo` 和 `rustc`」：Rust 工具链已安装，只是不在 PATH 上，加载本机环境（`.local/env.*`，模板在 `.local.example/`）后可用。
+
+仍然只有静态阅读依据的：持久会话跨进程重接以外的恢复细节（强杀、写入中断）、变更运行头后的请求归属以外的网关行为、SDK 持久化前过滤敏感字段的可行性。

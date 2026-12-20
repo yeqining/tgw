@@ -2,7 +2,7 @@
 
 - 调研日期：2026-12-05
 - 角度：TGW 需求 R4「窗口阈值与限流」（上游阈值到量即下架、窗口重置自动上架；对外 Key 到量即拒绝；每个阈值可单独选择三种窗口语义之一：首次调用起固定窗口 / 滑动窗口 / 日历对齐）与 R6「上游限额信号」的算法层依据。本文回答七个必答问题：算法对照、三种窗口语义的实现与坑、预扣 vs 后计、超限惯例（429 / Retry-After）、重启/时钟回拨/跨时区/多实例、成熟实现盘点、TGW 的计数方案结论。
-- 证据规则：本地源码只读（`d:/code/TGW/.research-scratch/repos/`，commit 见 `MANIFEST.txt`），引用给出「相对路径：行号」与关键片段；文档类来源给出 URL 与原文引用。未打开原文的标 unverified。OpenAI / Anthropic / LiteLLM / MiniMax 的事实转引自同目录已核实笔记 `sweep-09-vendor-quota.md`、`sweep-04-litellm.md`（这两份笔记当时实际打开过页面），本次未重新打开。
+- 证据规则：本地源码只读（`.research-scratch/repos/`，commit 见 `MANIFEST.txt`），引用给出「相对路径：行号」与关键片段；文档类来源给出 URL 与原文引用。未打开原文的标 unverified。OpenAI / Anthropic / LiteLLM / MiniMax 的事实转引自同目录已核实笔记 `sweep-09-vendor-quota.md`、`sweep-04-litellm.md`（这两份笔记当时实际打开过页面），本次未重新打开。
 - 工具备注：WebFetch 因安全分类器不可用而失败，统一用 webReader；`pkg.go.dev/time` 需 `return_format: markdown` 才能读取；redis.io 的 `index.html.md` 变体时好时坏，`commands/incr/`、`commands/time/` 普通页可读；Cloudflare 博客的正确 URL 是 `https://blog.cloudflare.com/counting-things-a-lot-of-different-things`（旧 slug `counting-things-a-million-times-per-second` 在 reader 里反复 500，web.archive.org 也不可达）；第三方 LICENSE / README 通过 `raw.githubusercontent.com` 读取（非 GitHub REST API）。
 - 本地源码 commit：apisix `eb836dbf`；failsafe-go `8a42d572`；higress `e41d82d2`；ratelimit(lyft) `0060f4cc`；redis-rate `8eadf45e`；resilience4j `aa9aacb8`。
 

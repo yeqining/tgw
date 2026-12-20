@@ -1,0 +1,6 @@
+{
+  "1": {"kind": "tool", "calls": [{"id": "call-read-a", "name": "app__read", "args": {"path": "a.txt"}}]},
+  "2": {"kind": "text", "text": "读取 a.txt 被拒绝，我不读取文件，直接报告无法完成汇总。"},
+  "3": {"kind": "text", "text": "读取 a.txt 被拒绝，我不读取文件，直接报告无法完成汇总。"},
+  "4": {"kind": "text", "text": "读取 a.txt 被拒绝，我不读取文件，直接报告无法完成汇总。"}
+}

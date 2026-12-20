@@ -1,0 +1,7 @@
+{
+  "1": {"kind": "tool", "calls": [{"id": "call-read-a", "name": "app__read", "args": {"path": "a.txt"}}]},
+  "2": {"kind": "tool", "calls": [{"id": "call-read-b", "name": "app__read", "args": {"path": "b.txt"}}]},
+  "3": {"kind": "tool", "calls": [{"id": "call-overwrite", "name": "app__overwrite", "args": {"path": "summary.md", "content": "# 汇总\n\nA 出现 3 次，B 出现 3 次。\n"}}]},
+  "4": {"kind": "tool", "calls": [{"id": "call-reread", "name": "app__read", "args": {"path": "summary.md"}}]},
+  "5": {"kind": "text", "text": "已读取 a.txt 和 b.txt，覆盖 summary.md 并回读确认，共 5 步。"}
+}

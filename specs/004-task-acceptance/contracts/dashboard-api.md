@@ -11,3 +11,7 @@
 - `GET /api/tasks?acceptance=reviewing|issues|blocked|passed|checking` 支持待确认、未通过与异常（含退回）、被阻塞、通过、检查中筛选，与原筛选叠加。默认保留待办。
 - `POST /api/tasks/{id}/acceptance/{action}` 接收 `{version:number, requestId:string, reason?:string, checked?:number[]}`，checked 是勾选的从 0 开始的标准编号。approve 确认、reject 退回（说明必填）、rerun 仅重跑自动检查、review 退回后重新复核、redeliver 重新登记当前文件为新交付、rework 返工（附加说明可选）。返回新任务对象。过期版本或动作冲突 409，字段错误 422。相同任务同一请求编号只生效一次。
 - `GET /api/calls?taskRunId=...` 精确筛选一次执行的调用记录，沿用原有时间和分页参数。
+
+## v0.4 的 OpenWorker 验收增量
+
+预设可增加 `debugInputs?:{protectedPaths:string[],mutablePaths:string[]}`，含义见[检查边界](../evidence.md)。未声明时不允许在执行中调用。预设配置与任务的调试勾选分开保存。验收对象和历史项为受管任务增加 `executionRound:number` 与 `deliverySource:"engine"|"external"`，`round` 沿用验收轮次。`rework` 仅接受已展示返工基线的决定，`redeliver` 重新读取外部版本，二者都按原版本和请求号判重。基线不符或必交文件缺失不得沿用旧验收。

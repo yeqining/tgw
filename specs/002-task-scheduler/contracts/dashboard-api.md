@@ -331,3 +331,7 @@ agent 的扫描、启用、停用、参数修改用 v0.1 已有的 `config.chang
 ## 任务验收扩展（2026-12-16）
 
 受管任务的提交、验收动作、详情与筛选以 [004 契约](../../004-task-acceptance/contracts/dashboard-api.md) 为准。保留八种执行状态，done 表示执行成功。验收通过独立计数。
+
+## v0.4 受管执行
+
+新增 `kind=openworker` 的自检、启用限制、提交策略、待办、事件和取消语义按 [006 执行契约第 5 节](../../006-openworker-execution/contracts/execution.md)。待办仍属 `paused`，普通继续返回 409。其他种类的旧请求和返回保持兼容，显式发送非空的受管策略给其他种类返回 422，避免误以为授权已生效。

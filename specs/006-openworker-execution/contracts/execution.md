@@ -1,30 +1,39 @@
-# 执行契约草案 · TGW ↔ OpenWorker
+# 执行契约 v1 · TGW ↔ OpenWorker
 
-[功能要求](../spec.md) · [职责和数据](../plan.md)　下列帧、字段和路由均为 TGW 新设计，不是上游已有接口。
+[功能要求](../spec.md) · [职责和数据](../plan.md) · [Phase 1 实测](../research/2026-12-18-engine-probe.md)　以下为待实现的互操作约定。SDK 观察与产品要求分开记录，编号和事务见[数据模型](../data-model.md)。
 
 ## 1. 四种编号
 
 | 维度 | 何时变化 |
 | --- | --- |
-| `taskId / round` | 任务编号保持不变。用户确认返工开启新轮，重跑检查、等待或重启不换轮。 |
+| `taskId / round` | 任务编号保持不变。round 是执行轮次，用户确认返工才开启新轮，验收重新登记只改变验收轮次。 |
 | `runId / generation` | 每次启动受管进程分配新执行编号和递增代次。旧进程的回调无权修改新执行。 |
 | `sessionId / submissionId / turnId` | 会话可跨进程。TGW 在首次发送前持久化逻辑提交号，断线核对同一提交。已结束的失败回合需要继续时生成新的续作提交号，只传已核实进度和剩余目标。SDK 回报 turnId。 |
-| `interactionId / callId` | 前者标识用户决定，后者标识工具调用。同一会话不同 turn 可复用 callId。两者不可直接等同。 |
+| `interactionId / callId` | 前者标识待办，另存 SDK 原交互号，后者标识工具调用。同一会话不同 turn 可复用 callId。两者不可直接等同。 |
 
 ## 2. 受管进程协议 v1
 
-仅专用桥接进程有双向管道。UTF-8 NDJSON，逐帧冲刷，每帧建议上限 1 MiB，超限拒绝，长内容分块。每方向独立从 1 连续编号。启动首帧由 TGW 发出，子进程核对后回 `ready`。两端严格核对版本、执行编号、代次、序号和类型。重复同序同内容只重发回执，冲突、缺帧和未知控制类型停止执行并核对。stderr 仅允许受限诊断，文本片段永远不递归解析成控制帧。
+仅专用桥接进程有双向管道。UTF-8 NDJSON，逐帧冲刷，去掉行尾 LF 后每帧最多 1 MiB，读取时即限长，超限拒绝。长消息按完整 UTF-8 字符拆成有序 progress 片段，动作参数不得拆成多个可独立执行的请求。每方向独立从 1 连续编号。启动首帧由 TGW 发出，子进程核对后回 `ready`。两端严格核对版本、执行编号、代次、序号和类型。同方向重复同序同字节只返回已有结果，不重新发送模型请求、发放许可或执行工具，冲突、缺帧和未知控制类型停止执行并核对。stderr 仅允许受限诊断，文本片段永远不递归解析成控制帧。
 
 | 方向 | type | 必要内容与效果 |
 | --- | --- | --- |
-| TGW → 引擎 | `start` | 任务、轮次、提交号、模式、会话引用或新建、检查点、模型、回环地址、工具名单和剩余预算。明文 Key 不入帧。 |
+| TGW → 引擎 | `start` | `taskId,round,submissionId,mode,sessionId,cursor,model,baseUrl,tools,budget`。模式为 `new / resume / continue`，新建时会话为空。明文 Key 不入帧。 |
 | 引擎 → TGW | `ready / session` | 版本及能力、会话引用。新会话须等 TGW 持久化并 ack 后才允许发送首条输入。 |
+| TGW → 引擎 | `input` | `submissionId,text`。仅新建或续作在会话确认后发送已过滤的指令，恢复原回合只投递已决事项。 |
 | 引擎 → TGW | `progress` | 计划、工具开始或结束、最终消息片段及可用的来源游标。TGW 只保存脱敏投影。 |
 | 引擎 ⇄ TGW | `model.reserve / model.permit` | 每次模型请求前向 TGW 预扣剩余步数，含压缩等辅助请求。需在引擎请求边界实现，拒绝时不发起推理。 |
 | 引擎 ⇄ TGW | `interaction / decision` | 返回本轮中断类型、标识及结构化参数。自动许可、硬拒绝或挂起由 TGW 决定。挂起时先持久化并 ack，再关闭引擎。 |
 | 引擎 ⇄ TGW | `tool.request / tool.result` | 工具请求带 session、turn、call、动作名、参数及对应的一次授权引用。TGW 再验策略、运行代次和目标版本后执行，只返回有限结果。 |
 | TGW → 引擎 | `ack / cancel` | 已持久化的序号或终止原因。失联、缓冲溢出时停止发起新动作，不丢弃关键帧。 |
-| 引擎 → TGW | `end` | 恰好一个终帧，带最终结论、关联提交与检查点。结论取自 RunResult，不能推断自自然语言。 |
+| 引擎 → TGW | `end` | 恰好一个终帧，带最终结论、关联提交与检查点。结论取自 RunResult，不能推断自自然语言。上游失败时附带 `provider_error`（分类、是否可重试、HTTP 状态码），分类只用于展示与诊断，不参与额度定性。 |
+
+### 封装与重放
+
+- 每帧必须有 `v:1,runId:string,generation:正整数,seq:正整数,type:string,body:object`。`model.reserve / interaction / tool.request` 在 body 内携带稳定 `requestId`，对应响应 body 附 `replyTo` 指向本次请求序号。`ack` 仅确认已持久化的连续序号，不对 ack 回 ack。拒绝未知动作、非法状态、重复 JSON 键和版本不符。接收方保存本运行已处理帧指纹与可重放结果，旧代次不得在新管道重放。
+- `ready` 含 `protocol,engineVersion,capabilities`，须与发布清单一致。`session` 含 `sessionId,submissionId,cursor`。新建顺序为 `start → ready → session → ack → input`，续接先查状态。`progress` 带 `kind,summary,cursor`，文本仅作显示。新进程恢复原待办时重发可验证的 interaction 以关联原决定，TGW 先核对持久化快照再回应，不重建授权。`ack.body.through` 为已持久化的对端连续序号，`cancel.body.reason` 是已接受的停止原因。管道 seq、会话 cursor 和任务事件 seq 三者独立。
+- `model.reserve` 携带 `operationId,submissionId,purpose`，purpose 只取 `inference / compaction / summary`。`model.permit` 返回 `operationId,allowed,remaining,reason`。仅首次收到匹配的允许决定才发一次 HTTP 请求。无许可、超时或重复回包均不得发送。按[预扣事务](../data-model.md)计数，追加后须重新请求被拒的动作，不能使用过期许可。
+- `interaction` 带 `sessionId,turnId,sdkInteractionId,kind`，审批还带 `tool,args`，问题带 `question,options`。`decision` 带原标识、`action` 和适用的 `answer` 或一次性 `authorizationId`。挂起返回持久化 ack，完整保存批次后输出 interrupted 终帧。`tool.request` 带 `sessionId,turnId,callId,sdkInteractionId,authorizationId,tool,args`，`tool.result` 返回相同调用键和[工具结果](../plan.md)。任何来自模型文本的伪造控制字段均无效。
+- `end.status` 取 `completed / interrupted / failed / cancelled / limited`，必须包含 `submissionId,sessionId,cursor,pending`，有 turn 时带 `turnId`，`pending` 是 SDK 交互号数组，非挂起时为空。只有真实上游错误才附脱敏 `provider_error`。明确的预算拒绝转 budget，其他限制按原因核对。收不到可信退出记录不补成功。两个方向持续读写，首帧握手或关键控制应答超过 30 秒（不含等待模型或工具本身）结束进程并核对，先到的执行时限优先。
 
 一次挂起的终帧示例，编号仅为示意。
 
@@ -40,36 +49,93 @@
 
 | 事实 | 任务和运行记录 | 后续 |
 | --- | --- | --- |
-| 已接受取消、手动暂停、停用、让路、关闭或超时 | 沿用原 stop 原因，关闭与意外退出记录 restart | 终止进程树，等待在途工具结束。新执行前先核对未决写入。超时按安全失败或待核对处理。 |
-| 结果不确定、保护机制不可用、预算耗尽 | `paused / paused`，细因 `reconcile / safety / budget` | 显示可操作原因，安全机制恢复前不可人工越过。 |
+| 已接受取消、手动暂停、停用、让路、关闭或超时 | 按停止原因分别记 cancelled、paused、paused、yielded、restart、timeout | 终止进程树，等待在途工具结束。新执行前先核对未决写入。超时按安全失败或待核对处理。 |
+| 结果不确定、保护机制不可用、下一动作预算不足 | `paused / paused`，细因 `reconcile / safety / budget` | 显示可操作原因，安全机制恢复前不可人工越过。 |
 | SDK Interrupted 且有可核实的请求 | `paused / paused`，细因 `approval / question` | 不走失败重试、不归档终态，释放资源。普通 resume 返回 409。 |
-| Completed、退出 0、终帧唯一、无未决操作且交付核对通过 | `done / success` | 普通任务进入原验收路径，规范任务回调审阅。只执行一次。 |
+| Completed、退出 0、终帧唯一、无未决操作及未消解失败且交付核对通过 | `done / success` | 普通任务进入原验收路径，规范任务回调审阅。只执行一次。 |
 | 非零退出且最后一条模型调用符合原额度规则 | `waiting_quota / quota` | 原间隔、累计上限和让路规则。SDK 报错文案及 HTTP 429 本身均不足以定性。 |
 | 其余已确认安全失败，含无终帧或交付缺失 | `queued` 或 `failed`，按原失败原因记录 | 仅按 002 允许的一次自动重试。不得重复未知副作用，已结束的回合不得重复提交原指令。 |
 
-待办解决与 `paused → queued` 在同一事务，使用专用命令，不能绕过原全局暂停与资源选择。若触发额度让路的任务在恢复后改等人工，解除该任务的额度阻塞并重算，让无关任务继续。普通暂停、额度等待和让路原因不得被迟到的待办覆盖。结束执行、累计 token、状态迁移和证据写入以 runId 判重，已结束执行直接返回，不重复累计或触发回调。
+调度器串行受理命令。取消先于其他已受理的停止原因，同一代次其他停止取首个已接受者。进程异常退出不等同服务重启，按实际证据进入核对或失败。先登记所有未决事实，按安全、核对、预算、审批、问题顺序给出主因。手动暂停或停用不丢待办。最后一项解决且无独立暂停时，待办解决与 `paused → queued` 在同一事务，使用专用命令，不能绕过原全局暂停与资源选择。若触发额度让路的任务在恢复后改等人工，解除该任务的额度阻塞并重算，让无关任务继续。普通暂停、额度等待和让路原因不得被迟到的待办覆盖。结束执行、累计 token、状态迁移和证据写入以 runId 判重，已结束执行直接返回，不重复累计或触发回调。
 
 ## 4. 崩溃窗口与写入一致性
 
-1. **建会话**　调度器先记录绑定和稳定提交号。引擎用 `new_session_in` 或 `Harness::resume`。首次调用 `send_with_id`，恢复先读 `Session::state` 并对照已保存的 SessionRef、提交号、游标及运行记录。检查点仅在事件已处理后推进。不能把「没收到结果」当作「未发送」。
-2. **审批**　TGW 规范化参数，绑定策略版本、工作根身份、目标写前摘要和拟写内容摘要。SDK 审批中断本身未保证暴露 callId，须证明交互与实际回调一一对应，必要时在桥接补丁中传递关联 ID。禁止靠到达顺序猜测。决定先持久化，重新取得执行位后核对原中断仍存在，再 `respond`，只用 `ApprovalDecision::Once`、拒绝或回答。答复后用 `resume` 或检查点接续，禁止重发初始任务。投递后崩溃先查 SDK 状态，已消费的决定不得二次投递。
+1. **建会话**　调度器先记录绑定和稳定提交号。引擎用 `new_session_in` 或 `Harness::resume`。首次调用 `send_with_id`，恢复先读 `Session::state` 并对照已保存的 SessionRef、提交号、游标及运行记录。检查点仅在事件已处理后推进。不能把「没收到结果」当作「未发送」。续接用的回环地址必须与创建会话时相同。
+2. **审批**　TGW 规范化参数，绑定策略版本、工作根身份、目标写前摘要和拟写内容摘要。按下文先核对 SDK 事件与实际回调，禁止靠到达顺序或同参猜测。决定先持久化，重新取得执行位后核对原中断仍存在，再 `respond`，只用 `ApprovalDecision::Once`、拒绝或回答。答复后用 `resume` 或检查点接续，禁止重发初始任务。投递后崩溃先查 SDK 状态，已消费的决定不得二次投递。
 3. **执行写入**　TGW 在事务中登记唯一意图和预期新版本，消费对应一次授权。工作协程持有效执行许可，写入前再次验证根、权限、取消信号和文件身份。写后回读，记录回执再答复模型。重复同键同参返回已存结果，同键异参拒绝。不得用新 callId 重放已完成的同一批准。
 4. **恢复**　先确保旧进程和检查子树已退出，再判定可恢复性。原版本仍在且可证明尚未提交时才可继续原意图。已持久化回执可复用。只有内容相同而无法确认写入归属时不得伪造回执。无法判断则待核对，给出当前差异、最后步骤和风险。用户可确认保留现场、重新规划剩余目标或取消，旧许可失效。确认现场不等于验收通过。
 5. **通知**　SDK 日志与 TGW 主库无跨库事务。按业务键去重，进度可重建，关键证据不可丢。已收完成帧但没有可信退出记录时先核对，不以重放事件直接补成功。重启扫描补齐已提交未通知的归档、规范回调和待办，不重跑中断的验收检查。
 
+### 应用回调放行条件
+
+1. 在决定之前，按绑定、会话、turn、SDK 交互号保存规范化审批对象。参数按工具封闭结构校验，规范路径后由 Go 服务端以确定性字段顺序编码 UTF-8 JSON，使用 SHA-256 摘要。绑定目标身份、写前版本（新建用 `absent`）、拟写摘要与策略版本。显式批准和预授权均生成独立一次许可。
+2. 独立事件消费者从可信 SDK 日志读取 `tool_started`，建立 `(sessionId,turnId,callId) → sdkInteractionId`。回调从 `ToolContext` 取得前者和工具名，验证事件、审批、实际参数和当前运行全部一致。回调先到时暂存并并行补读日志，不能阻塞事件消费者。限时 30 秒或更早的剩余时限。`tool_finished` 只作事后核对。
+3. 未匹配、缺失字段、一对多、跨轮或参数冲突均不执行，记录证据转待核对。已明确拒绝的仅记录未执行。SDK 如不能在回调前提供映射，在固定源码副本用补丁传递同一标识，并重跑乱序、冲突和恢复测试。任何路径都不能按名称或相同参数挑选许可。
+
+### 五个强杀窗口的预期
+
+| 中断点 | 重启后唯一允许的处理 |
+| --- | --- |
+| 待批准 | 复原原待办，未经决定工具执行 0 次。 |
+| 决定已保存、尚未投递 | 原中断仍待答才投递一次；已消费只补状态，不能确认则待核对。 |
+| 写前意图已存 | 可证明尚未提交且身份与权限未变才接管同一意图；仅文件内容未变不足以重做。 |
+| 写后未持久化回执 | 缺归属证据时停在待核对，禁止再次写入或伪造成功。若回执已持久化但响应丢失，只补结果。 |
+| 终帧已收、收尾未完成 | 开始收尾前须同时有可信正常退出和完整交付证据。缺一项先核对，已提交的只补幂等善后，重复验收 0 次。 |
+
 ## 5. 看板和 CLI 增量
 
-沿用现有 Host 校验、`X-TGW-Session`、错误结构及分页约定。旧 agent 可省略所有新增字段。字段示例是接口提案。
+沿用现有 Host 校验、`X-TGW-Session`、错误结构及分页约定。旧 agent 可省略所有新增字段。写操作由调度器串行裁决。待办号、版本和 requestId 均由服务端校验。所有查询响应只返回脱敏数据。
 
-- `POST /api/tasks` 和草稿新增可选 `execution`，含 `readRoots`、`writeRoots`、`createRoots`、`modifyRoots`、`requiredFiles`、`debugCheckIds`。目录项均为相对工作根的路径数组。读写边界缺省为工作根内的合规文件，显式空数组关闭对应能力。`createRoots` 和 `modifyRoots` 只表示写边界内免逐次批准的子目录，缺省均为空。边界之外硬拒绝。`requiredFiles` 为 `{path,change}` 数组，`change` 取 `create / modify / either`，CLI 默认 `either`。规范任务由后端进一步收窄。引用越界、非法预设、未授权附件返回 422。项目默认值解析后回显实际策略，批量调度失败不得留下部分授权。
-- `GET /api/tasks/{id}` 附加 `execution`，含 `round`、`version`、`waitReason`、`pending[]`、`artifacts[]`、`budget`、`lastSeq`。顶层 `blockedBy` 仍仅表示未通过的前置任务编号。列表增加 `needsAction=true` 跨页筛选。`GET /api/tasks/{id}/execution/events?after=0&limit=100` 返回按任务递增的脱敏事件、下一游标和是否截断，过期时引导重取快照。沿用任务通知触发刷新，断线按游标补读。
-- `POST /api/tasks/{id}/execution/interactions/{interactionId}` 接收下例。`action` 按类型限定为 `approve_once / deny / answer / reconcile / extend_budget`，回答用 `answer`，核对用明确的现场摘要和处置意见。服务端从存储取参数，禁止客户端替换工具、文件、正文或命令。
+### 配置、提交和权限
+
+- `POST /api/agents/scan` 从发行清单固定路径发现引擎，忽略传入的扫描目录。`GET /api/agents/{id}` 对受管种类增加 `managed:{version,protocol,selfTest,reason,capabilities}`，自检取 `ok / missing / incompatible / failed`。启用沿用 `ackUnattended: true`、`mainGroupId`，自检不通过或指定命令模板、可执行路径、子组返回 422。停用和换组沿用 002。变更后继续原会话前必须复核组及端点，不能证明一致就停在待核对。
+- `POST /api/tasks/preview` 只读解析与提交相同的请求，返回 200 和 `agentId,source,execution,acceptance,budget,policyDigest,warnings`。无模型调用、写入、任务或授权副作用。新看板和 CLI 对受管任务先预览再提交，回送 `policyDigest`。服务端按最终策略、预设、风险范围及依赖版本重算，过期返回 409。旧客户端省略摘要时只可用逐次审批默认值，不接受预授权。草稿调度用 `policyDigests`（键为十进制草稿 ID，值为该项摘要）整批核对。草稿预览以 `projectId,draftId` 解析服务端草稿和同批依赖，可附批次统一验收方案。内部规范任务由服务端按固定策略预览和校验，不能从提示词授予权限。
+
+- `POST /api/tasks` 和草稿新增可选 `execution`，含 `readRoots`、`writeRoots`、`createRoots`、`modifyRoots`、`requiredFiles`、`debugCheckIds`。目录项均为相对工作根的路径数组。读写边界缺省为工作根内的合规文件，显式空数组关闭对应能力。`createRoots` 和 `modifyRoots` 只表示写边界内免逐次批准的子目录，缺省均为空。边界之外硬拒绝。`requiredFiles` 为 `{path,change}` 数组，`change` 取 `create / modify / either`，CLI 默认 `either`。`debugCheckIds` 是提交时逐项勾选的可信检查预设，缺省为空数组，表示执行中不开放任何调试检查；列表里的预设是这项任务在执行期可被模型调用的完整白名单，执行中不为此暂停，未列入的预设一律不可用。规范任务由后端进一步收窄。引用越界、非法预设、未授权附件返回 422。项目默认值解析后回显实际策略，批量调度失败不得留下部分授权。
+- 调试预设及其可变输入见 [004](../../004-task-acceptance/contracts/dashboard-api.md)。`writeRoots` 必须覆盖所有免批子目录，免批列表禁止根目录。必交路径唯一且可读可写。规范生成及修订后端固定写根和三份交付物，关闭调试。P2 资料工具以 `attachmentIds` 逐项授权，知识库开关 `execution.allowKnowledge` 缺省 false。自由任务或能力未启用时明确请求这些资料返回 422。
+- `POST /api/tasks/{id}/execution/restrict` 接收 `{round,version,requestId,execution}`。只能收紧当前策略，缺省字段保持，禁止修改必交物。已有访问按原策略、当前配置和收紧结果取交集。立即使不再匹配的许可失效，停止越权的在途动作，旧会话含已撤权内容时禁止再发送该上下文，转待核对。`DELETE /api/tasks/{id}/execution/session` 接收 `{round,version,requestId,confirm:true}`，按[留存规则](../data-model.md)检查终态和共享引用。两者成功均返回 202 与最新快照，冲突 409，越权扩大或缺确认 422。
+
+### 详情与待办
+
+- `GET /api/tasks/{id}` 附加 `execution`，含 `round`、`version`、`waitReason`、`pending[]`、`artifacts[]`、`budget`、`lastSeq`。顶层 `blockedBy` 仍仅表示未通过的前置任务编号。列表增加 `needsAction=true` 跨页筛选。`GET /api/tasks/{id}/execution/events?after=0&limit=100` 返回按任务递增的脱敏事件、下一游标和是否截断，过期时引导重取快照。事件提交后沿用 `tasks.changed` 触发刷新，按 002 每秒合并，断线按游标补读。
+- `round` 为执行轮次，`version` 为任务级决定版本，仅策略、待办或可用动作变化时递增，普通进度不使决定过期。`waitReason` 取第 3 节的细因或 null。`pending[]` 含 `interactionId,kind,actions,expectedDigest,summary` 以及适用的 `path,diff,options`。`artifacts[]` 含 `path,change,before,after,source,status`。`budget` 含 `limit,used,remaining`，各为 `{model,tool,debug}`，另给 `attempt,activeMs,maxRunMs` 和保留截止时间或保护原因。
+- `after` 为任务级排他游标，默认 0，`limit` 默认 100，范围 1 至 500。200 返回 `{items:[{seq,round,runId,at,kind,summary}],nextAfter,hasMore}`。升序去重，空页返回传入游标。非法参数 422，早于 minAfter 或超过 lastSeq 返回 409 `cursor_expired`，重取同一快照及其 lastSeq 后继续。实时通知只触发刷新，不能单靠推送推进游标。
+- `POST /api/tasks/{id}/execution/interactions/{interactionId}` 接收下例。`action` 按类型限定为 `approve_once / deny / answer / reconcile / extend_budget`，回答用 `answer`，只接受原问题选项。核对带 `expectedDigest` 和 `resolution:keep|replan`，分别表示确认当前事实后续接可证实的剩余步骤，或作废旧许可并按剩余目标另建续作。涉及未核实时长须回送 `acceptedActiveMs` 匹配已展示下界。安全机制未恢复、原端点不可用或无安全续接路径时不提供 keep。重规划也不能突破原授权、补造成功或重置预算。服务端从存储取参数，禁止客户端替换工具、文件、正文或命令。
 
 ```json
 {"round":1,"version":4,"requestId":"review-41-7","action":"approve_once","expectedDigest":"sha256:示意值"}
 ```
 
-首次接受返回 202 和最新待办快照。同 requestId 同请求返回原结果，异参、过期或冲突返回 409。目标不存在或不归本任务返回 404，动作不匹配返回 422，调度器不可用返回 503。幂等检查先于版本冲突判断。取消沿用原路由并使未消费许可失效。
+| 当前待办 | 可用动作及服务端效果 |
+| --- | --- |
+| `approval` | `approve_once` 绑定展示的目标与拟写摘要，`deny` 只拒绝本次请求。目标已变时使原决定失效，返回 409，生成新预览并重新走授权。持久化的批准不等于工具已执行。 |
+| `question` | `answer` 必须与给定选项逐字一致，越界或空答复返回 422。 |
+| `budget` | `extend_budget` 只接受当前预算版本，按 FR-518 增加一份。额度、文件或策略核对不能用追加预算解除。 |
+| `reconcile` | `reconcile` 绑定展示的现场摘要。`keep` 不覆盖现场，`replan` 改用核实过的剩余目标。原会话不可续接时，只有明确选择重规划且能隔离旧上下文，才可新建会话。无法证明属于本轮的文件不能补记为引擎交付。 |
+| `safety` | 只可在恢复保护机制后用 `reconcile` 触发服务端重验，仍不安全返回 409。所有未终结类型均可走原取消路由。 |
 
-- `tgw task submit --agent <名称>` 沿用原提交语法，新增可重复的 `--require-file <相对路径>`。无显式预授权时使用安全默认值。查看与跟随只显示等待类型和 `/tasks/<编号>` 链接，保持旧退出码，审批经看板完成。
+所有动作都提交 `round,version,requestId,action`。一次审批、拒绝及核对须回送服务端给出的 `expectedDigest`。摘要统一为 `sha256:` 加 64 位小写十六进制，示例用占位值。首次接受返回 202 和最新待办快照。同 requestId 同请求返回原结果，异参、过期或冲突返回 409。目标不存在或不归本任务返回 404，动作不匹配返回 422，调度器不可用返回 503。幂等检查先于版本冲突判断。取消沿用原路由并使未消费许可失效。
+
+- `tgw task submit --agent <名称>` 沿用原提交语法，新增可重复的 `--require-file <相对路径>`。无显式预授权时使用安全默认值。查看与跟随只显示等待类型和 `/tasks/<编号>` 链接，保持旧退出码，审批经看板完成。路径按工作根解析，重复路径或非法参数退出 2，服务端拒绝退出 5。挂起时跟随继续等待，原因变化时打印一次链接，`--json` 的提示只到 stderr。
 - 任务页保留原八列，新增「待我处理」筛选和详情分区「步骤、待办、文件、验收」。批准弹窗显示完整可审阅差异，隐藏敏感值，差异不能安全展示时禁止盲批。验收仍走已有独立接口。
+
+## 6. 引擎侧实测约束（2026-12-18）
+
+以下由 [Phase 1 实测](../research/2026-12-18-engine-probe.md)确认，是实现受管进程时必须遵守的引擎行为，不是提案。
+
+| 约束 | 引擎行为 | 对实现的含义 |
+| --- | --- | --- |
+| 工具回调与审批的关联 | `tool_started` / `tool_finished` 事件带 `interaction_id`，与 `interaction_required` 的编号相同 | 关联事件与回调须用 session、turn、call 联合键，再核对交互号，见第 4 节 |
+| 工具失败时的终态 | 部分工具 `isError: true` 时引擎仍返回 Completed 和一句总结 | 终帧的 `status` 不能单独决定成功，必须结合工具回执与交付核对 |
+| 失败终态的粒度 | `RunResult.status` 在 429、503、流中断下都是 `Failed("failed")`；分类在 `turn_completed` 事件的 `provider_error` 里（`category`、`retryable`、`http_status`、`code`） | 终帧要带上 `provider_error`；额度判定只看网关调用记录，引擎文案与分类都不参与定性 |
+| 同一次生成的重试 | 上游主循环默认至多尝试 3 次；`tgw-single-attempt` 补丁后为 1 次 | 正式桥接工程必须开启这个特性构建 |
+| 模型请求前的预算 | 引擎自带步数上限在请求前生效，超限工具记 `executed:false, code:turn_limit_exceeded` | TGW 侧的预扣仍要实现（`model.reserve / model.permit`），两者不是一回事 |
+| 预算耗尽时的辅助请求 | 引擎会再发一次不带工具的收尾摘要请求 | 预扣要把这类辅助请求计入 |
+| 会话与网关地址 | 会话保存 provider 的地址，续接时地址不同即拒绝 | 续接必须用创建会话时的同一回环地址；地址变了就停在待核对 |
+| 跨进程恢复 | 恢复后 `resume()` 直接返回原待办，不重发模型请求；`turn_recovered` 记 `recoverable`、`automatic_replay=false` | 不需要为续接另发初始任务 |
+| 取消 | 待办未答复即可取消，之后 `resume()` 返回 Cancelled，待办不再弹出，会话仍可用 | 取消优先于待办；取消后收到的迟到决定不得生效 |
+| 拒绝 | 工具不执行，只记一条 `tool_finished{denied:true}`；回给模型的消息明确禁止重试或变相绕过 | 拒绝记录不产生执行痕迹；仍会有一次模型调用把结果回传 |
+| 提问 | 答复必须命中引擎给出的选项之一，否则报 `Answer must match an offered option` | 首版只接受给定选项，无可用选项时进入待核对 |
+| 发给模型的工具名 | 注册名 `app.read`，模型看到的是 `app__read` | 工具名单与白名单按模型侧的名字核对 |
+| 控制通道 | 验证程序的 stdout 里没有密钥、Authorization 头和 messages/tools 正文 | 旧扫描器只做了有限检查。正式管道仅传必要的过滤后指令和工具数据，完整模型报文及凭据不得入帧 |
+| 启动与续跑开销 | 引擎启动时整读宿主、每次续跑整读 runner，各算一次摘要 | 两个可执行文件都必须是 release 加 strip |

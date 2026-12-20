@@ -143,7 +143,7 @@ Phase 9（知识库语义检索）的边界：
   - Phase 8（T225–T228）深度自查与加固：6 项后端边界/归属/回滚修复、1 项 FTS5 trigram 长查询词截断修复、1 项 `settings.test.tsx` 去硬等待修复，以及 FR-234 高亮、FR-215 拖拽和真进程演练补齐；
   - Phase 9（T231 ~ T236）：分块器 Markdown 标题边界（标题孤立在上一父块末尾，`6307d42`）；`TestScanRealRun` 再次在全量并发下超时，测试内上限放宽到 60 秒（根因未查明，见 tasks.md）；SC-214 用例补上「重排前目标文档不在第 1 位」的前提断言。
 - 清单里出现的测试名都对照过仓库里真实存在的函数（Go 用 `grep "^func Test"`，看板用 `it(...)` 的标题原文或其起始部分）。
-  `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在这台机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，3.02 秒）。
+  `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在验证所用的机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，3.02 秒）。
 - 本清单不替评审者做决定：第一、二节里所有 `[x]` 表示「有证据」，第四节的客观边界是否可以接受，由评审者判断。
 
 ## 2026-12-16 · 项目默认验收和草稿前置

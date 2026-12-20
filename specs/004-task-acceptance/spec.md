@@ -93,3 +93,9 @@ v4_acceptance_test.go:354: SC-303 取消前置并重启后，1 项后续任务�
 ```
 
 同日运行 `scripts/check.ps1 -WithDrill`，Go 演练包通过（`tgw/tests/drill 589.224s`），组件测试 20 个文件中 137 项通过。使用 `scripts/build.ps1 -Output build/tgw-preview.exe` 构建，在 web 下设置 TGW_BIN 指向该文件并指定 TGW_E2E_CHANNEL=msedge，运行 `npm run test:e2e`，7 项全部通过（2.5 分钟）。未运行需要单独启用的真实付费上游演练。
+
+## v0.4 的 OpenWorker 交付
+
+- FR-303 增加[执行成功前置条件](../006-openworker-execution/spec.md)，核对本轮回执、拒绝、失败消解、必交物和最终文件。执行期调试结果只供修复参考。正式验收从当前交付重新取证，不能复用调试通过记录。
+- FR-306、307 的验收轮次与执行轮次分别记录。`rerun` 不换轮，`redeliver` 仅增验收轮次并标出外部来源，`rework` 另开执行轮次并增验收轮次。重新登记不能把失败执行变成成功。原先要求新建的文件经核实交付后，返工按已有文件处理，保持原验收标准和修改权限。历史绑定见 [006 数据模型](../006-openworker-execution/data-model.md)。
+- 自动检查沿用[冻结与隔离规则](evidence.md)。未获调试授权的验收预设仍只在交付后运行。用户退回意见和历史检查记录跨轮保留。
