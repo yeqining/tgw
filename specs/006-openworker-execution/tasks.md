@@ -124,6 +124,28 @@ SC-111 的耗时与修复前的历史记录只差 0.01 秒：修复没有改变�
 
 **证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\` 下的 `drill-fr142.log`（修复后）、`drill-fr142-prefix.log`（修复前）、`drill-fr142-restart.log`（修复后）、`drill-fr142-restart-prefix.log`（修复前）、`drill-sc-yield.log`（SC-110 到 SC-113 复跑）。
 
+### T504 · 迁移 009（2026-12-21，部分完成：迁移已交付，其余待 T503）
+
+T504 依赖 T503，受管 kind、单主组、扫描与风险确认在 T503 之后接入。迁移 009 的内容只取决于已定稿的数据模型，先行交付并单独提交，不改变任何运行时行为（没有代码写 `openworker`）。
+
+**改动**：`internal/store/migrations/009_openworker_kind.sql`、`internal/model/task.go`（`KindOpenWorker`，`Valid()` 接受它；`SupportsSubagent()` 仍只有 Claude Code）。
+
+**做法与规格的修订**（[plan.md 第 5 节](plan.md)、[data-model.md 第 4 节](data-model.md)）：不重建 `agent_profiles`，改为换列。实测在外键开启的事务里 `DROP` 被引用的父表不报错，却会触发全部级联动作（`agent_tiers` 清空、`projects` 与 `task_drafts` 的引用置空）。也不在事务外关外键：迁移经连接池执行，`PRAGMA foreign_keys` 只作用于拿到的那条连接。
+
+**证据**：`store.TestMigration009WidensAgentKind`（`internal/store/migrate009_test.go`）。测试把库退回迁移 008 的结构，登记两种 agent（各带主配置，其中一个另有子组档）、一个项目和两个引用它们的草稿，记下所有表的全部行与自增序列，关闭后重新打开触发迁移，再逐项断言 data-model.md 第 4 节的五条：
+
+| 断言 | 实测 |
+| --- | --- |
+| `agent_profiles` 的行与各列值（含密文）、自增序列 | 与升级前逐行相同；新建行的编号是原最大值加 1（4）；`AgentKeySecret` 仍能解密 |
+| `agent_tiers`、`projects.default_agent_id`、`task_drafts.agent_id` | 行数与引用相同 |
+| `openworker` 被接受；5 种非法输入仍被拒绝 | 通过（未知 kind、超限的 `max_run_ms` 与 `max_concurrent`、重名） |
+| 外键动作 | 删除 Key 时 `key_id` 置空；直接 `DELETE FROM agent_profiles` 时 `agent_tiers` 级联删除、两个引用置空 |
+| `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 通过 |
+
+旧草稿的 `execution` 读出为 `null`。命令：`GOFLAGS=-p=1 go test -p 1 -count=1 ./internal/store/ ./internal/scheduler/ ./internal/model/`，全部通过；`scripts/check.ps1 -WithDrill` 六步全过（见 T504a 的完整验证）。
+
+**已知副作用**：换列后 `kind` 排到 `agent_profiles` 的最后一列。仓库对这张表的查询都用显式列名，不依赖列的顺序。这张表目前没有索引和触发器；将来加的话，再次换列前要先 `DROP INDEX`。
+
 ### T501 · 固定源码、双 release 构建与无工具回环（2026-12-20，有缺陷，不勾选）
 
 **对应**：SC-501、SC-502 的前置。

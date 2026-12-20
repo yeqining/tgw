@@ -2,7 +2,7 @@
 
 [规格](spec.md) · [执行契约](contracts/execution.md) · [迁移与回退](plan.md) · [验收矩阵](checklists/requirements.md)
 
-本页定义 v0.4 新增表及其存储行为，迁移分两份（见[迁移与回退](plan.md)第 5 节）：`009_openworker_kind.sql` 只扩展 `agent_profiles.kind` 并给 `task_drafts` 加可空的执行策略列；下面的 `worker_*` 表由随后的一份迁移创建。统一使用现有 SQLite、任务 ID、Unix 毫秒时间和外键。下列英文名为逻辑字段，SQL 列按仓库惯例用 snake_case。除专用迁移外，只有调度器通过 store 事务写任务、执行、决定和预算。文件 IO、SDK 调用和运行检查不得持有数据库写事务。
+本页定义 v0.4 新增表及其存储行为，迁移分两份（见[迁移与回退](plan.md)第 5 节）：`009_openworker_kind.sql` 只扩展 `agent_profiles.kind` 并给 `task_drafts` 加执行策略列（`TEXT NOT NULL DEFAULT 'null'`，没有策略时存 JSON 的 null，与 008 的 `acceptance`、`depends_on` 同一惯例）；下面的 `worker_*` 表由随后的一份迁移创建。统一使用现有 SQLite、任务 ID、Unix 毫秒时间和外键。下列英文名为逻辑字段，SQL 列按仓库惯例用 snake_case。除专用迁移外，只有调度器通过 store 事务写任务、执行、决定和预算。文件 IO、SDK 调用和运行检查不得持有数据库写事务。
 
 ## 1. 身份和唯一性
 
