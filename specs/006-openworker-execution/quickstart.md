@@ -42,6 +42,19 @@ if ($LASTEXITCODE -ne 0) { throw '变更格式错误' }
 
 - Go 或看板改动执行 `& .\scripts\check.ps1`。涉及调度器、适配器或网关链路再执行 `& .\scripts\check.ps1 -WithDrill`。逐条检查退出码、跳过项及原始 SC 行。缺少看板依赖时检查脚本可能跳过前端，须按仓库构建方式补齐后复验。T504a 复验旧 SC-111，新增阻塞期间时间线单独归档。
 - T505a 交付时新增锁定构建及测试入口，明确写出最终命令并在此回填。上游副本必须先核对清单、按序应用补丁再构建，宿主和 runner 分别使用 `cargo build --locked --release`，GNU 工具链追加 `-j 1`。执行 `cargo test --locked` 覆盖桥接协议、单次生成、辅助请求许可、乱序和清理。实测原版与补丁后行为，禁止把正式开关关闭的构建装入发布包。
+  **回填（2026-12-21）**：锁定构建与测试入口是 `scripts/openworker-build.ps1`、`scripts/openworker-licenses.ps1` 与 `tests/drill/v4_managed_test.go`。最终命令（仓库根，PowerShell 7，先 `. .\.local\env.ps1`）：
+
+  ```powershell
+  pwsh -NoProfile -File scripts/openworker-build.ps1                 # 核对清单→合成 build/→runner 与宿主各一次 cargo build --locked --release -j 1→门禁→自检→dist/
+  pwsh -NoProfile -File scripts/openworker-build.ps1 -VerifyOnly     # 只逐文件核对上游副本与清单
+  pwsh -NoProfile -File scripts/openworker-licenses.ps1 -SkipBuild   # 按两棵依赖树生成 licenses/openworker/ 与声明片段
+  cd tools/openworker-bridge
+  $hostTarget = 'D:\tmp\tgw-ow-build\ow-release\host'   # 与 openworker-build.ps1 的 -Target 一致（默认 D:\tmp\tgw-ow-build\ow-release）
+  cargo test --locked --release --features tgw-single-attempt --offline --target-dir $hostTarget   # 11 项单元测试
+  cd ../..; go test ./tests/drill/ -run TestV4DrillManagedRealPackage -count=1 -v                 # 真实发行包登记与启用（需 dist/）
+  ```
+
+  `scripts/openworker-build.ps1` 在生成 `dist/` 前核对 `cargo metadata` 解析出的 `openworker-runtime` 特性集里确有 `tgw-single-attempt`（正式开关），没有就拒绝出包。T505a 的 `cargo test --locked` 覆盖的是宿主工程现有的 11 项单元测试（自检入口的纯函数、版本解析、协议与能力常量）；「单次生成、辅助请求许可、乱序」的桥接行为随 T505、T505b 的协议实现加入，单次生成本身在 T502 的补丁前后对照里已实测。
 - T505 至 T512 新增的真实引擎演练使用专用测试配置，正式验证入口必须检查引擎存在、版本、哈希及能力。缺项即失败。原有不装 Rust 的开发检查可单独运行，不能据此签发 006 通过。所有新增演练将独立断言的数值、任务号、round 和 runId 写入脱敏证据。
 - 看板或路由变更必须先构建，再用真实浏览器验证。T510 起受管场景须把本次验证过的两个引擎文件和清单放入同一独立发行目录。下面只展示 TGW 构建和浏览器调用，执行受管场景前先完成上述配套打包。
 

@@ -21,8 +21,8 @@
 ## Phase 2 · US1 / US2，接入正式任务链路
 
 - [x] T504a 无前置。按 002 FR-142 修复 scheduler 与 store 启动即清阻塞的偏差，验证运行中持续让路、多级释放与重启，复跑 SC-111。
-- [ ] T504 依赖 T503。按数据模型迁移 009（`agent_profiles.kind` 与草稿的执行策略列；`worker_*` 表留给 T505 起的迁移），接入受管 kind、单主组、扫描与风险确认，验证旧库升级、中断回退、重复启动及自检失败禁用。
-- [ ] T505a 依赖 T504。按方案第 2 节导入固定快照、清单、补丁和自有桥接工程，双 release 加 strip，锁定构建、自检、许可与哈希可复核。
+- [x] T504 依赖 T503。按数据模型迁移 009（`agent_profiles.kind` 与草稿的执行策略列；`worker_*` 表留给 T505 起的迁移），接入受管 kind、单主组、扫描与风险确认，验证旧库升级、中断回退、重复启动及自检失败禁用。
+- [x] T505a 依赖 T504。按方案第 2 节导入固定快照、清单、补丁和自有桥接工程，双 release 加 strip，锁定构建、自检、许可与哈希可复核。
 - [ ] T505 依赖 T505a、T504a。按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消。
 - [ ] T505b 依赖 T505。按数据模型第 3 节实现请求前预扣、断点计时与用量对账。含辅助请求、并发抢最后一份、断线重放及 SC-511。
 - [ ] T506 依赖 T505b。冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。
@@ -148,9 +148,9 @@ T504 依赖 T503。这份迁移的内容只取决于已定稿的数据模型，�
 
 **已知副作用**：换列后 `kind` 排到 `agent_profiles` 的最后一列。仓库对这张表的查询都用显式列名，不依赖列的顺序。这张表目前没有索引和触发器；将来加的话，再次换列前要先 `DROP INDEX`。
 
-### T504 · 受管 kind、单主组、扫描与风险确认（2026-12-21，接口与规则已完成；真实启用待 T505a 复验，不勾选）
+### T504 · 受管 kind、单主组、扫描与风险确认（2026-12-21，完成；真实启用在 T505a 交付发行包后复验）
 
-**不勾选的原因**。任务的补充说明写明：「T504 在组件尚未交付时允许用测试清单验证缺件和迁移，**真实启用须在 T505a 自检通过后复验**」。受管宿主 `tgw-openworker.exe` 由 T505a 的自有桥接工程交付，现在不存在，所以「用真实发行包登记并启用」这一步还没有做。本记录只覆盖接口、规则与缺件路径。
+**勾选时间线**。接口、规则与缺件路径先于组件交付（提交 `0f2ca86`），当时不勾选：任务的补充说明写明「T504 在组件尚未交付时允许用测试清单验证缺件和迁移，**真实启用须在 T505a 自检通过后复验」，而受管宿主 `tgw-openworker.exe` 由 T505a 交付。2026-12-21 T505a 交付发行包后做了复验（见下方「真实启用复验」），本项随之勾选。前面的实现、设计要点与证据记录的是复验之前的部分。
 
 **对应**：FR-501、FR-502；契约第 5 节「受管种类的登记与启用」、第 7 节「宿主的自检入口」。
 
@@ -195,13 +195,97 @@ T504 依赖 T503。这份迁移的内容只取决于已定稿的数据模型，�
 1. `scanAgents` 最初用 `Reason` 是否为空来判断「包里有没有引擎」，而缺件时 `Reason` 恰好非空，`managed` 永远不会为 `null`。加了 `Present` 字段区分「没有引擎」与「引擎坏了」。
 2. 契约写「`exePath` 由 TGW 从包里取，请求体里的值被忽略」，没有说清不带行不行；实现要求必带，测试按「不必给」写。改为受管种类不必带，契约同步。
 
+**真实启用复验**（2026-12-21，T505a 交付发行包后）。新增端到端演练 [tests/drill/v4_managed_test.go](../../tests/drill/v4_managed_test.go) 的 `TestV4DrillManagedRealPackage`：把构建出的 `tgw.exe` 与 `third_party/openworker/dist/` 的三个文件复制进独立目录，从那里另起一个真实 TGW 进程（自己的数据目录与端口），宿主是真的 `tgw-openworker.exe`，`--self-test` 真的启动 runner 做握手。发行包不在时跳过，在的时候缺件或自检不为 `ok` 即失败。
+
+| 步骤 | 实测 |
+| --- | --- |
+| 发现 | 扫描返回 `managed`：`selfTest=ok`、版本 `0.1.0-beta.7`、协议 1、能力 `application_callbacks`，与发行清单逐项一致；`found` 里没有 `openworker` |
+| 登记 | 不带 `exePath`，201；重复登记 409 `managed_already_registered` |
+| 启用 | 缺 `ackManagedRisk` → 422 `managed_risk_ack_required`，不留痕迹（未启用、无 Key）；齐备 → 200，Key 只绑主组（无子组） |
+| 重启 | 同目录、同数据目录重启后仍启用，自检仍 `ok` |
+| 包坏了 | runner 被换成 8 个字节 → 自检 `missing`；停用后启用 → 422 `managed_self_test_failed`；换回原文件 → 启用 200 |
+
+用时 11.29 秒，通过。反向验证：把发行清单里 runner 的摘要改成全 0，演练在第一步失败（「真实发行包的自检应 ok，实测 missing：openworker-harness.exe 的 SHA-256 与发行清单不符：清单 0000000000000000…，实际 dcceb53c52b992c2c…」）；恢复后通过。TGW 侧的代码在复验中没有改动。
+
 **遗留**：
 
-- 真实启用（T505a 交付发行包后）：用真实的 `tgw-openworker.exe`、runner 与清单复验登记与启用，再勾选本项。
 - 看板页面：`Agents.tsx` 展示 `managed` 与风险确认在 T510 的范围里，本任务没有动前端。
-- `--self-test` 真正启动 runner 做握手的行为由 T505a 的宿主实现；本任务只验证 TGW 侧的解析与判定。
 
 **环境**：Windows Server 2022 amd64，Go 1.26.11。日志在 `D:\tmp\tgw-ow-build\out\check-v04-t504.log`（不入库）。
+
+### T505a · 固定快照、清单、补丁与自有桥接工程（2026-12-21，完成）
+
+**对应**：方案第 2 节；SC-501、SC-502、SC-509 的前置。
+
+**完成条件与证据**：「按方案第 2 节导入固定快照、清单、补丁和自有桥接工程，双 release 加 strip，锁定构建、自检、许可与哈希可复核」。最终命令见 [quickstart.md 第 2 节的回填](quickstart.md)。
+
+**源码**（提交 `9f2ef62`）。`third_party/openworker/`：
+
+| 路径 | 内容 |
+| --- | --- |
+| `upstream/harness/` | 上游提交 `5cc16c23c8dd9f196f26d341b825fac956fc9e7a` 的整个 `harness/`，1123 个文件、50.6 MB，未裁剪 |
+| `LICENSE` | 上游根许可（MIT），1066 字节 |
+| `manifest.json` | URL、提交、许可、每个文件的 SHA-256、补丁及其摘要、打补丁后三个文件的摘要。`treeDigest` = `779256068c0817084665596403d113077d9ef427c1cd308aafcbb5280a722b7a`（每行 `<摘要> *<相对路径>`，按路径排序） |
+| `patches/0001-tgw-single-attempt.patch` | 2607 字节，SHA-256 `83357623…654ab`，与 Phase 1 用的同一份 |
+| `licenses-supplement/` | 11 个没附许可文件的依赖的许可全文，来源在 [SOURCES.md](../../third_party/openworker/licenses-supplement/SOURCES.md) |
+
+**原文与上游逐字节相同的三重核对**：暂存区的 1123 个 blob 与上游提交 `git ls-tree` 的 blob 按内容（SHA-256）逐个比较，0 个不符；`manifest.json` 的 1123 个摘要与磁盘一致；`scripts/openworker-build.ps1 -VerifyOnly` 报「文件 1123 个，不符 0 个，多余 0 个；git 跟踪 1123 个文件」。
+
+**行尾的更正（本任务中犯过并改正的错）**。首次导入是在 `core.autocrlf=true` 的检出上 `git archive` 的，1116 个文本文件成了 CRLF。仓库的 `.gitattributes` 规定 `* text=auto eol=lf`，入库再检出会变回 LF——那样清单摘要对不上，`include_str!` 嵌进二进制的资源（`store-postgres/src/schema.sql`、`runtime/src/contracts/compaction.json` 等）也与构建时不同，产物哈希无法从仓库复核。改正：用 `git -c core.autocrlf=false archive` 重新导出，逐文件与 `git ls-tree` 的 blob 比对（1123 个全同），重写 `manifest.json`。从 CRLF 副本建出的 runner（37,405,696 字节，`bbbd90a3…`）作废，记录在此备查。**导出上游原文必须带 `-c core.autocrlf=false`**（已写进 [third_party/openworker/README.md](../../third_party/openworker/README.md) 与本机说明）。
+
+**桥接工程**（提交 `bd9c569`，`build.rs` 与版本解析在随后的提交里）：`tools/openworker-bridge/`，包名 `tgw-openworker`、版本 0.4.0。以相对路径引用 `third_party/openworker/build/harness/` 里的 `openworker-sdk` 与 `openworker-runtime`（合成副本，不入库）；自己的 `Cargo.lock` 已提交（364 个包）。本任务只实现[契约第 7 节](contracts/execution.md)的两个自检入口，受管进程协议由 T505 实现：
+
+| 入口 | 实测（发行包里的 `tgw-openworker.exe`） |
+| --- | --- |
+| `--version` | `{"protocol":1,"engineVersion":"0.1.0-beta.7","bridgeVersion":"0.4.0","capabilities":["application_callbacks"]}`，退出码 0 |
+| `--self-test` | `{"ok":true,"runner":"dcceb53c…1911"}`，退出码 0，用时 0.45 秒（真的启动 runner 做了一次握手后关闭） |
+| `--self-test`，同目录没有 runner | `{"ok":false,"runner":"","message":"找不到同目录的 runner …openworker-harness.exe：系统找不到指定的文件。 (os error 2)"}`，退出码 1 |
+| 不带参数、未知参数 | stderr 打印用法，退出码 2 |
+
+`engineVersion` 由 `build.rs` 在构建期从上游 workspace 清单的 `[workspace.package]` 读出、经 `rustc-env` 写进二进制——不手写常量，运行时也不依赖环境变量（第一版在运行时读 `TGW_SDK_VERSION`，TGW 启动自检时不设它，报成了 `unknown`；已改）。
+
+**构建**。命令是规格规定的 `cargo build --locked --release -j 1`，宿主追加 `--features tgw-single-attempt`，两个 target 目录分开（宿主与 runner 是两个 workspace，依赖闭包不同：锁文件里 361 个同名包中 100 个版本不同）。Rust `1.96.0-x86_64-pc-windows-gnu`，MinGW-w64 GCC 8.1.0，**未用低内存参数**（`codegen-units` 是默认值）。
+
+| 产物 | 大小 | SHA-256 | strip |
+| --- | --- | --- | --- |
+| `openworker-harness.exe`（runner） | 37,405,696 | `dcceb53c52b992c2c19258d65f2a53f8fcf6939097d17e017dd0aadb15421911` | 是（上游 `[profile.release]`） |
+| `tgw-openworker.exe`（宿主） | 32,303,104 | `cf5f7df6a23b57e606acb3c3df55a633c37912d0c272a1a6d23b94eb1416736d` | 是（工程自己的 `[profile.release]`） |
+
+合计 66.5 MB，与方案第 1 节「合计约 70 MB」的估算相符；runner 与 2026-12-18 实测记录的 37.4 MB 相同（当时的 29.2 MB 是低内存构建）。`dist/openworker-manifest.json`（UTF-8、无 BOM、LF、409 字节）记这两个摘要，已复核与文件一致。
+
+**哈希每次构建不同，不是字节级可复现**。同一份源码、同一条命令，runner 两次构建的摘要不同（`1c4479bf…` 对 `dcceb53c…`，大小相同）。原因是 GNU ld 默认在 PE 头写入真实链接时间戳（两次分别是 12:24 与 12:09 UTC）。用最小 C 程序复证：默认两次链接摘要不同，加 `-Wl,--no-insert-timestamp` 后相同。规格命令不含这个选项，本任务不改命令；**发行哈希以 `dist/openworker-manifest.json` 与上表为准**，复核办法是核对包内文件与清单的摘要（TGW 的自检正是这么做的），不是重新构建后比对。要做字节级可复现构建时，在 `openworker-build.ps1` 里给两个构建追加该链接选项并重验。
+
+**发布门禁**。`scripts/openworker-build.ps1` 在出 `dist/` 之前，用 `cargo metadata --locked --filter-platform x86_64-pc-windows-gnu --features tgw-single-attempt` 解析宿主的依赖图，要求 `openworker-runtime` 的特性集里有 `tgw-single-attempt`，否则拒绝生成发行清单（quickstart：「禁止把正式开关关闭的构建装入发布包」）。实测输出 `发布门禁：openworker-runtime 已启用 tgw-single-attempt`。特性只需在宿主打开：模型循环在宿主进程内运行（`Harness::builder().start()` → `Backend::embedded` → `Runtime::open_with_registry`），runner 只以 `direct-supervisor` 身份监管工具进程（`runtime/src/direct.rs`）。
+
+**测试**。
+
+| 验证 | 结果 |
+| --- | --- |
+| `cargo test --locked --release --features tgw-single-attempt`（宿主工程） | **11 项全过**：`clip_*` 3 项（500 字符截断按字符不按字节）、`protocol_and_capabilities_match_the_contract`、`runner_path_is_next_to_the_host`、`engine_version_is_compiled_in_from_the_sdk_manifest`、`version_from_normalizes_whitespace_and_missing`、`sdk_version::tests::*` 4 项 |
+| `TestV4DrillManagedRealPackage`（新增演练，真实 TGW 进程 + 真实发行包） | **通过**，11.29 秒：发现（自检 `ok`，版本、协议、能力与清单一致）、受管种类不在扫描结果里、登记不必带 `exePath`、重复登记 409、缺风险确认 422 且不留痕迹、启用成功且 Key 只绑主组、重启后仍启用、runner 被换后自检 `missing`、自检失败时启用 422 `managed_self_test_failed`、包修好后恢复 |
+| 反向验证 | 把清单里 runner 的摘要改成全 0 后，演练在第一步失败：「真实发行包的自检应 ok，实测 missing：openworker-harness.exe 的 SHA-256 与发行清单不符」；恢复后通过，两个摘要与文件一致 |
+| 发行包不在时 | 演练跳过（`没有发行包（缺 tgw-openworker.exe）；先运行 scripts/openworker-build.ps1。跳过`），其余演练照常 |
+
+`cargo test` 加 `--release` 并复用宿主的 target 目录：dev profile 要把整棵依赖树再编一遍（约 40 分钟、2 GB 磁盘），本机磁盘与内存都紧。`--locked` 与 `--features` 与规格一致。
+
+**许可**（`scripts/openworker-licenses.ps1`）。范围是真正链接进两个可执行文件的 crate：`cargo tree --locked --target x86_64-pc-windows-gnu`，runner 315 个包、宿主 305 个，去重后 423 个（含上游 workspace 的 9 个成员）。锁文件里其余包属于上游 workspace 的其他成员（桌面端、参考服务、示例），不进发行包。生成 `licenses/openworker/` 415 个许可文件（4.5 MB；上游 9 个成员共用一份 MIT 全文）并并入 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。许可分布（按 `Cargo.toml` 的 `license` 字段）：`MIT OR Apache-2.0` 198、`MIT` 75（含上游 9 个成员）、`Apache-2.0 OR MIT` 41、`Unicode-3.0` 29、`Apache-2.0` 14，其余 20 种共 66 个。
+
+11 个 crate 发布时没附许可文件：`agent-client-protocol`、`agent-client-protocol-derive`、`agent-client-protocol-schema`、`opentelemetry`、`opentelemetry-http`、`opentelemetry-otlp`、`opentelemetry-proto`、`opentelemetry_sdk`、`uuid-simd`、`vsimd`、`winapi-x86_64-pc-windows-gnu`。按各自 `Cargo.toml` 声明的许可，从对应上游仓库的提交取回全文（提交号取自 crate 的 `.cargo_vcs_info.json`；`winapi-x86_64-pc-windows-gnu` 没有这个文件，取仓库默认分支 HEAD 的许可文件）。
+
+**过程中的四次失败**（三次是构建环境的偶发问题，一次是设计缺陷，都已处理）：
+
+1. 两次 `os error 32`（`failed to remove …rcgu.o`、`dlltool: cannot delete ws2_32.dlls00041.o: Permission denied`）：防护服务短暂锁住新生成的目标文件。原样重试。
+2. 脚本里的变量名 `$host` 是 PowerShell 的只读自动变量，赋值报 `Cannot overwrite variable Host`。改名 `$hostBin`。
+3. 第一版 `--version` 在运行时读环境变量 `TGW_SDK_VERSION`，而 TGW 启动自检时不设它，报成 `engineVersion: "unknown"`。改为由 `build.rs` 在构建期从上游 workspace 清单读出版本写进二进制。
+4. 第一版脚本每次都整目录重写 `build/harness/`，cargo 据 mtime 把 `openworker-*` 全部重编并重新 LTO 链接，一次白费约 25 分钟。改为先在 `build/staging/` 合成、核对摘要，再逐文件同步，只写内容变了的文件（实测「写入 0 个，删除 0 个」）。
+
+**遗留**：
+
+- 受管进程协议（双向管道、进程树）与「单次生成、辅助请求许可、乱序」的桥接测试属于 T505、T505b。
+- 干净机器启动、冷启动耗时、并发内存属于 T512。
+- 仓库检查（本记录提交时的工作树，含发行包）：`scripts/check.ps1 -WithDrill` 全部通过——gofmt、vet、25 个 Go 包（含 `tests/drill` 1028.4 秒与 `tests/integration` 133.2 秒）、看板 lint/Prettier/21 个文件 150 项（98.1 秒）。
+
+**环境**：Windows Server 2022 Standard 10.0.20348 amd64，Rust `1.96.0 (ac68faa20 2026-05-25)`，cargo `1.96.0`，Go 1.26.11。证据位置（不入库）：`D:\tmp\tgw-ow-build\out\ow-release-build3.log`、`ow-runner-build.log`、`ow-host-build.log`、`ow-bridge-test.log`、`ow-licenses.log`、`drill-v4-managed.log`、`drill-v4-managed-neg.log`、`check-t505a.log`。
 
 ### T503 · SDK 事件与应用回调的关联门（2026-12-21，完成）
 

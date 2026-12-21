@@ -15,6 +15,10 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+// 与 build.rs 共用同一份「读上游 workspace 版本」的代码（cargo test 不跑 build.rs 的测试，所以在这里也引入）。
+#[path = "../build-support/sdk_version.rs"]
+mod sdk_version;
+
 /// 受管进程协议的版本（契约第 2 节的 v1）。
 const PROTOCOL: u32 = 1;
 
@@ -46,13 +50,13 @@ fn runner_path() -> PathBuf {
 }
 
 /// engineVersion 取自锁定的 SDK。宿主是独立工程，路径依赖的版本不在本包的 CARGO_PKG_VERSION 里，
-/// 所以由构建脚本从 cargo metadata（解析本工程的锁文件）读出，经 TGW_SDK_VERSION 传进来；
-/// 不手写常量，也不让宿主在运行时去读源码。缺这个变量说明不是按锁定方式构建的，如实报「未知」。
+/// 所以由 build.rs 在构建期从上游 workspace 清单的 [workspace.package] 读出、经 rustc-env 写进来
+///（环境变量 TGW_SDK_VERSION 只是编译期传递的通道，运行时不需要它：TGW 启动自检时不设环境变量）。
 fn engine_version() -> String {
-    version_from(std::env::var("TGW_SDK_VERSION").ok().as_deref())
+    version_from(Some(env!("TGW_SDK_VERSION")))
 }
 
-/// 纯函数：环境变量的取值 → 报告的版本。空串与缺省一样是「未知」。
+/// 纯函数：取值的规范化。空串与缺省一样是「未知」。
 fn version_from(value: Option<&str>) -> String {
     match value {
         Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
@@ -71,7 +75,7 @@ fn version() {
         "bridgeVersion": env!("CARGO_PKG_VERSION"),
         "capabilities": CAPABILITIES,
     }));
-    // 版本未知说明不是按锁定方式构建的：退出码非 0，TGW 的自检会按 failed 处理。
+    // 版本未知说明构建脚本没能读到上游版本：退出码非 0，TGW 的自检会按 failed 处理。
     if engine_version() == "unknown" {
         std::process::exit(1);
     }
@@ -190,11 +194,20 @@ mod tests {
     }
 
     #[test]
-    fn engine_version_reports_unknown_unless_the_build_supplied_it() {
-        // 不读进程环境：测试的结果不能取决于跑测试的那个 shell 里有没有设这个变量。
+    fn version_from_normalizes_whitespace_and_missing() {
         assert_eq!(version_from(None), "unknown");
         assert_eq!(version_from(Some("")), "unknown");
         assert_eq!(version_from(Some("   ")), "unknown");
         assert_eq!(version_from(Some(" 0.1.0-beta.7 ")), "0.1.0-beta.7");
+    }
+
+    #[test]
+    fn engine_version_is_compiled_in_from_the_sdk_manifest() {
+        // build.rs 从上游 workspace 清单读出的版本（third_party/openworker/build/harness/Cargo.toml）：
+        // 不是 unknown，形如 x.y.z 或带的预发布后缀。
+        let v = engine_version();
+        assert_ne!(v, "unknown", "构建期应读到了 openworker-sdk 的版本");
+        assert!(v.split('.').count() >= 3, "版本应至少三段：{v}");
+        assert!(v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+'), "版本字符不合法：{v}");
     }
 }
