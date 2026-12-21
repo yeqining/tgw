@@ -46,7 +46,7 @@
     "rejectedAuth": 0, "rejectedThreshold": 0, "cancelled": 0,
     "switched": 0, "inputTokens": 0, "outputTokens": 0
   },
-  "upstreams": {"serving": 0, "ejected": 0, "pinnedOff": 0, "needsManual": 0},
+  "upstreams": {"serving": 0, "partial": 0, "ejected": 0, "pinnedOff": 0, "needsManual": 0},
   "models": [
     {"groupId": 0, "modelName": "", "requests": 0, "success": 0, "failed": 0,
      "switched": 0, "inputTokens": 0, "outputTokens": 0}
@@ -63,6 +63,8 @@
 
 `stats/series` 返回 `[{bucketStart, requests, success, failed, switched}]`，其中 `failed` 统计 `failed`、`unavailable`、`midstream_failure` 三类结果；同桶内 `requests - success - failed` 为被拒绝、调用方取消或调用方错误的请求数。
 
+`upstreams` 按第 5 节 `runtime.effectiveState` 的取值计数：`serving`、`partial`（部分可用）、`ejected`、`pinnedOff`；`needsManual` 是其中需要人工处理的上游数，与 `needsManual` 数组的长度相同。
+
 ## 5. 上游
 
 | 方法与路径 | 说明 |
@@ -74,9 +76,9 @@
 | `GET /api/upstreams/{id}/delete-impact` | 删除前查询受影响的对外 Key |
 | `DELETE /api/upstreams/{id}?confirm=true` | 删除；不带 `confirm` 或仍有引用时拒绝 |
 | `POST /api/upstreams/{id}/pin` | 人工下架 |
-| `POST /api/upstreams/{id}/unpin` | 人工上架：解除人工下架，并把自动状态重置为在架、清零失败计数 |
-| `POST /api/upstreams/{id}/relist` | 对「需人工处理」的上游解除标记并上架 |
-| `POST /api/upstreams/{id}/probe` | 立即检测；同步返回探测结果 |
+| `POST /api/upstreams/{id}/unpin` | 人工上架：解除人工下架，并把上游级与全部模型的自动状态重置为在架、清零各计数 |
+| `POST /api/upstreams/{id}/relist` | 对「需人工处理」的上游解除标记并上架：上游级与全部模型的自动状态都重置为在架 |
+| `POST /api/upstreams/{id}/probe` | 立即检测：对该上游模型列表里的每个模型各探测一次，同步返回逐个模型的结果 |
 | `POST /api/upstreams/models` | 读取上游的模型列表，供「能提供的模型」下拉选择；只读，不写库、不改变上游状态、不记入调用记录 |
 | `PATCH /api/upstreams/{id}` 的 `quotaRules` | 自定义配额耗尽规则随上游整体替换：提交完整的规则数组；规则的 `id` 为空表示新增 |
 
@@ -90,10 +92,16 @@
   "quotaRules": [{"id": 1, "name": "", "matchStatus": 429, "matchBodyKeyword": "",
                   "cooldownMs": null, "enabled": true}],
   "runtime": {
-    "effectiveState": "serving|ejected|pinned_off", "reason": null, "since": null,
+    "effectiveState": "serving|partial|ejected|pinned_off", "reason": "", "since": null,
     "recoverAt": null, "backoffUntil": null, "consecutiveFailures": 0,
     "consecutiveEjections": 0, "inRecovery": false, "needsManual": false,
-    "lastRequestAt": null, "lastRequestOk": null, "lastRequestOutcome": null, "lastErrorHint": null
+    "lastRequestAt": null, "lastRequestOk": null, "lastRequestOutcome": null, "lastErrorHint": "",
+    "models": [
+      {"model": "model-a", "effectiveState": "serving|ejected|pinned_off", "reason": "",
+       "since": null, "recoverAt": null, "nextTrialAt": null, "backoffUntil": null,
+       "consecutiveFailures": 0, "consecutiveEjections": 0, "inRecovery": false,
+       "needsManual": false, "lastErrorHint": ""}
+    ]
   },
   "groups": [{"id": 1, "modelName": ""}],
   "thresholds": ["第 8 节的阈值对象，含用量"],
@@ -101,9 +109,27 @@
 }
 ```
 
-`runtime` 里的最近请求结果由真实调用与主动探测共同更新（规格 FR-062）：`lastRequestAt` 是该次请求的结束时刻，`lastRequestOk` 表示是否成功，`lastRequestOutcome` 是结果类别（取值同调用记录里每次尝试的 `outcome`）。调用方请求错误、调用方断开，以及因阈值达到上限而没有发出的请求不更新它。上游从未被请求过时三个字段都是 `null`。
+`runtime` 是上游级的汇总，`models` 逐个模型给出状态（2026-12-21 起健康判定按「上游 + 模型」进行，规格 FR-013、data-model.md 2.10 节）。
 
-新增上游的请求体：`name`、`baseUrl`、`protocol`、`credential`、`models` 必填，其余可选。修改时 `credential` 留空表示不修改；`connectTimeoutMs` 与 `responseTimeoutMs` 传 `0` 表示恢复全局默认。修改凭据或模型列表会清除 `needsManual` 并把该上游重新上架（Spec 状态迁移表）。`probe` 的响应：`{"ok": true, "status": 200, "durationMs": 0, "inputTokens": 0, "outputTokens": 0, "errorHint": null}`。
+- `effectiveState`：人工下架是 `pinned_off`；整个上游因凭据失效或阈值达到上限被下架是 `ejected`，此时 `reason`、`since`、`recoverAt` 是上游级的。否则由各模型的状态汇总：全部在架是 `serving`，部分在架是 `partial`，全部下架是 `ejected`（`reason` 取最早下架的模型的原因，各模型的原因见 `models`）。
+- `partial` 与按模型汇总的 `ejected`：`since`、`recoverAt` 取不可用模型里最早的；`consecutiveFailures`、`consecutiveEjections` 取各模型的最大值；`backoffUntil` 是在架模型里最早的退避截止时刻。
+- `inRecovery` 表示至少有一个模型处于恢复期；`needsManual` 表示上游级或至少一个模型需要人工处理。
+- `models` 覆盖上游模型列表里的每一个模型，顺序与列表一致。上游被人工下架或整个上游被下架时，每个模型的 `effectiveState` 与 `reason` 跟随上游级。
+- 模型级的 `nextTrialAt` 只在因配额耗尽下架时出现，是下一次放行试探的时刻；进程重启后到期的试探可以立即进行，此时为空。`lastErrorHint` 是该模型最近一次上游错误的一句话摘要。
+
+`runtime` 里的最近请求结果由真实调用与主动探测共同更新（规格 FR-062），统计范围是该上游的全部模型：`lastRequestAt` 是该次请求的结束时刻，`lastRequestOk` 表示是否成功，`lastRequestOutcome` 是结果类别（取值同调用记录里每次尝试的 `outcome`）。调用方请求错误、调用方断开，以及因阈值达到上限而没有发出的请求不更新它。上游从未被请求过时三个字段都是 `null`。
+
+新增上游的请求体：`name`、`baseUrl`、`protocol`、`credential`、`models` 必填，其余可选。修改时 `credential` 留空表示不修改；`connectTimeoutMs` 与 `responseTimeoutMs` 传 `0` 表示恢复全局默认。修改凭据或模型列表会清除 `needsManual` 并把该上游的全部模型重新上架（Spec 状态迁移表）。
+
+`probe` 的响应：
+
+```json
+{"ok": true, "status": 200, "durationMs": 0, "inputTokens": 0, "outputTokens": 0, "errorHint": "",
+ "results": [{"model": "model-a", "ok": true, "status": 200, "durationMs": 0,
+              "inputTokens": 0, "outputTokens": 0, "errorHint": ""}]}
+```
+
+`results` 按上游模型列表的顺序逐个模型给出结果。外层字段是汇总：`ok` 为真表示每个模型都成功；`status` 在全部成功时是 200，否则是第一个不成功的模型的状态码；`durationMs` 与两个 token 数是各模型之和；`errorHint` 是第一个不成功的模型的错误摘要。上游的阈值已达到上限时探测不会发出：外层与尚未检测的模型都是 `ok` 为假、`status` 为 429，`errorHint` 说明原因。
 
 `POST /api/upstreams/models` 的请求体：`baseUrl`、`protocol`、`credential`、`upstreamId` 都可选。新增上游时由表单给出 `baseUrl`、`protocol` 与 `credential`。编辑已有上游时给 `upstreamId`，接口地址、协议与凭据取已保存的值；表单里改过地址或协议时以表单为准，但此时**不会**把已保存的凭据发往新的地址，需要重新填写 `credential`。请求方法是 `GET /v1/models`（接口地址以版本段结尾时是 `/models`），鉴权头与转发推理请求时一致。响应：`{"models": ["glm-4.5-air", "glm-4.6"]}`，已去重并按字母顺序排序。读取失败返回 `422 invalid`，提示里说明上游返回的状态码或连接失败的原因，不含凭据明文；`upstreamId` 不存在返回 `404 not_found`。
 
@@ -135,6 +161,8 @@
 ```
 
 成员里 `upstreamModel` 不在该上游的模型列表里时返回 422。同一个上游可以作为多条成员出现（各用一个模型，FR-002）；两条成员的 `upstreamId` 与 `upstreamModel` 都相同时返回 422。因此看板不能只用 `upstreamId` 区分成员行。
+
+成员的 `effectiveState` 与 `reason` 按成员（上游 + 模型）给出：上游被人工下架，或整个上游因凭据失效、阈值达到上限被下架时，它的每条成员都是相应的状态与原因；否则是该模型自己的状态——`serving`，或 `ejected` 与该模型的下架原因（`failure`、`quota_exhausted`、`model_not_found`）。同一上游的两条成员因此可以一条在架、一条下架。
 
 ## 7. 对外 Key
 
@@ -204,7 +232,9 @@
 }
 ```
 
-探测也是一条调用记录：`isProbe` 为真，`keyId` 为空，`modelName` 是 `(探测) <上游名称>`（探测不属于任何 token group，这样它在统计与日志里不会和真正的模型混在一起），`attempts` 里是那一次探测请求。上游的阈值已达到上限时探测不会发出，`attempts` 为空、结果是 `rejected_threshold`。
+探测也是一条调用记录：`isProbe` 为真，`keyId` 为空，`modelName` 是 `(探测) <上游名称>/<模型>`（探测不属于任何 token group，这样它在统计与日志里不会和真正的模型混在一起；2026-12-21 起一次检测对每个模型各发一条，模型名写在里面），`attempts` 里是那一次探测请求。上游的阈值已达到上限时探测不会发出，`attempts` 为空、结果是 `rejected_threshold`。
+
+事件里针对单个模型的 `upstream_ejected` 与 `upstream_relisted`，`detail` 是 `{"model": "…"}`；针对整个上游的（凭据失效、阈值、人工上下架）`detail` 为空。`probe_finished` 每检测一个模型记一条，`detail` 是 `{"model": "…", "status": 200, "ok": true}`。
 
 响应与请求的正文不在任何接口里出现。
 
@@ -242,6 +272,8 @@
 
 其余设置保存后立即生效。各类超时不得小于 1000 毫秒；`logRetentionDays` 短于某条在用阈值的窗口长度时返回 422。
 
+`health.cooldownMaxMs` 除了是故障冷却的上限，也是配额试探间隔：因配额耗尽下架的模型每满这么久放行一次调用作为试探（规格 FR-020）。取值在下架时确定，之后改设置不影响已经在下架的模型。
+
 ## 11. 实时变更
 
 `GET /api/stream` 是一个事件流（`text/event-stream`），前端用 `EventSource` 订阅。
@@ -254,5 +286,5 @@
 | `config.changed` | `{"type": "upstream", "id": 1}` | 重新拉取对应资源 |
 | `ping` | 空 | 每 15 秒一次，保持连接 |
 
-`runtime.changed` 与 `config.changed` 在变化发生后立即发出；`calls.changed` 与 `thresholds.changed` 每秒合并发出一次，避免高峰时请求过多。
+`runtime.changed` 与 `config.changed` 在变化发生后立即发出；`calls.changed` 与 `thresholds.changed` 每秒合并发出一次，避免高峰时请求过多。到期的状态迁移（限流退避结束、故障冷却结束、配额或阈值下架到期）由服务端每秒主动推进，不依赖新请求；推进产生的变化同样发出 `runtime.changed`。
 连接建立后服务端先发一行 `retry: 2000`，并每 15 秒发一次 `ping`。从状态变化到事件发出在进程内完成，不落盘；前端收到后重新拉取数据。规格要求的变化在 5 秒内可见（Spec FR-049）由「事件推送 + 前端收到即拉取」保证，集成测试 `tests/integration/stream_test.go` 与端到端测试 `web/e2e/dashboard.spec.ts` 各验证一次。
