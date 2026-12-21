@@ -81,7 +81,7 @@
 
 ### 实测记录
 
-2026-12-16，00ieeccc-5gSRlX，Windows amd64，Go 1.26.11。运行 `go test -count=1 -v ./tests/integration -run '^TestAcceptance'`。以下是验收专项测试输出，完整覆盖边界见[验证清单](checklists/requirements.md)。
+2026-12-16，本机，Windows amd64，Go 1.26.11。运行 `go test -count=1 -v ./tests/integration -run '^TestAcceptance'`。以下是验收专项测试输出，完整覆盖边界见[验证清单](checklists/requirements.md)。
 
 ```text
 v4_acceptance_test.go:109: SC-302 / SC-304 agent 执行 2 次，重新交付后第 3 轮确认

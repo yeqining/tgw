@@ -40,7 +40,7 @@ describe('Token组页', () => {
     );
     const target = group({
       id: 7,
-      modelName: 'HIGH_M',
+      modelName: 'premium-model',
       members: ups.map((u, idx) => ({
         upstreamId: u.id,
         upstreamName: u.name,
@@ -56,7 +56,7 @@ describe('Token组页', () => {
 
     renderWith('/groups', <Groups />);
 
-    expect(await screen.findByRole('link', { name: 'HIGH_M' })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'premium-model' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: named('编辑') }));
 
     const drawer = await screen.findByRole('dialog');
@@ -89,7 +89,7 @@ describe('Token组页', () => {
       expect(patch).toHaveBeenCalledTimes(1);
     });
     expect(patch).toHaveBeenCalledWith(7, {
-      modelName: 'HIGH_M',
+      modelName: 'premium-model',
       note: '',
       members: [
         ...ups.map((u, idx) => ({
@@ -109,7 +109,7 @@ describe('Token组页', () => {
     ];
     const target = group({
       id: 9,
-      modelName: 'LOWER_M',
+      modelName: 'budget-model',
       members: [
         {
           upstreamId: 1,
@@ -135,7 +135,7 @@ describe('Token组页', () => {
 
     renderWith('/groups', <Groups />);
 
-    expect(await screen.findByRole('link', { name: 'LOWER_M' })).toBeInTheDocument();
+    expect(await screen.findByRole('link', { name: 'budget-model' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: named('编辑') }));
 
     const drawer = await screen.findByRole('dialog');
@@ -150,7 +150,7 @@ describe('Token组页', () => {
       expect(patch).toHaveBeenCalledTimes(1);
     });
     expect(patch).toHaveBeenCalledWith(9, {
-      modelName: 'LOWER_M',
+      modelName: 'budget-model',
       note: '',
       members: [
         { upstreamId: 1, upstreamModel: 'glm-5.4', weight: 1000 },
@@ -239,7 +239,7 @@ describe('Token组详情', () => {
   it('同一个上游有两个模型时，成员表显示两行、事件只按上游读取一次', async () => {
     const target = group({
       id: 11,
-      modelName: 'LOWER_M',
+      modelName: 'budget-model',
       members: [
         {
           upstreamId: 1,
