@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../api';
-import { T0, runtime, upstream } from '../../test/fixtures';
+import { T0, modelRuntime, runtime, upstream } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Upstreams from '../Upstreams';
 
@@ -293,5 +293,166 @@ describe('上游页', () => {
     fireEvent.click(within(modal).getByRole('button', { name: '仍然删除' }));
 
     await waitFor(() => expect(api.deleteUpstream).toHaveBeenCalledWith(1));
+  });
+
+  // 健康判定按「上游 + 模型」进行（规格 FR-013、FR-042）：下面的时间都相对当前时刻，
+  // 因为「约 N 分钟」这类文字是相对页面上的现在算的。
+  it('部分可用：一个模型因配额耗尽下架，另一个照常在架；逐个模型给出原因与时间', async () => {
+    const now = Date.now();
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([
+      upstream({
+        name: '中转站',
+        models: ['glm-5.4', 'MiniMax-M4'],
+        runtime: runtime({
+          effectiveState: 'partial',
+          since: now - 60_000,
+          recoverAt: now + 2 * 3_600_000,
+          models: [
+            modelRuntime({
+              model: 'glm-5.4',
+              effectiveState: 'ejected',
+              reason: 'quota_exhausted',
+              since: now - 60_000,
+              recoverAt: now + 2 * 3_600_000,
+              nextTrialAt: now + 10 * 60_000,
+              lastErrorHint: 'MiniMax 套餐额度用完',
+            }),
+            modelRuntime({ model: 'MiniMax-M4' }),
+          ],
+        }),
+      }),
+    ]);
+
+    renderWith('/upstreams', <Upstreams />);
+
+    expect(await screen.findByText('中转站')).toBeInTheDocument();
+    expect(screen.getByText('部分可用')).toBeInTheDocument();
+    expect(screen.queryByText(/下架 · /)).not.toBeInTheDocument();
+    // 状态下面标出不可用的模型与它的原因；在架的模型不标。
+    const glm = screen.getByText('glm-5.4');
+    expect(glm.nextElementSibling).toHaveTextContent('配额耗尽');
+    // 原因与恢复：开始时间、下一次试探、上游给出的重置时间。
+    // 耗时的文字按渲染时刻计算，差几毫秒时秒数会进位或借位，所以不核对具体的分秒。
+    expect(screen.getByText(/^自 .*约 .*分 .*秒开始试探；上游给出的重置时间 /)).toBeInTheDocument();
+    expect(screen.getByText('MiniMax 套餐额度用完')).toBeInTheDocument();
+  });
+
+  it('模型全部下架时上游显示下架，逐个模型列出各自的原因', async () => {
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([
+      upstream({
+        name: '全挂',
+        models: ['a', 'b'],
+        runtime: runtime({
+          effectiveState: 'ejected',
+          reason: 'failure',
+          since: T0,
+          recoverAt: T0 + 60_000,
+          needsManual: true,
+          models: [
+            modelRuntime({
+              model: 'a',
+              effectiveState: 'ejected',
+              reason: 'failure',
+              since: T0,
+              recoverAt: T0 + 60_000,
+            }),
+            modelRuntime({
+              model: 'b',
+              effectiveState: 'ejected',
+              reason: 'model_not_found',
+              since: T0 + 1000,
+              needsManual: true,
+            }),
+          ],
+        }),
+      }),
+    ]);
+
+    renderWith('/upstreams', <Upstreams />);
+
+    expect(await screen.findByText('全挂')).toBeInTheDocument();
+    expect(screen.getByText('下架 · 上游故障')).toBeInTheDocument();
+    expect(screen.getByText('需人工处理')).toBeInTheDocument();
+    // 两个模型的原因不同：不合并成一行，各自带模型名。
+    expect(screen.getByText('a：').closest('div')).toHaveTextContent(/自 .*等待试探$/);
+    expect(screen.getByText('b：').closest('div')).toHaveTextContent(/自 .*需人工处理后恢复$/);
+    expect(screen.getByText('模型不存在')).toBeInTheDocument();
+  });
+
+  it('整个上游因凭据失效被下架时，各模型的原因与时间相同，合并成一行', async () => {
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([
+      upstream({
+        models: ['a', 'b'],
+        runtime: runtime({
+          effectiveState: 'ejected',
+          reason: 'credential_invalid',
+          since: T0,
+          needsManual: true,
+          lastErrorHint: 'HTTP 401 Unauthorized',
+          models: [
+            modelRuntime({
+              model: 'a',
+              effectiveState: 'ejected',
+              reason: 'credential_invalid',
+              since: T0,
+              needsManual: true,
+            }),
+            modelRuntime({
+              model: 'b',
+              effectiveState: 'ejected',
+              reason: 'credential_invalid',
+              since: T0,
+              needsManual: true,
+            }),
+          ],
+        }),
+      }),
+    ]);
+
+    renderWith('/upstreams', <Upstreams />);
+
+    expect(await screen.findByText('下架 · 凭据失效')).toBeInTheDocument();
+    expect(screen.getByText(/^自 .*需人工处理后恢复$/)).toBeInTheDocument();
+    expect(screen.queryByText('a：')).not.toBeInTheDocument();
+  });
+
+  it('立即检测对每个模型各给一个结果（规格 FR-025）', async () => {
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([upstream({ name: '中转站', models: ['a', 'b'] })]);
+    vi.spyOn(api, 'probeUpstream').mockResolvedValue({
+      ok: false,
+      status: 404,
+      durationMs: 1500,
+      inputTokens: 199,
+      outputTokens: 1,
+      errorHint: 'model not found',
+      results: [
+        { model: 'a', ok: true, status: 200, durationMs: 957, inputTokens: 199, outputTokens: 1, errorHint: '' },
+        {
+          model: 'b',
+          ok: false,
+          status: 404,
+          durationMs: 500,
+          inputTokens: null,
+          outputTokens: null,
+          errorHint: 'model not found',
+        },
+      ],
+    });
+
+    renderWith('/upstreams', <Upstreams />);
+    fireEvent.click(await screen.findByRole('button', { name: '立即检测' }));
+
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('共 2 个模型，1 个检测成功')).toBeInTheDocument();
+    // Descriptions 也用表格排版，所以按模型名找到各自的行再核对。
+    const rowA = within(dialog).getByText('a').closest('tr');
+    const rowB = within(dialog).getByText('b').closest('tr');
+    if (!rowA || !rowB) throw new Error('检测结果的表格里没有两个模型的行');
+    expect(within(rowA).getByText('成功')).toBeInTheDocument();
+    expect(within(rowA).getByText('200')).toBeInTheDocument();
+    expect(within(rowA).getByText('199 / 1')).toBeInTheDocument();
+    expect(within(rowB).getByText('失败')).toBeInTheDocument();
+    expect(within(rowB).getByText('404')).toBeInTheDocument();
+    expect(within(rowB).getByText('model not found')).toBeInTheDocument();
   });
 });

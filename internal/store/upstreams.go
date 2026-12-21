@@ -228,6 +228,11 @@ func (s *Store) replaceModels(ctx context.Context, tx *sql.Tx, upstreamID int64,
 			return err
 		}
 	}
+	// 模型从列表里移除后，它按模型记的运行状态也不再需要（data-model.md 2.10 节）。
+	if _, err := tx.ExecContext(ctx, `DELETE FROM member_runtime WHERE upstream_id = ? AND model NOT IN
+		(SELECT model FROM upstream_models WHERE upstream_id = ?)`, upstreamID, upstreamID); err != nil {
+		return err
+	}
 	return nil
 }
 

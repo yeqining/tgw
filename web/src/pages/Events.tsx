@@ -75,6 +75,17 @@ function prettyDetail(detail: string): string {
   }
 }
 
+/** 事件针对单个模型时（2026-12-21 起健康判定按模型进行）detail 里有 model；对象一栏把它接在上游名称后面。 */
+function detailModel(detail: string): string {
+  if (!detail) return '';
+  try {
+    const model = JSON.parse(detail)?.model;
+    return typeof model === 'string' ? model : '';
+  } catch {
+    return '';
+  }
+}
+
 const COLUMNS: ColumnsType<EventItem> = [
   { title: '时间', dataIndex: 'at', key: 'at', width: 180, render: fmtTime },
   {
@@ -95,6 +106,11 @@ const COLUMNS: ColumnsType<EventItem> = [
           {OBJECT_TYPE_LABEL[row.objectType] ?? row.objectType}
         </Typography.Text>
         {row.objectName || (row.objectId > 0 ? `#${row.objectId}` : '')}
+        {detailModel(row.detail) && (
+          <Typography.Text type="secondary" style={{ marginLeft: 6 }}>
+            · {detailModel(row.detail)}
+          </Typography.Text>
+        )}
       </span>
     ),
   },

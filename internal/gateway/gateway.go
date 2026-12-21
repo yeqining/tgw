@@ -415,8 +415,9 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 			}
 		}
 
-		// 把结果告诉健康状态机：成功、失败、限流、配额耗尽都会迁移状态；调用方错误与断开不改变状态。
-		h.Health.Observe(up.ID, out.res)
+		// 把结果告诉健康状态机，记在这次调用所用的模型上：成功、失败、限流、配额耗尽都会迁移状态；
+		// 调用方错误与断开不改变状态。
+		h.Health.Observe(up.ID, cand.UpstreamModel, out.res)
 
 		if out.final {
 			call.Attempts, call.Converted = attempts, converted
@@ -489,7 +490,7 @@ func (h *Handler) chargeKeyTokens(snap *model.Snapshot, call *model.Call, known 
 }
 
 // pick 在组内可选的成员里选一个。exclude 的键是成员（上游 + 模型），与 routing.Candidate.Key 一致。
-// 健康状态按上游维护：同一上游的多条成员总是同进同出，所以这里只需要按上游问 Selectable。
+// 健康状态也按成员维护：同一个上游的多条成员各自在架或下架（规格 FR-013），所以按「上游 + 模型」问 Selectable。
 func (h *Handler) pick(snap *model.Snapshot, group *model.TokenGroup, inbound model.Protocol,
 	exclude map[string]bool, session string) (routing.Candidate, bool) {
 	sticky := int64(0)
@@ -506,7 +507,8 @@ func (h *Handler) pick(snap *model.Snapshot, group *model.TokenGroup, inbound mo
 		if up == nil {
 			continue
 		}
-		ok, share, _ := h.Health.Selectable(mem.UpstreamID)
+		// 健康状态按成员（上游 + 模型）判断：同一个上游可以一条成员在架、另一条下架（规格 FR-013）。
+		ok, share, _ := h.Health.Selectable(mem.UpstreamID, mem.UpstreamModel)
 		if !ok {
 			continue
 		}
@@ -520,22 +522,33 @@ func (h *Handler) pick(snap *model.Snapshot, group *model.TokenGroup, inbound mo
 	return routing.Pick(cands, inbound, nil, h.rnd)
 }
 
-// earliestRecovery 返回组内成员中最早的预计恢复时刻（冷却结束、退避结束或阈值重置），用于 503 的可重试提示。
+// earliestRecovery 返回组内成员中最早的「可能恢复」时刻，用于 503 的可重试提示：限流退避结束、故障冷却结束
+// （之后放行试探）、阈值窗口重置，或配额耗尽成员的下一次试探时刻（规格 FR-024）。需人工处理与人工下架的不计。
 func (h *Handler) earliestRecovery(group *model.TokenGroup) *int64 {
 	var best *int64
+	consider := func(at *int64) {
+		if at != nil && (best == nil || *at < *best) {
+			v := *at
+			best = &v
+		}
+	}
+	now := h.now()
 	for _, mem := range group.Members {
-		rt := h.Health.Get(mem.UpstreamID)
-		if rt == nil {
+		ms := h.Health.MemberStatus(mem.UpstreamID, mem.UpstreamModel)
+		if ms == nil {
 			continue
 		}
-		for _, at := range []*int64{rt.RecoverAt, rt.BackoffUntil} {
-			if at == nil {
-				continue
-			}
-			if best == nil || *at < *best {
-				v := *at
-				best = &v
-			}
+		if ms.State != model.StateEjected {
+			consider(ms.BackoffUntil)
+			continue
+		}
+		switch {
+		case ms.NextTrialAt != nil:
+			consider(ms.NextTrialAt)
+		case ms.Reason == model.ReasonQuota:
+			consider(&now) // 进程重启后没有下一次试探时刻，可以立即试探
+		case ms.Reason != model.ReasonModelMissing:
+			consider(ms.RecoverAt)
 		}
 	}
 	return best

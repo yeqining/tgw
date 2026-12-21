@@ -378,6 +378,12 @@ export default function Overview() {
             <Card size="small" title="上游状态" extra={<Link to="/upstreams">管理上游</Link>}>
               <div className="health-stats">
                 <Statistic title="在架" value={data?.upstreams.serving ?? '—'} valueStyle={{ color: '#07816b' }} />
+                {/* 部分可用：有模型下架、也有模型在架，可用的模型照常承接调用（规格 FR-013）。 */}
+                <Statistic
+                  title="部分可用"
+                  value={data?.upstreams.partial ?? '—'}
+                  valueStyle={{ color: data?.upstreams.partial ? '#d48806' : undefined }}
+                />
                 <Statistic
                   title="下架"
                   value={data?.upstreams.ejected ?? '—'}

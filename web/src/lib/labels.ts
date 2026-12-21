@@ -42,8 +42,10 @@ export const INBOUND_PROTOCOL_SHORT: Record<InboundProtocol, string> = {
   responses: 'OpenAI Responses',
 };
 
+/** 上游的服务状态。partial 是「部分可用」：只有部分模型在架（规格 FR-013）。 */
 export const STATE_LABEL: Record<EffectiveState, string> = {
   serving: '在架',
+  partial: '部分可用',
   ejected: '下架',
   pinned_off: '人工下架',
 };

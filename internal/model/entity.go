@@ -87,11 +87,13 @@ const (
 	AutoEjected AutoState = "ejected"
 )
 
-// EffectiveState 是对外可见的服务状态。
+// EffectiveState 是对外可见的服务状态。上游级多一种「部分可用」：它只有部分模型在架（规格 FR-013）。
+// 成员级只用 serving、ejected、pinned_off 三种。
 type EffectiveState string
 
 const (
 	StateServing   EffectiveState = "serving"
+	StatePartial   EffectiveState = "partial"
 	StateEjected   EffectiveState = "ejected"
 	StatePinnedOff EffectiveState = "pinned_off"
 )
@@ -245,10 +247,28 @@ type ThresholdView struct {
 	Usage     ThresholdUsage `json:"usage"`
 }
 
-// UpstreamRuntime 是上游运行状态的快照。
+// UpstreamRuntime 是上游级运行状态的快照：人工下架、整个上游的下架（凭据失效、阈值达到上限）与最近请求结果。
+// 故障、配额耗尽、瞬时限流、模型不存在都按「上游 + 模型」记在 MemberRuntime 里（data-model.md 2.10 节）。
 type UpstreamRuntime struct {
+	UpstreamID  int64       `json:"-"`
+	PinnedOff   bool        `json:"pinnedOff"`
+	AutoState   AutoState   `json:"autoState"`
+	EjectReason EjectReason `json:"ejectReason"`
+	EjectedAt   *int64      `json:"ejectedAt"`
+	RecoverAt   *int64      `json:"recoverAt"`
+	NeedsManual bool        `json:"needsManual"`
+	// 最近一次发往该上游（任一模型）并得到结果的请求（真实调用与主动探测都算，规格 FR-062）。
+	LastRequestAt      *int64         `json:"lastRequestAt"`
+	LastRequestOK      *bool          `json:"lastRequestOk"`
+	LastRequestOutcome AttemptOutcome `json:"lastRequestOutcome"`
+	LastErrorHint      string         `json:"lastErrorHint"`
+}
+
+// MemberRuntime 是成员（上游 + 上游模型）运行状态的快照。字段含义与 2026-12-21 之前 UpstreamRuntime 里的同名字段一致，
+// 只是计数与下架都只针对这一个模型。
+type MemberRuntime struct {
 	UpstreamID           int64       `json:"-"`
-	PinnedOff            bool        `json:"pinnedOff"`
+	Model                string      `json:"model"`
 	AutoState            AutoState   `json:"autoState"`
 	EjectReason          EjectReason `json:"ejectReason"`
 	EjectedAt            *int64      `json:"ejectedAt"`
@@ -260,22 +280,7 @@ type UpstreamRuntime struct {
 	BackoffUntil         *int64      `json:"backoffUntil"`
 	BackoffStreak        int         `json:"backoffStreak"`
 	NeedsManual          bool        `json:"needsManual"`
-	// 最近一次发往该上游并得到结果的请求（真实调用与主动探测都算，规格 FR-062）。
-	LastRequestAt      *int64         `json:"lastRequestAt"`
-	LastRequestOK      *bool          `json:"lastRequestOk"`
-	LastRequestOutcome AttemptOutcome `json:"lastRequestOutcome"`
-	LastErrorHint      string         `json:"lastErrorHint"`
-}
-
-// Effective 返回此刻对外可见的服务状态。
-func (r *UpstreamRuntime) Effective(now int64) EffectiveState {
-	if r.PinnedOff {
-		return StatePinnedOff
-	}
-	if r.AutoState == AutoEjected {
-		return StateEjected
-	}
-	return StateServing
+	LastErrorHint        string      `json:"lastErrorHint"`
 }
 
 // Attempt 是一次调用里对某个上游的一次尝试。

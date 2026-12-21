@@ -13,6 +13,12 @@ describe('StateTag：上游的服务状态', () => {
     expect(screen.getByText('在架 · 恢复期')).toBeInTheDocument();
   });
 
+  it('部分可用：有模型下架、也有模型在架（规格 FR-013），不显示某个模型的下架原因', () => {
+    render(<StateTag state="partial" reason="quota_exhausted" />);
+    expect(screen.getByText('部分可用')).toBeInTheDocument();
+    expect(screen.queryByText(/下架 · /)).not.toBeInTheDocument();
+  });
+
   it('自动下架时带原因（规格 FR-050：每个状态都带原因）', () => {
     const { rerender } = render(<StateTag state="ejected" reason="quota_exhausted" />);
     expect(screen.getByText('下架 · 配额耗尽')).toBeInTheDocument();

@@ -243,8 +243,9 @@ func groupIDByName(e *Env, modelName string) int64 {
 
 // TestUS1SameUpstreamMultipleMembers 对应 User Story 1 场景 8（规格 FR-002）：同一个上游可以作为多条成员
 // 加入同一个 token group，每条成员用它的一个模型；上游与模型都相同的成员被拒绝。
-// 选路以成员为单位：一条成员失败后，同上游的另一条成员仍然可以承接这次调用；
-// 而健康状态按上游共享，下架时同上游的所有成员一起下架。
+// 选路以成员为单位：一条成员失败后，同上游的另一条成员仍然可以承接这次调用。
+// 健康判定也按成员进行（2026-12-21 修订，规格 FR-013、FR-016）：一个模型连续失败被下架时，同上游的另一个模型照常在架，
+// 上游显示「部分可用」。
 func TestUS1SameUpstreamMultipleMembers(t *testing.T) {
 	e := New(t)
 	const good, bad = "vendor-good", "vendor-bad"
@@ -334,7 +335,7 @@ func TestUS1SameUpstreamMultipleMembers(t *testing.T) {
 
 	// 选路以成员为单位：一次调用先选中 bad（500），改投的成员可以是同一个上游的 good，调用成功。
 	// 这两次尝试都记在同一个上游上——这正是「排除的单位是成员而不是上游」的证据。
-	// 上游连续 3 次失败就会下架，所以这种排列只在前几次调用里出现；选路是随机的，用 until 等它出现。
+	// bad 这个模型连续失败 3 次就会下架，所以这种排列只在它下架之前出现；选路是随机的，用 until 等它出现。
 	call := func() Resp {
 		return e.Raw(http.MethodPost, "/v1/chat/completions", key, e.json(map[string]any{"model": "multi", "max_tokens": 32,
 			"messages": []map[string]string{{"role": "user", "content": "hi"}}}), nil)
@@ -353,26 +354,100 @@ func TestUS1SameUpstreamMultipleMembers(t *testing.T) {
 		t.Errorf("两次尝试应分别用 bad 与 good 模型：得到 %v", last2)
 	}
 
-	// 健康状态按上游共享：bad 连续失败 3 次后，这个上游（连同 good 成员）一起下架，流量落到 spare。
-	e.until("vendor 因连续失败被下架", 400, func() bool {
-		e.wants(call(), http.StatusOK, "vendor 下架之前的调用")
-		return e.Runtime(uv).AutoState == model.AutoEjected
+	// 健康判定按「上游 + 模型」进行（规格 FR-013、FR-016，User Story 2 场景 16）：bad 连续失败 3 次后只有 bad 下架，
+	// good 照常在架，上游显示「部分可用」，调用仍然成功。
+	e.until("vendor 的 bad 模型因连续失败被下架", 400, func() bool {
+		e.wants(call(), http.StatusOK, "bad 下架之前的调用")
+		return e.Health.MemberStatus(uv, bad).State == model.StateEjected
 	})
-	if rt := e.Runtime(uv); rt.EjectReason != model.ReasonFailure {
-		t.Errorf("vendor 应因故障下架：%+v", rt)
+	if rt := e.Health.Member(uv, bad); rt == nil || rt.EjectReason != model.ReasonFailure || rt.ConsecutiveEjections != 1 {
+		t.Errorf("bad 应因故障下架：%+v", rt)
 	}
-	// 下架后不再有任何请求发到这个地址；调用由 spare 承接。
-	mu.Lock()
-	before := len(seen)
-	mu.Unlock()
-	for i := 0; i < 10; i++ {
-		e.wants(e.Chat(key, "multi", false), http.StatusOK, "vendor 下架期间的调用")
+	if rt := e.Health.Member(uv, good); rt != nil && rt.AutoState == model.AutoEjected {
+		t.Errorf("good 不应随 bad 一起下架：%+v", rt)
 	}
-	mu.Lock()
-	after := len(seen)
-	mu.Unlock()
-	if after != before {
-		t.Errorf("上游下架期间它的所有成员都不应再被请求：之前 %d 次，之后 %d 次", before, after)
+	// 上游页：服务状态是「部分可用」，逐个模型给出状态与原因。
+	type memberRuntime struct {
+		Model          string `json:"model"`
+		EffectiveState string `json:"effectiveState"`
+		Reason         string `json:"reason"`
+	}
+	var list []struct {
+		ID      int64 `json:"id"`
+		Runtime struct {
+			EffectiveState string          `json:"effectiveState"`
+			Reason         string          `json:"reason"`
+			Models         []memberRuntime `json:"models"`
+		} `json:"runtime"`
+	}
+	r = e.API(http.MethodGet, "/api/upstreams", nil)
+	e.wants(r, http.StatusOK, "读取上游")
+	e.decode(r, &list)
+	found := false
+	for _, u := range list {
+		if u.ID != uv {
+			continue
+		}
+		found = true
+		if u.Runtime.EffectiveState != "partial" || u.Runtime.Reason != "" || len(u.Runtime.Models) != 2 {
+			t.Errorf("vendor 应显示为部分可用：%+v", u.Runtime)
+		}
+		for _, m := range u.Runtime.Models {
+			want := "serving"
+			if m.Model == bad {
+				want = "ejected"
+			}
+			if m.EffectiveState != want {
+				t.Errorf("模型 %s 的状态应为 %s，得到 %+v", m.Model, want, m)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("上游列表里没有 vendor")
+	}
+	// token group 详情：同一上游的两条成员一条在架、一条下架。
+	type memberState struct {
+		UpstreamModel  string `json:"upstreamModel"`
+		EffectiveState string `json:"effectiveState"`
+		Reason         string `json:"reason"`
+	}
+	var group struct {
+		Members []memberState `json:"members"`
+	}
+	r = e.API(http.MethodGet, idPath("/api/groups/", g, ""), nil)
+	e.wants(r, http.StatusOK, "读取 token group")
+	e.decode(r, &group)
+	for _, m := range group.Members {
+		switch m.UpstreamModel {
+		case bad:
+			if m.EffectiveState != "ejected" || m.Reason != "failure" {
+				t.Errorf("成员 bad 应是已下架：%+v", m)
+			}
+		case good, modelFake:
+			if m.EffectiveState != "serving" {
+				t.Errorf("成员 %s 应在架：%+v", m.UpstreamModel, m)
+			}
+		}
+	}
+	// 下架后不再有请求用 bad 模型；good 仍在承接调用（与 spare 分摊），所以这个地址还是会收到请求。
+	count := func() (nBad, nAll int, last string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, m := range seen {
+			if m == bad {
+				nBad++
+			}
+		}
+		return nBad, len(seen), seen[len(seen)-1]
+	}
+	badBefore, allBefore, _ := count()
+	e.until("good 在 bad 下架之后仍承接调用", 100, func() bool {
+		e.wants(call(), http.StatusOK, "bad 下架期间的调用")
+		_, all, last := count()
+		return all > allBefore && last == good
+	})
+	if badAfter, _, _ := count(); badAfter != badBefore {
+		t.Errorf("bad 下架后不应再有请求用 bad 模型：之前 %d 次，之后 %d 次", badBefore, badAfter)
 	}
 	// 尝试上限按成员计：同一个上游出现在两条成员里，最多仍然只尝试 3 次（规格 FR-023）。
 	for _, c := range e.Calls() {

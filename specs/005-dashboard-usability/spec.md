@@ -22,7 +22,7 @@
 
 ## 实测记录
 
-2026-12-16，00ieeccc-5gSRlX，Windows amd64。`scripts/check.ps1 -WithDrill` 通过，20 个组件测试文件共 137 项通过。`scripts/build.ps1 -Output build/tgw-preview.exe` 后在 web 下指定 TGW_BIN 和 TGW_E2E_CHANNEL=msedge，运行 `npm run test:e2e`，7 项通过（2.5 分钟）。
+2026-12-16，本机，Windows amd64。`scripts/check.ps1 -WithDrill` 通过，20 个组件测试文件共 137 项通过。`scripts/build.ps1 -Output build/tgw-preview.exe` 后在 web 下指定 TGW_BIN 和 TGW_E2E_CHANNEL=msedge，运行 `npm run test:e2e`，7 项通过（2.5 分钟）。
 
 [入口回归](../../web/e2e/views.spec.ts)在 1440 与 390 像素宽度下对 11 个入口检查页标题、实时连接、页面宽度和脚本错误，并从窄屏抽屉进入任务页。独立流程另覆盖 Token组详情、项目工作台、任务详情和人工确认。该检查允许表格和八列看板在局部滚动。
 

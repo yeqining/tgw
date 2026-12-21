@@ -51,10 +51,11 @@ func (a *API) groupView(ctx context.Context, snap *model.Snapshot, g *model.Toke
 		if u := snap.Upstreams[m.UpstreamID]; u != nil {
 			mv.UpstreamName = u.Name
 		}
-		if rt := a.Health.Get(m.UpstreamID); rt != nil {
-			mv.EffectiveState = rt.Effective(a.Clock.Now())
+		// 成员的状态按「上游 + 模型」给出：同一上游的两条成员可以一条在架、一条下架（规格 FR-013）。
+		if ms := a.Health.MemberStatus(m.UpstreamID, m.UpstreamModel); ms != nil {
+			mv.EffectiveState = ms.State
 			if mv.EffectiveState == model.StateEjected {
-				mv.Reason = string(rt.EjectReason)
+				mv.Reason = string(ms.Reason)
 			}
 		}
 		v.Members = append(v.Members, mv)
@@ -79,7 +80,7 @@ func (a *API) listGroups(w http.ResponseWriter, r *http.Request) {
 	selectableOnly := r.URL.Query().Get("selectable") == "true"
 	for _, g := range sortedGroups(snap) {
 		if selectableOnly && !slices.ContainsFunc(g.Members, func(m model.GroupMember) bool {
-			ok, _, _ := a.Health.Selectable(m.UpstreamID)
+			ok, _, _ := a.Health.Selectable(m.UpstreamID, m.UpstreamModel)
 			return ok
 		}) {
 			continue

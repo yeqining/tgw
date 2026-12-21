@@ -339,6 +339,62 @@
 
 ---
 
+## 增量任务：按模型判定健康状态、部分可用、配额试探与逐模型检测（FR-013 到 FR-020、FR-025、FR-033、FR-042、FR-049，2026-12-21）
+
+按「规格先于实现」追加。起因是一次实测：一个聚合多家厂商的中转地址上，某个模型的真实调用收到 429「MiniMax 套餐资源限制或额度用完（2056 / 2067）」，
+整个上游被下架到上游给的重置时间（其中一个长达两天多），同一地址上额度相互独立的其他模型一起停用，所在 token group 因此没有任何成员；
+小请求的「立即检测」成功了，上游却不上架（当时规格只允许检测成功让「冷却结束的故障成员」上架）。
+另外两点也在这次实测里暴露：上游给的重置时间不可靠（同一个上游曾「到点上架、下一个请求又 429」循环 80 多次，也有在重置时间之前就恢复的）；
+到期的迁移只在选路、检测或改配置时才被触发，没有流量时看板一直停在旧状态（重置时间过了 94 秒，库里的状态仍是 `ejected`）。
+
+使用者确认的四项决定（2026-12-21）：一次做完，不分两步；故障也只按模型计，整个上游下架只发生在它的模型全部下架时；
+「立即检测」一次检测全部模型；不暂停等待切换模型。规格修订见 spec.md、data-model.md 2.5/2.10/3.1/3.2、contracts/dashboard-api.md 第 4/5/6/9/10/11 节、
+contracts/gateway-api.md 4.3，来龙去脉在 plan.md「2026-12-21 的修订」。
+
+- [X] T103 规格：上述各处回写，并新增「部分可用」状态与配额试探间隔（取 `health.cooldownMaxMs`，不新增设置项）
+- [X] T104 迁移 `internal/store/migrations/009_member_runtime.sql`：新表 `member_runtime`（主键是上游与模型）；把升级前按上游记的下架、限流退避与恢复期分摊到该上游的每一个模型，上游级只留凭据失效与阈值下架。v0.4 分支已有同编号的 `009_openworker_kind.sql`，迁移按文件名登记，两者不冲突；本迁移的测试文件名带 `member`，避免与 v0.4 的 `migrate009_test.go` 同名
+- [X] T105 模型与存储：`model.MemberRuntime`、`model.StatePartial`；`model.UpstreamRuntime` 只留上游级字段；`internal/store/runtime.go` 读写两级快照；模型从上游的模型列表里移除时删除它的运行状态
+- [X] T106 健康状态机 `internal/health`：成员级状态机（故障、限流退避、配额耗尽、模型不存在、恢复期）与上游级状态机（人工下架、凭据失效、阈值）；配额耗尽下架后每满一个试探间隔放行一次试探，重复的配额耗尽信号不改写下架开始时间、不重复记事件；检测成功使已下架的模型立即上架；`Status`/`Statuses`/`MemberStatus` 汇总出在架、部分可用、下架；`RefreshAll` 与 `RunRefreshLoop` 主动推进到期的迁移
+- [X] T107 网关：结果记在该次调用所用模型的成员上；选路按「上游 + 模型」判断；503 的可重试提示把各成员的下一次试探时刻计算在内
+- [X] T108 探测：立即检测对模型列表里的每个模型各发一次请求，逐个模型给出结果；巡检只探测等待试探的成员；调用记录的模型名写成 `(探测) <上游>/<模型>`，事件写明模型
+- [X] T109 看板接口：上游的 `runtime` 增加 `models` 与 `partial` 状态；`probe` 的响应增加 `results`；总览增加 `partial` 并修正 `upstreams.needsManual` 从不计数的问题；token group 成员的状态按成员给出；`cmd/tgw/main.go` 启动时加载成员运行状态，并启动每秒一次的到期推进
+- [X] T110 看板：上游页的状态列与「原因与恢复」列逐个模型给出；检测弹窗逐个模型列出结果；总览增加「部分可用」；事件视图在对象后面写明模型；Token组表单的说明改为按模型判断
+- [X] T111 测试：健康状态机的单元测试按模型重写并新增用例；迁移测试；集成测试覆盖部分可用、逐模型检测、配额试探、检测上架、到期推进；端到端演练验证真实进程里的定时推进与逐模型检测；`scripts/check.ps1 -WithDrill` 与看板 e2e 的验证记录
+
+**Checkpoint**: 一个中转地址上的多个模型各自上下架：某个模型报配额耗尽时上游显示「部分可用」，调用继续由其他模型承接；对它点「立即检测」，恢复正常的模型立即上架；没有任何流量时，到期的状态也会自己变回「在架」
+
+**验证记录（2026-12-21）**
+
+环境：Windows Server 2022 虚拟机、Go 1.26.11。在 v0.3 的独立工作树里执行（主工作区当时停在 v0.4 分支，有未提交的改动）。
+
+- `scripts/check.ps1`：gofmt、go vet、go test（含 `tests/integration`）、看板 lint、Prettier 全部通过；`vitest` 21 个文件 150 个用例通过。
+- 端到端演练：`go test -count=1 -timeout 20m -v ./tests/drill`，`ok tgw/tests/drill 663.496s`，27 个通过、3 个跳过（需要真实额度与 `TGW_T163_*` 的三个）。
+  - 新增 `TestS2QuotaResetsWithoutTraffic`：配额耗尽下架后 8 秒（演练把冷却上限定为 8 秒）放行一次试探，上游仍返回 429，保持下架、开始时间不变、下一次试探推后；
+    上游给的重置时间过后 **511 毫秒**，期间没有任何请求，进程里每秒一次的定时推进让上游重新上架并记了「窗口已重置」的事件（规格 FR-049、SC-006）。
+  - 新增 `TestS8ProbeCoversEveryModel`：对有两个模型的上游点一次立即检测，向上游发 2 次请求，结果与调用记录各 2 条。
+  - 原有成功标准复测：SC-001 四类失败合计 200 个样本成功率 100.00%；SC-002 A 下架后 20 次调用全部成功、A 的请求数保持 6；
+    SC-003 冷却结束到 A 第一次成功承接 51.0906ms、恢复期间 13 次调用失败 0 次；SC-009 首字节 P95 增加 13.8504ms（上限 100 毫秒）；
+    SC-011 全部成员下架时 9.6 毫秒内收到 503。
+  - 第一次整轮运行里 `TestV3DrillDefaultLayoutMigrationAndRestart`（SC-204）失败过一次：代理会话的 `TEMP` 是 8.3 短路径，
+    这个用例拿它与网关报告的完整路径比较。与本次改动无关；把 `TEMP`、`TMP` 改成完整路径后通过。上面记录的是改过之后的那一轮。
+- 看板 e2e：`scripts/build.ps1` 构建之后，`web` 下 `TGW_E2E_CHANNEL=msedge npm run test:e2e`，7 个用例通过（1.5 分钟）。
+  `dashboard.spec.ts` 的「上游恢复后重新上架」一步改为同时核对弹窗里逐个模型的那一行（弹窗里现在有汇总与明细两处「成功」）。
+- 单元与集成测试：
+  - `internal/health` 共 14 个用例：原有 9 个按模型重写（`health_test.go`、`health_manual_test.go`），
+    新增 `TestFailuresAndStatesArePerModel`、`TestQuotaTrialBeforeReset`、`TestProbeSuccessRelistsImmediately`、
+    `TestRefreshAllAdvancesWithoutTraffic`、`TestStatusFollowsUpstreamLevel`（`health_member_test.go`）。测试抓到过一个缺陷：
+    最初的 `Selectable` 没有判断故障成员的冷却是否已到，冷却期内也会被当成试探放行，已修正并由 `TestEjectAfterConsecutiveFailures` 守住。
+  - `internal/store`：`TestMigration009SpreadsRuntimeToMembers`（从 008 的库升级后各模型的状态）、`TestRuntimeAndSnapshot`（两级快照的读写、移除模型时删除状态）。
+  - `tests/integration`：新增 `per_model_test.go` 的 `TestPerModelProbeCoversEveryModel`、`TestPerModelProbeSuccessRelistsQuotaEjectedModel`、
+    `TestPerModelQuotaTrialWithRealTraffic`、`TestTimeBasedTransitionsWithoutTraffic`；`TestUS1SameUpstreamMultipleMembers` 原先断言
+    「一个模型连续失败后整个上游一起下架」，改为断言「只有出问题的模型下架、上游显示部分可用、调用仍由另一个模型承接」。
+  - 看板：`upstreams.test.tsx` 新增 4 个用例，`events.test.tsx`、`StateTag.test.tsx` 各新增 1 个。
+- 迁移预演：对使用者运行中的库用 SQLite 的备份接口取一份只读快照，在副本上执行 `009_member_runtime.sql`：每个上游的每个模型各得一行，
+  因配额耗尽下架的上游，它的模型带着原来的开始时间与重置时间进入成员表，在架上游的模型保持恢复期，上游级的旧列清空；
+  `PRAGMA integrity_check` 为 ok。副本随后删除，运行中的库没有被写入。
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies

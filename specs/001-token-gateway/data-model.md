@@ -83,7 +83,7 @@ group_members：
 
 主键为 `(token_group_id, upstream_id, upstream_model)`：同一个上游可以在一个组里出现多次，每条成员用它的一个模型；上游与模型都相同的两条成员没有意义，由主键拒绝。
 
-健康状态与阈值按上游维护（2.10 节），不按成员区分：同一上游的多条成员总是同进同出。选路以成员为单位（上游 + 模型）；一次调用里失败的成员不再被选中，同一次调用里也不会把同一个成员选两次（FR-003、FR-023 的「3 个不同成员」按成员计）。
+阈值用量按上游维护（2.7 节），健康判定按成员维护（2.10 节的 `member_runtime`，上游 + 模型）：同一上游的多条成员各自计数、各自上下架，只有人工下架、凭据失效与阈值下架作用于整个上游（2026-12-21 修订，此前健康状态也按上游共享）。选路以成员为单位（上游 + 模型）；一次调用里失败的成员不再被选中，同一次调用里也不会把同一个成员选两次（FR-003、FR-023 的「3 个不同成员」按成员计）。
 
 ### 2.6 issued_keys 与 key_groups（对外 Key）
 
@@ -144,31 +144,52 @@ key_groups：`(key_id, token_group_id)` 联合主键，两列都是外键并级�
 
 主键 `(request_id, threshold_id)`，索引 `(threshold_id, charged_at)`。一个调用对一条阈值最多一行，用来保证「只计一次」；requests 阈值滑动窗口的已用量等于窗口内未退还的行数，tokens 阈值滑动窗口的已用量等于窗口内未退还行的 `tokens` 之和。调用记录按保留期清理时一并删除。
 
-### 2.10 upstream_runtime（上游运行状态快照）
+### 2.10 upstream_runtime 与 member_runtime（运行状态快照）
 
-健康状态主要在内存里维护，这张表是落盘的快照，每次状态迁移时写入，进程重启时据此恢复。
+健康状态主要在内存里维护，这两张表是落盘的快照，每次状态迁移时写入，进程重启时据此恢复。2026-12-21 起健康判定按成员（上游 + 模型）进行：`upstream_runtime` 只留上游级的状态，按模型的状态在 `member_runtime` 里（迁移 `009_member_runtime.sql`）。
+
+upstream_runtime（上游级）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | upstream_id | INTEGER PK | 外键 → upstreams，级联删除 |
-| pinned_off | INTEGER | 1 表示人工下架，与自动判定无关 |
-| auto_state | TEXT | `serving` 或 `ejected` |
-| eject_reason | TEXT | 可空；`failure`、`quota_exhausted`、`threshold`、`credential_invalid`、`model_not_found` |
+| pinned_off | INTEGER | 1 表示人工下架，与自动判定无关；作用于整个上游 |
+| auto_state | TEXT | `serving` 或 `ejected`；`ejected` 只用于整个上游的下架（凭据失效、阈值达到上限） |
+| eject_reason | TEXT | 可空；`threshold` 或 `credential_invalid` |
 | ejected_at | INTEGER | 本次下架的开始时刻 |
-| recover_at | INTEGER | 可空；预计恢复时刻（冷却结束、上游重置时间或窗口重置） |
-| consecutive_failures | INTEGER | 连续失败信号数，成功即清零 |
-| consecutive_ejections | INTEGER | 连续下架次数，决定冷却时长 |
-| in_recovery | INTEGER | 1 表示处于恢复期（份额降低） |
-| recovery_successes | INTEGER | 恢期内连续成功次数 |
-| backoff_until | INTEGER | 可空；限流退避截止时刻 |
-| backoff_streak | INTEGER | 连续进入退避的次数 |
-| needs_manual | INTEGER | 1 表示不参与自动恢复 |
-| last_request_at | INTEGER | 最近一次发往该上游并得到结果的请求的结束时刻（FR-062） |
+| recover_at | INTEGER | 可空；阈值下架时是窗口重置时刻 |
+| needs_manual | INTEGER | 1 表示不参与自动恢复（凭据失效） |
+| last_request_at | INTEGER | 最近一次发往该上游（任一模型）并得到结果的请求的结束时刻（FR-062） |
 | last_request_ok | INTEGER | 该次请求是否成功（2xx 且完整结束） |
 | last_request_outcome | TEXT | 该次请求的结果类别，取值同 `call_attempts.outcome`；人工下架期间或探测被阈值挡下时不会有新值 |
 | last_error_hint | TEXT | 最近一次上游错误的一句话摘要，已脱敏，用于看板 |
 
-对外可见的服务状态由这张表推导：`pinned_off = 1` 是「人工下架」；否则 `auto_state` 即「在架」或「下架」；`backoff_until` 晚于当前时刻时在架成员带「限流退避中」标记。
+`consecutive_failures`、`consecutive_ejections`、`in_recovery`、`recovery_successes`、`backoff_until`、`backoff_streak` 这六列在迁移 009 之后不再读写：它们表达的状态搬到了 `member_runtime`。旧列留在表里只为回溯，与 `last_probe_*` 同样处理。
+
+member_runtime（成员级，一行是一个「上游 + 模型」）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| upstream_id | INTEGER PK 的一部分 | 外键 → upstreams，级联删除 |
+| model | TEXT PK 的一部分 | 上游模型名；必须是该上游 `upstream_models` 中已有的模型 |
+| auto_state | TEXT | `serving` 或 `ejected` |
+| eject_reason | TEXT | 可空；`failure`、`quota_exhausted`、`model_not_found` |
+| ejected_at | INTEGER | 本次下架的开始时刻。已因配额耗尽下架时再次收到配额耗尽信号，这一列不变 |
+| recover_at | INTEGER | 可空；预计恢复时刻（冷却结束或上游重置时间） |
+| consecutive_failures | INTEGER | 该模型的连续失败信号数，该模型成功即清零 |
+| consecutive_ejections | INTEGER | 该模型的连续下架次数，决定冷却时长 |
+| in_recovery | INTEGER | 1 表示处于恢复期（份额降低） |
+| recovery_successes | INTEGER | 恢期内连续成功次数 |
+| backoff_until | INTEGER | 可空；限流退避截止时刻 |
+| backoff_streak | INTEGER | 连续进入退避的次数 |
+| needs_manual | INTEGER | 1 表示不参与自动恢复（模型不存在） |
+| last_error_hint | TEXT | 该模型最近一次上游错误的一句话摘要，已脱敏，用于看板 |
+
+成员的行在该模型第一次产生状态变化时才写入；没有行的成员是在架的默认状态。模型的下一次试探时刻只在内存里（配额耗尽下架时从下架时刻起算，试探失败后重新计时），进程重启后视为可以立即试探，所以不落盘。
+
+对外可见的服务状态由两张表推导：`upstream_runtime.pinned_off = 1` 是「人工下架」；它的 `auto_state = ejected` 是「下架」（凭据失效或阈值达到上限）；否则看 `member_runtime`——该上游的模型全部在架是「在架」，部分在架是「部分可用」，全部下架是「下架」；`backoff_until` 晚于当前时刻的模型带「限流退避中」标记。
+
+迁移 009 把升级前按上游记的状态分摊到成员：`eject_reason` 是 `failure`、`quota_exhausted`、`model_not_found` 的下架、限流退避、恢复期，都复制到该上游的每一个模型上，再把上游级的对应列清空。因此升级不会让原本下架的上游突然回到流量里：各模型按新规则（冷却结束后的试探、配额试探、检测成功）各自恢复。
 
 ### 2.11 calls 与 call_attempts（调用记录）
 
@@ -231,31 +252,48 @@ call_attempts：
 
 ### 3.1 上游的自动状态
 
-`serving` 与 `ejected` 之间的迁移。括号内是对应的规格条目。
+`serving` 与 `ejected` 之间的迁移，分两层：成员级（`member_runtime`，每个模型一份）与上游级（`upstream_runtime`，只有整个上游的下架）。括号内是对应的规格条目。2026-12-21 之前只有上游级的一张表，按上游共享。
+
+成员级：
 
 | 当前 | 触发 | 之后 | 附带效果 |
 | --- | --- | --- | --- |
-| serving | 连续失败达到阈值（FR-016） | ejected(`failure`) | `consecutive_ejections` 加 1；`recover_at = 现在 + 冷却时长 × 2^(次数-1)`，上限 10 分钟，再加 0–5 秒抖动（FR-017） |
-| serving | 401 / 403 | ejected(`credential_invalid`) | `needs_manual = 1`，不自动恢复（FR-016） |
+| serving | 该模型连续失败达到阈值（FR-016） | ejected(`failure`) | `consecutive_ejections` 加 1；`recover_at = 现在 + 冷却时长 × 2^(次数-1)`，上限 10 分钟，再加 0–5 秒抖动（FR-017）。同一上游的其他模型不变 |
 | serving | 404 模型不存在 | ejected(`model_not_found`) | `needs_manual = 1` |
-| serving | 配额耗尽且带重置时间 | ejected(`quota_exhausted`) | `recover_at` = 上游给的重置时间（FR-020） |
+| serving | 配额耗尽且带重置时间 | ejected(`quota_exhausted`) | `recover_at` = 上游给的重置时间；下一次试探时刻 = 现在 + 配额试探间隔（FR-020） |
 | serving | 配额耗尽且无重置时间 | ejected(`quota_exhausted`) | `recover_at` = 自定义规则的时长，未配置则按故障冷却 |
-| serving | 任一上游阈值达到上限 | ejected(`threshold`) | `recover_at` = 窗口重置时刻（FR-033） |
-| serving | 上游 429 且非配额耗尽 | serving（退避） | `backoff_until` = retry-after 或默认 60 秒；`backoff_streak` 加 1；不计失败（FR-019） |
-| serving（退避） | 退避期间有成功调用 | serving | `backoff_streak` 清零 |
+| serving | 该模型 429 且非配额耗尽 | serving（退避） | `backoff_until` = retry-after 或默认 60 秒；`backoff_streak` 加 1；不计失败（FR-019） |
+| serving（退避） | 退避期间该模型有成功调用 | serving | `backoff_streak` 清零 |
 | serving（退避） | `backoff_streak` 达到 5 | ejected(`failure`) | 按故障冷却处理（FR-019） |
 | ejected(`failure`) | 到达 `recover_at` 后的第一次试探成功 | serving（恢复期） | `in_recovery = 1`，份额降为 20%（FR-018） |
 | ejected(`failure`) | 试探失败 | ejected(`failure`) | `consecutive_ejections` 加 1，冷却继续翻倍（FR-018） |
+| ejected(`quota_exhausted`) | 到了下一次试探时刻，试探成功 | serving（恢复期） | 同故障的试探成功（FR-020） |
+| ejected(`quota_exhausted`) | 到了下一次试探时刻，试探仍返回配额耗尽 | ejected(`quota_exhausted`) | `recover_at` 取新的重置时间，下一次试探时刻 = 现在 + 配额试探间隔；`ejected_at` 不变，不记新事件（FR-020） |
+| ejected(`quota_exhausted`) | 试探返回其他失败 | ejected(`quota_exhausted`) | 下一次试探时刻 = 现在 + 配额试探间隔；不记事件 |
+| ejected(`failure` / `quota_exhausted`) | 对该模型的检测成功 | serving（恢复期） | 立即上架，不必等到 `recover_at`（FR-025）；记一条上架事件，原因「检测成功」 |
 | serving（恢复期） | 连续成功达到 5 次 | serving | `in_recovery = 0`，`consecutive_ejections` 清零（FR-018） |
 | serving（恢复期） | 出现失败信号 | ejected(`failure`) | 不需要连续 3 次（FR-018） |
-| ejected(`quota_exhausted` / `threshold`) | 到达 `recover_at` | serving | 不经试探，直接上架（FR-020、FR-033） |
-| ejected(`credential_invalid` / `model_not_found`) | 使用者更新凭据或模型列表，或手动上架 | serving | `needs_manual = 0`，失败计数清零 |
+| ejected(`quota_exhausted`) | 到达 `recover_at` | serving | 不经试探，直接上架（FR-020） |
 
-冷却时长的例外：该上游所属的 token group 中已没有任何在架成员时，冷却固定为 30 秒，不翻倍（FR-017）。
+配额试探间隔取全局设置里的故障冷却上限 `health.cooldownMaxMs`（默认 10 分钟），在下架时确定。
+
+上游级（作用于该上游的全部模型，优先于成员级）：
+
+| 当前 | 触发 | 之后 | 附带效果 |
+| --- | --- | --- | --- |
+| serving | 任一模型返回 401 / 403 | ejected(`credential_invalid`) | `needs_manual = 1`，不自动恢复（FR-016） |
+| serving | 上游的任一条阈值达到上限 | ejected(`threshold`) | `recover_at` = 窗口重置时刻（FR-033）；各模型的成员级状态原样保留 |
+| ejected(`threshold`) | 到达 `recover_at` | serving | 不经试探，直接上架；成员级状态原样恢复生效（FR-033） |
+| ejected(`credential_invalid`) | 使用者更新凭据或模型列表，或手动上架 | serving | `needs_manual = 0`，全部成员的失败计数清零 |
+| 任意 | 使用者更新模型列表或手动上架 | serving | 上游级与全部成员的自动状态重置为 `serving`，各计数清零 |
+
+冷却时长的例外：该成员所属的 token group 中已没有任何其他在架成员时，冷却固定为 30 秒，不翻倍（FR-017）。「在架」按成员判断：同一上游的另一个模型在架也算。
+
+时间到了的迁移（退避结束、冷却结束、下架到期）由系统每秒主动推进，不依赖选路或检测来触发（FR-049）；推进产生的变化同样落盘、记事件并推送到看板。
 
 ### 3.2 人工下架
 
-`pinned_off` 与自动状态正交：人工下架只把 `pinned_off` 置 1，不改动自动状态；人工上架把 `pinned_off` 置 0，并把自动状态重置为 `serving`、清零失败计数。`pinned_off = 1` 期间没有流量，自动判定与探测都不改变它（FR-022）；探测只更新 `last_request_*`。
+`pinned_off` 与自动状态正交，作用于整个上游：人工下架只把 `pinned_off` 置 1，不改动上游级与成员级的自动状态，该上游的全部模型都不再承接调用；人工上架把 `pinned_off` 置 0，并把上游级与全部成员的自动状态重置为 `serving`、清零各计数。`pinned_off = 1` 期间没有流量，自动判定与探测都不改变它（FR-022）；探测只更新 `last_request_*`。
 
 ### 3.3 一次调用的结果
 

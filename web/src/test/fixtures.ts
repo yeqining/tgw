@@ -8,6 +8,7 @@ import type {
   Call,
   EventItem,
   IssuedKey,
+  ModelRuntime,
   Overview,
   Project,
   ProjectDetail,
@@ -52,6 +53,25 @@ export function runtime(overrides: Partial<Upstream['runtime']> = {}): Upstream[
     lastRequestAt: null,
     lastRequestOk: null,
     lastRequestOutcome: null,
+    lastErrorHint: '',
+    models: [],
+    ...overrides,
+  };
+}
+
+export function modelRuntime(overrides: Partial<ModelRuntime> = {}): ModelRuntime {
+  return {
+    model: 'glm-4.6',
+    effectiveState: 'serving',
+    reason: '',
+    since: null,
+    recoverAt: null,
+    nextTrialAt: null,
+    backoffUntil: null,
+    consecutiveFailures: 0,
+    consecutiveEjections: 0,
+    inRecovery: false,
+    needsManual: false,
     lastErrorHint: '',
     ...overrides,
   };
@@ -228,7 +248,7 @@ export function overview(overrides: Partial<Overview> = {}): Overview {
       inputTokens: 0,
       outputTokens: 0,
     },
-    upstreams: { serving: 0, ejected: 0, pinnedOff: 0, needsManual: 0 },
+    upstreams: { serving: 0, partial: 0, ejected: 0, pinnedOff: 0, needsManual: 0 },
     models: [],
     upstreamStats: [],
     needsManual: [],

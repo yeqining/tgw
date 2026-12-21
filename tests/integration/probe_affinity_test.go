@@ -13,11 +13,17 @@ import (
 	"tgw/tools/fakeupstream/fakeupstream"
 )
 
+type probeModelResult struct {
+	Model string `json:"model"`
+	OK    bool   `json:"ok"`
+}
+
 type probeResult struct {
-	OK         bool   `json:"ok"`
-	Status     int    `json:"status"`
-	DurationMS int64  `json:"durationMs"`
-	ErrorHint  string `json:"errorHint"`
+	OK         bool               `json:"ok"`
+	Status     int                `json:"status"`
+	DurationMS int64              `json:"durationMs"`
+	ErrorHint  string             `json:"errorHint"`
+	Results    []probeModelResult `json:"results"`
 }
 
 // probe 对一个上游做立即检测。
