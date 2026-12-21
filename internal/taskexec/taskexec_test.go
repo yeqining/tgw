@@ -15,10 +15,11 @@ import (
 	"time"
 )
 
-// TestMain 让测试二进制充当子进程：TG W_TEST_HELPER=parent|child 时直接运行对应的辅助逻辑。
+// TestMain 让测试二进制充当子进程：TGW_TEST_HELPER=parent|child|pipe-* 时直接运行对应的辅助逻辑。
 // 父进程派生一个子进程（子进程把 pid 写进文件后长眠），父进程打印子进程 pid 后也长眠。
 func TestMain(m *testing.M) {
-	switch os.Getenv("TGW_TEST_HELPER") {
+	mode := os.Getenv("TGW_TEST_HELPER")
+	switch mode {
 	case "child":
 		childMain()
 	case "parent":
@@ -32,6 +33,8 @@ func TestMain(m *testing.M) {
 	case "env":
 		// 只报三个关心的变量，顺序固定
 		fmt.Printf("PARENT=%s CHILD=%s OVERRIDE=%s\n", os.Getenv("TGW_ENV_PARENT"), os.Getenv("TGW_ENV_CHILD"), os.Getenv("TGW_ENV_OVERRIDE"))
+	case "pipe-echo", "pipe-tree", "pipe-noisy", "pipe-env", "pipe-flood":
+		pipeHelperMain(strings.TrimPrefix(mode, "pipe-"))
 	default:
 		os.Exit(m.Run())
 	}

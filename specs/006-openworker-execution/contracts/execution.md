@@ -172,3 +172,61 @@ TGW 的判定顺序（前者优先）：
 | `ok` | 以上都通过，且 `--self-test` 报告的 runner 摘要与清单一致 |
 
 `--version` 与清单不一致按 `incompatible`：说明包里的两个文件不是同一次构建的产物，换了其中一个。
+
+## 8. 协议 v1 实施细则（2026-12-21 补，T505 定稿；两端的实现以此为准）
+
+第 2 节给出帧的语义；这里把实现所需的字段、枚举、状态机与时限定死。冲突时以本节为准。除特别说明外，body 字段名是驼峰式，值里的标识符是 ASCII 的 `[a-z0-9-]`，长度上限按 UTF-8 字节。
+
+### 8.1 封装
+
+- 帧是一行 UTF-8 JSON，`
+` 结尾（发送端写 `
+`，接收端容忍末尾 `
+`）。空行跳过。整行（含封套）超过 1 MiB 拒绝：写入方不再发送后续帧，读取方按协议错误停止执行（与「冲突、缺帧、未知控制类型」同一处置）。
+- 封套字段：`v`（数字 1）、`runId`（非空字符串，两端一致）、`generation`（正整数，两端一致）、`seq`（本方向内从 1 连续递增的正整数）、`type`、`body`（对象）。出现重复 JSON 键、未知顶层字段、`v` 非 1、`runId`/`generation` 与本运行不符、`seq` 跳号、回退或重复：立即按协议错误停止执行并进入核对（第 3 节的 reconcile）。对端已确认（ack）过的帧不重发。
+- 同方向「重复同序同字节只返回已有结果」的语义：同一序号的重复帧被丢弃（读取方已把它计入已处理集合），不产生副作用，也不发错误帧；如果是请求（`model.reserve / interaction / tool.request`），丢弃前的响应（若已发过）不再重发。这是对**重发旧帧**的容错，不是对「跳号」的容错。
+- `requestId` 在一次运行内唯一，形如 `<用途>-<序号>`（如 `reserve-1`、`ix-2`、`tool-3`），由发起方生成。响应帧的 `body.replyTo` 是被响应帧的**序号**（数字）。
+
+### 8.2 状态机
+
+两个方向各有一个小的状态机，收到状态之外的帧按协议错误处理。
+
+TGW 侧（按收到的帧分类）：`await-ready → ready → await-session → session → running → end → [closed]`。`start` 由 TGW 发出后启动 30 秒握手计时；`ready`、`session`、首条关键应答（对 `ack`、`decision`、`tool.result`、`model.permit`、`cancel` 的回应帧——即对端下一个发给 TGW 的帧）各自重新计时 30 秒；等模型或工具本身执行的时间**不计时**：宿主在长操作前发 `progress{kind:"wait"}`，TGW 收到后暂停该计时器，收到下一个非 wait 的帧恢复。计时器到期按第 3 节 reconcile 处理（杀进程树，任务转 paused，细因 reconcile）。
+
+宿主侧（按收到的帧分类）：`await-start → start → (新建) await-ack → ack → await-input → input → running → (重复) running`；resume/continue 模式跳过 `session`/`ack`（TGW 在 `start` 里已带会话引用，宿主核对后直接进入可收 `input` 的状态）。`cancel` 在任何状态都接受。宿主发出的每个帧都带自增 `seq`，不等待确认才发下一帧（TGW 用 `ack.body.through` 告知已持久化到哪一帧）；但 `input`（新会话）必须等 TGW 对 `session` 的 `ack` 之后才发。
+
+### 8.3 各帧的 body 字段定稿
+
+| type | body 字段（发起方 → 响应方） |
+| --- | --- |
+| `start` | `taskId:string, round:int, submissionId:string, mode:"new"/"resume"/"continue", sessionId:string(空串=新建), cursor:int(新建为 0), model:string, baseUrl:string, tools:[string](模型侧别名，如 `app__read`；T505 阶段恒为 `[]`), budget:{model:int, tool:int, debug:int}(剩余额度；T505 阶段宿主不使用它，仅记录) |
+| `ready` | `protocol:int, engineVersion:string, bridgeVersion:string, capabilities:[string]`。protocol/engineVersion/capabilities 必须与发行清单一致，不一致按 `incompatible` 进入待核对 |
+| `session` | `sessionId:string, submissionId:string, cursor:int`。`submissionId` 回显 `start` 的值；`cursor` 是会话日志当前游标（`Session::snapshot` 的 `cursor`） |
+| `input` | `submissionId:string, text:string`。`text` 是服务端过滤后的最终提示词，至多 1 MiB − 256 字节（封套开销留量）；超长由 TGW 拒绝提交而不是拆帧 |
+| `progress` | `kind:"plan"/"tool"/"text"/"wait"/"usage", summary:string(≤4096 字节，已脱敏), cursor:int`。长文本由宿主按完整 UTF-8 字符拆成多条 `text`，按 `seq` 顺序重接；`wait` 表示宿主在等模型或工具（TGW 暂停 30 秒计时）；`usage` 不入账（模型用量只按网关调用记录累计，FR-504） |
+| `model.reserve` | `requestId:string, operationId:string, submissionId:string, purpose:"inference"/"compaction"/"summary"` |
+| `model.permit` | `replyTo:int, requestId:string, operationId:string, allowed:bool, remaining:{model:int, tool:int, debug:int}, reason:string(拒绝原因；允许时为空串)` |
+| `interaction` | `requestId:string, sessionId:string, turnId:string, sdkInteractionId:string, kind:"approval"/"question"/"safety"`；approval 另带 `tool:string, args:object`；question 另带 `question:string, options:[string]`；safety 另带 `code:string`。SDK 一次给出多条中断时，每条一个 `interaction` 帧（seq 递增），TGW 逐条决定 |
+| `decision` | `replyTo:int, requestId:string, sdkInteractionId:string, action:"approve_once"/"deny"/"answer"/"suspend"/"cancel"`；answer 另带 `answer:string`（必须逐字命中 `options` 之一） |
+| `tool.request` | `requestId:string, sessionId:string, turnId:string, callId:string, sdkInteractionId:string, authorizationId:string(T505 阶段为空串), tool:string(模型侧别名), args:object` |
+| `tool.result` | `replyTo:int, requestId:string, callId:string, turnId:string, result:{ok:bool, code:string, summary:string, version?:string, data?:object, nextOffset?:int}`。code 取 `invalid / denied / conflict / missing / unsupported / too_large / io / interrupted / check_failed`（plan 第 4 节）；T505 阶段 TGW 对一切 `tool.request` 回 `ok:false, code:"unsupported"`（工具路径未接通，一律关闭），宿主把它按「声明的工具失败」回给模型——这是第 4 节第 4 条的允许情形：拒绝发生在 TGW 侧且如实声明，不是关联门的暗拒 |
+| `ack` | `through:int`（已持久化的对端连续序号；两个方向都可以发，不对 ack 回 ack） |
+| `cancel` | `reason:"cancelled"/"paused"/"yielded"/"restart"/"timeout"`（对齐 002 的 end_reason 词表；宿主收到后取消当前回合、排空事件、发 `end`） |
+| `end` | `status:"completed"/"interrupted"/"failed"/"cancelled"/"limited", submissionId:string, sessionId:string, cursor:int, pending:[string](SDK 交互号), turnId?:string, providerError?:{category:string, retryable:bool, http_status?:int, code?:string}, detail?:string(≤2048 字节的脱敏说明，如 limit_reached 的 reason)` |
+
+`end.status` 的映射（宿主实现，来源只能是 `RunResult`）：`Completed → completed`；`Interrupted → interrupted`（TGW 已决定挂起，pending 是 SDK 交互号数组）；`Cancelled → cancelled`；`Failed(reason) → failed`，且 `RunResult.provider_error` 存在时附 `providerError`；引擎的 `limit_reached` 存在且与 `Failed` 并存时仍按 `failed`（预算定性属于 TGW，宿主如实附 `detail`）。TGW 发过 `cancel` 后宿主把 `Cancelled` 映射为与 `cancel.reason` 对应的状态词（reason=`timeout` 时 status 用 `failed`、`detail` 写明超时；其余用 `cancelled`）。`interrupted` 的退出码是 0；`failed` 的退出码是 3；`completed`、`cancelled` 是 0；进程被 TGW 杀掉时没有终帧，由退出报告裁决。
+
+### 8.4 T505 阶段一律关闭的路径
+
+Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
+
+- 宿主不注册任何应用工具（`tools` 恒为空数组），所以不存在应用工具回调，`tool.request` 在 T505 不会由回调产生。假上游脚本若让模型输出一个不在工具列表里的调用名，引擎如何处理以实测为准（见 T505 完成记录），不在这里预设。协议的两端都已实现 `tool.request / tool.result` 的编解码与校验，并有测试覆盖；接通在 T506。
+- `interaction` 仍然会发生（提问、计划的审批）。TGW 对 T505 阶段的每一条 `interaction` 都回 `decision{action:"suspend"}`：宿主收到后按第 4 节第 2 条挂起——先持久化（SDK 自己的会话存储已持久化待办），向 TGW 发 `ack{through:当前序号}`，然后发 `end{status:"interrupted", pending:[...], ...}` 并退出（退出码 0）。TGW 把任务转 `paused`（细因 `approval` 或 `question`），终帧核对通过后释放执行位。`decision` 的其余 action（`approve_once / deny / answer / cancel`）已实现并有测试，接通在 T507。
+- `model.reserve` 宿主侧不发送（引擎的请求边界在 runtime 内部，逐次预扣是 T505b）；TGW 侧已实现解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`。两端都有测试。
+
+### 8.5 进程与环境
+
+- 宿主以 `--run` 参数启动（无参数仍是自检入口，`--version` / `--self-test` 不变）。TGW 启动它时：标准输入、标准输出是协议管道；标准错误只写诊断。宿主的环境 = 系统环境去掉 `OPENWORKER_*`，追加 `TGW_OPENWORKER_STATE=<数据根>/agents/openworker/<agentId>/<scopeId>`（SDK 状态目录，会话续接用）、`TGW_OPENWORKER_WORKSPACE=<任务工作目录>`、`TGW_OPENWORKER_KEY=<对外 Key 明文>`（仅环境变量，不进帧、不落盘；`Credentials::secure(&key).memory_only()`）、`TGW_OPENWORKER_RUN_ID=<runId>`（进 `X-TGW-Task-Run` 头）。Key 读取后只留在内存。
+- stderr 诊断每行限 4096 字节，超长截断加 `…`；TGW 侧累计上限 256 KiB，超出后丢弃后续行并记一条「诊断溢出」。stderr 不解析为帧。
+- 进程树沿用 taskexec 的 Job Object/进程组：挂起、取消、超时、重启都终止整棵树；`end` 已收但进程未退出时，TGW 至多等 10 秒再终止。
+- 管道两端持续并发读写；TGW 的帧处理在独立 goroutine 里，只把「要改任务状态的事实」作为事件递交给调度器循环，处理帧的过程绝不阻塞事件循环。
