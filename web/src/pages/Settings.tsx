@@ -210,7 +210,8 @@ interface HealthField {
 const HEALTH_GROUPS: { title: string; intro: string; fields: HealthField[] }[] = [
   {
     title: '故障判定与冷却',
-    intro: '上游连续失败到一定次数后自动下架；冷却结束后先试探一次，成功才逐步恢复流量。',
+    intro:
+      '某个模型连续失败到一定次数后自动下架，同一上游的其他模型不受影响；冷却结束后先试探一次，成功才逐步恢复流量。',
     fields: [
       { name: 'failureThreshold', label: '连续失败多少次后下架', min: 1, max: 100 },
       {
@@ -225,7 +226,8 @@ const HEALTH_GROUPS: { title: string; intro: string; fields: HealthField[] }[] =
         label: '冷却上限',
         seconds: true,
         min: 1,
-        extra: '连续下架时冷却时长翻倍，最多到这个值。组内已经没有在架成员时不翻倍，始终用起步时长。',
+        extra:
+          '连续下架时冷却时长翻倍，最多到这个值。组内已经没有在架成员时不翻倍，始终用起步时长。它也是配额试探间隔：模型因配额耗尽下架后，每满这么久放行一次调用作为试探。',
       },
       {
         name: 'cooldownJitter',

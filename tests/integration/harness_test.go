@@ -321,8 +321,33 @@ func (e *Env) Messages(key, modelName string, stream bool, hdr map[string]string
 			"messages": []map[string]string{{"role": "user", "content": "hi"}}}), hdr)
 }
 
-// Runtime 返回上游此刻的运行状态。
-func (e *Env) Runtime(id int64) *model.UpstreamRuntime { return e.Health.Get(id) }
+// runtimeView 是测试里看一个上游的运行状态用的合并视图。生产代码把状态分成上游级与成员级两层（data-model.md 2.10 节）；
+// 这里的上游都只有一个模型 modelFake，所以把这一个模型的成员级状态与上游级的人工下架、最近请求结果并在一起看，
+// 断言不必逐条区分两层。上游被整个下架（凭据失效、阈值达到上限）时，状态字段跟随上游级的原因。
+type runtimeView struct {
+	model.MemberRuntime
+	PinnedOff          bool
+	LastRequestAt      *int64
+	LastRequestOK      *bool
+	LastRequestOutcome model.AttemptOutcome
+}
+
+// Runtime 返回上游此刻的运行状态（见 runtimeView）。
+func (e *Env) Runtime(id int64) *runtimeView {
+	v := &runtimeView{}
+	if mc := e.Health.Member(id, modelFake); mc != nil {
+		v.MemberRuntime = *mc
+	}
+	if up := e.Health.Get(id); up != nil {
+		v.PinnedOff, v.LastRequestAt, v.LastRequestOK, v.LastRequestOutcome =
+			up.PinnedOff, up.LastRequestAt, up.LastRequestOK, up.LastRequestOutcome
+	}
+	if ms := e.Health.MemberStatus(id, modelFake); ms != nil && ms.State == model.StateEjected {
+		v.AutoState, v.EjectReason, v.EjectedAt, v.RecoverAt, v.NeedsManual =
+			model.AutoEjected, ms.Reason, ms.Since, ms.RecoverAt, ms.NeedsManual
+	}
+	return v
+}
 
 // Calls 返回全部调用记录（按时间先后）。
 func (e *Env) Calls() []*model.Call {

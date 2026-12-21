@@ -463,6 +463,13 @@ type upstreamView struct {
 		NeedsManual          bool   `json:"needsManual"`
 		ConsecutiveFailures  int    `json:"consecutiveFailures"`
 		ConsecutiveEjections int    `json:"consecutiveEjections"`
+		// Models 逐个模型给出状态（2026-12-21 起健康判定按「上游 + 模型」进行）。
+		Models []struct {
+			Model          string `json:"model"`
+			EffectiveState string `json:"effectiveState"`
+			Reason         string `json:"reason"`
+			NextTrialAt    *int64 `json:"nextTrialAt"`
+		} `json:"models"`
 	} `json:"runtime"`
 }
 

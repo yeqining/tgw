@@ -392,24 +392,71 @@ func TestRuntimeAndSnapshot(t *testing.T) {
 	k, _ := s.CreateKey(ctx, KeyInput{Name: "k", GroupIDs: []int64{g.ID}}, plain)
 	th, _ := s.CreateThreshold(ctx, ThresholdInput{OwnerType: model.OwnerIssuedKey, OwnerID: k.ID, Name: "t", WindowKind: model.WindowSliding, WindowSizeMS: model.HourMS, LimitCount: 5, Mode: mode0()})
 
-	rt := &model.UpstreamRuntime{UpstreamID: u.ID, AutoState: model.AutoEjected, EjectReason: model.ReasonFailure,
-		ConsecutiveFailures: 3, ConsecutiveEjections: 2, NeedsManual: true, LastErrorHint: "boom",
-		LastRequestOutcome: model.AttemptFailure}
+	// 上游级：只存整个上游的下架（这里是凭据失效）与最近请求结果。
+	rt := &model.UpstreamRuntime{UpstreamID: u.ID, AutoState: model.AutoEjected, EjectReason: model.ReasonCredential,
+		NeedsManual: true, LastErrorHint: "401", LastRequestOutcome: model.AttemptCredentialFail}
 	at := s.Now()
-	rt.EjectedAt, rt.RecoverAt, rt.LastRequestAt = &at, &at, &at
+	rt.EjectedAt, rt.LastRequestAt = &at, &at
 	ok := false
 	rt.LastRequestOK = &ok
 	if err := s.SaveRuntime(ctx, rt); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := s.LoadRuntimes(ctx)
-	if err != nil || loaded[u.ID] == nil || loaded[u.ID].ConsecutiveEjections != 2 || loaded[u.ID].EjectReason != model.ReasonFailure ||
-		loaded[u.ID].RecoverAt == nil || !loaded[u.ID].NeedsManual {
+	if err != nil || loaded[u.ID] == nil || loaded[u.ID].EjectReason != model.ReasonCredential ||
+		loaded[u.ID].EjectedAt == nil || loaded[u.ID].RecoverAt != nil || !loaded[u.ID].NeedsManual || loaded[u.ID].LastErrorHint != "401" {
 		t.Errorf("运行状态没有正确落盘：%v %+v", err, loaded[u.ID])
 	}
 	if got := loaded[u.ID]; got.LastRequestAt == nil || *got.LastRequestAt != at || got.LastRequestOK == nil || *got.LastRequestOK ||
-		got.LastRequestOutcome != model.AttemptFailure {
+		got.LastRequestOutcome != model.AttemptCredentialFail {
 		t.Errorf("最近请求结果没有正确落盘：%+v", got)
+	}
+
+	// 成员级：按「上游 + 模型」各存一份（data-model.md 2.10 节）。
+	u2 := mustUpstream(t, s, "B", "m1", "m2")
+	m1 := &model.MemberRuntime{UpstreamID: u2.ID, Model: "m1", AutoState: model.AutoEjected, EjectReason: model.ReasonQuota,
+		ConsecutiveFailures: 3, ConsecutiveEjections: 2, InRecovery: true, RecoverySuccesses: 1, BackoffStreak: 4, LastErrorHint: "quota"}
+	m1.EjectedAt, m1.RecoverAt, m1.BackoffUntil = &at, &at, &at
+	m2 := &model.MemberRuntime{UpstreamID: u2.ID, Model: "m2", AutoState: model.AutoServing, ConsecutiveFailures: 1}
+	for _, mc := range []*model.MemberRuntime{m1, m2} {
+		if err := s.SaveMemberRuntime(ctx, mc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 同一个成员再写一次是覆盖，不会多出一行。
+	m1.ConsecutiveFailures = 0
+	if err := s.SaveMemberRuntime(ctx, m1); err != nil {
+		t.Fatal(err)
+	}
+	members, err := s.LoadMemberRuntimes(ctx)
+	if err != nil || len(members) != 2 {
+		t.Fatalf("成员运行状态没有正确落盘：%v %+v", err, members)
+	}
+	var got1, got2 *model.MemberRuntime
+	for _, mc := range members {
+		if mc.Model == "m1" {
+			got1 = mc
+		} else {
+			got2 = mc
+		}
+	}
+	if got1 == nil || got1.UpstreamID != u2.ID || got1.AutoState != model.AutoEjected || got1.EjectReason != model.ReasonQuota ||
+		got1.EjectedAt == nil || got1.RecoverAt == nil || got1.BackoffUntil == nil || got1.ConsecutiveFailures != 0 ||
+		got1.ConsecutiveEjections != 2 || !got1.InRecovery || got1.RecoverySuccesses != 1 || got1.BackoffStreak != 4 ||
+		got1.NeedsManual || got1.LastErrorHint != "quota" {
+		t.Errorf("成员 m1 的状态不对：%+v", got1)
+	}
+	if got2 == nil || got2.AutoState != model.AutoServing || got2.EjectReason != "" || got2.EjectedAt != nil ||
+		got2.ConsecutiveFailures != 1 || got2.InRecovery || got2.BackoffUntil != nil {
+		t.Errorf("成员 m2 的状态不对：%+v", got2)
+	}
+	// 模型从上游的模型列表里移除后，它按模型记的状态随之删除。
+	if _, err := s.UpdateUpstream(ctx, u2.ID, UpstreamInput{Name: u2.Name, BaseURL: u2.BaseURL, Protocol: u2.Protocol,
+		Models: []string{"m1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if members, err := s.LoadMemberRuntimes(ctx); err != nil || len(members) != 1 || members[0].Model != "m1" {
+		t.Errorf("移除模型后应删除它的运行状态：%v %+v", err, members)
 	}
 
 	snap, err := s.LoadSnapshot(ctx, 7)

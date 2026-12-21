@@ -543,9 +543,10 @@ body {
   min-height: 100%;
   grid-template-rows: auto 1fr;
 }
+/* 在架、部分可用、下架、人工下架四项，排成两行。 */
 .health-stats {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 6px;
 }
 .health-stats .ant-statistic-title {

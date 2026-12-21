@@ -640,11 +640,12 @@ func (d *discardWriter) Header() http.Header {
 func (d *discardWriter) Write(b []byte) (int, error) { return len(b), nil }
 func (d *discardWriter) WriteHeader(int)             {}
 
-// ProbeUpstream 对一个上游发起一次真实的、输出长度最小的请求（规格 FR-025）。
+// ProbeUpstream 对一个上游上的某个模型发起一次真实的、输出长度最小的请求（规格 FR-025）。
 // 它不经过选路与编排，只复用超时、错误分类与用量提取。返回上游状态码、用量与归类。
-func (h *Handler) ProbeUpstream(ctx context.Context, snap *model.Snapshot, u *model.Upstream) (int, protocol.Usage, signals.Result) {
-	name := ""
-	if len(u.Models) > 0 {
+// modelName 为空时用上游模型列表里的第一个。
+func (h *Handler) ProbeUpstream(ctx context.Context, snap *model.Snapshot, u *model.Upstream, modelName string) (int, protocol.Usage, signals.Result) {
+	name := modelName
+	if name == "" && len(u.Models) > 0 {
 		name = u.Models[0]
 	}
 	modelJSON, _ := json.Marshal(name)

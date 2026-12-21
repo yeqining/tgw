@@ -16,14 +16,27 @@ import (
 // ProbeFunc 执行一次立即检测。
 type ProbeFunc func(ctx context.Context, upstreamID int64) (ProbeResult, error)
 
-// ProbeResult 是一次探测的结果（contracts/dashboard-api.md 第 5 节）。
-type ProbeResult struct {
+// ModelProbeResult 是对一个模型的一次探测结果（contracts/dashboard-api.md 第 5 节）。
+type ModelProbeResult struct {
+	Model        string `json:"model"`
 	OK           bool   `json:"ok"`
 	Status       int    `json:"status"`
 	DurationMS   int64  `json:"durationMs"`
 	InputTokens  *int64 `json:"inputTokens"`
 	OutputTokens *int64 `json:"outputTokens"`
 	ErrorHint    string `json:"errorHint"`
+}
+
+// ProbeResult 是一次立即检测的结果（contracts/dashboard-api.md 第 5 节）：对该上游的每个模型各探测一次，
+// Results 逐个模型给出；外层字段是汇总，全部成功时 OK 为真。
+type ProbeResult struct {
+	OK           bool               `json:"ok"`
+	Status       int                `json:"status"`
+	DurationMS   int64              `json:"durationMs"`
+	InputTokens  *int64             `json:"inputTokens"`
+	OutputTokens *int64             `json:"outputTokens"`
+	ErrorHint    string             `json:"errorHint"`
+	Results      []ModelProbeResult `json:"results"`
 }
 
 // API 是看板后端接口。
@@ -295,10 +308,18 @@ func (a *API) NotifyHealth(changes []health.Change) {
 			}
 		}
 	}
+	// 上游级与成员级的变化都按上游通知，同一批里同一个上游只通知一次。
+	ids := map[int64]bool{}
 	for _, c := range changes {
 		if c.Runtime != nil {
-			a.hub.publish("runtime.changed", `{"upstreamIds":[`+strconv.FormatInt(c.Runtime.UpstreamID, 10)+`]}`)
+			ids[c.Runtime.UpstreamID] = true
 		}
+		if c.Member != nil {
+			ids[c.Member.UpstreamID] = true
+		}
+	}
+	for id := range ids {
+		a.hub.publish("runtime.changed", `{"upstreamIds":[`+strconv.FormatInt(id, 10)+`]}`)
 	}
 	a.hub.publishLater("thresholds.changed")
 }

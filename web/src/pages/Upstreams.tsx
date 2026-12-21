@@ -22,7 +22,15 @@ import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, errorMessage } from '../api';
-import type { ProbeResult, QuotaRuleInput, Upstream, UpstreamInput, UpstreamProtocol } from '../api/types';
+import type {
+  ModelProbeResult,
+  ModelRuntime,
+  ProbeResult,
+  QuotaRuleInput,
+  Upstream,
+  UpstreamInput,
+  UpstreamProtocol,
+} from '../api/types';
 import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { StateTag } from '../components/StateTag';
@@ -32,7 +40,58 @@ import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtDuration, fmtTime, fmtUntil } from '../lib/format';
 import { FORM_MODAL_PROPS } from '../lib/formModal';
-import { ATTEMPT_COLOR, ATTEMPT_LABEL, PROTOCOL_LABEL, PROTOCOL_SHORT, STATE_LABEL } from '../lib/labels';
+import { ATTEMPT_COLOR, ATTEMPT_LABEL, PROTOCOL_LABEL, PROTOCOL_SHORT, REASON_LABEL, STATE_LABEL } from '../lib/labels';
+
+/**
+ * 健康判定按「上游 + 模型」进行（规格 FR-013）：一个模型出问题只下架它，同一上游的其他模型照常承接调用，
+ * 上游显示「部分可用」。下面两个函数把每个不可用模型的原因与时间写成一句话。
+ */
+
+/** unavailableModels 返回不可用的模型：已下架的，或在限流退避中的。 */
+function unavailableModels(rt: Upstream['runtime']): ModelRuntime[] {
+  const down = rt.models.filter((m) => m.effectiveState === 'ejected' || m.backoffUntil);
+  if (down.length > 0 || rt.models.length > 0) return down;
+  // 接口没有给出模型明细时，退回上游级的字段（整个上游的下架或退避）。
+  const base: ModelRuntime = {
+    model: '',
+    effectiveState: 'serving',
+    reason: rt.reason,
+    since: rt.since,
+    recoverAt: rt.recoverAt,
+    nextTrialAt: null,
+    backoffUntil: null,
+    consecutiveFailures: rt.consecutiveFailures,
+    consecutiveEjections: rt.consecutiveEjections,
+    inRecovery: rt.inRecovery,
+    needsManual: rt.needsManual,
+    lastErrorHint: rt.lastErrorHint,
+  };
+  if (rt.effectiveState === 'ejected') return [{ ...base, effectiveState: 'ejected' }];
+  if (rt.backoffUntil) return [{ ...base, backoffUntil: rt.backoffUntil }];
+  return [];
+}
+
+/** modelRecoveryText 是一个模型「原因与恢复」那一栏的文字：下架的开始时间，以及预计恢复时间或下一次试探的时间。 */
+function modelRecoveryText(m: ModelRuntime, now: number): string {
+  if (m.effectiveState !== 'ejected') {
+    const until = m.backoffUntil;
+    return `限流退避中${until && until > now ? `，${fmtUntil(until, now)}恢复（${fmtTime(until)}）` : ''}`;
+  }
+  if (m.reason === 'model_not_found' || m.reason === 'credential_invalid') {
+    return `自 ${fmtTime(m.since)}，需人工处理后恢复`;
+  }
+  // 配额耗尽：上游给的重置时间之前，系统定时放行调用作为试探，成功的模型提前上架（规格 FR-020）。
+  if (m.reason === 'quota_exhausted' && m.recoverAt && m.recoverAt > now) {
+    const trial = !m.nextTrialAt
+      ? '下一个调用会作为试探'
+      : m.nextTrialAt > now
+        ? `${fmtUntil(m.nextTrialAt, now)}开始试探`
+        : '正在放行试探';
+    return `自 ${fmtTime(m.since)}，${trial}；上游给出的重置时间 ${fmtTime(m.recoverAt)}`;
+  }
+  const until = m.recoverAt;
+  return `自 ${fmtTime(m.since)}${until && until > now ? `，${fmtUntil(until, now)}恢复（${fmtTime(until)}）` : '，等待试探'}`;
+}
 
 interface FormValues {
   name: string;
@@ -276,8 +335,9 @@ function UpstreamFormModal({ upstream, onClose, onSaved }: FormModalProps) {
           自定义配额耗尽规则
         </Divider>
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-          上游返回匹配的状态码与响应内容时，按「配额耗尽」处理：下架到上游给出的重置时间；上游没给时用这里填的下架时长。
-          网关已内置 MiniMax、智谱、阿里云百炼、OpenAI 的识别规则，这里只用于其他厂商。
+          上游返回匹配的状态码与响应内容时，按「配额耗尽」处理：只有返回这个结果的模型下架，下架到上游给出的重置时间，
+          期间定时放行调用试探、恢复后提前上架；上游没给重置时间时用这里填的下架时长。 网关已内置
+          MiniMax、智谱、阿里云百炼、OpenAI 的识别规则，这里只用于其他厂商。
         </Typography.Text>
         <Form.List name="quotaRules">
           {(fields, { add, remove }) => (
@@ -319,10 +379,11 @@ export default function Upstreams() {
   const { run } = useAction();
   const { message } = App.useApp();
   const { contextHolder, confirmDelete } = useConfirmDelete();
-  const upstreams = useResource(() => api.listUpstreams());
+  // 每 30 秒重新拉取一次：「约 N 分钟恢复」这类相对当前时刻的文字要跟着走，状态变化另有实时事件触发。
+  const upstreams = useResource(() => api.listUpstreams(), [], undefined, 30_000);
   const [editing, setEditing] = useState<Upstream | null | undefined>(undefined);
   const [probe, setProbe] = useState<{ name: string; result: ProbeResult } | null>(null);
-  // 正在检测的上游 id：检测是一次真实请求，按钮要显示进行中。
+  // 正在检测的上游 id：检测是真实的请求，按钮要显示进行中。
   const [probing, setProbing] = useState<number | null>(null);
 
   const openCreate = () => setEditing(null);
@@ -334,6 +395,8 @@ export default function Upstreams() {
     u.runtime.needsManual ? '需人工处理' : '',
     ...u.models,
     ...u.groups.map((g) => g.modelName),
+    // 不可用的模型带上它的原因，搜「配额耗尽」能找到部分可用的上游。
+    ...u.runtime.models.filter((m) => m.effectiveState === 'ejected').map((m) => REASON_LABEL[m.reason] ?? m.reason),
   ]);
   const columns: ColumnsType<Upstream> = [
     {
@@ -391,46 +454,83 @@ export default function Upstreams() {
     {
       title: '状态',
       key: 'state',
-      width: 150,
-      render: (_, row) => (
-        <Space direction="vertical" size={0}>
-          <StateTag
-            state={row.runtime.effectiveState}
-            reason={row.runtime.reason}
-            inRecovery={row.runtime.inRecovery}
-          />
-          {row.runtime.needsManual && (
-            <Typography.Text type="danger" style={{ fontSize: 12 }}>
-              需人工处理
-            </Typography.Text>
-          )}
-        </Space>
-      ),
+      width: 190,
+      render: (_, row) => {
+        const rt = row.runtime;
+        // 上游有多个模型且其中有不可用的：在状态下面逐个模型标出来（规格 FR-042）。
+        // 人工下架作用于整个上游，不拆到模型。
+        const down = rt.effectiveState === 'pinned_off' || rt.models.length <= 1 ? [] : unavailableModels(rt);
+        return (
+          <Space direction="vertical" size={0}>
+            <StateTag state={rt.effectiveState} reason={rt.reason} inRecovery={rt.inRecovery} />
+            {rt.needsManual && (
+              <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                需人工处理
+              </Typography.Text>
+            )}
+            {down.map((m) => (
+              <div key={m.model}>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {m.model}{' '}
+                </Typography.Text>
+                {m.effectiveState === 'ejected' ? (
+                  <Tag color="red" style={{ marginInlineEnd: 0 }}>
+                    {REASON_LABEL[m.reason] ?? m.reason}
+                  </Tag>
+                ) : (
+                  <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                    限流退避中
+                  </Tag>
+                )}
+              </div>
+            ))}
+          </Space>
+        );
+      },
     },
     {
       title: '原因与恢复',
       key: 'reason',
-      width: 250,
+      width: 270,
       render: (_, row) => {
         const rt = row.runtime;
+        const now = Date.now();
         if (rt.effectiveState === 'pinned_off') return '人工下架';
-        if (rt.effectiveState === 'serving' && !rt.backoffUntil) return '—';
-        const until = rt.effectiveState === 'serving' ? rt.backoffUntil : rt.recoverAt;
+        const down = unavailableModels(rt);
+        if (down.length === 0) return '—';
+        // 不可用的模型原因与时间都一样（整个上游被下架，或各模型同时出问题）时合并成一行，不逐个重复。
+        const first = down[0];
+        const same = down.every(
+          (m) =>
+            m.reason === first.reason &&
+            m.since === first.since &&
+            m.recoverAt === first.recoverAt &&
+            m.nextTrialAt === first.nextTrialAt,
+        );
+        const lines = same ? [first] : down;
+        const hints = [...new Set(lines.map((m) => m.lastErrorHint).filter(Boolean))];
         return (
           <div>
-            <div>
-              {rt.effectiveState === 'serving' ? '限流退避中' : `自 ${fmtTime(rt.since)}`}
-              {until && until > Date.now() ? `，${fmtUntil(until)}恢复（${fmtTime(until)}）` : '，等待试探'}
-            </div>
-            {rt.lastErrorHint && (
+            {lines.map((m) => (
+              <div key={m.model}>
+                {!same && rt.models.length > 1 && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {m.model}：
+                  </Typography.Text>
+                )}
+                {modelRecoveryText(m, now)}
+              </div>
+            ))}
+            {hints.map((hint) => (
               <Typography.Text
+                key={hint}
                 type="secondary"
                 className="ellipsis"
-                style={{ maxWidth: 250, display: 'inline-block', fontSize: 12 }}
+                style={{ maxWidth: 270, display: 'inline-block', fontSize: 12 }}
               >
-                {rt.lastErrorHint}
+                {hint}
               </Typography.Text>
-            )}
+            ))}
           </div>
         );
       },
@@ -546,7 +646,7 @@ export default function Upstreams() {
       {contextHolder}
       <PageTitle
         title="上游"
-        hint="各家厂商的 token API。上游失效时网关会自动下架并切换，恢复后自动上架；这里可以查看原因并手动干预。"
+        hint="各家厂商的 token API。健康状态按「上游 + 模型」判断：某个模型失效时网关只下架它并切换到其他成员，同一上游的其他模型照常承接调用，此时显示为「部分可用」；恢复后自动上架。这里可以查看原因并手动干预。"
         extra={
           <Button type="primary" onClick={openCreate}>
             新增上游
@@ -567,12 +667,24 @@ export default function Upstreams() {
       {editing !== undefined && (
         <UpstreamFormModal upstream={editing} onClose={() => setEditing(undefined)} onSaved={upstreams.refresh} />
       )}
-      <Modal open={probe !== null} title={`检测 ${probe?.name ?? ''}`} footer={null} onCancel={() => setProbe(null)}>
+      <Modal
+        open={probe !== null}
+        title={`检测 ${probe?.name ?? ''}`}
+        footer={null}
+        width={720}
+        onCancel={() => setProbe(null)}
+      >
         {probe && (
           <>
             <Descriptions size="small" column={1}>
               <Descriptions.Item label="结果">
                 <Tag color={probe.result.ok ? 'green' : 'red'}>{probe.result.ok ? '成功' : '失败'}</Tag>
+                {probe.result.results.length > 1 && (
+                  <Typography.Text type="secondary" style={{ marginLeft: 8 }}>
+                    共 {probe.result.results.length} 个模型，
+                    {probe.result.results.filter((r) => r.ok).length} 个检测成功
+                  </Typography.Text>
+                )}
               </Descriptions.Item>
               <Descriptions.Item label="状态码">{probe.result.status || '—'}</Descriptions.Item>
               <Descriptions.Item label="耗时">{fmtDuration(probe.result.durationMs)}</Descriptions.Item>
@@ -583,6 +695,49 @@ export default function Upstreams() {
                 <Descriptions.Item label="错误摘要">{probe.result.errorHint}</Descriptions.Item>
               )}
             </Descriptions>
+            {/* 一次检测对该上游的每个模型各发一次请求，结果逐个模型给出（规格 FR-025）。 */}
+            {probe.result.results.length > 0 && (
+              <Table<ModelProbeResult>
+                size="small"
+                rowKey="model"
+                pagination={false}
+                dataSource={probe.result.results}
+                columns={[
+                  { title: '模型', dataIndex: 'model', key: 'model' },
+                  {
+                    title: '结果',
+                    key: 'ok',
+                    width: 80,
+                    render: (_, r) => (
+                      <Tag color={r.ok ? 'green' : 'red'} style={{ marginInlineEnd: 0 }}>
+                        {r.ok ? '成功' : '失败'}
+                      </Tag>
+                    ),
+                  },
+                  { title: '状态码', dataIndex: 'status', key: 'status', width: 80, render: (v: number) => v || '—' },
+                  {
+                    title: '耗时',
+                    dataIndex: 'durationMs',
+                    key: 'durationMs',
+                    width: 110,
+                    render: (v: number) => fmtDuration(v),
+                  },
+                  {
+                    title: 'token（输入 / 输出）',
+                    key: 'tokens',
+                    width: 150,
+                    render: (_, r) => `${r.inputTokens ?? '—'} / ${r.outputTokens ?? '—'}`,
+                  },
+                  {
+                    title: '错误摘要',
+                    dataIndex: 'errorHint',
+                    key: 'errorHint',
+                    ellipsis: true,
+                    render: (v: string) => v || '—',
+                  },
+                ]}
+              />
+            )}
             {probe.result.status === 429 && probe.result.errorHint.includes('阈值') && (
               <Typography.Text type="secondary">这次检测没有真正发出：上游的阈值已达到上限。</Typography.Text>
             )}
@@ -590,8 +745,9 @@ export default function Upstreams() {
         )}
       </Modal>
       <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 12 }}>
-        状态含义：{Object.values(STATE_LABEL).join('、')}。「最近请求」是最近一次发往该上游并得到结果的请求，
-        真实调用与立即检测都算，随流量实时更新。立即检测是一次真实的请求，会消耗少量上游额度。
+        状态含义：{Object.values(STATE_LABEL).join('、')}。健康状态按「上游 + 模型」判断：一个模型出问题只下架它，
+        同一上游的其他模型照常承接调用，这时上游是「部分可用」。「最近请求」是最近一次发往该上游并得到结果的请求，
+        真实调用与立即检测都算，随流量实时更新。立即检测对该上游的每个模型各发一次真实的请求，会消耗少量上游额度。
       </Typography.Paragraph>
     </div>
   );

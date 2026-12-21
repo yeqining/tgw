@@ -17,8 +17,8 @@ import (
 	"tgw/internal/threshold"
 )
 
-// Shoot 对一个上游发一次真实的、输出长度最小的请求，返回状态码、用量与归类。
-type Shoot func(ctx context.Context, snap *model.Snapshot, u *model.Upstream) (int, protocol.Usage, signals.Result)
+// Shoot 对一个上游上的某个模型发一次真实的、输出长度最小的请求，返回状态码、用量与归类。
+type Shoot func(ctx context.Context, snap *model.Snapshot, u *model.Upstream, modelName string) (int, protocol.Usage, signals.Result)
 
 // Prober 执行立即检测。
 type Prober struct {
@@ -32,21 +32,69 @@ type Prober struct {
 	Notify func()
 }
 
-// Run 对一个上游做一次检测：
-//   - 探测是一次真实的请求，记入调用记录并标记为探测；
+// probeBlockedHint 是上游的阈值已达到上限、探测没有发出时的说明。
+const probeBlockedHint = "阈值已达到上限，未发起探测"
+
+// Run 对一个上游做一次检测：对它模型列表里的每个模型各发一次请求（规格 FR-025）。
+//   - 每次探测是一次真实的请求，各记入一条调用记录，标明为探测以及所用的是哪个模型；
 //   - 计入被探测上游的阈值，不计入任何对外 Key 的阈值；
-//   - 结果交给健康状态机：成功可以让冷却结束的成员上架，失败记一次失败信号；
-//   - 人工下架的成员只更新探测结果，状态不变。
+//   - 结果交给健康状态机，记在被探测的那个模型上：成功可以让已下架的该模型上架，失败按类别记为它的信号；
+//   - 人工下架的成员只更新最近请求结果，状态不变。
+//
+// 返回值逐个模型给出结果；外层字段是汇总，全部成功时 ok 为真。
 func (p *Prober) Run(ctx context.Context, upstreamID int64) (admin.ProbeResult, error) {
 	snap := p.Snap.Load()
 	u := snap.Upstreams[upstreamID]
 	if u == nil {
 		return admin.ProbeResult{}, store.ErrNotFound
 	}
-	// 探测不属于任何 token group：模型名一栏写明是哪个上游的探测，统计与日志里才不会和真正的模型混在一起。
+	start := p.Clock.Now()
+	out := admin.ProbeResult{OK: true, Status: http.StatusOK, Results: make([]admin.ModelProbeResult, 0, len(u.Models))}
+	var in, outTokens int64
+	known := false
+	for i, name := range u.Models {
+		res, err := p.probeModel(ctx, snap, u, name)
+		if err != nil {
+			return out, err
+		}
+		out.Results = append(out.Results, res)
+		if res.InputTokens != nil || res.OutputTokens != nil {
+			known = true
+		}
+		if res.InputTokens != nil {
+			in += *res.InputTokens
+		}
+		if res.OutputTokens != nil {
+			outTokens += *res.OutputTokens
+		}
+		if out.OK && !res.OK {
+			out.OK, out.Status, out.ErrorHint = false, res.Status, res.ErrorHint
+		}
+		if res.ErrorHint == probeBlockedHint {
+			// 阈值已达到上限：剩下的模型也不会发出，只标明原因，不再各记一条调用记录。
+			for _, rest := range u.Models[i+1:] {
+				out.Results = append(out.Results, admin.ModelProbeResult{Model: rest, Status: http.StatusTooManyRequests, ErrorHint: probeBlockedHint})
+			}
+			break
+		}
+	}
+	if out.OK {
+		out.Status = http.StatusOK
+	}
+	out.DurationMS = p.Clock.Now() - start
+	if known {
+		out.InputTokens, out.OutputTokens = &in, &outTokens
+	}
+	return out, nil
+}
+
+// probeModel 对一个上游上的一个模型探测一次，返回这次探测的结果。
+func (p *Prober) probeModel(ctx context.Context, snap *model.Snapshot, u *model.Upstream, name string) (admin.ModelProbeResult, error) {
+	res := admin.ModelProbeResult{Model: name}
 	now := p.Clock.Now()
+	// 探测不属于任何 token group：模型名一栏写明是哪个上游的哪个模型的探测，统计与日志里才不会和真正的模型混在一起。
 	call := &model.Call{RequestID: model.NewRequestID(), StartedAt: now, InboundProtocol: u.Protocol,
-		ModelName: "(探测) " + u.Name, KeyName: "(probe)", IsProbe: true}
+		ModelName: "(探测) " + u.Name + "/" + name, KeyName: "(probe)", IsProbe: true}
 	finish := func(outcome model.CallOutcome, status int, hint string, usage protocol.Usage) {
 		call.FinishedAt = p.Clock.Now()
 		call.Outcome, call.HTTPStatus, call.ErrorHint = outcome, status, hint
@@ -64,19 +112,19 @@ func (p *Prober) Run(ctx context.Context, upstreamID int64) (admin.ProbeResult, 
 	// 受理记录与上游阈值的扣减在同一个写事务里。
 	tx, err := p.Store.Begin(ctx)
 	if err != nil {
-		return admin.ProbeResult{}, err
+		return res, err
 	}
 	if err := store.StartCallTx(ctx, tx, call); err != nil {
 		tx.Rollback()
-		return admin.ProbeResult{}, err
+		return res, err
 	}
 	dec, err := p.Engine.CheckAndCharge(ctx, tx, call.RequestID, snap.ThresholdsFor(model.OwnerUpstream, u.ID), now)
 	if err != nil {
 		tx.Rollback()
-		return admin.ProbeResult{}, err
+		return res, err
 	}
 	if err := tx.Commit(); err != nil {
-		return admin.ProbeResult{}, err
+		return res, err
 	}
 	if !dec.Allowed {
 		reset := dec.EarliestReset()
@@ -86,13 +134,15 @@ func (p *Prober) Run(ctx context.Context, upstreamID int64) (admin.ProbeResult, 
 		}
 		p.Health.EjectForThreshold(u.ID, *reset)
 		finish(model.OutcomeRejectedThreshold, http.StatusTooManyRequests, "阈值已达到上限", protocol.Usage{})
-		return admin.ProbeResult{OK: false, Status: http.StatusTooManyRequests, ErrorHint: "阈值已达到上限，未发起探测"}, nil
+		res.Status, res.ErrorHint = http.StatusTooManyRequests, probeBlockedHint
+		return res, nil
 	}
 
-	status, usage, res := p.Shoot(ctx, snap, u)
-	ok := res.Kind == signals.KindSuccess
+	status, usage, out := p.Shoot(ctx, snap, u, name)
+	res.OK = out.Kind == signals.KindSuccess
+	res.Status, res.InputTokens, res.OutputTokens, res.ErrorHint = status, usage.Input, usage.Output, out.Hint
 	outcome := model.OutcomeFailed
-	if ok {
+	if res.OK {
 		outcome = model.OutcomeSuccess
 	}
 	// 探测消耗的 token 同样计入该上游的 tokens 阈值（FR-031 对次数、FR-061 对流量的处理一致）。
@@ -104,18 +154,18 @@ func (p *Prober) Run(ctx context.Context, upstreamID int64) (admin.ProbeResult, 
 	}
 	// 与真实调用一样留下这次尝试的明细：成员、结果、状态码、耗时与用量。
 	call.Attempts = []model.Attempt{{Seq: 1, UpstreamID: u.ID, UpstreamName: u.Name, StartedAt: call.StartedAt,
-		FinishedAt: p.Clock.Now(), Outcome: res.Kind.AttemptOutcome(), HTTPStatus: &status,
+		FinishedAt: p.Clock.Now(), Outcome: out.Kind.AttemptOutcome(), HTTPStatus: &status,
 		InputTokens: usage.Input, OutputTokens: usage.Output}}
-	finish(outcome, status, res.Hint, usage)
-	p.Health.RecordProbe(u.ID, res)
+	finish(outcome, status, out.Hint, usage)
+	res.DurationMS = call.FinishedAt - call.StartedAt
+	p.Health.RecordProbe(u.ID, name, out)
 	p.Store.RecordEvent(ctx, &model.Event{At: p.Clock.Now(), Type: model.EventProbeFinished, ObjectType: "upstream",
-		ObjectID: u.ID, ObjectName: u.Name, Reason: res.Kind.String(), Source: "auto",
-		Detail: model.ToJSON(map[string]any{"status": status, "ok": ok})})
-	return admin.ProbeResult{OK: ok, Status: status, DurationMS: call.FinishedAt - call.StartedAt,
-		InputTokens: usage.Input, OutputTokens: usage.Output, ErrorHint: res.Hint}, nil
+		ObjectID: u.ID, ObjectName: u.Name, Reason: out.Kind.String(), Source: "auto",
+		Detail: model.ToJSON(map[string]any{"model": name, "status": status, "ok": res.OK})})
+	return res, nil
 }
 
-// Scheduler 是周期巡检：按间隔对「冷却已结束、等待试探」的成员各发起一次探测。
+// Scheduler 是周期巡检：按间隔对「等待试探」的成员各发起一次探测，即冷却已结束的故障成员与到了试探时刻的配额耗尽成员。
 // 巡检默认关闭，因为探测会消耗上游额度（规格 FR-025）。
 type Scheduler struct {
 	prober *Prober
@@ -172,21 +222,23 @@ func (s *Scheduler) loop(ctx context.Context, interval time.Duration) {
 			return
 		case <-t.C:
 		}
-		if !s.snap.Load().Settings.Probe.Enabled {
+		snap := s.snap.Load()
+		if !snap.Settings.Probe.Enabled {
 			continue
 		}
-		for id := range s.snap.Load().Upstreams {
-			ok, _, trial := s.health.Selectable(id)
-			if !ok || !trial {
-				continue
-			}
-			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			s.prober.Run(probeCtx, id)
-			cancel()
-			select {
-			case <-ctx.Done():
-				return
-			default:
+		for id, up := range snap.Upstreams {
+			for _, name := range up.Models {
+				ok, _, trial := s.health.Selectable(id, name)
+				if !ok || !trial {
+					continue
+				}
+				// 只探测等待试探的那一个模型。
+				probeCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+				s.prober.probeModel(probeCtx, snap, up, name)
+				cancel()
+				if ctx.Err() != nil {
+					return
+				}
 			}
 		}
 	}

@@ -55,6 +55,28 @@ describe('事件视图', () => {
     expect(screen.getByText('瞬时限流')).toBeInTheDocument();
   });
 
+  it('针对单个模型的事件在对象后面写明是哪个模型（健康判定按「上游 + 模型」进行）', async () => {
+    vi.spyOn(api, 'listEvents').mockResolvedValue(
+      page([
+        event({ id: 1, reason: 'quota_exhausted', detail: '{"model":"glm-5.4"}' }),
+        event({
+          id: 2,
+          type: 'probe_finished',
+          reason: 'success',
+          detail: '{"model":"glm-5.4","status":200,"ok":true}',
+        }),
+      ]),
+    );
+
+    renderWith('/events', <Events />);
+
+    const cells = await screen.findAllByText('智谱主号');
+    expect(cells).toHaveLength(2);
+    for (const cell of cells) {
+      expect(cell.closest('span')).toHaveTextContent(/智谱主号\s*· glm-5\.4/);
+    }
+  });
+
   it('按对象与时间筛选（规格 FR-046）', async () => {
     vi.spyOn(api, 'listEvents').mockResolvedValue(page([]));
 

@@ -63,7 +63,7 @@ describe('总览页', () => {
           inputTokens: 1234,
           outputTokens: 567,
         },
-        upstreams: { serving: 2, ejected: 1, pinnedOff: 0, needsManual: 0 },
+        upstreams: { serving: 2, partial: 0, ejected: 1, pinnedOff: 0, needsManual: 0 },
         models: [
           {
             groupId: 7,

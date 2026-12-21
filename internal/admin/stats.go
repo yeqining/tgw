@@ -43,6 +43,7 @@ type totals struct {
 
 type stateCounts struct {
 	Serving     int `json:"serving"`
+	Partial     int `json:"partial"`
 	Ejected     int `json:"ejected"`
 	PinnedOff   int `json:"pinnedOff"`
 	NeedsManual int `json:"needsManual"`
@@ -204,16 +205,20 @@ func (a *API) overview(w http.ResponseWriter, r *http.Request) {
 		ov.UpstreamStats = append(ov.UpstreamStats, us)
 	}
 
-	for id, rt := range a.Health.All() {
-		switch {
-		case rt.PinnedOff:
+	// 按上游的服务状态计数：在架、部分可用（只有部分模型在架）、下架、人工下架（规格 FR-013、FR-040）。
+	for id, st := range a.Health.Statuses() {
+		switch st.State {
+		case model.StatePinnedOff:
 			ov.Upstreams.PinnedOff++
-		case rt.AutoState == model.AutoEjected:
+		case model.StatePartial:
+			ov.Upstreams.Partial++
+		case model.StateEjected:
 			ov.Upstreams.Ejected++
 		default:
 			ov.Upstreams.Serving++
 		}
-		if rt.NeedsManual {
+		if st.NeedsManual {
+			ov.Upstreams.NeedsManual++
 			name := ""
 			if u := snap.Upstreams[id]; u != nil {
 				name = u.Name

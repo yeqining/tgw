@@ -115,7 +115,7 @@ func (r upstreamReq) toInput(cur *model.Upstream) store.UpstreamInput {
 	return in
 }
 
-// runtimeView 是看板看到的运行状态。
+// runtimeView 是看板看到的运行状态：上游级的汇总，加上逐个模型的状态（contracts/dashboard-api.md 第 5 节）。
 type runtimeView struct {
 	EffectiveState       model.EffectiveState `json:"effectiveState"`
 	Reason               string               `json:"reason"`
@@ -130,20 +130,49 @@ type runtimeView struct {
 	LastRequestOk        *bool                `json:"lastRequestOk"`
 	LastRequestOutcome   model.AttemptOutcome `json:"lastRequestOutcome,omitempty"`
 	LastErrorHint        string               `json:"lastErrorHint"`
+	Models               []memberRuntimeView  `json:"models"`
 }
 
+// memberRuntimeView 是看板看到的一个模型（成员）的运行状态。
+type memberRuntimeView struct {
+	Model                string               `json:"model"`
+	EffectiveState       model.EffectiveState `json:"effectiveState"`
+	Reason               string               `json:"reason"`
+	Since                *int64               `json:"since"`
+	RecoverAt            *int64               `json:"recoverAt"`
+	NextTrialAt          *int64               `json:"nextTrialAt"`
+	BackoffUntil         *int64               `json:"backoffUntil"`
+	ConsecutiveFailures  int                  `json:"consecutiveFailures"`
+	ConsecutiveEjections int                  `json:"consecutiveEjections"`
+	InRecovery           bool                 `json:"inRecovery"`
+	NeedsManual          bool                 `json:"needsManual"`
+	LastErrorHint        string               `json:"lastErrorHint"`
+}
+
+// runtimeView 汇总一个上游的状态：服务状态取自健康状态机（先推进到期的迁移），最近请求结果取自上游级的快照。
 func (a *API) runtimeView(id int64) runtimeView {
-	rt := a.Health.Get(id)
-	if rt == nil {
-		return runtimeView{EffectiveState: model.StateServing}
+	st := a.Health.Status(id)
+	if st == nil {
+		return runtimeView{EffectiveState: model.StateServing, Models: []memberRuntimeView{}}
 	}
-	v := runtimeView{EffectiveState: rt.Effective(a.Clock.Now()), Reason: string(rt.EjectReason), Since: rt.EjectedAt,
-		RecoverAt: rt.RecoverAt, BackoffUntil: rt.BackoffUntil, ConsecutiveFailures: rt.ConsecutiveFailures,
-		ConsecutiveEjections: rt.ConsecutiveEjections, InRecovery: rt.InRecovery, NeedsManual: rt.NeedsManual,
-		LastRequestAt: rt.LastRequestAt, LastRequestOk: rt.LastRequestOK, LastRequestOutcome: rt.LastRequestOutcome,
-		LastErrorHint: rt.LastErrorHint}
-	if v.EffectiveState != model.StateEjected {
-		v.Reason = ""
+	v := runtimeView{EffectiveState: st.State, Since: st.Since, RecoverAt: st.RecoverAt, BackoffUntil: st.BackoffUntil,
+		ConsecutiveFailures: st.ConsecutiveFailures, ConsecutiveEjections: st.ConsecutiveEjections, InRecovery: st.InRecovery,
+		NeedsManual: st.NeedsManual, Models: make([]memberRuntimeView, 0, len(st.Models))}
+	if st.State == model.StateEjected {
+		v.Reason, v.LastErrorHint = string(st.Reason), st.LastErrorHint
+	}
+	for _, ms := range st.Models {
+		mv := memberRuntimeView{Model: ms.Model, EffectiveState: ms.State, Since: ms.Since, RecoverAt: ms.RecoverAt,
+			NextTrialAt: ms.NextTrialAt, BackoffUntil: ms.BackoffUntil, ConsecutiveFailures: ms.ConsecutiveFailures,
+			ConsecutiveEjections: ms.ConsecutiveEjections, InRecovery: ms.InRecovery, NeedsManual: ms.NeedsManual,
+			LastErrorHint: ms.LastErrorHint}
+		if ms.State == model.StateEjected {
+			mv.Reason = string(ms.Reason)
+		}
+		v.Models = append(v.Models, mv)
+	}
+	if up := a.Health.Get(id); up != nil {
+		v.LastRequestAt, v.LastRequestOk, v.LastRequestOutcome = up.LastRequestAt, up.LastRequestOK, up.LastRequestOutcome
 	}
 	return v
 }

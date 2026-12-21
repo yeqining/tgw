@@ -264,7 +264,10 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     const row = page.locator('tr.ant-table-row', { hasText: 'Fake A' });
     await row.getByRole('button', { name: '立即检测' }).click();
     await expect(page.getByText('检测 Fake A')).toBeVisible();
-    await expect(page.getByRole('dialog').getByText('成功')).toBeVisible();
+    // 弹窗顶部是汇总结果；下面的表格逐个模型给出结果（一次检测对该上游的每个模型各发一次请求）。
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('成功').first()).toBeVisible();
+    await expect(dialog.getByRole('row').filter({ hasText: UPSTREAM_MODEL }).getByText('成功')).toBeVisible();
     // 这个弹窗没有底部按钮，只能点右上角的关闭图标。
     await page.locator('.ant-modal-close').first().click();
     await expect(page.getByText('检测 Fake A')).toBeHidden();

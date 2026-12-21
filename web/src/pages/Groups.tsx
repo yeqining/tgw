@@ -122,7 +122,8 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
         </Form.Item>
         <Typography.Text strong>成员</Typography.Text>
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
-          组内成员应属性相近、可以互相替代。某个成员不可用时流量会转给其他成员。同一个上游可以加入多次、各用一个模型；成员的状态按上游共享，一个模型出问题时这个上游的所有成员一起下架。
+          组内成员应属性相近、可以互相替代。某个成员不可用时流量会转给其他成员。同一个上游可以加入多次、各用一个模型；成员的状态按「上游
+          + 模型」各自判断，一个模型出问题时只有它下架，同一上游的其他模型照常承接调用。
         </Typography.Text>
         <Form.List
           name="members"

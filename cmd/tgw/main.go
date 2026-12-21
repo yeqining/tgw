@@ -121,7 +121,12 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "加载运行状态失败：", err)
 		return 1
 	}
-	hm.Load(runtimes)
+	members, err := st.LoadMemberRuntimes(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "加载成员运行状态失败：", err)
+		return 1
+	}
+	hm.Load(runtimes, members)
 	hm.Sync()
 	if n, err := st.FailStaleCalls(ctx, clock.Now()); err == nil && n > 0 {
 		slog.Info("已把上次运行时未完成的调用标记为失败", "count", n)
@@ -185,6 +190,9 @@ func run() int {
 	}()
 	taskSched.Start()
 	go retentionLoop(ctx, st, clock)
+	// 每秒推进到期的健康状态迁移（限流退避结束、冷却结束、配额或阈值下架到期），
+	// 没有流量时看板与选路也能按时反映出来（规格 FR-049）。
+	go hm.RunRefreshLoop(ctx, time.Second)
 
 	url := dashboardURL(listen.Address, listen.Port)
 	slog.Info("已就绪", "dashboard", url, "listen", addr, "loopback", model.IsLoopbackAddress(listen.Address))

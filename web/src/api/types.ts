@@ -10,8 +10,14 @@ export type InboundProtocol = 'openai' | 'anthropic' | 'responses';
  */
 export type UpstreamProtocol = 'openai' | 'anthropic';
 
-/** 上游对外可见的服务状态。 */
-export type EffectiveState = 'serving' | 'ejected' | 'pinned_off';
+/**
+ * 上游对外可见的服务状态。partial 是「部分可用」：只有部分模型在架，可用的模型照常承接调用
+ * （2026-12-21 起健康判定按「上游 + 模型」进行，规格 FR-013）。模型级与 token group 成员只用后三种。
+ */
+export type EffectiveState = 'serving' | 'partial' | 'ejected' | 'pinned_off';
+
+/** 单个模型（成员）的服务状态：不会是「部分可用」。 */
+export type MemberState = Exclude<EffectiveState, 'partial'>;
 
 /** 上游被自动下架的原因。 */
 export type EjectReason = 'failure' | 'quota_exhausted' | 'threshold' | 'credential_invalid' | 'model_not_found';
@@ -95,8 +101,11 @@ export interface OverviewTotals {
 
 export interface StateCounts {
   serving: number;
+  /** 部分可用的上游数：有模型下架、也有模型在架。 */
+  partial: number;
   ejected: number;
   pinnedOff: number;
+  /** 需要人工处理的上游数，与 Overview.needsManual 的长度相同。 */
   needsManual: number;
 }
 
@@ -178,6 +187,26 @@ export interface UpstreamRuntime {
   lastRequestOk: boolean | null;
   /** 结果类别，取值同调用记录里每次尝试的 outcome。 */
   lastRequestOutcome: string | null;
+  lastErrorHint: string;
+  /** 逐个模型的状态，顺序与上游的模型列表一致。 */
+  models: ModelRuntime[];
+}
+
+/** 上游的一个模型（成员）的运行状态。上游被人工下架或整个上游被下架时，effectiveState 与 reason 跟随上游。 */
+export interface ModelRuntime {
+  model: string;
+  effectiveState: MemberState;
+  /** 下架原因；在架时为空字符串。 */
+  reason: string;
+  since: number | null;
+  recoverAt: number | null;
+  /** 只在因配额耗尽下架时出现：下一次放行试探的时刻。 */
+  nextTrialAt: number | null;
+  backoffUntil: number | null;
+  consecutiveFailures: number;
+  consecutiveEjections: number;
+  inRecovery: boolean;
+  needsManual: boolean;
   lastErrorHint: string;
 }
 
@@ -267,6 +296,21 @@ export interface DeleteImpact {
   keys: ImpactKey[];
 }
 
+/** 对一个模型的一次探测结果。 */
+export interface ModelProbeResult {
+  model: string;
+  ok: boolean;
+  status: number;
+  durationMs: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  errorHint: string;
+}
+
+/**
+ * 一次立即检测的结果：对该上游的每个模型各探测一次，results 逐个模型给出（顺序同模型列表）。
+ * 外层字段是汇总：ok 为真表示每个模型都成功；status 在全部成功时是 200，否则是第一个不成功的模型的状态码。
+ */
 export interface ProbeResult {
   ok: boolean;
   status: number;
@@ -274,6 +318,7 @@ export interface ProbeResult {
   inputTokens: number | null;
   outputTokens: number | null;
   errorHint: string;
+  results: ModelProbeResult[];
 }
 
 /** 读取上游模型列表的请求体（contracts/dashboard-api.md 第 5 节）。字段都可选，按场景组合。 */
