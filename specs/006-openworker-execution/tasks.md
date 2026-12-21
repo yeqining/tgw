@@ -124,15 +124,15 @@ SC-111 的耗时与修复前的历史记录只差 0.01 秒：修复没有改变�
 
 **证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\` 下的 `drill-fr142.log`（修复后）、`drill-fr142-prefix.log`（修复前）、`drill-fr142-restart.log`（修复后）、`drill-fr142-restart-prefix.log`（修复前）、`drill-sc-yield.log`（SC-110 到 SC-113 复跑）。
 
-### T504 · 迁移 009（2026-12-21，迁移部分）
+### T504 · 迁移 010（2026-12-21，迁移部分；原编号 009，合并 v0.3 后顺延）
 
-T504 依赖 T503。迁移 009 的内容只取决于已定稿的数据模型，先行交付并单独提交；受管 kind 的接口与规则在 T503 通过后完成，见下一节。
+T504 依赖 T503。这份迁移的内容只取决于已定稿的数据模型，先行交付并单独提交；受管 kind 的接口与规则在 T503 通过后完成，见下一节。
 
-**改动**：`internal/store/migrations/009_openworker_kind.sql`、`internal/model/task.go`（`KindOpenWorker`，`Valid()` 接受它；`SupportsSubagent()` 仍只有 Claude Code）。
+**改动**：`internal/store/migrations/010_openworker_kind.sql`、`internal/model/task.go`（`KindOpenWorker`，`Valid()` 接受它；`SupportsSubagent()` 仍只有 Claude Code）。
 
 **做法与规格的修订**（[plan.md 第 5 节](plan.md)、[data-model.md 第 4 节](data-model.md)）：不重建 `agent_profiles`，改为换列。实测在外键开启的事务里 `DROP` 被引用的父表不报错，却会触发全部级联动作（`agent_tiers` 清空、`projects` 与 `task_drafts` 的引用置空）。也不在事务外关外键：迁移经连接池执行，`PRAGMA foreign_keys` 只作用于拿到的那条连接。
 
-**证据**：`store.TestMigration009WidensAgentKind`（`internal/store/migrate009_test.go`）。测试把库退回迁移 008 的结构，登记两种 agent（各带主配置，其中一个另有子组档）、一个项目和两个引用它们的草稿，记下所有表的全部行与自增序列，关闭后重新打开触发迁移，再逐项断言 data-model.md 第 4 节的五条：
+**证据**：`store.TestMigration010WidensAgentKind`（`internal/store/migrate010_test.go`）。测试把库退回到只差这一份迁移的结构，登记两种 agent（各带主配置，其中一个另有子组档）、一个项目和两个引用它们的草稿，记下所有表的全部行与自增序列，关闭后重新打开触发迁移，再逐项断言 data-model.md 第 4 节的五条：
 
 | 断言 | 实测 |
 | --- | --- |
@@ -143,6 +143,8 @@ T504 依赖 T503。迁移 009 的内容只取决于已定稿的数据模型，�
 | `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 通过 |
 
 旧草稿的 `execution` 读出为 `null`。命令：`GOFLAGS=-p=1 go test -p 1 -count=1 ./internal/store/ ./internal/scheduler/ ./internal/model/`，全部通过；`scripts/check.ps1 -WithDrill` 六步全过（见 T504a 的完整验证）。
+
+**编号顺延（2026-12-21）**：这份迁移最初编号 009 并已提交（`ac23bcf`）。随后 v0.3 分支把健康判定的改动（含 `009_member_runtime.sql`）合并进 v0.4（`f9eaaba`），目录里出现两份 009。迁移按文件名排序与登记，两份都会执行、互不覆盖，数据库不受影响；但同一个编号用两次破坏了「编号单调递增」的约定。v0.3 的先入主线，这一份改名 `010_openworker_kind.sql`，两份迁移互不相干（一份建 `member_runtime` 表，一份换 `agent_profiles.kind` 的列）。
 
 **已知副作用**：换列后 `kind` 排到 `agent_profiles` 的最后一列。仓库对这张表的查询都用显式列名，不依赖列的顺序。这张表目前没有索引和触发器；将来加的话，再次换列前要先 `DROP INDEX`。
 
@@ -186,7 +188,7 @@ T504 依赖 T503。迁移 009 的内容只取决于已定稿的数据模型，�
 | 集成 | `TestV4ManagedScan`、`SelfTestStates`、`Register`、`Patch`、`Enable`、`DisableReuse` 6 个全过：scan 不受 `paths` 与诱饵目录影响；登记取包内路径、重复登记 409、命令模板 422；启用缺 `ackUnattended` / 自检失败 / 缺 `ackManagedRisk` 分别 422 且不留痕迹；成功后 Key 只绑主组（`assertInvariant`）；停用后重新启用仍要风险确认 |
 | 仓库检查 | `scripts/check.ps1`（`GOFLAGS=-p=1`）全部通过：gofmt、vet、25 个 Go 包（集成 154.4 秒、`agent` 15.1 秒、`store` 13.6 秒、`scheduler` 17.4 秒）、看板 21 个文件 150 项 |
 
-**旧库升级**：迁移 009 已单独提交并验证（见本节开头的「迁移 009」记录，`store.TestMigration009WidensAgentKind`）。
+**旧库升级**：迁移 010 已单独提交并验证（见上面的「迁移 010」记录，`store.TestMigration010WidensAgentKind`）。
 
 **流程中发现的两个问题**（都改在规格与实现里）：
 

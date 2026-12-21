@@ -2,7 +2,7 @@
 
 [规格](spec.md) · [执行契约](contracts/execution.md) · [迁移与回退](plan.md) · [验收矩阵](checklists/requirements.md)
 
-本页定义 v0.4 新增表及其存储行为，迁移分两份（见[迁移与回退](plan.md)第 5 节）：`009_openworker_kind.sql` 只扩展 `agent_profiles.kind` 并给 `task_drafts` 加执行策略列（`TEXT NOT NULL DEFAULT 'null'`，没有策略时存 JSON 的 null，与 008 的 `acceptance`、`depends_on` 同一惯例）；下面的 `worker_*` 表由随后的一份迁移创建。统一使用现有 SQLite、任务 ID、Unix 毫秒时间和外键。下列英文名为逻辑字段，SQL 列按仓库惯例用 snake_case。除专用迁移外，只有调度器通过 store 事务写任务、执行、决定和预算。文件 IO、SDK 调用和运行检查不得持有数据库写事务。
+本页定义 v0.4 新增表及其存储行为，迁移分两份（见[迁移与回退](plan.md)第 5 节）：`010_openworker_kind.sql` 只扩展 `agent_profiles.kind` 并给 `task_drafts` 加执行策略列（`TEXT NOT NULL DEFAULT 'null'`，没有策略时存 JSON 的 null，与 008 的 `acceptance`、`depends_on` 同一惯例）；下面的 `worker_*` 表由随后的一份迁移创建。统一使用现有 SQLite、任务 ID、Unix 毫秒时间和外键。下列英文名为逻辑字段，SQL 列按仓库惯例用 snake_case。除专用迁移外，只有调度器通过 store 事务写任务、执行、决定和预算。文件 IO、SDK 调用和运行检查不得持有数据库写事务。
 
 ## 1. 身份和唯一性
 
@@ -50,7 +50,7 @@
 
 升级前对同一隔离副本记录表行数、排序后的主键与引用、历史记录摘要及自增序列。按[方案第 5 节](plan.md)实施并核对。分别在复制、换列、索引重建、提交前中断，旧库可复开或从一致备份恢复，不能降级使用半份数据。对真实旧库只使用脱敏可复现的测试副本，测试不得读取使用者运行数据。
 
-`009_openworker_kind.sql` 额外逐项断言（[方案第 5 节](plan.md)记录了实测依据）：
+`010_openworker_kind.sql` 额外逐项断言（[方案第 5 节](plan.md)记录了实测依据）：
 
 - `agent_profiles` 的行数、每行的 `id / kind / name` 及其余各列值（含密文列）与升级前相同；自增序列接续，新行编号从原最大值加 1 起。
 - `agent_tiers`、`projects.default_agent_id`、`task_drafts.agent_id` 的行数与引用与升级前相同。

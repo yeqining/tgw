@@ -11,13 +11,13 @@ import (
 	"tgw/internal/model"
 )
 
-// TestMigration009WidensAgentKind 验证从迁移 008 的库升级到 009（specs/006-openworker-execution
+// TestMigration010WidensAgentKind 验证只差迁移 010 的库升级到 010（specs/006-openworker-execution
 // data-model.md 第 4 节的逐项断言）：agent_profiles.kind 的 CHECK 增加 openworker，task_drafts 加可空的
 // 执行策略。重点是 agent_profiles 是被引用的父表——升级不能触发级联删除或置空。
 //
 // 做法与迁移 004、007 的测试相同：先让全部迁移跑完，再把库还原成「升级前」的结构并灌入带引用的数据，
-// 关闭后重新打开触发迁移 009。
-func TestMigration009WidensAgentKind(t *testing.T) {
+// 关闭后重新打开触发迁移 010。009_member_runtime（v0.3 的健康判定）留在原位：它与这一份互不相干。
+func TestMigration010WidensAgentKind(t *testing.T) {
 	dir := t.TempDir()
 	key, err := crypto.LoadOrCreateMasterKey(dir)
 	if err != nil {
@@ -34,7 +34,7 @@ func TestMigration009WidensAgentKind(t *testing.T) {
 	db := s.DB()
 
 	// ---- 还原成升级前的结构 ----
-	// kind 换回旧的 CHECK（同样只能换列，理由见迁移文件）；task_drafts 去掉 execution 列；删掉 009 的登记。
+	// kind 换回旧的 CHECK（同样只能换列，理由见迁移文件）；task_drafts 去掉 execution 列；删掉 010 的登记。
 	const revertKind = `
 ALTER TABLE agent_profiles ADD COLUMN kind_old TEXT;
 UPDATE agent_profiles SET kind_old = kind;
@@ -46,7 +46,7 @@ ALTER TABLE agent_profiles DROP COLUMN kind_old;`
 	for _, stmt := range []string{
 		"ALTER TABLE task_drafts DROP COLUMN execution",
 		revertKind,
-		"DELETE FROM schema_migrations WHERE version = '009_openworker_kind'",
+		"DELETE FROM schema_migrations WHERE version = '010_openworker_kind'",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("还原到升级前的结构失败（%s）：%v", stmt, err)
@@ -173,7 +173,7 @@ ALTER TABLE agent_profiles DROP COLUMN kind_old;`
 	}
 	s.Close()
 
-	// ---- 重新打开：执行迁移 009 ----
+	// ---- 重新打开：执行迁移 010 ----
 	s2, err := Open(context.Background(), dir, clock, key)
 	if err != nil {
 		t.Fatalf("升级后重新打开失败：%v", err)
@@ -182,8 +182,8 @@ ALTER TABLE agent_profiles DROP COLUMN kind_old;`
 	db2 := s2.DB()
 	var applied int
 	if err := db2.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM schema_migrations WHERE version = '009_openworker_kind'").Scan(&applied); err != nil || applied != 1 {
-		t.Errorf("迁移 009 应被登记：applied=%d err=%v", applied, err)
+		"SELECT COUNT(*) FROM schema_migrations WHERE version = '010_openworker_kind'").Scan(&applied); err != nil || applied != 1 {
+		t.Errorf("迁移 010 应被登记：applied=%d err=%v", applied, err)
 	}
 
 	// 1. 行数、每行的全部列值（含密文列）、引用、自增序列与升级前逐项相同。

@@ -1,7 +1,8 @@
--- 009_openworker_kind.sql：v0.4 的 OpenWorker 执行引擎接入任务链路（specs/006-openworker-execution，
+-- 010_openworker_kind.sql：v0.4 的 OpenWorker 执行引擎接入任务链路（specs/006-openworker-execution，
 -- plan.md 第 5 节、data-model.md 第 1 与第 4 节）。本文件只放已经确定的部分：
 --   1. agent_profiles.kind 的 CHECK 增加 'openworker'
 --   2. task_drafts 增加执行策略列（TEXT NOT NULL DEFAULT 'null'，与 008 的惯例相同）
+-- 编号说明：v0.3 线的 009_member_runtime（健康判定按「上游 + 模型」）先入主线，这一份顺延为 010。
 -- 数据模型里的 worker_* 表由随后的一份迁移创建：它们的列取决于受管进程协议的细节，那时才定。
 
 -- ---------------------------------------------------------------------------
