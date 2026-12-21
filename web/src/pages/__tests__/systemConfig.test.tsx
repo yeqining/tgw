@@ -43,7 +43,9 @@ describe('系统设置页里的系统配置部分（T221 / T222 / T229）', () =
     expect(screen.getByText('项目会话记忆（memory）')).toBeInTheDocument();
     expect(screen.getByText('1 个运行中（自动跳过）')).toBeInTheDocument();
     expect(screen.getAllByText('已隐藏').length).toBeGreaterThan(0);
-    expect(screen.getByText('全局研发规范')).toBeInTheDocument();
+    // 知识库列表来自另一个接口（listRAGDocuments），与上面的目录布局（getSystemStorage）谁先返回不确定：
+    // 用 findBy 等它渲染，不能用同步的 getBy——并行跑时两者顺序一变就偶发失败（本文件第 144 行同样等的是它）。
+    expect(await screen.findByText('全局研发规范')).toBeInTheDocument();
   });
 
   it('保存自定义目录路径后，.tgw 修改提示需重启，.tmp 立即生效', async () => {
