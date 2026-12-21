@@ -124,9 +124,9 @@ SC-111 的耗时与修复前的历史记录只差 0.01 秒：修复没有改变�
 
 **证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\` 下的 `drill-fr142.log`（修复后）、`drill-fr142-prefix.log`（修复前）、`drill-fr142-restart.log`（修复后）、`drill-fr142-restart-prefix.log`（修复前）、`drill-sc-yield.log`（SC-110 到 SC-113 复跑）。
 
-### T504 · 迁移 009（2026-12-21，部分完成：迁移已交付，其余待 T503）
+### T504 · 迁移 009（2026-12-21，迁移部分）
 
-T504 依赖 T503，受管 kind、单主组、扫描与风险确认在 T503 之后接入。迁移 009 的内容只取决于已定稿的数据模型，先行交付并单独提交，不改变任何运行时行为（没有代码写 `openworker`）。
+T504 依赖 T503。迁移 009 的内容只取决于已定稿的数据模型，先行交付并单独提交；受管 kind 的接口与规则在 T503 通过后完成，见下一节。
 
 **改动**：`internal/store/migrations/009_openworker_kind.sql`、`internal/model/task.go`（`KindOpenWorker`，`Valid()` 接受它；`SupportsSubagent()` 仍只有 Claude Code）。
 
@@ -145,6 +145,61 @@ T504 依赖 T503，受管 kind、单主组、扫描与风险确认在 T503 之�
 旧草稿的 `execution` 读出为 `null`。命令：`GOFLAGS=-p=1 go test -p 1 -count=1 ./internal/store/ ./internal/scheduler/ ./internal/model/`，全部通过；`scripts/check.ps1 -WithDrill` 六步全过（见 T504a 的完整验证）。
 
 **已知副作用**：换列后 `kind` 排到 `agent_profiles` 的最后一列。仓库对这张表的查询都用显式列名，不依赖列的顺序。这张表目前没有索引和触发器；将来加的话，再次换列前要先 `DROP INDEX`。
+
+### T504 · 受管 kind、单主组、扫描与风险确认（2026-12-21，接口与规则已完成；真实启用待 T505a 复验，不勾选）
+
+**不勾选的原因**。任务的补充说明写明：「T504 在组件尚未交付时允许用测试清单验证缺件和迁移，**真实启用须在 T505a 自检通过后复验**」。受管宿主 `tgw-openworker.exe` 由 T505a 的自有桥接工程交付，现在不存在，所以「用真实发行包登记并启用」这一步还没有做。本记录只覆盖接口、规则与缺件路径。
+
+**对应**：FR-501、FR-502；契约第 5 节「受管种类的登记与启用」、第 7 节「宿主的自检入口」。
+
+**规格的补全**（规格先于实现）。原来的规格没有给出发行清单的格式和自检入口的输出格式，实现无依据：
+
+- [plan.md 第 2 节](plan.md)增加「发行清单的格式」：`tgw.exe` 同目录的 `openworker-manifest.json`，含 `protocol`、`engineVersion`、`bridgeVersion`、`upstreamCommit`、`files`（两个可执行文件的 SHA-256）、`capabilities`。
+- [契约第 7 节](contracts/execution.md)新增自检入口 `--version` 与 `--self-test` 的输出格式、60 秒限时，以及 `ok / missing / incompatible / failed` 的判定顺序。
+- 契约第 5 节补「受管种类的登记与启用」：`managed` 字段、`ackManagedRisk: true`、各条 422/409 的码、受管种类不必带 `exePath`。
+
+**实现**。
+
+| 文件 | 内容 |
+| --- | --- |
+| `internal/agent/managed.go`（新，363 行） | 清单解析、摘要核对、`--version` / `--self-test`、判定顺序。`Discover(ctx, baseDir)` |
+| `internal/agent/managed_test.go`（新，315 行） | 8 组单元测试 |
+| `internal/admin/agents.go` | scan 忽略 `paths` 并返回 `managed`；视图加 `managed`；登记取包内路径；启用要风险确认与自检；受管种类拒绝命令模板与子组 |
+| `internal/store/agents.go` | `CreateAgent` 保证「一个库一份受管引擎」与「受管种类不带命令模板」；`UpdateAgent` 同理；两个新的哨兵错误 |
+| `internal/admin/api.go` | `ManagedDir`（测试里替换；默认 `tgw.exe` 所在目录） |
+| `tools/fakemanagedhost/main.go`（新） | 受管宿主的测试替身，按契约第 7 节实现两个入口 |
+| `tests/integration/v4_managed_*_test.go`（新） | 6 个集成用例，走真实 HTTP 往返 |
+
+**设计要点**：
+
+- 受管种类**不进** `agent.Kinds()` 登记表，所以 `Scan` 不会按名字在 PATH 或扫描目录里找到同名程序（`TestManagedNotInScanRegistry` 断言）。
+- 自检结果**不落库**：每次读取现算，包换了结果就跟着变（`TestManagedNotCached`、集成用例里改 runner 后 GET 立即变 `missing`）。
+- 传给自检子进程的环境去掉 `OPENWORKER_*`——宿主只从同目录找 runner（`TestManagedEnvDropsOpenWorkerVars`）。
+- 子组由现有的 `SupportsSubagent()` 拒绝，对 `openworker` 返回 false，不用新增代码。
+
+**证据**。
+
+| 验证 | 结果 |
+| --- | --- |
+| 单元 `agent` 包 | 8 组全过：`ok`；`missing` 8 种（缺三个文件各一、清单缺摘要、摘要格式错、缺字段、宿主被换、runner 被换）；`incompatible` 3 种（协议版本、版本不一致、能力不一致）；`failed` 6 种（进程起不来、非零退出、输出非 JSON、self-test 失败、runner 摘要不符、超时）；不缓存；环境变量 |
+| 反向验证 | 破坏实现里的三处检查（摘要核对、协议比较、runner 摘要比较），恰好对应的 4 个子用例失败，恢复后全过 |
+| 集成 | `TestV4ManagedScan`、`SelfTestStates`、`Register`、`Patch`、`Enable`、`DisableReuse` 6 个全过：scan 不受 `paths` 与诱饵目录影响；登记取包内路径、重复登记 409、命令模板 422；启用缺 `ackUnattended` / 自检失败 / 缺 `ackManagedRisk` 分别 422 且不留痕迹；成功后 Key 只绑主组（`assertInvariant`）；停用后重新启用仍要风险确认 |
+| 仓库检查 | `scripts/check.ps1`（`GOFLAGS=-p=1`）全部通过：gofmt、vet、25 个 Go 包（集成 154.4 秒、`agent` 15.1 秒、`store` 13.6 秒、`scheduler` 17.4 秒）、看板 21 个文件 150 项 |
+
+**旧库升级**：迁移 009 已单独提交并验证（见本节开头的「迁移 009」记录，`store.TestMigration009WidensAgentKind`）。
+
+**流程中发现的两个问题**（都改在规格与实现里）：
+
+1. `scanAgents` 最初用 `Reason` 是否为空来判断「包里有没有引擎」，而缺件时 `Reason` 恰好非空，`managed` 永远不会为 `null`。加了 `Present` 字段区分「没有引擎」与「引擎坏了」。
+2. 契约写「`exePath` 由 TGW 从包里取，请求体里的值被忽略」，没有说清不带行不行；实现要求必带，测试按「不必给」写。改为受管种类不必带，契约同步。
+
+**遗留**：
+
+- 真实启用（T505a 交付发行包后）：用真实的 `tgw-openworker.exe`、runner 与清单复验登记与启用，再勾选本项。
+- 看板页面：`Agents.tsx` 展示 `managed` 与风险确认在 T510 的范围里，本任务没有动前端。
+- `--self-test` 真正启动 runner 做握手的行为由 T505a 的宿主实现；本任务只验证 TGW 侧的解析与判定。
+
+**环境**：Windows Server 2022 amd64，Go 1.26.11。日志在 `D:\tmp\tgw-ow-build\out\check-v04-t504.log`（不入库）。
 
 ### T503 · SDK 事件与应用回调的关联门（2026-12-21，完成）
 

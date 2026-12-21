@@ -1,0 +1,315 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"tgw/internal/model"
+)
+
+// packageDir 是一个「发行包」目录：宿主、runner、清单三件套，清单里的摘要与文件内容一致。
+func packageDir(t *testing.T, mutate func(*Manifest)) string {
+	t.Helper()
+	dir := t.TempDir()
+	host := filepath.Join(dir, ManagedHostFile)
+	runner := filepath.Join(dir, ManagedRunnerFile)
+	write := func(p string, body string) string {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sum, err := fileSHA256(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+	hostSum := write(host, "host-bytes")
+	runnerSum := write(runner, "runner-bytes")
+	mf := Manifest{
+		Protocol:       ManagedProtocol,
+		EngineVersion:  "0.1.0-beta.7",
+		BridgeVersion:  "0.4.0",
+		UpstreamCommit: "5cc16c2",
+		Files:          map[string]string{ManagedHostFile: hostSum, ManagedRunnerFile: runnerSum},
+		Capabilities:   []string{"application_callbacks"},
+	}
+	if mutate != nil {
+		mutate(&mf)
+	}
+	raw, err := json.Marshal(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ManagedManifestFile), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// goodRun 是「宿主正常」的假执行：--version 与 --self-test 都按契约输出。
+func goodRun(t *testing.T, dir string) managedRun {
+	t.Helper()
+	mf := readManifest(t, dir)
+	return func(_ context.Context, _ string, args []string) (string, int, error) {
+		switch {
+		case len(args) == 1 && args[0] == "--version":
+			out, _ := json.Marshal(versionInfo{Protocol: mf.Protocol, EngineVersion: mf.EngineVersion,
+				BridgeVersion: mf.BridgeVersion, Capabilities: mf.Capabilities})
+			return string(out), 0, nil
+		case len(args) == 1 && args[0] == "--self-test":
+			out, _ := json.Marshal(selfTestInfo{OK: true, Runner: mf.Files[ManagedRunnerFile]})
+			return string(out), 0, nil
+		}
+		return "", -1, errors.New("unexpected args")
+	}
+}
+
+func readManifest(t *testing.T, dir string) Manifest {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, ManagedManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mf Manifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		t.Fatal(err)
+	}
+	return mf
+}
+
+func TestManagedOK(t *testing.T) {
+	dir := packageDir(t, nil)
+	m := discover(context.Background(), dir, managedOptions{run: goodRun(t, dir)})
+	if m.SelfTest != SelfTestOK || m.Reason != "" {
+		t.Fatalf("应为 ok：%+v", m)
+	}
+	if m.Version != "0.1.0-beta.7" || m.Protocol != ManagedProtocol {
+		t.Errorf("版本与协议：%+v", m)
+	}
+	if m.ExePath != filepath.Join(dir, ManagedHostFile) {
+		t.Errorf("宿主路径：%s", m.ExePath)
+	}
+	if !m.Present {
+		t.Error("三个文件都在时 Present 应为真")
+	}
+	if len(m.Capabilities) != 1 || m.Capabilities[0] != "application_callbacks" {
+		t.Errorf("能力：%v", m.Capabilities)
+	}
+}
+
+// 受管种类不按名字扫描：它不在登记表里，Scan 不会去 PATH 里找同名程序。
+func TestManagedNotInScanRegistry(t *testing.T) {
+	if _, ok := Lookup(model.KindOpenWorker); ok {
+		t.Fatal("受管种类不应进扫描登记表（否则会被按名字扫到）")
+	}
+	for _, ki := range Kinds() {
+		for _, name := range ki.ExeNames {
+			if strings.Contains(strings.ToLower(name), "openworker") || strings.Contains(strings.ToLower(name), "tgw-openworker") {
+				t.Errorf("登记表里出现了受管引擎的名字：%s", name)
+			}
+		}
+	}
+}
+
+func TestManagedMissing(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(*Manifest)
+		drop   string
+		alter  string // 改某个文件的内容（摘要就对不上）
+		want   string
+	}{
+		"缺宿主":            {drop: ManagedHostFile, want: ManagedHostFile},
+		"缺 runner":       {drop: ManagedRunnerFile, want: ManagedRunnerFile},
+		"缺清单":            {drop: ManagedManifestFile, want: ManagedManifestFile},
+		"清单没有宿主摘要":       {mutate: func(m *Manifest) { delete(m.Files, ManagedHostFile) }, want: ManagedHostFile},
+		"清单摘要不是 SHA-256": {mutate: func(m *Manifest) { m.Files[ManagedRunnerFile] = "not-a-hash" }, want: ManagedRunnerFile},
+		"清单缺字段":          {mutate: func(m *Manifest) { m.EngineVersion = "" }, want: "engineVersion"},
+		"宿主被换过":          {alter: ManagedHostFile, want: ManagedHostFile},
+		"runner 被换过":     {alter: ManagedRunnerFile, want: ManagedRunnerFile},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := packageDir(t, c.mutate)
+			if c.drop != "" {
+				if err := os.Remove(filepath.Join(dir, c.drop)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.alter != "" {
+				if err := os.WriteFile(filepath.Join(dir, c.alter), []byte("tampered"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// 文件缺失或摘要不符时不得启动任何程序。
+			called := false
+			run := func(context.Context, string, []string) (string, int, error) { called = true; return "", 0, nil }
+			m := discover(context.Background(), dir, managedOptions{run: run})
+			if m.SelfTest != SelfTestMissing {
+				t.Fatalf("应为 missing，得到 %s（%s）", m.SelfTest, m.Reason)
+			}
+			if !strings.Contains(m.Reason, c.want) {
+				t.Errorf("原因里应提到 %s：%s", c.want, m.Reason)
+			}
+			if called {
+				t.Error("missing 时不应运行宿主")
+			}
+			// 缺文件：这是「包里没有引擎」；文件被改过：引擎在，但坏了。
+			wantPresent := c.drop == ""
+			if m.Present != wantPresent {
+				t.Errorf("Present 应为 %v，得到 %v", wantPresent, m.Present)
+			}
+		})
+	}
+}
+
+func TestManagedManifestUnreadable(t *testing.T) {
+	dir := packageDir(t, nil)
+	if err := os.WriteFile(filepath.Join(dir, ManagedManifestFile), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 清单坏了就到不了运行宿主那一步；这里的桩只是为了断言「没有被调用」。
+	called := false
+	run := func(context.Context, string, []string) (string, int, error) { called = true; return "", 0, nil }
+	m := discover(context.Background(), dir, managedOptions{run: run})
+	if m.SelfTest != SelfTestMissing || !strings.Contains(m.Reason, ManagedManifestFile) {
+		t.Fatalf("清单不是合法 JSON 应为 missing：%+v", m)
+	}
+	if called {
+		t.Error("清单不合法时不应运行宿主")
+	}
+}
+
+func TestManagedIncompatible(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(*Manifest)
+		run    func(t *testing.T, dir string) managedRun
+		want   string
+	}{
+		"协议版本不同": {mutate: func(m *Manifest) { m.Protocol = ManagedProtocol + 1 }, run: goodRun, want: "协议"},
+		"版本与清单不一致": {mutate: func(m *Manifest) { m.EngineVersion = "9.9.9" },
+			run: func(t *testing.T, dir string) managedRun {
+				mf := readManifest(t, dir)
+				return func(_ context.Context, _ string, _ []string) (string, int, error) {
+					// 宿主报出的版本与清单不同：包里的两个文件不是同一次构建。
+					out, _ := json.Marshal(versionInfo{Protocol: mf.Protocol, EngineVersion: "0.1.0-beta.6",
+						BridgeVersion: mf.BridgeVersion, Capabilities: mf.Capabilities})
+					return string(out), 0, nil
+				}
+			}, want: "不一致"},
+		"能力与清单不一致": {mutate: func(m *Manifest) { m.Capabilities = []string{"application_callbacks"} },
+			run: func(t *testing.T, dir string) managedRun {
+				mf := readManifest(t, dir)
+				return func(_ context.Context, _ string, _ []string) (string, int, error) {
+					out, _ := json.Marshal(versionInfo{Protocol: mf.Protocol, EngineVersion: mf.EngineVersion,
+						BridgeVersion: mf.BridgeVersion, Capabilities: []string{"other"}})
+					return string(out), 0, nil
+				}
+			}, want: "不一致"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := packageDir(t, c.mutate)
+			m := discover(context.Background(), dir, managedOptions{run: c.run(t, dir)})
+			if m.SelfTest != SelfTestIncompatible {
+				t.Fatalf("应为 incompatible，得到 %s（%s）", m.SelfTest, m.Reason)
+			}
+			if !strings.Contains(m.Reason, c.want) {
+				t.Errorf("原因里应提到 %s：%s", c.want, m.Reason)
+			}
+		})
+	}
+}
+
+func TestManagedFailed(t *testing.T) {
+	cases := map[string]struct {
+		run  func(t *testing.T, dir string) managedRun
+		want string
+	}{
+		"version 进程起不来": {run: func(*testing.T, string) managedRun {
+			return func(context.Context, string, []string) (string, int, error) { return "", -1, errors.New("exec failed") }
+		}, want: "--version"},
+		"version 非零退出": {run: func(*testing.T, string) managedRun {
+			return func(context.Context, string, []string) (string, int, error) { return "boom", 3, nil }
+		}, want: "--version"},
+		"version 输出不是 JSON": {run: func(*testing.T, string) managedRun {
+			return func(context.Context, string, []string) (string, int, error) { return "0.1.0", 0, nil }
+		}, want: "--version"},
+		"self-test 非零退出": {run: func(t *testing.T, dir string) managedRun {
+			good := goodRun(t, dir)
+			return func(ctx context.Context, exe string, args []string) (string, int, error) {
+				if args[0] == "--self-test" {
+					return `{"ok":false,"message":"runner 没有响应"}`, 1, nil
+				}
+				return good(ctx, exe, args)
+			}
+		}, want: "runner 没有响应"},
+		"self-test 报 ok 但 runner 不对": {run: func(t *testing.T, dir string) managedRun {
+			good := goodRun(t, dir)
+			return func(ctx context.Context, exe string, args []string) (string, int, error) {
+				if args[0] == "--self-test" {
+					return `{"ok":true,"runner":"0000000000000000000000000000000000000000000000000000000000000000"}`, 0, nil
+				}
+				return good(ctx, exe, args)
+			}
+		}, want: "runner"},
+		"self-test 超时": {run: func(t *testing.T, dir string) managedRun {
+			good := goodRun(t, dir)
+			return func(ctx context.Context, exe string, args []string) (string, int, error) {
+				if args[0] == "--self-test" {
+					return "", -1, context.DeadlineExceeded
+				}
+				return good(ctx, exe, args)
+			}
+		}, want: "--self-test"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := packageDir(t, nil)
+			m := discover(context.Background(), dir, managedOptions{run: c.run(t, dir)})
+			if m.SelfTest != SelfTestFailed {
+				t.Fatalf("应为 failed，得到 %s（%s）", m.SelfTest, m.Reason)
+			}
+			if !strings.Contains(m.Reason, c.want) {
+				t.Errorf("原因里应提到 %s：%s", c.want, m.Reason)
+			}
+		})
+	}
+}
+
+// 自检结果不落库也不缓存：同一个目录第二次发现与第一次独立（包换了就该变）。
+func TestManagedNotCached(t *testing.T) {
+	dir := packageDir(t, nil)
+	if m := discover(context.Background(), dir, managedOptions{run: goodRun(t, dir)}); m.SelfTest != SelfTestOK {
+		t.Fatalf("首次应为 ok：%+v", m)
+	}
+	broken := func(context.Context, string, []string) (string, int, error) { return "", 1, nil }
+	if m := discover(context.Background(), dir, managedOptions{run: broken}); m.SelfTest != SelfTestFailed {
+		t.Fatalf("第二次应独立重算为 failed：%+v", m)
+	}
+}
+
+// 传给自检子进程的环境里不能有 OPENWORKER_*：宿主只从同目录找 runner。
+func TestManagedEnvDropsOpenWorkerVars(t *testing.T) {
+	t.Setenv("OPENWORKER_EXECUTABLE", `C:\somewhere-else\openworker-harness.exe`)
+	t.Setenv("OPENWORKER_STATE", `C:\tmp`)
+	t.Setenv("PATH_KEEPME", "x")
+	for _, kv := range managedEnv() {
+		if strings.HasPrefix(strings.ToUpper(kv), "OPENWORKER_") {
+			t.Errorf("环境里不应再有 %s", kv)
+		}
+	}
+	var kept bool
+	for _, kv := range managedEnv() {
+		if kv == "PATH_KEEPME=x" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Error("其他环境变量应原样保留")
+	}
+}

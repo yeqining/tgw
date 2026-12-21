@@ -37,6 +37,33 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 3. 固定 Rust 工具链和依赖，生成并提交桥接工程锁文件，使用 `cargo build --locked --release`。验证关闭无关特性后的传递依赖、运行时文件、原生工具链和干净机器启动。禁止首次使用时下载代码。记录包大小、冷启动耗时、并发内存、平台、二进制哈希和软件物料清单。升级时重放补丁、运行协议兼容和故障用例，更新许可及 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。
 4. 包内固定相对位置加载引擎，按受信发布清单核对文件和协议，再运行无模型调用的 `--version` 与 `--self-test`。不扫描项目目录同名程序，不接受自定义命令模板。无 Rust 的开发环境仍能单独运行原 Go/React 测试，正式 v0.4 包必须附带通过验证的引擎。
 
+**发行清单的格式**（2026-12-21 补，T504 实现的依据）。清单是 `tgw.exe` 同目录下的 `openworker-manifest.json`，UTF-8、无 BOM。受管引擎的三个文件都在这一目录：
+
+| 文件 | 作用 |
+| --- | --- |
+| `tgw-openworker.exe` | 受管宿主，TGW 启动它并与它用[受管进程协议](contracts/execution.md)第 2 节通信 |
+| `openworker-harness.exe` | 引擎的 runner，宿主在同一目录找到它（上面「两个可执行文件」的第二种查找方式） |
+| `openworker-manifest.json` | 下面这份清单 |
+
+```json
+{
+  "protocol": 1,
+  "engineVersion": "0.1.0-beta.7",
+  "bridgeVersion": "…",
+  "upstreamCommit": "5cc16c23c8dd9f196f26d341b825fac956fc9e7a",
+  "files": {
+    "tgw-openworker.exe": "<64 位小写十六进制的 SHA-256>",
+    "openworker-harness.exe": "<64 位小写十六进制的 SHA-256>"
+  },
+  "capabilities": ["application_callbacks"]
+}
+```
+
+- `protocol` 是受管进程协议的版本，必须等于 TGW 实现的版本（1），否则按 `incompatible` 处理。
+- `files` 列出包里每个可执行文件的大小写规范化的 SHA-256。少一个文件、摘要对不上、清单读不了或字段不合法，都按 `missing` 处理，不启动任何程序。
+- `capabilities` 是宿主在 `ready` 帧里报告的能力，清单与 `--self-test` 的输出必须一致。
+- 清单本身的可信度来自**它与 `tgw.exe` 在同一个发行包里**：TGW 不联网校验，也不接受包外路径。清单的格式与字段由 T505a 的构建脚本生成并随包验证。
+
 **实测确认的构建事实**（2026-12-18，详见[记录](research/2026-12-18-engine-probe.md)第 2 到 4 节）：
 
 - **两个可执行文件**。注册了应用工具就必须有 runner，否则引擎报 `This profile requires a runner`。引擎依次在 `OPENWORKER_EXECUTABLE`（绝对路径）、宿主同目录的 `openworker-harness.exe`、宿主同目录 `resources\` 与上一级 `Resources\` 里找它。采用第二种：runner 与 `tgw-openworker.exe` 同目录，不设环境变量。

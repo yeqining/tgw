@@ -90,6 +90,15 @@
 ### 配置、提交和权限
 
 - `POST /api/agents/scan` 从发行清单固定路径发现引擎，忽略传入的扫描目录。`GET /api/agents/{id}` 对受管种类增加 `managed:{version,protocol,selfTest,reason,capabilities}`，自检取 `ok / missing / incompatible / failed`。启用沿用 `ackUnattended: true`、`mainGroupId`，自检不通过或指定命令模板、可执行路径、子组返回 422。停用和换组沿用 002。变更后继续原会话前必须复核组及端点，不能证明一致就停在待核对。
+
+  **受管种类的登记与启用**（2026-12-21 补，实现细节）：
+
+  - `POST /api/agents/scan` 的响应在 `found` 之外增加 `managed`：无论请求带不带 `paths`，都只从 `tgw.exe` 同目录的[发行清单](../plan.md)第 2 节发现，不看 PATH、不看扫描目录。包里没有引擎时 `managed` 是 `null`。受管种类不进入按名字扫描的登记表。
+  - `POST /api/agents` 登记 `kind: "openworker"` 时，`exePath` 与 `version` 由 TGW 从包里取：这两个字段可以不带，带了也被忽略（002 的「`exePath` 必填」只对扫描出来的种类成立）。登记后的 `GET /api/agents/{id}` 恒带 `managed`（每次读取现算，不落库），`exePath` 是宿主路径。
+  - `POST /api/agents/{id}/enable` 对受管种类在 002 的 `ackUnattended`、`mainGroupId` 之外，要求 `ackManagedRisk: true`：使用者已阅读并确认受管引擎的风险说明（可读的内容、模型发送范围、文件写入与费用风险）。缺这个确认返回 `422`，`code = managed_risk_ack_required`。自检不是 `ok` 时返回 `422`，`code = managed_self_test_failed`，`error.message` 是 `reason`。
+  - 受管种类不支持子 agent 档：`PUT /api/agents/{id}/subagent` 返回 `422`，`code = subagent_unsupported`（与 002 相同的码）。`POST`/`PATCH /api/agents` 带 `cmdTemplate` 或 `exePath` 时返回 `422`，`code = managed_field_not_allowed`。
+  - 重复登记：库里已有一个受管 agent 时再登记返回 `409`，`code = managed_already_registered`（一个 TGW 只带一份引擎）。
+  - 登记或启用之后、继续原会话之前，复核组与端点不能证明一致时停在待核对（FR-512）。
 - `POST /api/tasks/preview` 只读解析与提交相同的请求，返回 200 和 `agentId,source,execution,acceptance,budget,policyDigest,warnings`。无模型调用、写入、任务或授权副作用。新看板和 CLI 对受管任务先预览再提交，回送 `policyDigest`。服务端按最终策略、预设、风险范围及依赖版本重算，过期返回 409。旧客户端省略摘要时只可用逐次审批默认值，不接受预授权。草稿调度用 `policyDigests`（键为十进制草稿 ID，值为该项摘要）整批核对。草稿预览以 `projectId,draftId` 解析服务端草稿和同批依赖，可附批次统一验收方案。内部规范任务由服务端按固定策略预览和校验，不能从提示词授予权限。
 
 - `POST /api/tasks` 和草稿新增可选 `execution`，含 `readRoots`、`writeRoots`、`createRoots`、`modifyRoots`、`requiredFiles`、`debugCheckIds`。目录项均为相对工作根的路径数组。读写边界缺省为工作根内的合规文件，显式空数组关闭对应能力。`createRoots` 和 `modifyRoots` 只表示写边界内免逐次批准的子目录，缺省均为空。边界之外硬拒绝。`requiredFiles` 为 `{path,change}` 数组，`change` 取 `create / modify / either`，CLI 默认 `either`。`debugCheckIds` 是提交时逐项勾选的可信检查预设，缺省为空数组，表示执行中不开放任何调试检查；列表里的预设是这项任务在执行期可被模型调用的完整白名单，执行中不为此暂停，未列入的预设一律不可用。规范任务由后端进一步收窄。引用越界、非法预设、未授权附件返回 422。项目默认值解析后回显实际策略，批量调度失败不得留下部分授权。
@@ -141,3 +150,25 @@
 | 发给模型的工具名 | 注册名 `app.read`，模型看到的是 `app__read` | 工具名单与白名单按模型侧的名字核对 |
 | 控制通道 | 验证程序的 stdout 里没有密钥、Authorization 头和 messages/tools 正文 | 旧扫描器只做了有限检查。正式管道仅传必要的过滤后指令和工具数据，完整模型报文及凭据不得入帧 |
 | 启动与续跑开销 | 引擎启动时整读宿主、每次续跑整读 runner，各算一次摘要 | 两个可执行文件都必须是 release 加 strip |
+
+## 7. 宿主的自检入口（2026-12-21 补，T504 解析、T505a 实现）
+
+受管宿主 `tgw-openworker.exe` 支持两个**不调用模型、不读状态目录、不写任何文件**的入口。TGW 在登记与每次展示受管 agent 时调用它们，结果决定 `managed.selfTest`。
+
+| 调用 | 成功时 | 失败时 |
+| --- | --- | --- |
+| `tgw-openworker.exe --version` | 退出码 0，stdout 只有一行 JSON：`{"protocol":1,"engineVersion":"…","bridgeVersion":"…","capabilities":["…"]}` | 非 0 退出、输出不是合法 JSON 或缺字段，都算 `failed` |
+| `tgw-openworker.exe --self-test` | 退出码 0，stdout 只有一行 JSON：`{"ok":true,"runner":"<runner 的 SHA-256>"}`。它自己找到同目录的 runner、整读一遍算摘要、启动 runner 做一次握手后关闭 | 非 0 退出或 `ok` 不为 true，算 `failed`；`message` 字段（可选）给出原因，TGW 原样展示但截到 500 个字符 |
+
+两个入口都从**宿主所在目录**找 runner，不看 `OPENWORKER_EXECUTABLE`——受管进程不设这个环境变量。每次调用限时 60 秒（runner 约 30 MB，整读加启动在慢盘上可能要十几秒），超时算 `failed`。
+
+TGW 的判定顺序（前者优先）：
+
+| `selfTest` | 条件 |
+| --- | --- |
+| `missing` | 清单读不了或不合法、清单里的文件不存在、文件摘要与清单不符 |
+| `incompatible` | 清单的 `protocol` 不等于 TGW 实现的版本；或 `--version` 的 `protocol`、`engineVersion`、`capabilities` 与清单不一致 |
+| `failed` | `--version` 或 `--self-test` 失败、超时、输出不合法 |
+| `ok` | 以上都通过，且 `--self-test` 报告的 runner 摘要与清单一致 |
+
+`--version` 与清单不一致按 `incompatible`：说明包里的两个文件不是同一次构建的产物，换了其中一个。
