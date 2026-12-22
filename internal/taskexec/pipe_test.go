@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// 受管进程管道的用例（006 contracts/execution.md 第 8.5 节）：
+// 受管进程管道的用例（006 contracts/execution.md 第 8.6 节）：
 // 双向读写、EOF、进程树终止、长标准错误不阻塞、诊断截断与溢出、退出前最后一行不丢。
 // 子进程是本测试二进制自己，按 TGW_TEST_HELPER=pipe-* 分支运行。
 

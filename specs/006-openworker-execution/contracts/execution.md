@@ -50,7 +50,7 @@
 | 事实 | 任务和运行记录 | 后续 |
 | --- | --- | --- |
 | 已接受取消、手动暂停、停用、让路、关闭或超时 | 按停止原因分别记 cancelled、paused、paused、yielded、restart、timeout | 终止进程树，等待在途工具结束。新执行前先核对未决写入。超时按安全失败或待核对处理。 |
-| 结果不确定、保护机制不可用、下一动作预算不足 | `paused / paused`，细因 `reconcile / safety / budget` | 显示可操作原因，安全机制恢复前不可人工越过。 |
+| 结果不确定、保护机制不可用、下一动作预算不足 | `paused / paused`，细因 `reconcile / safety / budget` | 显示可操作原因，安全机制恢复前不可人工越过。普通 resume 同样返回 409，直到核对完成（续接前的地址核对见 8.5）。 |
 | SDK Interrupted 且有可核实的请求 | `paused / paused`，细因 `approval / question` | 不走失败重试、不归档终态，释放资源。普通 resume 返回 409。 |
 | Completed、退出 0、终帧唯一、无未决操作及未消解失败且交付核对通过 | `done / success` | 普通任务进入原验收路径，规范任务回调审阅。只执行一次。 |
 | 非零退出且最后一条模型调用符合原额度规则 | `waiting_quota / quota` | 原间隔、累计上限和让路规则。SDK 报错文案及 HTTP 429 本身均不足以定性。 |
@@ -173,7 +173,7 @@ TGW 的判定顺序（前者优先）：
 
 `--version` 与清单不一致按 `incompatible`：说明包里的两个文件不是同一次构建的产物，换了其中一个。
 
-## 8. 协议 v1 实施细则（2026-12-21 补，T505 定稿；两端的实现以此为准）
+## 8. 协议 v1 实施细则（2026-12-21 补，T505 定稿；两端的实现以此为准。2026-12-22 按 T505 真实演练的结果补充了 8.4 的实测与 8.5）
 
 第 2 节给出帧的语义；这里把实现所需的字段、枚举、状态机与时限定死。冲突时以本节为准。除特别说明外，body 字段名是驼峰式，值里的标识符是 ASCII 的 `[a-z0-9-]`，长度上限按 UTF-8 字节。
 
@@ -220,11 +220,29 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 
 Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
-- 宿主不注册任何应用工具（`tools` 恒为空数组），所以不存在应用工具回调，`tool.request` 在 T505 不会由回调产生。假上游脚本若让模型输出一个不在工具列表里的调用名，引擎如何处理以实测为准（见 T505 完成记录），不在这里预设。协议的两端都已实现 `tool.request / tool.result` 的编解码与校验，并有测试覆盖；接通在 T506。
+- 宿主不注册任何应用工具（`tools` 恒为空数组），所以不存在应用工具回调，`tool.request` 在 T505 不会由回调产生。协议的两端都已实现 `tool.request / tool.result` 的编解码与校验，并有测试覆盖；接通在 T506。
+  - **实测（2026-12-22）**：假上游让模型输出一个不在工具列表里的调用名（`app__write`）时，引擎把它当作一次普通的内置工具调用——在下一次模型请求里带回一条 `role=tool` 的结果（`tool_call_id` 就是那个调用号），不产生 `tool.request`，回合照常结束。证据：[tests/drill/v4_managed_run_test.go](../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedUnknownToolName`。T505 没有应用工具，所以这条路径碰不到 TGW 的工具执行，也没有写入。
 - `interaction` 仍然会发生（提问、计划的审批）。TGW 对 T505 阶段的每一条 `interaction` 都回 `decision{action:"suspend"}`：宿主收到后按第 4 节第 2 条挂起——先持久化（SDK 自己的会话存储已持久化待办），向 TGW 发 `ack{through:当前序号}`，然后发 `end{status:"interrupted", pending:[...], ...}` 并退出（退出码 0）。TGW 把任务转 `paused`（细因 `approval` 或 `question`），终帧核对通过后释放执行位。`decision` 的其余 action（`approve_once / deny / answer / cancel`）已实现并有测试，接通在 T507。
+  - **等待连接存在与否看 `wait_reason`，不看代次**（2026-12-22 补）。待批准、待回答带 `waiting_generation`（要连到提出请求的那一代进程）；待核对（第 3 节的 reconcile，含 FR-512 的地址变化）不绑定代次。两种都是未解除的等待：`worker_tasks.pending` 置位、调度器不启动、普通的「继续」被拒。只看代次会把待核对漏掉。证据：[internal/store/migrate011_test.go](../../internal/store/migrate011_test.go) 的 `TestWorkerWaitFollowsReason`。
+  - **普通的「继续」不能跳过待办**（FR-510，2026-12-22 实现）：`POST /api/tasks/{id}/resume` 对有等待连接的受管任务返回 `409`、错误码 `pending_decision_required`，任务保持 `paused`，不启动宿主。在那之前它被放回排队，而调度器每轮都因为等待连接不启动它，任务无声地停在排队中。解除等待的命令在 T507 接通。证据：[tests/drill/v4_managed_run_test.go](../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedPlainResumeRejected`。
+  - **实测（2026-12-22）**：模型调用 `ask_user` 提问后，真实宿主发 `end{status:"interrupted"}` 并以 0 退出，运行记录 `concluded`，任务转 `paused`、细因 `question`。这一阶段的决定不单独落 `decision` 事件，记在 `run_end` 的摘要里（「待办 1 项」）；`decision` 事件留给 T507。证据：同上文件的 `TestV4DrillManagedSuspendOnQuestion`。
 - `model.reserve` 宿主侧不发送（引擎的请求边界在 runtime 内部，逐次预扣是 T505b）；TGW 侧已实现解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`。两端都有测试。
+- **`progress` 只映射 `TextDelta`**（2026-12-22 实测修正）。引擎的事件流里 `Message` 是合并后的助手消息，与逐段的 `TextDelta` 内容重复；两种都映射会让同一段文本在事件里出现两次。宿主只映射 `TextDelta`；`PlanUpdated / ToolStarted / ToolFinished / ProviderError` 映射为 `plan / tool` 步骤；其余事件在转发之前先发一条 `wait`（第 8.2 节的计时暂停）。
+- **运行编号不出网关**。`X-TGW-Task-Run` 由宿主带上，网关用它把调用记录归到这次执行（`calls.task_run_id`），不透传给上游——与 001 的既有设计一致（凭据与内部标识都在网关止步）。证据：`TestV4DrillManagedRunCompleted` 断言假上游没有看到这个请求头，而调用记录带 `task_run_id`。
+- **单次尝试下的失败与重试**（2026-12-22 实测）。上游报 503 或流中断时，引擎对同一次请求不再重发，宿主发 `end{status:"failed"}` 并以 3 退出；之后按 002 的一次自动重试起第 2 代（`continue` 模式，发续作提示而不是原指令）。所以**每次执行尝试恰好打上游 1 次**，全程的次数等于执行的代数。上游报 429 时网关下架该上游，引擎拿到「暂无可用上游」，按原额度规则转 `waiting_quota`，不起第 2 代、不计自动重试。证据：`TestV4DrillManagedProviderFailure`（三个子用例）。
 
-### 8.5 进程与环境
+### 8.5 续接前核对网关地址（FR-512，2026-12-22 实现）
+
+引擎把创建会话时的 `(api, base_url)` 存在会话里，换地址续接会被它拒绝。所以核对放在 TGW 这一层、启动宿主之前：
+
+- 绑定行记下最近一次使用的网关地址（`worker_bindings.base_url`，即 `start.baseUrl`）。
+- 启动一代之前比较当前地址：有会话且地址不同，**不启动宿主**，任务转 `paused`、细因 `reconcile`，任务事件与 worker 事件写明「网关接入地址已从 A 变为 B：续接必须使用创建会话时的同一地址，旧会话不可续接」。
+- 已经在等待中的任务（待批准、待回答）遇到地址变化，等待细因改成 `reconcile`：旧的待办没法再投递给旧会话。地址没变则保持原细因、继续等（T507 接通决定）。
+- 落在待核对之后，普通的「继续」同样返回 `409 pending_decision_required`（见 8.4）。核对后继续或取消的入口在 T507。
+
+实测：真实 TGW 进程换端口重启后「继续」一个有会话的任务，任务停在待核对、原因里是新旧两个地址、没有启动新宿主、没有新的模型请求。证据：[tests/drill/v4_managed_run_test.go](../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedEndpointChanged`；调度器一侧的同名用例 `TestManagedEndpointChanged` 在 [internal/scheduler/managed_test.go](../../internal/scheduler/managed_test.go)。
+
+### 8.6 进程与环境
 
 - 宿主以 `--run` 参数启动（无参数仍是自检入口，`--version` / `--self-test` 不变）。TGW 启动它时：标准输入、标准输出是协议管道；标准错误只写诊断。宿主的环境 = 系统环境去掉 `OPENWORKER_*`，追加 `TGW_OPENWORKER_STATE=<数据根>/agents/openworker/<agentId>/<scopeId>`（SDK 状态目录，会话续接用）、`TGW_OPENWORKER_WORKSPACE=<任务工作目录>`、`TGW_OPENWORKER_KEY=<对外 Key 明文>`（仅环境变量，不进帧、不落盘；`Credentials::secure(&key).memory_only()`）、`TGW_OPENWORKER_RUN_ID=<runId>`（进 `X-TGW-Task-Run` 头）。Key 读取后只留在内存。
 - stderr 诊断每行限 4096 字节，超长截断加 `…`；TGW 侧累计上限 256 KiB，超出后丢弃后续行并记一条「诊断溢出」。stderr 不解析为帧。

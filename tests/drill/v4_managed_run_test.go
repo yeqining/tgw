@@ -1,0 +1,541 @@
+package drill
+
+// T505 的真实演练：真实 TGW 进程 + 发行包里的真实宿主（tgw-openworker.exe --run）+ 真实 runner，
+// 经 TGW 的网关打到脚本化假上游。这是 Phase 2 注记要求的「用正式进程重放 Phase 1」的第一段：
+// 调度器的受管路径真的把一个任务从 start 帧跑到终帧。
+//
+// 每个演练用独立的数据目录、端口与状态目录，不碰使用者正在运行的实例，也不改 dist/ 本身。
+// 发行包不在时跳过（没有 Rust 工具链的开发环境照常跑其余演练）。
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"tgw/internal/model"
+
+	_ "modernc.org/sqlite"
+)
+
+// managedWorld 是一次受管演练的环境：网关、脚本化假上游、受管 agent。
+type managedWorld struct {
+	g     *gateway
+	dist  string
+	exe   string // 演练实例的 tgw.exe（换端口重启时用）
+	up    *scriptedUpstream
+	agent int64
+	group int64
+	model string
+}
+
+// newManagedWorld 起一个带发行包的 TGW 进程，登记并启用受管 agent，建上游与组。
+func newManagedWorld(t *testing.T, steps map[int]scriptStep) *managedWorld {
+	t.Helper()
+	dist := requireManagedDist(t)
+	g, dir, exe := startManagedGateway(t, dist)
+	up := startScriptedUpstream(t, steps)
+	create := func(path string, body any) int64 {
+		var v struct {
+			ID int64 `json:"id"`
+		}
+		r := g.api(http.MethodPost, path, body, &v)
+		if r.status >= 300 || v.ID == 0 {
+			t.Fatalf("POST %s 失败：status=%d body=%s", path, r.status, r.body)
+		}
+		return v.ID
+	}
+	upID := create("/api/upstreams", map[string]any{"name": "ow-up", "baseUrl": up.Base(), "protocol": "openai",
+		"credential": "sk-drill-ow", "models": []string{modelFake}})
+	group := create("/api/groups", map[string]any{"modelName": "ow-model", "members": []map[string]any{
+		{"upstreamId": upID, "upstreamModel": modelFake, "weight": 1}}})
+	agentID := create("/api/agents", map[string]any{"kind": "openworker", "name": "ow"})
+	r := g.api(http.MethodPost, fmt.Sprintf("/api/agents/%d/enable", agentID),
+		map[string]any{"ackUnattended": true, "ackManagedRisk": true, "mainGroupId": group}, nil)
+	if r.status != http.StatusOK {
+		t.Fatalf("启用受管 agent 失败：status=%d body=%s", r.status, r.body)
+	}
+	// 本演练的网关是自己启动的：t.TempDir() 在 TestMain 收尾之前清理，所以先停进程，否则数据目录删不掉。
+	t.Cleanup(func() { stopProcess(g.cmd) })
+	return &managedWorld{g: g, dist: dir, exe: exe, up: up, agent: agentID, group: group, model: "ow-model"}
+}
+
+// submit 提交一个交给受管 agent 的任务。演练的工作目录是空的，所以跳过规格文档（noSpec）。
+func (w *managedWorld) submit(t *testing.T, prompt string) int64 {
+	t.Helper()
+	cwd := t.TempDir()
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	r := w.g.api(http.MethodPost, "/api/tasks", map[string]any{
+		"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true}, &created)
+	if r.status >= 300 || created.ID == 0 {
+		t.Fatalf("提交任务失败：status=%d body=%s", r.status, r.body)
+	}
+	return created.ID
+}
+
+// taskView 是断言要用的任务字段。
+type taskView struct {
+	ID            int64   `json:"id"`
+	State         string  `json:"state"`
+	FailureReason *string `json:"failureReason"`
+	SessionID     *string `json:"sessionId"`
+	AutoRetry     int     `json:"autoRetryCount"`
+}
+
+func (w *managedWorld) task(t *testing.T, id int64) taskView {
+	t.Helper()
+	var v taskView
+	r := w.g.api(http.MethodGet, fmt.Sprintf("/api/tasks/%d", id), nil, &v)
+	if r.status != http.StatusOK {
+		t.Fatalf("读取任务 %d 失败：status=%d body=%s", id, r.status, r.body)
+	}
+	return v
+}
+
+// waitReasonNote 取任务事件里最近一条「待核对」的原因；没有时返回空串。
+func (w *managedWorld) waitReasonNote(t *testing.T, id int64) string {
+	t.Helper()
+	db := w.openDB(t)
+	var reason string
+	err := db.QueryRowContext(t.Context(), `SELECT reason FROM task_events
+		WHERE task_id = ? AND to_state = 'paused' AND reason LIKE '待核对%' ORDER BY id DESC LIMIT 1`, id).Scan(&reason)
+	if err != nil && err != sql.ErrNoRows {
+		t.Fatalf("读任务事件失败：%v", err)
+	}
+	return reason
+}
+
+// waitTaskState 等任务进入状态 st，返回最终的任务；超时返回 false。
+func (w *managedWorld) waitTaskState(t *testing.T, id int64, st string, timeout time.Duration) (taskView, bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last taskView
+	for {
+		last = w.task(t, id)
+		if last.State == st {
+			return last, true
+		}
+		if time.Now().After(deadline) {
+			return last, false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// openDB 只读打开演练实例的数据库，用来断言 worker_* 表（T510 之前它们还没有看板接口）。
+// tgw.db 的键是主密钥加密的，worker_* 表里没有密文列，只读打开即可。
+func (w *managedWorld) openDB(t *testing.T) *sql.DB {
+	t.Helper()
+	dsn := "file:" + filepath.ToSlash(filepath.Join(w.g.dataDir, "tgw.db")) + "?mode=ro"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("打开演练实例的数据库失败：%v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// workerRows 读任务在 worker_* 表里的关键事实。
+type workerFacts struct {
+	runs      []workerRunRow
+	binding   map[string]any
+	events    []string
+	sessionID string
+}
+
+type workerRunRow struct {
+	RunID      string `json:"runId"`
+	Generation int    `json:"generation"`
+	Mode       string `json:"mode"`
+	EndStatus  string `json:"endStatus"`
+	Received   bool   `json:"endReceived"`
+	ExitCode   *int   `json:"exitCode"`
+	Settle     string `json:"settle"`
+	Detail     string `json:"detail"`
+}
+
+func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
+	t.Helper()
+	db := w.openDB(t)
+	ctx := t.Context()
+	var f workerFacts
+	rows, err := db.QueryContext(ctx, `SELECT run_id, generation, mode, COALESCE(end_status,''), end_received, exit_code,
+		settle_state, settle_detail FROM worker_runs WHERE task_id = ? ORDER BY generation`, taskID)
+	if err != nil {
+		t.Fatalf("读 worker_runs 失败：%v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r workerRunRow
+		var received int
+		if err := rows.Scan(&r.RunID, &r.Generation, &r.Mode, &r.EndStatus, &received, &r.ExitCode, &r.Settle, &r.Detail); err != nil {
+			t.Fatal(err)
+		}
+		r.Received = received == 1
+		f.runs = append(f.runs, r)
+	}
+	var waitGen, waitReason, sessionID sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT session_id, COALESCE(waiting_generation,''), COALESCE(wait_reason,'')
+		FROM worker_bindings WHERE task_id = ?`, taskID).Scan(&sessionID, &waitGen, &waitReason); err != nil && err != sql.ErrNoRows {
+		t.Fatalf("读 worker_bindings 失败：%v", err)
+	}
+	f.binding = map[string]any{"waitGeneration": waitGen.String, "waitReason": waitReason.String}
+	f.sessionID = sessionID.String
+	evs, err := db.QueryContext(ctx, `SELECT kind || ':' || summary FROM worker_events WHERE task_id = ? ORDER BY seq`, taskID)
+	if err != nil {
+		t.Fatalf("读 worker_events 失败：%v", err)
+	}
+	defer evs.Close()
+	for evs.Next() {
+		var s string
+		if err := evs.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		f.events = append(f.events, s)
+	}
+	return f
+}
+
+// TestV4DrillManagedRunCompleted：受管路径的主链路。真实 TGW 进程启动发行包里的宿主，宿主内嵌的引擎
+// 经 TGW 的网关调用模型，模型回一句文本，宿主发终帧并以 0 退出，任务转 done。
+//
+// 断言（tasks.md T505「用正式进程重放 Phase 1」的第一段；SC-502 的前置）：
+//   - 握手、会话建立、指令投递、终帧、收尾全部走通；
+//   - 引擎的每次模型请求都带运行编号，网关把它归到这次执行（调用记录的 task_run_id）；
+//   - 假上游收到的请求里没有应用工具（T505 阶段一律关闭，契约第 8.4 节）；
+//   - worker_* 表记下代次、模式、终帧、退出码与收尾状态；会话标识落到任务上。
+func TestV4DrillManagedRunCompleted(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "text", Text: "已读取两份输入并生成汇总，任务完成。"},
+	})
+	id := w.submit(t, "汇总 inputs 目录下的记录")
+	task, ok := w.waitTaskState(t, id, "done", 60*time.Second)
+	if !ok {
+		t.Fatalf("受管任务应在 60 秒内完成，实测 %s（%v）；宿主诊断：\n%s", task.State, deref(task.FailureReason), w.g.log.String())
+	}
+	if task.SessionID == nil || *task.SessionID == "" {
+		t.Error("任务上应记下会话标识（续接要用）")
+	}
+	calls := w.up.waitCalls(t, 1, 10*time.Second)
+	if len(calls) != 1 {
+		t.Errorf("假上游应收到 1 次模型请求，实测 %d 次：%+v", len(calls), calls)
+	}
+	// 运行编号的归属看网关的调用记录：网关不把它透传给上游（既有设计，见 006 实测记录第 10 节）。
+	// 这里顺带记下上游确实没看到它——凭据与运行标识都不出网关。
+	for _, c := range calls {
+		if c.HasRunHeader {
+			t.Error("网关不应把运行编号头透传给上游")
+		}
+		for _, tool := range c.Tools {
+			if tool == "app__read" || tool == "app__create" || tool == "app__patch" || tool == "app__list" {
+				t.Errorf("T505 阶段不应把应用工具发给模型，实测有 %s", tool)
+			}
+		}
+	}
+	// 调用记录都归到这次执行。
+	got := w.g.calls("")
+	if len(got) != 1 || got[0].TaskRunID == nil || *got[0].TaskRunID == "" {
+		t.Fatalf("网关应记下 1 条带执行编号的调用，实测 %d 条", len(got))
+	}
+	runID := *got[0].TaskRunID
+	if got[0].Outcome != model.OutcomeSuccess {
+		t.Errorf("调用应成功，实测 %s", got[0].Outcome)
+	}
+	facts := w.workerFacts(t, id)
+	if len(facts.runs) != 1 {
+		t.Fatalf("worker_runs 应有一条记录：%+v", facts.runs)
+	}
+	run := facts.runs[0]
+	if run.RunID != runID || run.Generation != 1 || run.Mode != "new" || run.EndStatus != "completed" ||
+		!run.Received || run.ExitCode == nil || *run.ExitCode != 0 || run.Settle != "concluded" {
+		t.Errorf("运行记录不对：%+v（调用记录的执行编号 %s）", run, runID)
+	}
+	if facts.sessionID != *task.SessionID {
+		t.Errorf("绑定里的会话标识 %q 与任务上的 %q 不一致", facts.sessionID, *task.SessionID)
+	}
+	if facts.binding["waitReason"] != "" || facts.binding["waitGeneration"] != "" {
+		t.Errorf("完成的任务不应有等待连接：%+v", facts.binding)
+	}
+	want := []string{"run_start", "run_start", "session", "progress", "run_end"}
+	if len(facts.events) != len(want) {
+		t.Errorf("事件应为 %d 条（%v），实测 %d 条：%q", len(want), want, len(facts.events), facts.events)
+	} else {
+		for i, kind := range want {
+			if !hasPrefix(facts.events[i], kind+":") {
+				t.Errorf("第 %d 条事件应为 %s，实测 %q（全部：%q）", i+1, kind, facts.events[i], facts.events)
+			}
+		}
+	}
+	// 文本进度只出现一次（TextDelta 与 Message 两种事件只映射前一种）。
+	const said = "已读取两份输入并生成汇总，任务完成。"
+	if n := strings.Count(strings.Join(facts.events, "\n"), said); n != 1 {
+		t.Errorf("模型的最终输出应在进度事件里恰好出现 1 次，实测 %d 次：%q", n, facts.events)
+	}
+}
+
+// TestV4DrillManagedSuspendOnQuestion：模型调用 ask_user 提问。T505 阶段 TGW 对每一条 interaction
+// 都回 suspend：宿主发 end{interrupted} 并以 0 退出，任务转 paused（细因 question），执行位释放。
+// 这段对应 Phase 1 的「等批准」一处。
+func TestV4DrillManagedSuspendOnQuestion(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-1", Name: "ask_user",
+			Args: map[string]any{"question": "用哪种汇总方式？", "options": []any{"表格", "列表"}}}}},
+	})
+	id := w.submit(t, "汇总 inputs 目录下的记录")
+	task, ok := w.waitTaskState(t, id, "paused", 60*time.Second)
+	if !ok {
+		t.Fatalf("提问后任务应在 60 秒内转 paused，实测 %s（%v）；宿主诊断：\n%s", task.State, deref(task.FailureReason), w.g.log.String())
+	}
+	calls := w.up.waitCalls(t, 1, 10*time.Second)
+	if len(calls) != 1 {
+		t.Errorf("提问之前假上游应只收到 1 次模型请求，实测 %d 次：%+v", len(calls), calls)
+	}
+	if task.SessionID == nil || *task.SessionID == "" {
+		t.Fatal("挂起后任务上应保留会话标识（T507 续接要用）")
+	}
+	facts := w.workerFacts(t, id)
+	if len(facts.runs) != 1 {
+		t.Fatalf("worker_runs 应有一条记录：%+v", facts.runs)
+	}
+	run := facts.runs[0]
+	if run.EndStatus != "interrupted" || !run.Received || run.ExitCode == nil || *run.ExitCode != 0 || run.Settle != "concluded" {
+		t.Errorf("挂起的一代应收到终帧 interrupted、退出码 0、收尾 concluded：%+v", run)
+	}
+	if facts.binding["waitReason"] != "question" || facts.binding["waitGeneration"] == "" {
+		t.Errorf("应有 question 的等待连接：%+v", facts.binding)
+	}
+	// T505 阶段的决定（一律 suspend）不单独落事件，记在 run_end 的摘要里；decision 事件留给 T507 接通决定之后。
+	want := []string{"run_start", "run_start", "session", "interaction", "run_end"}
+	if len(facts.events) != len(want) {
+		t.Errorf("事件应为 %d 条（%v），实测 %d 条：%q", len(want), want, len(facts.events), facts.events)
+	} else {
+		for i, kind := range want {
+			if !hasPrefix(facts.events[i], kind+":") {
+				t.Errorf("第 %d 条事件应为 %s，实测 %q（全部：%q）", i+1, kind, facts.events[i], facts.events)
+			}
+		}
+	}
+	if !strings.Contains(strings.Join(facts.events, "\n"), "用哪种汇总方式？") {
+		t.Errorf("事件里应记下模型的问题：%q", facts.events)
+	}
+}
+
+// TestV4DrillManagedUnknownToolName：假上游让模型输出一个不在工具列表里的调用名。
+// 契约第 8.4 节把这一条留给 T505 的完成记录，以实测为准。
+func TestV4DrillManagedUnknownToolName(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-9", Name: "app__write",
+			Args: map[string]any{"path": "out.txt", "content": "x"}}}},
+		2: {Kind: "text", Text: "工具不可用，如实说明后结束。"},
+	})
+	id := w.submit(t, "写一个文件")
+	task, ok := w.waitTaskState(t, id, "done", 60*time.Second)
+	if !ok {
+		t.Fatalf("任务应在 60 秒内完成，实测 %s（%v）；宿主诊断：\n%s", task.State, deref(task.FailureReason), w.g.log.String())
+	}
+	calls := w.up.waitCalls(t, 2, 10*time.Second)
+	if len(calls) != 2 {
+		t.Fatalf("假上游应收到 2 次模型请求，实测 %d 次：%+v", len(calls), calls)
+	}
+	if calls[0].Tools == nil || len(calls[0].Tools) == 0 {
+		t.Logf("第 1 次请求的工具列表为空")
+	}
+	for _, tool := range calls[0].Tools {
+		if strings.HasPrefix(tool, "app__") {
+			t.Errorf("T505 阶段不应把应用工具发给模型，实测有 %s", tool)
+		}
+	}
+	// 引擎没有替模型「发明」工具：第 2 次请求应带回一条 role=tool 的结果。
+	if calls[1].ToolCalls != 1 || calls[1].LastToolID != "call-9" {
+		t.Errorf("第 2 次请求应带回 call-9 的工具结果，实测 %+v", calls[1])
+	}
+	if n := w.countCalls(); n != 2 {
+		t.Errorf("网关应记下 2 条调用，实测 %d", n)
+	}
+}
+
+// act 对任务执行一个动作，返回状态码与错误码。
+func (w *managedWorld) act(t *testing.T, id int64, action string) (int, string) {
+	t.Helper()
+	r := w.g.api(http.MethodPost, fmt.Sprintf("/api/tasks/%d/%s", id, action), nil, nil)
+	return r.status, drillErrCode(r.body)
+}
+
+// TestV4DrillManagedPlainResumeRejected：挂起后有未处理的待办时，普通的「继续」不能跳过它（409）。
+// T507 接通回答之前，这条路径一律关闭：任务保持 paused，执行位没有被重新占用。
+func TestV4DrillManagedPlainResumeRejected(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-1", Name: "ask_user",
+			Args: map[string]any{"question": "用哪种汇总方式？", "options": []any{"表格", "列表"}}}}},
+	})
+	id := w.submit(t, "汇总 inputs 目录下的记录")
+	task, ok := w.waitTaskState(t, id, "paused", 60*time.Second)
+	if !ok {
+		t.Fatalf("提问后任务应在 60 秒内转 paused，实测 %s（%v）；宿主诊断：\n%s", task.State, deref(task.FailureReason), w.g.log.String())
+	}
+	status, code := w.act(t, id, "resume")
+	if status != http.StatusConflict || code != "pending_decision_required" {
+		t.Errorf("普通继续应被拒绝（409 pending_decision_required），实测 status=%d code=%s", status, code)
+	}
+	// 等一拍，确认任务没有被动、宿主没有重启。
+	time.Sleep(1500 * time.Millisecond)
+	after := w.task(t, id)
+	if after.State != "paused" {
+		t.Errorf("被拒绝的继续不应改变任务状态，实测 %s", after.State)
+	}
+	if n := len(w.workerFacts(t, id).runs); n != 1 {
+		t.Errorf("被拒绝的继续不应启动新一代宿主，实测 %d 代", n)
+	}
+}
+
+// TestV4DrillManagedEndpointChanged（FR-512）：会话是在一个监听地址上创建的。任务在等模型时被手动暂停
+// （没有待办，会话保留），TGW 换端口重启后「继续」：续接必须用创建会话时的同一地址，所以不启动宿主，
+// 任务停在待核对，事件里写明新旧地址。
+func TestV4DrillManagedEndpointChanged(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "text", Text: "这一步不会被执行到。"},
+	})
+	w.up.hold(1) // 第 1 次模型请求卡住：宿主停在「等模型」
+	id := w.submit(t, "换端口后续接")
+	w.up.waitCalls(t, 1, 30*time.Second)
+	// 暂停返回 202：任务迁移留给进程退出报告（宿主不收尾时等满 10 秒宽限期）。
+	if status, code := w.act(t, id, "pause"); status != http.StatusAccepted {
+		t.Fatalf("暂停失败：status=%d code=%s", status, code)
+	}
+	task, ok := w.waitTaskState(t, id, "paused", 30*time.Second)
+	if !ok {
+		t.Fatalf("暂停后任务应转 paused，实测 %s；宿主诊断：\n%s", task.State, w.g.log.String())
+	}
+	w.up.release(1)
+	if task.SessionID == nil || *task.SessionID == "" {
+		t.Fatal("暂停后任务上应保留会话标识")
+	}
+	// 重启 TGW，监听地址换成另一个端口；数据目录不变（会话、绑定、运行记录都在）。
+	stopProcess(w.g.cmd)
+	waitPortFreeDrill(w.g.port)
+	oldBase := "http://127.0.0.1:" + strconv.Itoa(w.g.port) + "/v1"
+	g, err := startGatewayExe(w.exe, w.g.dataDir, "127.0.0.1", freePort())
+	if err != nil {
+		t.Fatalf("换端口重启 TGW 失败：%v", err)
+	}
+	t.Cleanup(func() { stopProcess(g.cmd) })
+	w.g = g
+	// 重启后任务仍是 paused（会话与进度保留，FR-512）；没有待办，普通的「继续」可以被受理……
+	task = w.task(t, id)
+	if task.State != "paused" {
+		t.Fatalf("重启后任务应仍是 paused，实测 %s", task.State)
+	}
+	if status, code := w.act(t, id, "resume"); status != http.StatusAccepted {
+		t.Fatalf("继续应被受理（没有待办）：status=%d code=%s", status, code)
+	}
+	// ……但执行前重新核对：续接必须用创建会话时的同一地址，地址变了就停在待核对。
+	deadline := time.Now().Add(15 * time.Second)
+	var why string
+	for time.Now().Before(deadline) {
+		why = w.waitReasonNote(t, id)
+		if why != "" {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if why == "" {
+		t.Fatalf("任务应停在待核对并写明原因，实测 %s；事件：%q；网关日志：\n%s", w.task(t, id).State, w.workerFacts(t, id).events, g.log.String())
+	}
+	for _, want := range []string{"待核对", oldBase, "http://127.0.0.1:" + strconv.Itoa(g.port) + "/v1"} {
+		if !strings.Contains(why, want) {
+			t.Errorf("待核对的原因应包含 %q，实测：%q", want, why)
+		}
+	}
+	// 没有新一代宿主被启动，也没有新的模型请求。
+	if runs := w.workerFacts(t, id).runs; len(runs) != 1 {
+		t.Errorf("地址变了不应启动宿主续接，实测 %d 代：%+v", len(runs), runs)
+	}
+	if calls := w.up.calls(); len(calls) != 1 {
+		t.Errorf("不应有新的模型请求，实测 %d 次", len(calls))
+	}
+}
+
+// TestV4DrillManagedProviderFailure：上游报错时引擎不重发同一次请求（单次尝试补丁，SC-502 的额外重发 0 次）。
+//
+// 判据是「每次执行尝试恰好打上游 1 次」。第 1 代在第 1 步拿到错误后不重发，如实报 failed；
+// 002 允许的一次自动重试起第 2 代（continue 模式），它在自己的第 1 步拿到正常回复。
+// 引擎若自行重发，第 1 代之内就会出现第 2 次上游请求。
+// 429 经网关会被改写并下架该上游（见 tasks.md 的 T501「同一组注入经 TGW」），所以单独给落点：
+// 按 002 的额度规则转 waiting_quota，不起第 2 代。
+func TestV4DrillManagedProviderFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		step   scriptStep
+		ending string // 任务的落点
+		runs   int    // worker_runs 的行数
+	}{
+		{"503", scriptStep{Kind: "status", Code: 503, ECode: "server_error"}, "done", 2},
+		{"断流", scriptStep{Kind: "text", Text: "写了一半", Abort: "before_usage"}, "done", 2},
+		{"429", scriptStep{Kind: "status", Code: 429, ECode: "rate_limit_exceeded"}, "waiting_quota", 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			steps := map[int]scriptStep{1: c.step, 2: scriptStep{Kind: "text", Text: "第二次尝试成功，任务完成。"}}
+			w := newManagedWorld(t, steps)
+			id := w.submit(t, "会失败的任务")
+			task, ok := w.waitTaskState(t, id, c.ending, 60*time.Second)
+			if !ok {
+				t.Fatalf("任务应在 60 秒内转 %s，实测 %s（%v）；宿主诊断：\n%s", c.ending, task.State, deref(task.FailureReason), w.g.log.String())
+			}
+			// 每次执行 1 次上游请求：失败的次数等于执行的代数。
+			if calls := w.up.calls(); len(calls) != c.runs {
+				t.Errorf("引擎不应重发：假上游应收到 %d 次请求（每次执行 1 次），实测 %d 次：%+v", c.runs, len(calls), calls)
+			}
+			facts := w.workerFacts(t, id)
+			if len(facts.runs) != c.runs {
+				t.Fatalf("worker_runs 应有 %d 行，实测 %+v", c.runs, facts.runs)
+			}
+			first := facts.runs[0]
+			if first.EndStatus != "failed" || !first.Received || first.Settle != "concluded" {
+				t.Errorf("第 1 代应收到 failed 的终帧并收尾：%+v", first)
+			}
+			if first.ExitCode == nil || *first.ExitCode != 3 {
+				t.Errorf("failed 的退出码应是 3：%+v", first)
+			}
+			if c.ending == "waiting_quota" {
+				// 额度判定只看网关调用记录：上游被下架后没有可用上游，不起第 2 代，也不算自动重试。
+				if task.AutoRetry != 0 {
+					t.Errorf("额度等待不应计自动重试，实测 %d", task.AutoRetry)
+				}
+				return
+			}
+			second := facts.runs[1]
+			if second.Mode != "continue" || second.Generation != 2 || second.EndStatus != "completed" ||
+				!second.Received || second.ExitCode == nil || *second.ExitCode != 0 || second.Settle != "concluded" {
+				t.Errorf("自动重试应起第 2 代（continue 模式）并完成：%+v", second)
+			}
+			// 第 2 代不重发原指令：发的是续作提示，原提示词只作为剩余目标跟在后面。
+			calls := w.up.calls()
+			if n := len(calls); n >= 2 {
+				if !strings.HasPrefix(calls[n-1].LastContent, "续作：上一回合已结束（failed）") {
+					t.Errorf("第 2 代应发续作提示，实测第 %d 次请求的最后一条消息：%q", n, calls[n-1].LastContent)
+				}
+			}
+			if task.AutoRetry != 1 {
+				t.Errorf("应记下 1 次自动重试，实测 %d", task.AutoRetry)
+			}
+		})
+	}
+}
+
+func (w *managedWorld) countCalls() int { return len(w.g.calls("")) }
+
+func hasPrefix(s, prefix string) bool { return len(s) >= len(prefix) && s[:len(prefix)] == prefix }
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

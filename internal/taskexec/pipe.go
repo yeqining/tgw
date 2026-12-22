@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-// PipeSpec 是启动一个双向管道进程所需的全部信息（受管引擎，006 contracts/execution.md 第 8.5 节）。
+// PipeSpec 是启动一个双向管道进程所需的全部信息（受管引擎，006 contracts/execution.md 第 8.6 节）。
 //
 // 与 Spec 的区别有两处：
 //
@@ -30,7 +30,7 @@ type PipeSpec struct {
 	StderrLimit int
 }
 
-// StderrLineMax 是标准错误一行的上限（契约第 8.5 节：每行限 4096 字节）。
+// StderrLineMax 是标准错误一行的上限（契约第 8.6 节：每行限 4096 字节）。
 const StderrLineMax = 4096
 
 // PipeProcess 是一个带双向管道的进程。在 Process 之上增加标准输入的写入端与标准错误的尾部缓冲。

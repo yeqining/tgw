@@ -315,6 +315,7 @@ agent 的种类不支持子 agent 配置时（v0.2 只有 Claude Code 支持；C
 | `agent_enabled` | 409 | agent 已启用，需先停用才能删除 |
 | `agent_disabled` | 409 | 对未启用的 agent 设置子 agent 配置 |
 | `group_unchanged` | 409 | 指定的组与当前相同，或两档指定了同一个组 |
+| `pending_decision_required` | 409 | 对有未处理待办的受管任务（v0.4 的 OpenWorker，待批准、待回答、待核对……）做普通的「继续」：待办要先处理，不能被跳过 |
 
 其余错误码与状态码沿用 v0.1。
 
