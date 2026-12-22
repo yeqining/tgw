@@ -23,7 +23,7 @@
 - [x] T504a 无前置。按 002 FR-142 修复 scheduler 与 store 启动即清阻塞的偏差，验证运行中持续让路、多级释放与重启，复跑 SC-111。
 - [x] T504 依赖 T503。按数据模型迁移 009（`agent_profiles.kind` 与草稿的执行策略列；`worker_*` 表留给 T505 起的迁移），接入受管 kind、单主组、扫描与风险确认，验证旧库升级、中断回退、重复启动及自检失败禁用。
 - [x] T505a 依赖 T504。按方案第 2 节导入固定快照、清单、补丁和自有桥接工程，双 release 加 strip，锁定构建、自检、许可与哈希可复核。
-- [ ] T505 依赖 T505a、T504a。按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消。
+- [x] T505 依赖 T505a、T504a。按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消。
 - [ ] T505b 依赖 T505。按数据模型第 3 节实现请求前预扣、断点计时与用量对账。含辅助请求、并发抢最后一份、断线重放及 SC-511。
 - [ ] T506 依赖 T505b。冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。
 - [ ] T506a 依赖 T506。按 004 检查边界实现预授权调试和失败消解，覆盖程序替换、撤销、变更范围、检查双扣、修复后复测及独立取证。
@@ -50,7 +50,127 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
-每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。其余任务尚未实施。
+每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T505 的完成记录如下（T505a 的记录在 T504 之后）；T505b 起尚未实施。
+
+### T505 · 双向管道与进程树（2026-12-22，完成）
+
+**对应**：契约第 1 至 3 节与第 8 节；FR-504、FR-510、FR-512、FR-519 里与进程、会话和收尾有关的部分。
+
+**与成功标准的关系**：本任务不闭合任何一条 SC，只提供它们的前置。Phase 2 注记要求「用正式进程重放 Phase 1，覆盖 SC-502、SC-503、SC-508 的受管路径」，T505 交付的是其中的进程与协议一段：
+
+| SC | T505 已验证的部分 | 还差的部分（属于谁） |
+| --- | --- | --- |
+| SC-502 | 每次模型调用都能按执行编号找到（`calls.task_run_id`）；重试用新的执行编号，两代的调用各归自己（`TestV4DrillManagedProviderFailure`）；503、断流、429 下引擎对同一次请求额外重发 0 次 | 「同一任务两次推理、中间一次工具回传」要等应用工具（T506）；「用量等于网关记录之和」是 T505b |
+| SC-503 | 覆盖前等待时，另一任务可以占用唯一执行位（`TestManagedSuspendOnInteraction`） | 并发决定只生效一次、回答后原会话继续、回调先于事件的关联——T506、T507 |
+| SC-508 | 未接通的授权路径一律关闭：`tool.request` 得到 `unsupported`，`model.reserve` 得不到许可；Key 明文不进帧、事件、运行记录与任务表 | 穿越、链接、跨项目与合成标记的完整用例——T506、T506a |
+
+这些 SC 的原始断言行与实测值在各自的闭合任务里回写，这里不代填。
+
+**完成条件与证据**：「按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消」。六类异常各有用例，并逐个改坏实现确认对应用例失败（见下方「反向验证」）。
+
+**提交**（从旧到新，工作树无差异）：
+
+| 提交 | 内容 |
+| --- | --- |
+| `d1053c0` | 契约第 8 节实施细则；`internal/workerproto`（协议编解码）；`taskexec` 的双向管道进程 |
+| `6b7275c` | 迁移 011 的五张 `worker_*` 表与存储操作 |
+| `406d9a6` | 调度器的受管执行路径：协议端点、裁决、收尾事务 |
+| `a85e14b` | Rust 宿主 `--run` |
+| `8aff2cc` | 等待连接不能被普通的「继续」跳过（409）；续接前核对网关地址 |
+| `1bd7ea0` | 六条真实演练；契约 8.4 的实测回填与新增 8.5 |
+| `e1dee5c` | 守约的宿主按 cancel 收尾时记 `concluded`，不记 `aborted` |
+| `e3dbc35` | 诊断溢出的判据收成一条；进程回收时的脱敏用例 |
+| `34f27df` | 关闭的路径（预算闸门、工具执行）的调度器用例 |
+| `2cb0124` | 订正契约 8.4；回填 quickstart 的验证命令 |
+| `13d1cd5` | 演练断言重试用新的执行编号、调用按执行编号归属（SC-502 的前置） |
+
+**实现**。
+
+- **协议**（[internal/workerproto](../../internal/workerproto/)，4 个文件 1328 行）：封套的严格解码——拒绝重复的 JSON 键与未知顶层字段，核对版本、`runId`、`generation`；`Tracker` 核对对端序号（跳号、回退、同序号不同内容都是协议错误；同序号同字节的重复帧丢弃）；`LineReader` 逐行限长 1 MiB，区分「对端关闭」与「截断」。协议的 14 种帧都有 body 校验。
+- **进程**（[internal/taskexec/pipe.go](../../internal/taskexec/pipe.go)）：标准输入与标准输出是协议管道，标准错误只写诊断（每行限 4096 字节、累计 256 KiB、溢出留标记）；始终有人读标准错误，子进程狂写也不会卡住；终止整棵进程树。
+- **调度器**（`internal/scheduler/managed*.go`，1668 行）：`serve` 在独立 goroutine 里跑完一代（握手 30 秒计时，宿主发 `progress{wait}` 时暂停），只把「可以裁决」作为事件递交给循环。裁决是纯函数 `judgeManaged`，顺序按契约第 3 节：停止原因 → 不确定（进核对）→ 待办 → 完成 → 额度 → 其余安全失败。收尾在同一个事务里完成任务迁移、执行记录、用量累计与 `worker_*` 的收尾记录。
+- **宿主**（[tools/openworker-bridge/src](../../tools/openworker-bridge/src/)，6 个文件 2558 行）：`proto.rs` 同一套封套规则；`handshake.rs` 读 `start` 发 `ready`；`drive.rs` 主循环把引擎的事件与 TGW 的帧放在同一个 `select` 里，等模型的任何时候都能收到 `cancel`；`engine.rs` 接入 SDK。退出码：`completed / cancelled / interrupted` 为 0，`failed` 为 3，协议错误为 4 且不发终帧。
+
+**用正式进程重放 Phase 1**。[tests/drill/v4_managed_run_test.go](../../tests/drill/v4_managed_run_test.go)：真实 TGW 进程启动发行包里的宿主，宿主内嵌的引擎经 TGW 的网关打到[脚本化假上游](../../tests/drill/owfake_test.go)。每条用独立的数据目录与端口，发行包不在时跳过。
+
+| 用例 | 实测 |
+| --- | --- |
+| `TestV4DrillManagedRunCompleted` | 提交到 `done` 用时 4.4 秒；调用记录带执行编号；假上游没看到运行编号头、没收到应用工具；`worker_events` 恰好 5 条；模型的输出在进度里恰好出现 1 次 |
+| `TestV4DrillManagedSuspendOnQuestion` | 模型调用 `ask_user` 后，宿主发 `end{interrupted}`、退出码 0；任务 `paused`、细因 `question`；等待连接指向第 1 代 |
+| `TestV4DrillManagedUnknownToolName` | 模型输出不在工具列表里的调用名（`app__write`）：引擎把它当普通工具调用带回结果，不产生 `tool.request`，任务 `done` |
+| `TestV4DrillManagedPlainResumeRejected` | 有待办时「继续」返回 409 `pending_decision_required`；任务仍 `paused`，没有第 2 代 |
+| `TestV4DrillManagedEndpointChanged` | 换端口重启后「继续」：任务停在待核对，原因里有新旧两个地址；没有新宿主、没有新的模型请求 |
+| `TestV4DrillManagedProviderFailure` | 503、断流：每次执行恰好打上游 1 次，失败后按 002 自动重试一次（第 2 代 `continue` 模式，发续作提示），任务 `done`；429：网关下架该上游，任务 `waiting_quota`，上游 1 次，不起第 2 代 |
+
+**单元测试**（数量用 `go test -list` 在提交 `2cb0124` 的工作树上数出；Rust 的 41 项见下）。
+
+| 范围 | 数量 | 命令 |
+| --- | --- | --- |
+| 调度器的受管路径 | 21 项 | `go test ./internal/scheduler/ -run TestManaged` |
+| 协议编解码 | 11 项 | `go test ./internal/workerproto/` |
+| 管道进程 | 8 项 | `go test ./internal/taskexec/` |
+| 存储层（迁移 011、等待连接） | 2 项 | `go test ./internal/store/ -run 'TestMigration011\|TestWorkerWait'` |
+| Rust 宿主 | 41 项 | `cargo test --locked --release --features tgw-single-attempt --offline --target-dir <宿主 target>`；封套 13、握手 4、主循环 10、引擎投影 3，加原有的 11 |
+
+Rust 的 41 项在 2026-12-22 连跑 12 次全过，宿主工程自己的文件里没有编译警告（上游快照 `openworker-runtime` 有 4 条，不改动快照）。主循环里决定类的用例用应答式对端：看到宿主的 `interaction` 之后用它的实际序号回 `decision`。预先把帧写进管道的旧写法有竞态（`interaction` 之前有几条 `progress` 取决于引擎事件何时到达），8 次里 7 次失败。
+
+**反向验证**（2026-12-22，提交 `2cb0124` 的工作树；之后的 `13d1cd5` 只给演练加了断言，被改坏的生产代码没有变）。逐个改坏 TGW 一侧的实现，确认对应用例失败，再还原（脚本只还原自己改的文件，并断言还原后与开始前一致）。17 条全部失败（符合预期），还原后工作树与开始前一致。
+
+| 完成条件里的异常 | 改坏的地方 | 失败的用例 |
+| --- | --- | --- |
+| 串号 | `Decode` 不核对 `runId`；不核对 `generation` | `TestManagedWrongRunID`；`TestManagedWrongGeneration` |
+| 丢帧 | `Tracker.Accept` 放过跳号；放过同序号不同内容 | `TestManagedSeqGap`；`TestManagedConflictingFrame` |
+| 截断 | `LineReader` 把截断当成正常关闭 | `TestManagedTruncatedFrame` |
+| 重复终帧 | 终帧之后的帧不核对；收尾宽限期里不读宿主写的帧 | `TestManagedDuplicateEndFrame`；`TestManagedCancelSlowWrapUp` |
+| 长 stderr | 超限不留溢出标记；两处写入点各去掉脱敏 | `TestStartPipeLongStderrDoesNotBlock`；`TestManagedStderrRecorded`、`TestManagedStderrMaskedBeforeSettle` |
+| 阻塞取消 | 不发 `cancel` 就终止；宽限期满也不终止进程树；慢收尾记成 `aborted` | `TestManagedBlockingCancel`；`TestManagedCancelSlowWrapUp` |
+| 关闭的路径（8.4） | 预算闸门回 `allowed:true`；工具请求回 `ok:true`；请求号不查重 | `TestManagedClosedPathsStayClosed`；`TestManagedRepeatedRequestIsProtocolError` |
+| 终帧的可信度 | 终帧带别的会话也采纳 | `TestManagedEndWithForeignSession` |
+
+前两轮反向验证里有六条「改坏之后仍然通过」，逐条查过，分三类。**用例缺口**（三条，已补）：同序号不同内容、慢收尾、进程回收时的脱敏——分别是上面的 `TestManagedConflictingFrame`、`TestManagedCancelSlowWrapUp`、`TestManagedStderrMaskedBeforeSettle`。**改坏点选得不对**（两条）：把取消宽限期改成 0，和把「同序号不同内容」的那一支当成跳号；结论由表中正确的改坏点给出。**被改的那行本来不影响结果**（一条）：`drainStderr` 里的 `overflow` 与「累计写入量超过上限」是同一个谓词，已把冗余去掉（提交 `e3dbc35`）。另有一条（收尾事务不写诊断）查清是有意的重复写入：进程回收时写一次，收尾时与任务迁移同一个事务再写一次作为兜底，注释已写明。
+
+**过程中发现并修掉的问题**（都由反向验证或真实演练找出）。
+
+1. **文本进度重复**。引擎的 `Message` 事件是合并后的助手消息，与逐段的 `TextDelta` 内容相同；两种都映射会让同一段文本在事件里出现两次。只映射 `TextDelta`（真实演练发现）。
+2. **普通的「继续」能跳过待办**。有待办的受管任务被「继续」后回到排队，而调度器每轮都因为等待连接不启动它，任务无声地停在排队中。现在返回 409（真实演练发现）。
+3. **待核对被漏掉**。「有没有等待连接」原来只看代次是否为空；待核对不带代次，于是可以被「继续」，放回排队后又被地址核对拦下。判据改成 `wait_reason` 非空（写端口变化的用例时发现）。
+4. **守约的宿主被记成「被终止」**。裁决的「停止原因优先」一支不看有没有收到终帧，一律记 `aborted`、细因写「调度器终止」；宿主在收尾宽限期之内自己发终帧并退出的情形也被这样记，与 `settle_state` 的定义不符（反向验证发现）。
+5. **测试夹具的占位会话**。守约的假宿主回取消终帧时带的是占位会话，被 TGW 正确地拒绝；所有「守约宿主被取消或暂停」的用例实际测到的都是「终帧被拒、进程被终止」，没有一条覆盖「守约收尾被采纳」（同上）。
+6. **进程回收那次脱敏没有用例守**。诊断在进程回收时写一次、收尾时再写一次；把前一处改成不脱敏，所有用例仍然通过（后一处把值盖了回去）。TGW 恰好在两步之间被杀，库里会留下 Key 明文。实现本来就脱敏，补了不依赖时序的用例（同上）。
+7. **契约写了不存在的测试**。8.4 写「两端都有测试」：宿主侧没有实现，TGW 侧只有协议库的 body 校验，调度器的应答路径没有用例发过这两种帧。已补用例并订正契约（核对文档引用时发现）。
+
+**发行包**（`third_party/openworker/dist/`，不入库；2026-12-22 从提交 `a85e14b` 的宿主源码重建，之后的提交没有再改 Rust 源码）。
+
+| 产物 | 字节 | SHA-256 |
+| --- | --- | --- |
+| `tgw-openworker.exe`（宿主） | 33,027,584 | `e100534cb331cc1e707a4eb2e43543c4a0d1c2234d4d2c6113d3620d6a20abc0` |
+| `openworker-harness.exe`（runner） | 37,405,696 | `dcceb53c52b992c2c19258d65f2a53f8fcf6939097d17e017dd0aadb15421911` |
+
+与 `dist/openworker-manifest.json` 一致；`--version` 与 `--self-test` 的退出码都是 0，`--self-test` 报的 runner 摘要就是上表。runner 与 T505a 的相同（缓存命中，3 秒）；宿主重链接 860 秒。宿主比 T505a 时大 724,480 字节（多了协议循环与两个依赖）。发布门禁输出「openworker-runtime 已启用 tgw-single-attempt」。
+
+**仓库检查**（2026-12-22，Windows Server 2022 amd64，Go 1.26.11；先 `. .\.local\env.ps1`，`TEMP`、`TMP` 设成完整路径）。命令与退出码：
+
+| 命令 | 结果 |
+| --- | --- |
+| `scripts/check.ps1 -WithDrill`（提交 `2cb0124`） | **`exit=0`，全部通过**：gofmt 无输出、`go vet`、全部 Go 包、看板 lint、Prettier（「All matched files use Prettier code style」）、看板 21 个文件 150 项。日志里没有 `FAIL` 或 `panic` |
+| `go test -count=1 -timeout 25m ./tests/drill/ ./tests/integration/`（同一个提交，不用缓存） | `tests/drill` **1051.772 秒**、`tests/integration` **128.487 秒**，`exit=0`。演练包共 39 条、集成 118 条，含受管的 7 条 |
+| `go test ./tests/drill/ -run TestV4DrillManagedProviderFailure -count=1`（提交 `13d1cd5` 的工作树） | 通过，14.26 秒（新增的执行编号断言） |
+
+说明三点。其一，同一天更早的一轮 `check.ps1 -WithDrill` 是 `exit=1`，只有 gofmt 一项不过：它列出 `tests\drill\v4_managed_run_test.go`。原因是工作副本里这个文件被编辑器存成了 CRLF——内容与提交逐字节相同（去掉 CR 后 23807 字节，与 HEAD 的 blob 相同），只是行尾；转回 LF 后重跑即上表的结果。**那一轮的日志没有保留**（两次运行写到了同一个路径，被后一轮覆盖），`exit=1` 这一点只有当时的会话输出为证，上表的日志是重跑之后的。其二，上表第一行里 `tests/drill` 显示的是 `(cached)`，所以另跑了第二行：演练是这个任务最核心的证据，要在最终的提交上真实跑一次，不靠推理认定缓存有效。其三，第二行跑在 `13d1cd5` 之前，所以该提交新增的断言另跑了一次（第三行）；这次只跑了那一个用例，没有重跑整包。
+
+**跳过与失败项**：没有跳过项——发行包在，受管的 7 条演练都实际运行；`tests/drill/v2_real_test.go` 仍按既有规则跳过（要 `TGW_T163_*`，动它之前要先问使用者，本任务没有动）。失败项是「过程中发现并修掉的问题」里的七条，都已修并有回归用例。
+
+**遗留与边界**。
+
+- 关闭的路径：TGW 对 `model.reserve` 回 `allowed:false`、对 `tool.request` 回 `unsupported`；宿主不注册应用工具，也不发送这两种帧。接通在 T505b（预算）与 T506（工具）。
+- `decision` 只接通了 `suspend`：TGW 对每一条 `interaction` 都挂起；`approve_once / deny / answer / cancel` 宿主侧已实现并有单元测试，TGW 侧的命令在 T507。
+- 等待中的任务释放执行位（FR-510）在单元用例里验证（`TestManagedSuspendOnInteraction`：挂起期间另一个任务被启动）；混合新旧 agent 的完整场景（SC-505）属于 T508。
+- 五个强杀窗口（契约第 4 节）属于 T508。本任务只验证了「终帧之前 TGW 终止进程树」与「收尾宽限期」两处。
+- `worker_interactions / worker_actions / worker_reservations / worker_decisions / worker_effects` 五张表还没有建，在各自任务里另加迁移。
+
+**环境**：Windows Server 2022 Standard 10.0.20348 amd64；Rust `1.96.0 (ac68faa20 2026-05-25)`、cargo `1.96.0`、MinGW-w64 GCC 8.1.0；Go 1.26.11；上游提交 `5cc16c23c8dd9f196f26d341b825fac956fc9e7a`，补丁 `0001-tgw-single-attempt.patch`（`83357623a382…`）。证据位置（不入库）：`D:\tmp\tgw-ow-build\out\` 下的 `t505-host-test.log`（Rust 41 项）、`t505-negative.log`（反向验证 17 条）、`check-t505.log`（仓库检查）、`drill-t505-final.log`（演练与集成的强制重跑），反向验证脚本 `t505-negative.py`。
+
+**下一条可恢复命令**：`scripts/check.ps1 -WithDrill`（仓库根，先 `. .\.local\env.ps1`，`TEMP`、`TMP` 设成完整路径）。
 
 ### T504a · FR-142 重试运行期间持续让路（2026-12-20，完成）
 
