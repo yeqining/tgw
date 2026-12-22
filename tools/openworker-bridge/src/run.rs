@@ -146,6 +146,9 @@ pub trait Engine {
 /// 写帧的出口：标准输出，或测试里的内存缓冲。逐帧冲刷。
 pub trait Sink: Send {
     fn send(&mut self, kind: &str, body: Value) -> std::io::Result<u32>;
+    /// 本方向下一帧将用的序号（已发出的加一）。发送之前需要知道序号的帧（`model.reserve`，
+    /// 它的应答按 `replyTo` 回到这个序号）用它先登记。
+    fn next_seq(&self) -> u32;
 }
 
 /// 标准输出版本。发送端由握手给出（ready 是本方向的第 1 帧）。
@@ -163,6 +166,9 @@ impl StdoutSink {
 impl Sink for StdoutSink {
     fn send(&mut self, kind: &str, body: Value) -> std::io::Result<u32> {
         self.sender.send(&mut self.out, kind, body)
+    }
+    fn next_seq(&self) -> u32 {
+        self.sender.sent() + 1
     }
 }
 
@@ -290,6 +296,11 @@ impl Wire {
                 }
             }
         }
+    }
+
+    /// 本方向下一帧将用的序号（见 `Sink::next_seq`）。
+    pub fn next_seq(&self) -> u32 {
+        self.sink.next_seq()
     }
 
     /// 发 `ack{through}`：告知 TGW 已持久化到哪一帧。
@@ -421,6 +432,20 @@ async fn run_process() -> i32 {
         return EXIT_PROTOCOL;
     }
     let mut wire = Wire::new(&hs.run_id, hs.start.generation, hs.tracker, Box::new(sink));
+    // 发送前闸门（契约第 9 节）。注册必须先于引擎启动：引擎启动时就构造 Runtime，把读注册表的
+    // 闭包装进它的模型，而 Harness::start() 就在构造 Runtime。不带特性 tgw-request-gate 的构建里
+    // 引擎不提问，只有协议循环一侧（它照样处理 model.permit、照常定终帧的 detail）。
+    #[cfg(feature = "tgw-request-gate")]
+    let (gate, mut host) = crate::gate::channel();
+    #[cfg(not(feature = "tgw-request-gate"))]
+    let mut host = crate::gate::host_only();
+    // 注册失败只有一个原因：这个进程已经注册过（进程级、只允许一次）。那是宿主自己的内部错误，
+    // 发出的终帧不可信——不发终帧，以 4 退出，由 TGW 按退出报告裁决并进核对（契约第 2 节）。
+    #[cfg(feature = "tgw-request-gate")]
+    if let Err(e) = crate::gate::install(&gate) {
+        eprintln!("tgw-openworker：{e:#}");
+        return EXIT_PROTOCOL;
+    }
     let mut engine = match crate::engine::open(&hs.start).await {
         Ok(e) => e,
         Err(e) => {
@@ -430,5 +455,5 @@ async fn run_process() -> i32 {
             return EXIT_FAILED;
         }
     };
-    crate::drive::drive(&hs.start, &mut inbox, &mut wire, &mut engine).await
+    crate::drive::drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut host).await
 }

@@ -19,9 +19,11 @@ use std::time::Duration;
 #[path = "../build-support/sdk_version.rs"]
 mod sdk_version;
 
-// 受管进程协议 v1（T505）：编解码、握手、协议循环与 SDK 引擎。
+// 受管进程协议 v1（T505）：编解码、握手、协议循环与 SDK 引擎。gate 是发送前闸门的宿主一侧
+//（T505b，契约第 9 节）：通道与协议逻辑无条件编译，只有注册进引擎那一步依赖特性 tgw-request-gate。
 mod drive;
 mod engine;
+mod gate;
 mod handshake;
 mod proto;
 mod run;

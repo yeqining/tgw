@@ -28,9 +28,22 @@ pub const ACK: &str = "ack";
 pub const DECISION: &str = "decision";
 pub const CANCEL: &str = "cancel";
 pub const END: &str = "end";
+/// 模型请求发出前的预扣（宿主 → TGW）与它的应答（TGW → 宿主）。契约第 9 节。
+pub const MODEL_RESERVE: &str = "model.reserve";
+pub const MODEL_PERMIT: &str = "model.permit";
+
+/// 预扣的用途。8.3 定的三个值；引擎里其余几种用途如实上报它自己的小写名称
+///（`auto_approver`、`guardrail`、`helper`、`title`，契约 9.2）。只在特性
+/// `tgw-request-gate` 下使用（`purpose_name`），与它同进退。
+#[cfg(feature = "tgw-request-gate")]
+pub const PURPOSE_INFERENCE: &str = "inference";
+#[cfg(feature = "tgw-request-gate")]
+pub const PURPOSE_COMPACTION: &str = "compaction";
+#[cfg(feature = "tgw-request-gate")]
+pub const PURPOSE_SUMMARY: &str = "summary";
 
 /// 协议错误：本次运行无法继续（冲突、缺帧、截断、未知类型）。TGW 会按待核对处理。
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolError(pub String);
 
 impl std::fmt::Display for ProtocolError {
@@ -400,6 +413,97 @@ pub fn clip(text: &str, max_bytes: usize) -> String {
     format!("{}{ELLIPSIS}", &text[..cut])
 }
 
+// ---------------------------------------------------------------- 预扣帧
+
+/// `model.reserve` 的字节上限之外再给字段一个上限：帧体是 TGW 写进数据库的键，不接受没有边界的字符串。
+/// `MAX_OPERATION_ID` 只有引擎一侧的询问器检查（`gate::Gate::ask`），与它同进退。
+#[cfg(feature = "tgw-request-gate")]
+pub const MAX_OPERATION_ID: usize = 256;
+pub const MAX_REASON: usize = 512;
+
+/// 组一帧 `model.reserve`（契约 9.2）。`operation_id` 是引擎这一次发送的稳定编号，
+/// 同一次发送重放时相同；`purpose` 是引擎里的小写用途名。
+pub fn reserve_body(request_id: &str, operation_id: &str, submission_id: &str, purpose: &str) -> serde_json::Value {
+    serde_json::json!({
+        "requestId": request_id,
+        "operationId": operation_id,
+        "submissionId": submission_id,
+        "purpose": purpose,
+    })
+}
+
+/// 请求号：`reserve-<本方向的序号>`，一次运行内唯一（契约 8.1）。序号由调用方给，
+/// 这里只拼出形状，便于测试。
+pub fn reserve_request_id(seq: u32) -> String {
+    format!("reserve-{seq}")
+}
+
+/// 引擎里的用途名 → 帧里的 `purpose`（契约 9.2 的映射表）。主请求按是否收尾摘要分成
+/// `inference` 与 `summary`，压缩是 `compaction`；其余几种如实上报引擎里的小写名称
+///（它们也是真实的模型请求，按 FR-518 一样要预扣）。名字不认识的返回 `None`：不编进帧里。
+///
+/// 只有引擎一侧的询问器用它（`gate::Gate::ask`），所以与它同进退：只在特性
+/// `tgw-request-gate` 下编译。
+#[cfg(feature = "tgw-request-gate")]
+pub fn purpose_name(engine_purpose: &str, summary: bool) -> Option<&'static str> {
+    match (engine_purpose, summary) {
+        ("main", true) => Some(PURPOSE_SUMMARY),
+        ("main", false) => Some(PURPOSE_INFERENCE),
+        ("compaction", _) => Some(PURPOSE_COMPACTION),
+        ("auto_approver", _) => Some("auto_approver"),
+        ("guardrail", _) => Some("guardrail"),
+        ("helper", _) => Some("helper"),
+        ("title", _) => Some("title"),
+        ("probe", _) => Some("probe"),
+        _ => None,
+    }
+}
+
+/// 许可的三种确定结果。第四种（被打断）不走返回值：等待许可的 future 随回合任务被丢弃。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Permit {
+    /// 允许：发出这一次请求。`remaining` 是 TGW 报告的余额，只用于排障。
+    Allowed { remaining: serde_json::Value },
+    /// 预算不足：TGW 明确不许可，`reason` 说明哪一项用完。
+    Denied { reason: String },
+}
+
+/// 解 `model.permit` 并核对它与发出的请求一致。任何不一致都是 `Err`：调用方按「许可不确定」
+/// 处理，不发请求（契约 9.3：应答帧不合法、`operationId` 对不上）。
+pub fn parse_permit(body: &serde_json::Value, reply_to: u32, request_id: &str, operation_id: &str) -> Result<Permit> {
+    let got_reply = body["replyTo"].as_u64();
+    if got_reply != Some(u64::from(reply_to)) {
+        return err(format!("model.permit.replyTo 是 {got_reply:?}，应为 {reply_to}"));
+    }
+    let got_request = str_field(body, "requestId")?;
+    if got_request != request_id {
+        return err(format!("model.permit.requestId 是 {got_request:?}，应为 {request_id:?}"));
+    }
+    let got_operation = str_field(body, "operationId")?;
+    if got_operation != operation_id {
+        return err(format!("model.permit.operationId 是 {got_operation:?}，应为 {operation_id:?}"));
+    }
+    let Some(allowed) = body["allowed"].as_bool() else {
+        return err("model.permit.allowed 缺失或不是布尔值");
+    };
+    if allowed {
+        return Ok(Permit::Allowed { remaining: body["remaining"].clone() });
+    }
+    let reason = body["reason"].as_str().unwrap_or_default().to_owned();
+    if reason.is_empty() {
+        return err("model.permit 不许可但没有原因");
+    }
+    Ok(Permit::Denied { reason: clip(&reason, MAX_REASON) })
+}
+
+/// 取一个非空字符串字段。
+fn str_field(body: &serde_json::Value, name: &str) -> Result<String> {
+    match body[name].as_str() {
+        Some(s) if !s.is_empty() => Ok(s.to_owned()),
+        _ => err(format!("model.permit.{name} 缺失")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +652,60 @@ mod tests {
         assert!(got.ends_with('…'));
         assert!(got.chars().all(|c| c == '汉' || c == '字' || c == '…'));
         assert!(got.len() <= 7);
+    }
+
+    #[cfg(feature = "tgw-request-gate")]
+    #[test]
+    fn purpose_maps_the_seven_engine_purposes() {
+        // 契约 9.2：主请求按是否收尾摘要分开；压缩是 compaction；其余如实上报小写名。
+        assert_eq!(purpose_name("main", false), Some(PURPOSE_INFERENCE));
+        assert_eq!(purpose_name("main", true), Some(PURPOSE_SUMMARY));
+        assert_eq!(purpose_name("compaction", false), Some(PURPOSE_COMPACTION));
+        assert_eq!(purpose_name("compaction", true), Some(PURPOSE_COMPACTION));
+        assert_eq!(purpose_name("auto_approver", false), Some("auto_approver"));
+        assert_eq!(purpose_name("guardrail", false), Some("guardrail"));
+        assert_eq!(purpose_name("helper", false), Some("helper"));
+        assert_eq!(purpose_name("title", false), Some("title"));
+        assert_eq!(purpose_name("probe", false), Some("probe"));
+        assert_eq!(purpose_name("", false), None, "没有账目上下文的请求不编码");
+        assert_eq!(purpose_name("bogus", false), None, "不认识的用途不编码");
+    }
+
+    #[cfg(feature = "tgw-request-gate")]
+    #[test]
+    fn reserve_body_carries_the_four_fields() {
+        let b = reserve_body("reserve-7", "attempt-abc", "sub-1", PURPOSE_INFERENCE);
+        assert_eq!(b["requestId"], "reserve-7");
+        assert_eq!(b["operationId"], "attempt-abc");
+        assert_eq!(b["submissionId"], "sub-1");
+        assert_eq!(b["purpose"], "inference");
+        assert_eq!(reserve_request_id(7), "reserve-7");
+    }
+
+    #[test]
+    fn parse_permit_accepts_a_matching_allow_or_deny() {
+        let ok = serde_json::json!({"replyTo": 4, "requestId": "reserve-3", "operationId": "attempt-abc", "allowed": true, "remaining": {"model": 31, "tool": 64, "debug": 3}});
+        assert_eq!(
+            parse_permit(&ok, 4, "reserve-3", "attempt-abc"),
+            Ok(Permit::Allowed { remaining: serde_json::json!({"model": 31, "tool": 64, "debug": 3}) })
+        );
+        let no = serde_json::json!({"replyTo": 4, "requestId": "reserve-3", "operationId": "attempt-abc", "allowed": false, "reason": "model budget exhausted"});
+        assert_eq!(
+            parse_permit(&no, 4, "reserve-3", "attempt-abc"),
+            Ok(Permit::Denied { reason: "model budget exhausted".to_owned() })
+        );
+    }
+
+    #[test]
+    fn parse_permit_rejects_mismatch_and_incomplete() {
+        let base = serde_json::json!({"replyTo": 4, "requestId": "reserve-3", "operationId": "attempt-abc", "allowed": true});
+        assert!(parse_permit(&base, 5, "reserve-3", "attempt-abc").is_err(), "replyTo 不符");
+        assert!(parse_permit(&base, 4, "reserve-4", "attempt-abc").is_err(), "requestId 不符");
+        assert!(parse_permit(&base, 4, "reserve-3", "attempt-xyz").is_err(), "operationId 不符");
+        let mut no_bool = base.clone();
+        no_bool.as_object_mut().unwrap().remove("allowed");
+        assert!(parse_permit(&no_bool, 4, "reserve-3", "attempt-abc").is_err(), "没有 allowed");
+        let no_reason = serde_json::json!({"replyTo": 4, "requestId": "reserve-3", "operationId": "attempt-abc", "allowed": false});
+        assert!(parse_permit(&no_reason, 4, "reserve-3", "attempt-abc").is_err(), "不许可但没有原因");
     }
 }

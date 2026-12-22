@@ -10,7 +10,8 @@
 
 use serde_json::json;
 
-use crate::proto::{Frame, ACK, CANCEL, DECISION, END, INPUT, SESSION};
+use crate::gate::{self, GateHost};
+use crate::proto::{Frame, ACK, CANCEL, DECISION, END, INPUT, MODEL_PERMIT, MODEL_RESERVE, SESSION};
 use crate::run::{
     end_for_cancel, end_frame, Checkpoint, Engine, Event, Exit, Inbox, Mode, Outcome, Start, Wire, EXIT_FAILED,
     EXIT_OK, EXIT_PROTOCOL, ST_COMPLETED, ST_FAILED, ST_INTERRUPTED, ST_LIMITED,
@@ -20,7 +21,13 @@ use crate::run::{
 const REASON_CANCELLED: &str = "cancelled";
 
 /// 跑完一代。返回进程退出码。
-pub async fn drive<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, engine: &mut E) -> i32 {
+pub async fn drive<E: Engine>(
+    start: &Start,
+    inbox: &mut Inbox,
+    wire: &mut Wire,
+    engine: &mut E,
+    host: &mut GateHost,
+) -> i32 {
     let session = match engine.open_session(start).await {
         Ok(s) => s,
         Err(e) => {
@@ -68,7 +75,7 @@ pub async fn drive<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire,
         engine.shutdown().await;
         return EXIT_FAILED;
     }
-    run_loop(start, inbox, wire, engine).await
+    run_loop(start, inbox, wire, engine, host).await
 }
 
 /// 结果：还有没有下一轮。
@@ -136,7 +143,7 @@ async fn broken<E: Engine>(engine: &mut E, exit: Exit) -> i32 {
 ///
 /// 两边放在同一个 `select!` 里：等模型、等工具、等结论的任何时候都能收到 cancel（契约第 8.2 节）。
 /// 引擎给中断时转去处理待办（`handle_interrupted`）；全部待办都有决定后引擎续跑，回到这里再等。
-async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, engine: &mut E) -> i32 {
+async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, engine: &mut E, host: &mut GateHost) -> i32 {
     let mut cancelled_by: Option<String> = None;
     loop {
         // 等引擎的时候暂停 TGW 的握手计时（契约第 8.2 节）：先发一条 wait；之后每来一条非 wait 的进度
@@ -145,7 +152,7 @@ async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, 
         if let Err(exit) = wire.progress(&Event::Wait) {
             return broken(engine, exit).await;
         }
-        let outcome = match wait_outcome(inbox, wire, engine, &mut cancelled_by).await {
+        let outcome = match wait_outcome(inbox, wire, engine, host, &start.submission_id, &mut cancelled_by).await {
             Ok(outcome) => outcome,
             Err(code) => return code,
         };
@@ -170,7 +177,14 @@ async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, 
             Outcome::Limited(reason) => {
                 let cp = engine.checkpoint();
                 engine.shutdown().await;
-                let _ = wire.send(END, end_frame(ST_LIMITED, &cp, Vec::new(), None, &reason));
+                // 预算拒绝的两种情形在引擎里是同一个 reason（契约 9.3）：宿主按闸门实际得到的结果
+                // 写 detail。得到过「不确定」的拒绝时写 permit_uncertain，TGW 转去核对而不是等人追加。
+                let detail = if reason == gate::DETAIL_BUDGET && host.uncertain() {
+                    gate::DETAIL_UNCERTAIN.to_owned()
+                } else {
+                    reason
+                };
+                let _ = wire.send(END, end_frame(ST_LIMITED, &cp, Vec::new(), None, &detail));
                 return EXIT_OK;
             }
             Outcome::Failed { provider, detail } => {
@@ -196,24 +210,48 @@ async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, 
     }
 }
 
-/// wait_outcome 等到这一轮的结论：期间把引擎的事件发成 progress，处理 TGW 的 cancel 与 ack。
+/// wait_outcome 等到这一轮的结论：期间把引擎的事件发成 progress，处理 TGW 的 cancel、ack 与
+/// 许可应答（`model.permit`），并把发送前闸门的询问转成 `model.reserve`（契约第 9 节）。
 /// 返回 `Ok(Err(..))` 表示引擎在取结论时出错（由调用方发 failed 终帧）。
 async fn wait_outcome<E: Engine>(
     inbox: &mut Inbox,
     wire: &mut Wire,
     engine: &mut E,
+    host: &mut GateHost,
+    submission_id: &str,
     cancelled_by: &mut Option<String>,
 ) -> Result<anyhow::Result<Outcome>, i32> {
+    // 闸门被丢弃（引擎一侧不再提问）之后 next() 立刻返回 None；那时关掉这一支，不让它空转。
+    let mut gate_open = true;
     loop {
         enum Step {
             Engine(crate::run::FromEngine),
             Frame(Result<Frame, Exit>),
+            /// 引擎要发一次模型请求，先问 TGW。
+            Reserve(crate::gate::Ask),
         }
         let step = tokio::select! {
             msg = engine.next() => Step::Engine(msg),
             fr = wire.read(inbox) => Step::Frame(fr),
+            // 闸门在回合任务里等着；它得到答复之前引擎给不出结论，所以与另两支互不抢先。
+            ask = host.next(), if gate_open => match ask {
+                Some(ask) => Step::Reserve(ask),
+                None => {
+                    gate_open = false;
+                    continue;
+                }
+            },
         };
         match step {
+            Step::Reserve(ask) => {
+                // 先按即将发出的序号登记，再发帧：答复按 replyTo（这个序号）回到这条询问。
+                let seq = wire.next_seq();
+                let body = host.register(ask, seq, submission_id);
+                if let Err(exit) = wire.send(MODEL_RESERVE, body) {
+                    host.abandon();
+                    return Err(broken(engine, exit).await);
+                }
+            }
             Step::Engine(crate::run::FromEngine::Event(ev)) => {
                 if let Err(exit) = wire.progress(&ev) {
                     return Err(broken(engine, exit).await);
@@ -235,6 +273,11 @@ async fn wait_outcome<E: Engine>(
                         }
                         *cancelled_by = Some(reason);
                     }
+                }
+                MODEL_PERMIT => {
+                    // 答复等待中的询问；不属于任何询问的（重复、迟到、没有可辨认的 replyTo）丢弃，
+                    // 不是协议错误（契约 9.3：应答帧不合法归「许可不确定」）。
+                    host.resolve(&frame.body);
                 }
                 other => {
                     return Err(broken(engine, Exit(format!("运行中收到 {other} 帧"))).await);

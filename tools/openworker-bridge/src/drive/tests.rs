@@ -48,6 +48,9 @@ impl crate::run::Sink for MemSink {
         self.rec.frames.lock().unwrap().push((kind.to_owned(), body));
         Ok(seq)
     }
+    fn next_seq(&self) -> u32 {
+        self.sender.sent() + 1
+    }
 }
 
 // ---- 假的 TGW：读宿主发出的帧，按脚本回帧 ----
@@ -98,6 +101,24 @@ struct FakeEngine {
     cp: Checkpoint,
     cancel_signal: Option<std::sync::Arc<tokio::sync::Notify>>,
     cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 外部放行：结论要等这个闸门打开。用来安排「某件事先发生、结论后到」的时序。
+    hold: Option<std::sync::Arc<Hold>>,
+}
+
+/// 让测试在想要的时刻放行引擎的结论。
+#[derive(Default)]
+struct Hold {
+    open: std::sync::atomic::AtomicBool,
+    signal: tokio::sync::Notify,
+}
+
+impl Hold {
+    /// 只有带特性的用例需要「先答复许可、后出结论」的时序。
+    #[cfg(feature = "tgw-request-gate")]
+    fn release(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.signal.notify_one();
+    }
 }
 
 impl FakeEngine {
@@ -113,6 +134,13 @@ impl FakeEngine {
         self.cancel_signal = Some(std::sync::Arc::new(tokio::sync::Notify::new()));
         self.cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self
+    }
+    /// 结论要等调用方拿到的那把闸门放行（`Hold::release`）。
+    #[cfg(feature = "tgw-request-gate")]
+    fn holding_outcome(mut self) -> (Self, std::sync::Arc<Hold>) {
+        let hold = std::sync::Arc::new(Hold::default());
+        self.hold = Some(hold.clone());
+        (self, hold)
     }
 }
 
@@ -133,6 +161,12 @@ impl Engine for FakeEngine {
         }
         if let Some(ev) = self.events.pop_front() {
             return FromEngine::Event(ev);
+        }
+        // 调用方要求：结论等外部放行（测试用它安排时序，例如「许可被答复之后回合才结束」）。
+        if let Some(hold) = &self.hold {
+            while !hold.open.load(std::sync::atomic::Ordering::SeqCst) {
+                hold.signal.notified().await;
+            }
         }
         // 模拟真实引擎：回合在 cancel 到达之后才以 Cancelled 结束。
         // 标志 + notify_one（存许可）：cancel 先到也不会丢通知。
@@ -189,9 +223,13 @@ async fn run_case(start: &Start, script: Vec<(String, Value)>, mut engine: FakeE
     let sink = MemSink { sender: hs.sender, rec: rec.clone() };
     let mut wire = Wire::new(&hs.run_id, hs.start.generation, hs.tracker, Box::new(sink));
     // 10 秒兜底：协议循环卡住时测试失败而不是挂死
-    let code = tokio::time::timeout(std::time::Duration::from_secs(10), drive(&hs.start, &mut inbox, &mut wire, &mut engine))
-        .await
-        .expect("drive 超时");
+    // 这些测试里没有引擎会向发送前闸门提问：协议循环拿到的是只有协议一侧的端点。
+    let code = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut crate::gate::host_only()),
+    )
+    .await
+    .expect("drive 超时");
     (code, rec, engine)
 }
 
@@ -277,7 +315,21 @@ fn mode_name(m: Mode) -> &'static str {
 /// `on_frame` 收到宿主发出的每一帧（类型、body、序号），据此往 TGW → 宿主的管道里写回帧。
 /// 决定类用例靠它拿到 interaction 的实际序号——宿主在 interaction 之前发几条 progress 取决于引擎事件
 /// 何时到达，预先写好 `replyTo` 会与实际不符；而且提前把 decision 写进管道，宿主会在运行状态下读到它。
-async fn run_reactive<F>(start: &Start, mut engine: FakeEngine, on_frame: F) -> (i32, Recorder, FakeEngine)
+async fn run_reactive<F>(start: &Start, engine: FakeEngine, on_frame: F) -> (i32, Recorder, FakeEngine)
+where
+    F: Fn(&str, &Value, u32, &Feed, &mut Sender) + Send + 'static,
+{
+    // 这些用例里没有引擎会向发送前闸门提问：协议循环拿到只有协议一侧的端点。
+    run_reactive_with_host(start, engine, crate::gate::host_only(), on_frame).await
+}
+
+/// 同 `run_reactive`，但发送前闸门的协议一侧由调用方给（带特性的用例里它连着引擎一侧的询问器）。
+async fn run_reactive_with_host<F>(
+    start: &Start,
+    mut engine: FakeEngine,
+    host: crate::gate::GateHost,
+    on_frame: F,
+) -> (i32, Recorder, FakeEngine)
 where
     F: Fn(&str, &Value, u32, &Feed, &mut Sender) + Send + 'static,
 {
@@ -301,6 +353,9 @@ where
             }
             Ok(seq)
         }
+        fn next_seq(&self) -> u32 {
+            self.sender.sent() + 1
+        }
     }
 
     // TGW → 宿主方向：start 是第 1 帧（握手消费），之后的帧由回调在看到宿主的帧之后发出。
@@ -319,10 +374,14 @@ where
         on_frame,
     };
     let mut wire = Wire::new(&hs.run_id, hs.start.generation, hs.tracker, Box::new(sink));
+    let mut host = host;
     // 10 秒兜底：协议循环卡住时测试失败而不是挂死
-    let code = tokio::time::timeout(std::time::Duration::from_secs(10), drive(&hs.start, &mut inbox, &mut wire, &mut engine))
-        .await
-        .expect("drive 超时");
+    let code = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut host),
+    )
+    .await
+    .expect("drive 超时");
     (code, rec, engine)
 }
 
@@ -565,4 +624,158 @@ fn progress_splits_long_text_and_reports_wait() {
     for t in &texts {
         assert!(t.len() <= crate::proto::MAX_SUMMARY);
     }
+}
+
+// ---- 发送前闸门接进协议循环（契约第 9 节） ----
+
+/// 运行中收到一条没有等待中询问的 `model.permit`：丢弃，不影响回合（契约 9.3：重复回包不得再发请求）。
+#[test]
+fn a_permit_nobody_asked_for_is_dropped_and_the_turn_goes_on() {
+    let start = start_of(Mode::New, "", 0);
+    let engine = FakeEngine::with_outcome(Outcome::Completed).events(vec![Event::Text("ok".into())]);
+    let (code, rec, _) = block(run_case(&start, vec![
+        (ACK.to_owned(), json!({"through": 2})),
+        (INPUT.to_owned(), json!({"submissionId": "sub-1", "text": "做这件事"})),
+        (crate::proto::MODEL_PERMIT.to_owned(), json!({
+            "replyTo": 2, "requestId": "reserve-1", "operationId": "attempt-x", "allowed": true,
+            "remaining": {"model": 32, "tool": 64, "debug": 3}, "reason": ""
+        })),
+    ], engine));
+    assert_eq!(code, EXIT_OK, "没有人等这条许可：不是协议错误");
+    assert_eq!(rec.body("end")["status"], "completed");
+    assert!(rec.bodies(crate::proto::MODEL_RESERVE).is_empty(), "宿主没有发过 model.reserve");
+}
+
+/// 预算拒绝与许可不确定在引擎里是同一个 reason（`tgw_budget`）。闸门没有给出过「不确定」时，
+/// 终帧的 detail 就是 tgw_budget，TGW 据此转 paused/budget（契约 9.3）。引擎自带的限制原样上报。
+#[test]
+fn limited_detail_is_the_engine_reason_unless_the_gate_was_uncertain() {
+    let start = start_of(Mode::Resume, "sess-1", 3);
+    for (reason, detail) in [("model_call_limit", "model_call_limit"), (crate::gate::DETAIL_BUDGET, "tgw_budget")] {
+        let engine = FakeEngine::with_outcome(Outcome::Limited(reason.to_owned()));
+        let (code, rec, _) = block(run_case(&start, vec![], engine));
+        assert_eq!(code, EXIT_OK);
+        let end = rec.body("end");
+        assert_eq!((end["status"].as_str(), end["detail"].as_str()), (Some("limited"), Some(detail)), "{reason}");
+    }
+}
+
+/// 闸门得到过「不确定」的拒绝：同一个 reason 下终帧的 detail 改写成 permit_uncertain，
+/// TGW 据此转 paused/reconcile（先核对），而不是 paused/budget（等人追加预算）。
+#[cfg(feature = "tgw-request-gate")]
+#[test]
+fn limited_detail_reports_an_uncertain_permit() {
+    let start = start_of(Mode::New, "", 0);
+    // TGW 收到了 model.reserve 但不回应：闸门等满上限，带回去的是「不确定」。
+    let (code, rec, got) = ask_and_answer(&start, Outcome::Limited(crate::gate::DETAIL_BUDGET.to_owned()), |_seq, _body, _feed, _tgw| {});
+    assert!(matches!(&got, Err(crate::gate::Refusal::Uncertain { .. })), "{got:?}");
+    assert_eq!(code, EXIT_OK);
+    let end = rec.body("end");
+    assert_eq!(end["status"], "limited");
+    assert_eq!(end["detail"], crate::gate::DETAIL_UNCERTAIN);
+}
+
+#[cfg(feature = "tgw-request-gate")]
+fn spawn_asker(gate: &std::sync::Arc<crate::gate::Gate>, operation_id: &'static str, summary: bool)
+    -> tokio::task::JoinHandle<Result<crate::proto::Permit, crate::gate::Refusal>> {
+    let gate = std::sync::Arc::clone(gate);
+    tokio::spawn(async move { gate.ask(operation_id, "main", summary).await })
+}
+
+/// 一条 TGW 发来的 model.permit。
+#[cfg(feature = "tgw-request-gate")]
+fn permit_frame(reply_to: u32, request_id: &str, operation_id: &str, allowed: bool, reason: &str) -> Value {
+    json!({
+        "replyTo": reply_to, "requestId": request_id, "operationId": operation_id, "allowed": allowed,
+        "remaining": {"model": 31, "tool": 64, "debug": 3}, "reason": reason
+    })
+}
+
+/// 一次完整的往返：引擎里的提问者问 TGW 一次，协议循环把它转成 `model.reserve`，TGW 按 `reply` 应答，
+/// 提问被答复之后回合才以 `outcome` 结束。
+///
+/// 「结论等提问被答复之后」是照实安排的：真实引擎里闸门是在回合任务内部被等着的，回合在闸门返回之前
+/// 给不出结论。不这样的话，假引擎会在提问者被调度到之前就把结论交出去。
+#[cfg(feature = "tgw-request-gate")]
+fn ask_and_answer<F>(start: &Start, outcome: Outcome, reply: F) -> (i32, Recorder, Result<crate::proto::Permit, crate::gate::Refusal>)
+where
+    F: FnOnce(u32, &Value, &Feed, &mut Sender) + Send + 'static,
+{
+    let (engine, hold) = FakeEngine::with_outcome(outcome).holding_outcome();
+    block(async move {
+        let (gate, host) = crate::gate::channel_with(std::time::Duration::from_millis(500));
+        let asker = spawn_asker(&gate, "attempt-a", false);
+        let releaser = tokio::spawn(async move {
+            let got = asker.await.expect("提问者不应 panic");
+            hold.release();
+            got
+        });
+        // 回调是 Fn（每来一帧调用一次），而应答只应发生一次：装进 Mutex<Option>，取出来用；
+        // 第二次就是测试失败。用 Mutex 是因为 Fn 闭包里拿不到可变借用。
+        let reply = std::sync::Mutex::new(Some(reply));
+        let (code, rec, _) = run_reactive_with_host(&start, engine, host, move |kind, body, seq, feed, tgw| {
+            match kind {
+                crate::proto::SESSION => {
+                    // 新建顺序（契约第 2 节）：session → ack → input
+                    feed.push(tgw, ACK, json!({"through": seq}));
+                    feed.push(tgw, INPUT, json!({"submissionId": "sub-1", "text": "做这件事"}));
+                }
+                crate::proto::MODEL_RESERVE => {
+                    let reply = reply.lock().unwrap().take().expect("只应有一条 model.reserve");
+                    reply(seq, &body, feed, tgw);
+                }
+                _ => {}
+            }
+        })
+        .await;
+        (code, rec, releaser.await.unwrap())
+    })
+}
+
+/// 引擎要发一次模型请求 → 协议循环发 model.reserve（四个字段取自闸门给的与 start 带来的）
+/// → TGW 回允许 → 引擎的提问得到放行（契约 9.3 的「允许」）。
+#[cfg(feature = "tgw-request-gate")]
+#[test]
+fn the_loop_turns_a_gate_ask_into_model_reserve_and_back() {
+    let start = start_of(Mode::New, "", 0);
+    let (code, rec, got) = ask_and_answer(&start, Outcome::Completed, |seq, body, feed, tgw| {
+        // 许可回的是 model.reserve 的序号；requestId / operationId 取自请求本身。
+        feed.push(tgw, crate::proto::MODEL_PERMIT, permit_frame(
+            seq, body["requestId"].as_str().unwrap(), body["operationId"].as_str().unwrap(), true, ""));
+    });
+    assert_eq!(code, EXIT_OK);
+    let reserves = rec.bodies(crate::proto::MODEL_RESERVE);
+    assert_eq!(reserves.len(), 1, "一次提问只发一条 model.reserve");
+    assert_eq!(reserves[0], json!({
+        "requestId": "reserve-1", "operationId": "attempt-a", "submissionId": "sub-1", "purpose": "inference"
+    }));
+    assert_eq!(rec.body("end")["status"], "completed");
+    assert_eq!(got, Ok(crate::proto::Permit::Allowed { remaining: json!({"model": 31, "tool": 64, "debug": 3}) }));
+}
+
+/// TGW 明确不许可：引擎的提问得到「预算不足」，原因原样带回；它不是「不确定」。
+#[cfg(feature = "tgw-request-gate")]
+#[test]
+fn a_tgw_denial_reaches_the_engine_as_budget() {
+    let start = start_of(Mode::New, "", 0);
+    let (code, rec, got) = ask_and_answer(&start, Outcome::Completed, |seq, body, feed, tgw| {
+        feed.push(tgw, crate::proto::MODEL_PERMIT, permit_frame(
+            seq, body["requestId"].as_str().unwrap(), body["operationId"].as_str().unwrap(), false, "model budget exhausted"));
+    });
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(rec.bodies(crate::proto::MODEL_RESERVE).len(), 1);
+    assert_eq!(got, Err(crate::gate::Refusal::Budget { reason: "model budget exhausted".to_owned() }));
+}
+
+/// 许可的 operationId 与请求对不上：按「不确定」拒绝，引擎不会发出请求（契约 9.3）。
+#[cfg(feature = "tgw-request-gate")]
+#[test]
+fn a_permit_for_another_operation_is_uncertain() {
+    let start = start_of(Mode::New, "", 0);
+    let (code, _, got) = ask_and_answer(&start, Outcome::Completed, |seq, body, feed, tgw| {
+        feed.push(tgw, crate::proto::MODEL_PERMIT, permit_frame(
+            seq, body["requestId"].as_str().unwrap(), "attempt-SOMEONE-ELSE", true, ""));
+    });
+    assert_eq!(code, EXIT_OK);
+    assert!(matches!(&got, Err(crate::gate::Refusal::Uncertain { .. })), "{got:?}");
 }
