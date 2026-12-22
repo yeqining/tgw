@@ -37,6 +37,10 @@ type fakeHost struct {
 	seq   int
 	runID string
 	gen   int
+	// sessID / subID 是这一代的会话与提交号（宿主发过 session 帧、收到 start 之后才有）。守约的取消终帧
+	// 要带它们：TGW 核对终帧的会话，带了别的会话会被拒（那是在测「终帧被拒」，不是「守约收尾」）。
+	sessID string
+	subID  string
 	// decisionSeen 报告宿主已收到 decision 帧（挂起过程中仍在收尾）。
 	decisionSeen bool
 	received     []workerproto.Frame
@@ -114,11 +118,13 @@ func (h *fakeHost) run(t *testing.T, script hostScript) {
 				h.mu.Lock()
 				if h.runID == "" {
 					var env struct {
-						RunID      string `json:"runId"`
-						Generation int    `json:"generation"`
+						RunID        string `json:"runId"`
+						Generation   int    `json:"generation"`
+						SubmissionID string `json:"submissionId"`
 					}
 					if json.Unmarshal(raw, &env) == nil && env.RunID != "" {
 						h.runID, h.gen = env.RunID, env.Generation
+						h.subID = env.SubmissionID
 					}
 				}
 				h.mu.Unlock()
@@ -140,9 +146,14 @@ func (h *fakeHost) run(t *testing.T, script hostScript) {
 	}()
 }
 
-// say 往标准输出写一帧（宿主 → TGW）。
+// say 往标准输出写一帧（宿主 → TGW）。发 session 帧时记下会话：守约的取消终帧要带它。
 func (h *fakeHost) say(t *testing.T, typ string, body any) {
 	t.Helper()
+	if sb, ok := body.(*workerproto.SessionBody); ok && typ == workerproto.TypeSession {
+		h.mu.Lock()
+		h.sessID = sb.SessionID
+		h.mu.Unlock()
+	}
 	line, err := workerproto.Encode(h.runID, h.gen, h.nextSeq(), typ, body)
 	if err != nil {
 		t.Errorf("假宿主编码 %s 帧失败：%v", typ, err)
@@ -168,10 +179,22 @@ func (h *fakeHost) sayRaw(t *testing.T, line string, raw ...bool) {
 // closeStdout 只关标准输出、不结束进程（模拟宿主在写帧中途崩溃或管道断开，进程还活着）。
 func (h *fakeHost) closeStdout() { _ = h.outW.Close() }
 
-// pendingEnd 回一个不带会话的终帧并以 0 退出。假宿主不知道这次运行的会话与提交号时用它：
-// TGW 在终帧里只强制要求 sessionId 非空，测试里用一个占位值（裁决看的是停止原因，不看终帧）。
+// pendingEnd 让守约的假宿主回应答 cancel：回终帧并以 0 退出。
+//
+// 终帧带这一代真实的会话与提交号（宿主发过 session 帧、收到 start 之后才有）。TGW 核对终帧的会话，
+// 带别的会话会被拒——那样测到的是「终帧被拒」，不是「守约收尾」。还没有会话时（指令发出之前就被取消）
+// 用占位值：那时 TGW 不核对会话，裁决看的是停止原因。
 func (h *fakeHost) pendingEnd(status workerproto.EndStatus, detail string) {
-	h.endWith(status, "sess-cancel", "sub-cancel", 0, detail)
+	h.mu.Lock()
+	session, submission := h.sessID, h.subID
+	h.mu.Unlock()
+	if session == "" {
+		session, submission = "sess-cancel", "sub-cancel"
+	}
+	if submission == "" {
+		submission = "sub-cancel"
+	}
+	h.endWith(status, session, submission, 0, detail)
 }
 
 // endWith 回终帧并退出。

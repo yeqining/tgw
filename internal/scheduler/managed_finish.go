@@ -126,6 +126,12 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 			submissionState: model.SubmissionEnded,
 		}
 		v.detail = "调度器终止：" + f.stop
+		if f.end != nil && !f.graceExpired {
+			// 宿主收到 cancel 后在收尾宽限期之内自己排空事件、发了终帧并退出：这一代是按终帧收尾的，
+			// 不是被终止的。任务的终态仍由停止原因决定（上面的迁移不变），运行记录如实记 concluded。
+			v.settle = model.WorkerSettleConcluded
+			v.detail = "宿主按 cancel 收尾：" + endSummary(f.end)
+		}
 		if f.stop == stopTimeout {
 			v.verdict.EndReason, v.verdict.Failed = model.RunTimeout, true
 		}
@@ -354,6 +360,8 @@ type managedSettle struct {
 // settleWorkerTx 写 worker_* 的收尾记录：运行记录（以 runId 判重，第一次为准）、绑定的会话与等待连接、
 // 提交号状态、一条 run_end 事件。任务迁移已经在同一个事务里由 conclude 完成。
 func (s *Scheduler) settleWorkerTx(ctx context.Context, tx *sql.Tx, taskID int64, runID string, st *managedSettle) error {
+	// 诊断末尾在 persistRun 里已经写过一次（进程回收时立刻落库，TGW 在裁决之前被杀也不丢）。
+	// 这里与任务迁移同一个事务再写一次：persistRun 失败时只记日志，这一处是它的兜底。
 	if _, err := s.store.UpdateWorkerRunTx(ctx, tx, runID, store.WorkerRunPatch{
 		EndStatus: &st.endStatus, EndSummary: &st.endSummary, EndReceived: &st.endReceived, ExitCode: st.exitCode,
 		LastPeerSeq: &st.peerSeq, LastOwnSeq: &st.ownSeq, StopIntent: &st.stopIntent, StderrTail: &st.stderrTail,

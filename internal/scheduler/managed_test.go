@@ -650,6 +650,114 @@ func TestManagedBlockingCancel(t *testing.T) {
 	}
 }
 
+// TestManagedCancelSlowWrapUp（阻塞取消的另一半）：宿主收到 cancel 后没有立刻回终帧，而是花了
+// 几秒排空事件、关闭会话存储，再写终帧并退出——落在收尾宽限期之内。TGW 应当等到这个终帧：
+// 进程树没有被终止，运行记录是 concluded（不是 aborted），任务的终态由停止原因决定。
+//
+// 与 TestManagedBlockingCancel 相对：那一条是宿主卡死不收尾，宽限期满后终止进程树。
+func TestManagedCancelSlowWrapUp(t *testing.T) {
+	const wrapUp = 3 * time.Second // 小于 managedCancelGrace（10 秒）
+	f := newManagedRaw(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-w")
+		case workerproto.TypeInput:
+			h.say(t, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressWait, Summary: "等待模型", Cursor: 0})
+		case workerproto.TypeCancel:
+			// 守约但慢：排空事件、关闭会话存储要几秒。终帧带这次执行真实的会话与提交号。
+			time.Sleep(wrapUp)
+			hostEnd(t, h, startOf(t, h), "sess-w", workerproto.EndCancelled, 0)
+		}
+	})
+	task := f.submitManaged("慢收尾")
+	id := task.ID
+	h := f.host(0)
+	waitHost(t, func() bool {
+		for _, fr := range h.sent() {
+			if fr.Type == workerproto.TypeInput {
+				return true
+			}
+		}
+		return false
+	}, "宿主收到指令")
+	t0 := time.Now()
+	if _, err := f.sched.Cancel(context.Background(), id); err != nil {
+		t.Fatalf("取消失败：%v", err)
+	}
+	waitHostFor(t, func() bool { return f.task(id).State == model.TaskCancelled }, "任务取消", 15*time.Second)
+	if elapsed := time.Since(t0); elapsed < wrapUp/2 {
+		t.Errorf("TGW 没有等宿主收尾就结束了（%v）：慢收尾的终帧应落在宽限期内被采纳", elapsed)
+	}
+	if h.terminated() {
+		t.Error("宿主在宽限期内自己退出了，TGW 不应终止进程树")
+	}
+	wr, _ := f.st.LatestWorkerRunTx(context.Background(), nil, id)
+	if wr == nil || wr.EndStatus != string(workerproto.EndCancelled) || !wr.EndReceived ||
+		wr.SettleState != model.WorkerSettleConcluded || wr.StopIntent != workerproto.CancelCancelled {
+		t.Errorf("慢收尾的终帧应被采纳：终帧 cancelled、收尾 concluded、停止意图 cancelled：%+v", wr)
+	}
+	if wr != nil && (wr.ExitCode == nil || *wr.ExitCode != 0) {
+		t.Errorf("按 cancel 收尾的退出码应是 0：%+v", wr)
+	}
+}
+
+// TestManagedConflictingFrame（冲突）：宿主把同一个序号发了两次，内容不同。与「同序号同字节的重复帧
+// 被丢弃」相对——冲突是协议错误（契约第 8.1 节）：停止执行、进入核对，第二次的内容不能被当作进度。
+func TestManagedConflictingFrame(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if handshake(t, h, fr, "sess-c") || fr.Type != workerproto.TypeInput {
+			return
+		}
+		seq := h.nextSeq() // ready 是 1、session 是 2，这一帧是 3
+		first, err := workerproto.Encode(h.runID, h.gen, seq, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "第一次的内容", Cursor: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.sayRaw(t, string(first))
+		// 同一个序号再发一次，内容变了
+		second, err := workerproto.Encode(h.runID, h.gen, seq, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "第二次的内容", Cursor: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.sayRaw(t, string(second))
+	})
+	f.submitManaged("冲突")
+	f.host(0)
+	assertReconcile(t, f, "冲突", "冲突")
+	assertNoEnd(t, f, "冲突", "冲突")
+	// 冲突的那一帧不能被当作进度记下来；被丢的应当是它，不是第一次的内容。
+	evs, _ := f.st.ListWorkerEventsTx(context.Background(), nil, f.idOf("冲突"), 0, 100)
+	var sawFirst, sawSecond bool
+	for _, e := range evs {
+		sawFirst = sawFirst || strings.Contains(e.Summary, "第一次的内容")
+		sawSecond = sawSecond || strings.Contains(e.Summary, "第二次的内容")
+	}
+	if !sawFirst || sawSecond {
+		t.Errorf("应记下第一次的内容、不记冲突的那一帧：第一次=%v 第二次=%v 事件 %+v", sawFirst, sawSecond, evs)
+	}
+}
+
+// TestManagedEndWithForeignSession（终帧的会话不符）：宿主回的终帧带的是别的会话。这样的终帧不能
+// 采纳——它说明宿主已经不在这次执行的会话里，结论不可信。按协议错误处理：终止进程树、进入核对、
+// 不按终帧收尾。
+func TestManagedEndWithForeignSession(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if handshake(t, h, fr, "sess-real") || fr.Type != workerproto.TypeInput {
+			return
+		}
+		// 终帧里的会话是另一个
+		h.endWith(workerproto.EndCompleted, "sess-other", startOf(t, h).SubmissionID, 7, "")
+	})
+	f.submitManaged("会话不符")
+	f.host(0)
+	assertReconcile(t, f, "会话不符", "会话不符")
+	assertNoEnd(t, f, "会话不符", "会话不符")
+	if got := f.task(f.idOf("会话不符")); got.State == model.TaskDone {
+		t.Error("会话不符的终帧不能让任务转 done")
+	}
+}
+
 // TestManagedPauseKeepsPending（暂停不丢待办）：有未处理的待办时使用者暂停，任务停在已暂停并保留等待连接。
 func TestManagedPauseKeepsPending(t *testing.T) {
 	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
@@ -693,9 +801,18 @@ func TestManagedPauseKeepsPending(t *testing.T) {
 	if b == nil || b.WaitingGeneration == nil || b.WaitReason != model.WaitApproval {
 		t.Errorf("暂停不应丢待办：%+v", b)
 	}
+	// 守约的宿主按 cancel 收尾：终帧 cancelled（契约第 8.3 节：Cancelled 按 cancel.reason 映射，状态词里
+	// 没有 paused，停止意图由 stop_intent 表达）、进程自己退出。运行记录记 concluded，不是 aborted。
 	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, task.ID)
-	if wr == nil || wr.StopIntent != workerproto.CancelPaused || wr.SettleState != model.WorkerSettleAborted {
-		t.Errorf("运行记录应为 aborted、停止意图 paused：%+v", wr)
+	if wr == nil || wr.StopIntent != workerproto.CancelPaused || wr.SettleState != model.WorkerSettleConcluded ||
+		!wr.EndReceived || wr.EndStatus != string(workerproto.EndCancelled) {
+		t.Errorf("运行记录应为 concluded（终帧 cancelled）、停止意图 paused：%+v", wr)
+	}
+	if wr != nil && (wr.ExitCode == nil || *wr.ExitCode != 0) {
+		t.Errorf("按 cancel 收尾的退出码应是 0：%+v", wr)
+	}
+	if h.terminated() {
+		t.Error("宿主在宽限期内自己退出了，TGW 不应终止进程树")
 	}
 }
 
