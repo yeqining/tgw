@@ -17,6 +17,10 @@ openworker-sdk = { path = "../../third_party/openworker/build/harness/harness-sd
 openworker-runtime = { path = "../../third_party/openworker/build/harness/runtime", default-features = false }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
+# 只用 serde 的反序列化接口（协议帧拒绝重复键的自定义解析），不用 derive。
+serde = "1"
+# 只为消费 SDK 的事件流（Run::events 是一个 Stream）。与 harness-sdk 用的是同一个版本。
+futures-util = "0.3"
 anyhow = "1"
 
 [features]

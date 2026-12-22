@@ -3002,8 +3002,10 @@ name = "tgw-openworker"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "openworker-runtime",
  "openworker-sdk",
+ "serde",
  "serde_json",
  "tokio",
 ]

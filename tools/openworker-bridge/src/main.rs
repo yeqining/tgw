@@ -19,6 +19,13 @@ use std::time::Duration;
 #[path = "../build-support/sdk_version.rs"]
 mod sdk_version;
 
+// 受管进程协议 v1（T505）：编解码、握手、协议循环与 SDK 引擎。
+mod drive;
+mod engine;
+mod handshake;
+mod proto;
+mod run;
+
 /// 受管进程协议的版本（契约第 2 节的 v1）。
 const PROTOCOL: u32 = 1;
 
@@ -30,8 +37,11 @@ fn main() {
     match args.as_slice() {
         [one] if one == "--version" => version(),
         [one] if one == "--self-test" => self_test(),
+        // 受管进程模式：TGW 用双向管道启动它（契约第 8.6 节）。标准输入、标准输出是协议管道，
+        // 标准错误只写诊断。
+        [one] if one == "--run" => std::process::exit(run::run_main()),
         _ => {
-            eprintln!("用法：tgw-openworker --version | --self-test");
+            eprintln!("用法：tgw-openworker --version | --self-test | --run");
             std::process::exit(2);
         }
     }
@@ -52,7 +62,7 @@ fn runner_path() -> PathBuf {
 /// engineVersion 取自锁定的 SDK。宿主是独立工程，路径依赖的版本不在本包的 CARGO_PKG_VERSION 里，
 /// 所以由 build.rs 在构建期从上游 workspace 清单的 [workspace.package] 读出、经 rustc-env 写进来
 ///（环境变量 TGW_SDK_VERSION 只是编译期传递的通道，运行时不需要它：TGW 启动自检时不设环境变量）。
-fn engine_version() -> String {
+pub(crate) fn engine_version() -> String {
     version_from(Some(env!("TGW_SDK_VERSION")))
 }
 
