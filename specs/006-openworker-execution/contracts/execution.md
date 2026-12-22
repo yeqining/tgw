@@ -31,7 +31,7 @@
 
 - 每帧必须有 `v:1,runId:string,generation:正整数,seq:正整数,type:string,body:object`。`model.reserve / interaction / tool.request` 在 body 内携带稳定 `requestId`，对应响应 body 附 `replyTo` 指向本次请求序号。`ack` 仅确认已持久化的连续序号，不对 ack 回 ack。拒绝未知动作、非法状态、重复 JSON 键和版本不符。接收方保存本运行已处理帧指纹与可重放结果，旧代次不得在新管道重放。
 - `ready` 含 `protocol,engineVersion,capabilities`，须与发布清单一致。`session` 含 `sessionId,submissionId,cursor`。新建顺序为 `start → ready → session → ack → input`，续接先查状态。`progress` 带 `kind,summary,cursor`，文本仅作显示。新进程恢复原待办时重发可验证的 interaction 以关联原决定，TGW 先核对持久化快照再回应，不重建授权。`ack.body.through` 为已持久化的对端连续序号，`cancel.body.reason` 是已接受的停止原因。管道 seq、会话 cursor 和任务事件 seq 三者独立。
-- `model.reserve` 携带 `operationId,submissionId,purpose`，purpose 只取 `inference / compaction / summary`。`model.permit` 返回 `operationId,allowed,remaining,reason`。仅首次收到匹配的允许决定才发一次 HTTP 请求。无许可、超时或重复回包均不得发送。按[预扣事务](../data-model.md)计数，追加后须重新请求被拒的动作，不能使用过期许可。
+- `model.reserve` 携带 `operationId,submissionId,purpose`，purpose 取 `inference / compaction / summary`，其它用途如实上报引擎里的小写名称（9.2；T505b 起校验不再限定三个值）。`model.permit` 返回 `operationId,allowed,remaining,reason`。仅首次收到匹配的允许决定才发一次 HTTP 请求。无许可、超时或重复回包均不得发送。按[预扣事务](../data-model.md)计数，追加后须重新请求被拒的动作，不能使用过期许可。
 - `interaction` 带 `sessionId,turnId,sdkInteractionId,kind`，审批还带 `tool,args`，问题带 `question,options`。`decision` 带原标识、`action` 和适用的 `answer` 或一次性 `authorizationId`。挂起返回持久化 ack，完整保存批次后输出 interrupted 终帧。`tool.request` 带 `sessionId,turnId,callId,sdkInteractionId,authorizationId,tool,args`，`tool.result` 返回相同调用键和[工具结果](../plan.md)。任何来自模型文本的伪造控制字段均无效。
 - `end.status` 取 `completed / interrupted / failed / cancelled / limited`，必须包含 `submissionId,sessionId,cursor,pending`，有 turn 时带 `turnId`，`pending` 是 SDK 交互号数组，非挂起时为空。只有真实上游错误才附脱敏 `provider_error`。明确的预算拒绝转 budget，其他限制按原因核对。收不到可信退出记录不补成功。两个方向持续读写，首帧握手或关键控制应答超过 30 秒（不含等待模型或工具本身）结束进程并核对，先到的执行时限优先。
 
@@ -204,7 +204,7 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 | `session` | `sessionId:string, submissionId:string, cursor:int`。`submissionId` 回显 `start` 的值；`cursor` 是会话日志当前游标（`Session::snapshot` 的 `cursor`） |
 | `input` | `submissionId:string, text:string`。`text` 是服务端过滤后的最终提示词，至多 1 MiB − 256 字节（封套开销留量）；超长由 TGW 拒绝提交而不是拆帧 |
 | `progress` | `kind:"plan"/"tool"/"text"/"wait"/"usage", summary:string(≤4096 字节，已脱敏), cursor:int`。长文本由宿主按完整 UTF-8 字符拆成多条 `text`，按 `seq` 顺序重接；`wait` 表示宿主在等模型或工具（TGW 暂停 30 秒计时）；`usage` 不入账（模型用量只按网关调用记录累计，FR-504） |
-| `model.reserve` | `requestId:string, operationId:string, submissionId:string, purpose:"inference"/"compaction"/"summary"` |
+| `model.reserve` | `requestId:string, operationId:string, submissionId:string, purpose:string`。受管执行里出现的是 `inference / compaction / summary`；其它用途如实上报小写名称，非空的 `[a-z0-9-]` 即可（9.2） |
 | `model.permit` | `replyTo:int, requestId:string, operationId:string, allowed:bool, remaining:{model:int, tool:int, debug:int}, reason:string(拒绝原因；允许时为空串)` |
 | `interaction` | `requestId:string, sessionId:string, turnId:string, sdkInteractionId:string, kind:"approval"/"question"/"safety"`；approval 另带 `tool:string, args:object`；question 另带 `question:string, options:[string]`；safety 另带 `code:string`。SDK 一次给出多条中断时，每条一个 `interaction` 帧（seq 递增），TGW 逐条决定 |
 | `decision` | `replyTo:int, requestId:string, sdkInteractionId:string, action:"approve_once"/"deny"/"answer"/"suspend"/"cancel"`；answer 另带 `answer:string`（必须逐字命中 `options` 之一） |
@@ -226,7 +226,8 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
   - **等待连接存在与否看 `wait_reason`，不看代次**（2026-12-22 补）。待批准、待回答带 `waiting_generation`（要连到提出请求的那一代进程）；待核对（第 3 节的 reconcile，含 FR-512 的地址变化）不绑定代次。两种都是未解除的等待：`worker_tasks.pending` 置位、调度器不启动、普通的「继续」被拒。只看代次会把待核对漏掉。证据：[internal/store/migrate011_test.go](../../../internal/store/migrate011_test.go) 的 `TestWorkerWaitFollowsReason`。
   - **普通的「继续」不能跳过待办**（FR-510，2026-12-22 实现）：`POST /api/tasks/{id}/resume` 对有等待连接的受管任务返回 `409`、错误码 `pending_decision_required`，任务保持 `paused`，不启动宿主。在那之前它被放回排队，而调度器每轮都因为等待连接不启动它，任务无声地停在排队中。解除等待的命令在 T507 接通。证据：[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedPlainResumeRejected`。
   - **实测（2026-12-22）**：模型调用 `ask_user` 提问后，真实宿主发 `end{status:"interrupted"}` 并以 0 退出，运行记录 `concluded`，任务转 `paused`、细因 `question`。这一阶段的决定不单独落 `decision` 事件，记在 `run_end` 的摘要里（「待办 1 项」）；`decision` 事件留给 T507。证据：同上文件的 `TestV4DrillManagedSuspendOnQuestion`。
-- `model.reserve` 宿主侧不发送（引擎的请求边界在 runtime 内部，逐次预扣是 T505b）；TGW 侧已实现解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`；`requestId` 在一次运行内重复出现按协议错误处理（静默丢弃的只是「同序号同字节」的重复帧）。宿主侧不发送，也还没有这两种帧的编解码。
+- `model.reserve` **在 T505 阶段**宿主侧不发送（引擎的请求边界在 runtime 内部）；TGW 侧实现了解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`。`requestId` 在一次运行内重复出现按协议错误处理（静默丢弃的只是「同序号同字节」的重复帧）。宿主侧当时没有这两种帧的编解码。
+  - **T505b 起以第 9 节为准（2026-12-23 定稿，实现中）**：宿主经引擎里的发送前闸门对每一次模型请求发送 `model.reserve`，TGW 按轮次预算真实裁决。本条描述的「一律不许可」是 T505 阶段的行为；实现完成并在本节回填实测之前，代码的行为仍是本条。
   - **证据（2026-12-22 核对后订正）**：本条原写「两端都有测试」，核对后不成立——宿主侧没有实现，TGW 侧当时只有协议库的 body 校验（[internal/workerproto/proto_test.go](../../../internal/workerproto/proto_test.go) 的 `TestBodyValidators`），调度器的应答路径没有用例发过这两种帧。现已补上 [internal/scheduler/managed_test.go](../../../internal/scheduler/managed_test.go) 的 `TestManagedClosedPathsStayClosed`（两种请求各得到如实拒绝，应答的关联字段与 `replyTo` 正确，拒绝不中断执行、不产生待办）与 `TestManagedRepeatedRequestIsProtocolError`。逐个改坏实现——把 `allowed` 改成 true、去掉拒绝原因、不回 `tool.result`、把 `ok` 改成 true 时 `TestManagedClosedPathsStayClosed` 失败；不查请求号时 `TestManagedRepeatedRequestIsProtocolError` 失败。
 - **`progress` 只映射 `TextDelta`**（2026-12-22 实测修正）。引擎的事件流里 `Message` 是合并后的助手消息，与逐段的 `TextDelta` 内容重复；两种都映射会让同一段文本在事件里出现两次。宿主只映射 `TextDelta`；`PlanUpdated / ToolStarted / ToolFinished / ProviderError` 映射为 `plan / tool` 步骤；其余事件在转发之前先发一条 `wait`（第 8.2 节的计时暂停）。
 - **运行编号不出网关**。`X-TGW-Task-Run` 由宿主带上，网关用它把调用记录归到这次执行（`calls.task_run_id`），不透传给上游——与 001 的既有设计一致（凭据与内部标识都在网关止步）。证据：`TestV4DrillManagedRunCompleted` 断言假上游没有看到这个请求头，而调用记录带 `task_run_id`。
@@ -249,3 +250,149 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 - stderr 诊断每行限 4096 字节，超长截断加 `…`；TGW 侧累计上限 256 KiB，超出后丢弃后续行并记一条「诊断溢出」。stderr 不解析为帧。
 - 进程树沿用 taskexec 的 Job Object/进程组：挂起、取消、超时、重启都终止整棵树；`end` 已收但进程未退出时，TGW 至多等 10 秒再终止。
 - 管道两端持续并发读写；TGW 的帧处理在独立 goroutine 里，只把「要改任务状态的事实」作为事件递交给调度器循环，处理帧的过程绝不阻塞事件循环。
+
+## 9. 请求前预扣与预算（2026-12-23 补，T505b 实施细则；实现以此为准）
+
+第 2 节定了要求：每次模型请求前向 TGW 预扣，含压缩等辅助请求；拒绝时不发起推理；仅首次收到匹配的允许决定才发一次 HTTP 请求；无许可、超时或重复回包均不得发送。第 8.4 节记着 T505 阶段宿主不发送 `model.reserve`。本节把预扣怎样落到引擎里写清楚。行号对应 `third_party/openworker/build/harness/runtime/src/`（打过补丁的合成副本）。
+
+### 9.1 闸门落在引擎的哪里
+
+**所有模型发送都经过一个窄口。** runtime crate 里真正发出模型请求的函数是 `Model::request`（`model.rs:224`）：流式的 `next`、`next_limited`，非流式的 `text_response*`、`summarize*`、`review*`、`judge_text`、`compaction_response`，以及连通性测试 `probe`，最终都调它；它往下经 `request_with_key` → `request_plain` → `request_endpoint`（发 HTTP），`request_endpoint` 只有 `model.rs` 内的两个调用者。安全检查（`runtime_safety.rs`）与自动审批（`runtime.rs:4094`）也各自经 `Model` 上的这些方法。2026-12-23 对着调用图核实。
+
+**闸门是 `Model` 上的一个字段。** `Model` 是 `#[derive(Clone)]`，runtime 每次发送都用 `self.model.clone()` 出来的值（`session_model`，`runtime.rs:617`）。闸门做成随 `Clone` 复制的闭包，装在 `Runtime` 构造时的 `self.model` 上，之后无论哪个路径取模型都带着它。
+
+**第二个上游补丁**：`third_party/openworker/patches/0002-tgw-request-gate.patch`，特性 `tgw-request-gate`，与 `0001-tgw-single-attempt` 同样只在这个特性下编译，原版行为不变。它做三件事：
+
+1. `Model` 加闸门字段；`Model::request` 开头先 `await` 闸门，再取 key、发请求。
+2. 闸门拿到的信息来自 `Model` 自己：`observation`（`CallContext`，`model.rs:57`）里有 `session`、`turn`、`action`（一次发送的稳定 ID，`runtime.rs:856` 用 `crate::id("attempt")` 生成）、`purpose`、`attempt`；`budget_summary` 标记这次是不是收尾摘要（`runtime.rs:886`）。
+3. 闸门拒绝时，引擎把自己的回合预算置为耗尽（`turn.budget.stop_reason = "tgw_budget"`），然后返回一个独立的错误 `TgwBudgetDenied{reason}`。
+
+**为什么拒绝时要动引擎自己的预算。** 引擎在三处用同一个判定 `budget_exhausted(sid)`（`runtime.rs:1301`：`stop_reason` 或 `reason()` 有值）决定这是预算耗尽、不是失败：
+
+| 路径 | 判定 | 置了预算之后的结果 |
+| --- | --- | --- |
+| 主请求（主循环 `runtime.rs:5032`） | `Err(_) if budget_exhausted(sid) => continue` | 回到循环开头，`drain_tool_queue` 返回 `Summarize` → `finish_budget` |
+| 压缩（`runtime.rs:1597`） | 摘要为空且 `budget_exhausted` | `CompactResult::Skipped`，不再请求、不弹待办 |
+| 收尾摘要（`finish_budget` 内，`runtime.rs:764`） | `Err(_) => (Vec::new(), None)` | 摘要失败不算错，回合照常结束 |
+
+不置的话：主请求的错误走到 `Err(e) => return Err(e)`，回合 `Failed`（TGW 会按 002 自动重试，重试起来又被拒）；压缩会弹「压缩失败怎么办」的待办或自动裁剪后反复被拒。置了之后三条路径都沿引擎自己的预算耗尽逻辑走，不需要给任何一条单独打补丁。
+
+`finish_budget(reason)`（`runtime.rs:683`）做的正是预扣拒绝要的：本回合尚未执行的工具调用全部以 `turn_limit_exceeded` 拒绝（没有副作用）；发 `turn_budget_exceeded`，带 `limit_reached{reason, limits, model_calls, charged_output_tokens}`；本回合未决的待办以「因回合预算而拒」结掉；然后尝试一次收尾摘要。
+
+**不能用别的错误表达拒绝。** `provider::Failure::SafetyBlocked` 会让引擎置 `provider_blocked` 与 `review_required`（`runtime.rs:1262–1272`、`:1572–1584`），那是输出被安全策略拦下、需要人审查的状态；任何 `provider::Error` 都会走 `provider_error` 事件与 `finish_attempt("failed")`（`:1240–1261`）。`TgwBudgetDenied` 是独立的 `anyhow` 错误类型，不进 provider 的账。
+
+**终帧不变。** 回合以 `Completed + limit_reached{reason:"tgw_budget"}` 结束；宿主按 8.3 已有的映射发 `end{status:"limited", detail:"tgw_budget"}`，退出码 0；TGW 按第 3 节「明确的预算拒绝转 budget」把任务转 `paused`、细因 `budget`，释放执行位，等人追加一整份或取消（FR-518）。
+
+### 9.2 `model.reserve` 的字段与用途
+
+帧的形状沿用 8.3：`requestId, operationId, submissionId, purpose`。各字段取什么：
+
+| 字段 | 取值 |
+| --- | --- |
+| `operationId` | 引擎这一次发送的稳定 ID：`CallContext.action`（`runtime.rs:856` 的 `crate::id("attempt")`）。压缩请求的 `action` 在 `runtime.rs:1516`。同一 `operationId` 重放（断线后宿主重发同一条请求）得到同一个答复，不重新发放许可 |
+| `requestId` | 宿主生成，`reserve-<序号>`，一次运行内唯一（8.1） |
+| `submissionId` | 当前提交号（`start` 带来的，续作时是新提交号） |
+| `purpose` | 见下表 |
+
+引擎内部一次发送有七种用途（`ModelPurpose`，`harness/telemetry/src/accounting.rs`）：`Main`、`AutoApprover`、`Compaction`、`Helper`、`Title`、`Probe`、`Guardrail`。8.3 定的 `purpose` 是三个值，映射如下：
+
+| 引擎里的用途 | `purpose` | 预扣向量 |
+| --- | --- | --- |
+| `Main`，且不是收尾摘要（`Model.budget_summary == false`） | `inference` | 模型 `(1,0,0)` |
+| `Main`，且是收尾摘要（`budget_summary == true`） | `summary` | 模型 `(1,0,0)` |
+| `Compaction` | `compaction` | 模型 `(1,0,0)` |
+| 其余四种（`AutoApprover`、`Guardrail`、`Helper`、`Title`） | 如实上报引擎里的小写名称（`auto_approver`、`guardrail`、`helper`、`title`） | 模型 `(1,0,0)` |
+
+**受管执行里实际会出现哪几种。** 宿主以 `Agent::new("worker")`、`approvals(Always)`、`planning(true)`、`memory(false)`、`scheduling(false)` 启动引擎，读代码的结论是：
+
+- 会发出：`inference`（每次主请求）、`summary`（回合因预算或步数结束时引擎保留的一次收尾摘要）、`compaction`（上下文超过阈值时）。
+- 不会发出：`AutoApprover`（只在权限模式为自动审批时，`runtime.rs:4050–4075`；宿主用的是逐次询问）、`Guardrail`（要配置安全模型，`runtime_safety.rs` 的 `detect` 走独立的模型引用）。
+- 整个 `harness/` 里没有发起点：`Helper`、`Title`、`Probe`。
+- `Helper`、`Title`、`Probe`：整个 `harness/` 里没有发起点，只有 `accounting.rs` 里的枚举定义和一个示例程序（2026-12-23 全仓库检索 `ModelPurpose::` 的使用点）。
+
+所以 8.3 的三个值对受管执行是够用的，原枚举不改。**TGW 一侧的校验要放宽**：`purpose` 是非空的 `[a-z0-9-]` 即可，不限定三个值——出现没见过的用途时照常预扣、照常记录，不能因为校验失败把请求挡在闸门外面或里面。这是 FR-518（每次请求发送前持久预扣）与 FR-504（引擎无权另算费用）的要求：任何模型请求都要预扣，宁可多记一种用途，不能漏掉一次请求。
+
+**实测边界（如实记录）**。宿主的 `baseUrl` 指向 TGW 网关，任何模型请求都会出现在网关的调用记录里。T505 的两条演练里假上游请求数、网关调用记录数与回合数相等（`TestV4DrillManagedRunCompleted` 为 1、1、1，`TestV4DrillManagedUnknownToolName` 为 2、2、2），即两回合以内没有额外用途的请求。**压缩与收尾摘要至今没有被触发过**；上表「会发出」的三种里只有 `inference` 有实测。闸门实现后要用多回合任务逐条对应请求数、预扣记录与用途，结果回填到本节与 T505b 的完成记录；在那之前，本节关于 `summary` 与 `compaction` 的说法是读源码得出的。
+
+### 9.3 许可的四种结果
+
+宿主发出 `model.reserve` 后等 `model.permit`。四种结果，宿主与引擎各自的动作：
+
+| 结果 | 何时 | 宿主 | 引擎 |
+| --- | --- | --- | --- |
+| **允许** | 余额够，预扣成功 | 把许可交给闸门 | 发出这一次 HTTP 请求 |
+| **预算不足** | 任一项余额为 0；`allowed:false`，`reason` 说明哪一项 | 告诉闸门被拒及原因 | 置 `turn.budget.stop_reason = "tgw_budget"`，返回 `TgwBudgetDenied`，不发请求；回合沿 9.1 的路径以 `limited` 结束 |
+| **不确定** | 等不到 `model.permit`（超过 8.2 的 30 秒控制应答时限），或应答帧不合法、`operationId` 对不上 | 告诉闸门被拒，原因记为「许可不确定」 | 同上置预算耗尽，但终帧的 `detail` 写明是「等不到许可」，不是余额用完；不发请求 |
+| **被打断** | 等许可期间回合被取消 | 闸门的等待随回合任务一起被丢弃 | 不发请求；回合按取消结束（9.4） |
+
+四种结果下**都只发零次或一次 HTTP 请求**（第 2 节：「仅首次收到匹配的允许决定才发一次 HTTP 请求。无许可、超时或重复回包均不得发送」）。同一 `operationId` 的第二个 `model.permit` 到达时请求已经发出或已经放弃，宿主丢弃它。
+
+「预算不足」与「不确定」在引擎里走同一条路（置预算耗尽），区别只在终帧的 `detail`：TGW 据此把前者转 `paused`/`budget`（等人追加），把后者转 `paused`/`reconcile`（先核对）。
+
+### 9.4 等许可时被取消
+
+回合任务在引擎的 `spawn` 里是这样跑的（`runtime.rs:2639–2673`）：`drive`（整个回合，含所有模型请求）放在 `tokio::select!` 的一侧，另一侧是取消令牌。令牌触发时 `drive` 的 future 被直接丢弃，它正在等待的任何东西——HTTP 请求，或闸门对 `model.permit` 的等待——随之中止，然后走 `cancel_finish`。所以闸门不需要自己处理取消：宿主收到 TGW 的 `cancel` 后调 `session.cancel_by`（T505 已实现），闸门的等待自然被打断。被丢弃的 future 不走返回路径，`turn.budget.stop_reason` 只在闸门返回 `Err` 时才置，不会出现被取消却记成预算耗尽。
+
+宿主侧另有一条独立约束：TGW 发 `cancel` 之后不再回应新的 `model.reserve`（9.5 的预扣事务以「运行写入前提」核对停止标志）。闸门在取消到达的瞬间正好发出 `model.reserve` 时，它等不到应答，按 9.3 的「不确定」处理；此时回合已经在被取消，结果仍是取消。
+
+### 9.5 TGW 一侧的预扣事务
+
+TGW 收到 `model.reserve` 后，在**一个事务**里做完下面的事，然后才回 `model.permit`（数据模型第 3 节第 3 条）。事务之外不做任何写入：
+
+1. **查重**：按业务键 `(task_id, execution_round, kind, operation_id)` 查 `worker_reservations`。已有记录说明是重放：返回当时的结果，**不重新发放许可**，也不再写一行。
+2. **核对运行写入前提**：`runId`、代次与这次执行一致，任务没有停止标志。不一致的不许可。
+3. **核对余额**：轮次的预算总额减已用量。任一项不足则不许可，`reason` 写明哪一项用完。
+4. **写入**：预扣记录（参数指纹、扣减向量、预算版本、批准结果）、轮次已用量加一、一条事件。
+
+四个步骤里只有第 4 步写库，它与第 1 到 3 步的读在同一个事务里，所以两个并发的 `model.reserve` 抢最后一份时只有一个是允许的（迁移 012 的唯一键 + 事务；SC-511「并发抢最后一份」）。
+
+**不扣的情形**（数据模型第 3 节第 3 条）：未批准、硬拒绝、仅登记问题、重复帧。落到预扣上：`model.reserve` 被拒（余额不足或前提不成立）时不写预扣记录、不扣——「预算不足的拒绝仅记录待办与事件，不占成功预扣唯一键」。重放的请求不扣。
+
+**扣减向量**：模型请求 `(1,0,0)`。工具 `(0,1,0)`、调试 `(0,1,1)` 属于 T506，本任务只建表与列。
+
+**崩溃窗口**：TGW 在事务提交之后、`model.permit` 送达之前崩溃——预扣已经落库，宿主没收到许可、没有发请求。重启后这一代以 `resume` 模式启动，宿主重新发同一条 `model.reserve`（同一个 `operationId`），TGW 按第 1 步查重得到「已允许」，把同样的许可再回一次；宿主这时才第一次发请求。所以**「不发第二次许可」指的是不重新扣、不新建记录，答复本身可以重发**。如果崩溃发生在宿主已经发出请求之后，预扣保留、请求的用量在网关调用记录里——「预扣后崩溃保守保留计数，不退款」。
+
+**预算的持久化**（迁移 `012_worker_budget.sql`）：
+
+| 表 | 新增 | 说明 |
+| --- | --- | --- |
+| `worker_reservations` | 新表 | 主键 `(task_id, execution_round, kind, operation_id)`；`run_id` 引用发起它的运行；参数指纹、扣减向量三项、预算版本、`allowed`、`reason`、时间 |
+| `worker_bindings` | 加列 | 预算总额三项、已用量三项、预算版本、活动毫秒、尝试编号 |
+| `worker_runs` | 加列 | `active_ms` |
+| `worker_decisions` | 新表 | 主键 `(task_id, request_id)`，跨轮次唯一；动作、规范化请求摘要、版本、响应状态、脱敏结果。本任务只用 `extend_budget` 一种 |
+
+预算的默认值沿用 T505 已写进 `start.budget` 的 32、64、3（数据模型第 2 节）。**已用量按轮次累计**：审批、回答、进程重启、重新规划、续作提交号、额度恢复、手动或自动重试都沿用同一份余额；只有确认返工开新轮才新分配一份、旧账封存。
+
+**追加预算**：按第 5 节 `extend_budget` 的定义——只接受当前预算版本，三项总额各加 32、64、3，已用量不变；同 `requestId` 同请求返回原结果，异参或过期返回 409。本任务实现存储层的原子追加与判重（`worker_decisions`）以及预算不足时的裁决；HTTP 端点在 T507 随其它待办动作一起接通。所以 SC-511 的「重复追加只生效一次」与数据模型第 2 节的「已用量不变」在本任务由存储与调度器的测试覆盖，经看板与命令行的端到端断言留在 T507、T508。
+
+### 9.6 计时
+
+FR-519 与数据模型第 3 节第 5 条的要求，落到现有的代码上：
+
+- **活动段按进程算**：一段从进程启动到回收。受管执行里，排队、等人、额度等待、让路、暂停、关机停机与独立验收这些时候没有受管进程在跑，所以按进程算天然不计入它们。在等模型、等工具、调试、退出回收都是进程活着的时间，都算活动时间。
+- **时钟用单调时钟**（`model.Clock.Mono()`），不用墙钟。T505 的 `rt.deadline` 是墙钟的绝对时刻（`managed.go:426–430`，每次启动按完整的 `maxRunMs` 重算），本任务改为：每次启动时读出这次尝试已用的活动毫秒，`剩余 = maxRunMs − 已用`，非正则直接裁决超时、不启动进程。
+- **跨进程累计，不重置**：暂停、重启、换提交号、追加预算都沿用同一份已用量；只有新轮次或按 002 真正发起的失败重试开始新的尝试（`attempt` 加一，已用量从零计）。
+- **运行中每秒固化一次**：`serve` goroutine 每秒把累计值写进 `worker_runs.active_ms` 与轮次的累计。正常停止时补齐尾段（进程回收时刻减启动时刻）。
+- **重启后无法核实时**：上一代的 `worker_runs` 有 `reaped_at` 说明进程被正常回收，计时可信；`reaped_at` 为空说明 TGW 在它还活着时被杀——保留最后一次固化过的 `active_ms` 作为下界，任务停在待核对，不把离线时长算进去。核对时使用者确认采用展示的下界或取消。
+
+**范围**：只改受管路径。非受管 agent 的超时（002 的 FR-119，每次执行不超过 `max_run_ms`）是既有行为，本任务不动。
+
+### 9.7 用量对账
+
+三种计数分开（数据模型第 2、3 节）：
+
+| 计数 | 计什么 | 来源 | 归属 |
+| --- | --- | --- | --- |
+| 预算 | 模型请求数、工具执行数、调试检查数 | 预扣记录 `worker_reservations` | 执行轮次 |
+| 用量 | 输入、输出 token | 网关调用记录 `calls`（按 `task_run_id`） | 任务（`tasks.input_tokens / output_tokens`）；要能按轮次看 |
+| 时限 | 活动毫秒 | 单调时钟 | 执行尝试 |
+
+用量**只按网关的调用记录累计**，不能用预扣数代替（FR-504）。T505 已经做了一半：每次执行收尾时 `finishManaged` 按 `task_run_id` 汇总调用记录并累加到任务上（`RunTokens` → `AddTaskTokensTx`）。本任务补两件事：
+
+1. **按轮次记录**：每轮的用量写进 `worker_bindings`，确认返工开新轮后旧账封存、新轮从零计。
+2. **逐条对账**：每次执行收尾时核对这一代的预扣记录与这一代的网关调用记录。
+   - 预扣了、网关没有记录：请求没有发出去（许可没送达就崩溃或被取消），或网关没有记下。**预扣保留、不退款**（数据模型：「预扣后崩溃保守保留计数」）。
+   - 网关有记录、没有预扣：闸门漏了，或请求不是经闸门发出的。这是要暴露的缺陷——记一条事件并进核对，不能悄悄算成功。
+   - 「额度不足的已发请求仍计数」；「计费关联尚未核实时先核对，禁止把未知记为零」。
+
+对账的结果写进这一代的 `run_end` 事件与运行记录，供 T508 的强杀演练复核每次写入、计费和收尾。

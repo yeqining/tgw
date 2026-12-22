@@ -74,3 +74,24 @@
 | `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 通过 |
 | `FinishWorkerRunTx` 只在 `pending` 状态下生效一次（以第一次为准） | 通过 |
 | `UpdateWorkerRunTx` 的合并语义；记录不存在报 `ErrWorkerConflict` | 通过 |
+
+`012_worker_budget.sql`（T505b，2026-12-23 定稿）增加预扣与计时需要的表和列。第 3 节第 3 条（预扣）与第 5 条（计时）的持久状态都在这里；契约[第 9 节](contracts/execution.md)是它的实施细则。
+
+| 对象 | 内容 |
+| --- | --- |
+| `worker_reservations`（新表） | 主键 `(task_id, execution_round, kind, operation_id)`，引用绑定与发起运行（`run_id` 引用 `task_runs`）。`kind` 取 `model / tool / debug`；`operation_id` 是业务键（模型请求是引擎一次发送的稳定 ID，工具是动作键）。参数指纹、扣减向量 `model / tool / debug`、预算版本、`allowed`、`reason`、创建时间。没有负数：三项都 `CHECK (>= 0)` |
+| `worker_decisions`（新表） | 主键 `(task_id, request_id)`，跨轮次唯一：交互、追加、撤权和清除请求共用判重域。动作、规范化请求摘要、轮次与版本、响应状态、脱敏结果、创建时间。T505b 只写入 `extend_budget` |
+| `worker_bindings`（加列） | 预算总额 `budget_model / budget_tool / budget_debug`、已用量 `used_model / used_tool / used_debug`、预算版本 `budget_version`、活动毫秒 `active_ms`、尝试编号 `attempt` |
+| `worker_runs`（加列） | `active_ms`：这一代进程的活动时长（运行中每秒固化，回收时补齐尾段） |
+
+下面是迁移测试要逐项断言的内容。**结果一栏待回填**——迁移与测试随 T505b 的实现交付，交付前不写「通过」。
+
+| 断言 | 结果 |
+| --- | --- |
+| 升级到 012 后，011 建立的五张表的行数、主键与引用不变；`worker_bindings` 与 `worker_runs` 的旧行在新列上取默认值（预算 0、已用量 0、预算版本 0、`active_ms` 0） | 待回填 |
+| `worker_reservations` 的主键 `(task_id, execution_round, kind, operation_id)`：同一业务键的第二条插入被拒绝 | 待回填 |
+| `worker_reservations.run_id` 引用 `task_runs`，`task_id` 引用 `tasks`；删除任务时级联删除 | 待回填 |
+| `worker_reservations` 的三项扣减与 `worker_bindings` 的三项已用量、总额都拒绝负数 | 待回填 |
+| `worker_decisions` 的主键 `(task_id, request_id)`：同一请求号跨轮次也只允许一行 | 待回填 |
+| 删除任务时 `worker_reservations` 与 `worker_decisions` 级联删除 | 待回填 |
+| `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 待回填 |
