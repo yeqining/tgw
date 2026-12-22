@@ -818,6 +818,99 @@ func TestManagedPauseKeepsPending(t *testing.T) {
 	}
 }
 
+// TestManagedClosedPathsStayClosed：T505 阶段一律关闭的两条路径——预算闸门与工具执行（契约第 8.4 节）。
+// 宿主发来 model.reserve 与 tool.request 时，TGW 如实拒绝；拒绝不中断执行，回合照常走到终帧。
+// T506、T505b 接通之前，这两条路径必须一直是这样。
+func TestManagedClosedPathsStayClosed(t *testing.T) {
+	var permit *workerproto.PermitBody
+	var result *workerproto.ToolResultBody
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-x")
+		case workerproto.TypeInput:
+			st := startOf(t, h)
+			h.say(t, workerproto.TypeModelReserve, &workerproto.ReserveBody{
+				RequestID: "reserve-1", OperationID: "op-1", SubmissionID: st.SubmissionID, Purpose: workerproto.PurposeInference,
+			})
+		case workerproto.TypeModelPermit:
+			permit = &workerproto.PermitBody{}
+			if err := workerproto.DecodeBody(fr, permit); err != nil {
+				t.Errorf("model.permit 帧不合法：%v", err)
+			}
+			h.say(t, workerproto.TypeToolRequest, &workerproto.ToolRequestBody{
+				RequestID: "tool-1", SessionID: "sess-x", TurnID: "turn-1", CallID: "call-1", SDKInteractionID: "",
+				Tool: "app__read", Args: map[string]any{"path": "inputs/a.txt"},
+			})
+		case workerproto.TypeToolResult:
+			result = &workerproto.ToolResultBody{}
+			if err := workerproto.DecodeBody(fr, result); err != nil {
+				t.Errorf("tool.result 帧不合法：%v", err)
+			}
+			hostEnd(t, h, startOf(t, h), "sess-x", workerproto.EndCompleted, 0)
+		}
+	})
+	task := f.submitManaged("关闭的路径")
+	f.host(0)
+	f.waitState("关闭的路径", model.TaskDone)
+
+	// 预算闸门未接通：不许可，原因如实告知（不是静默丢弃，也不是许可）。
+	if permit == nil {
+		t.Fatal("没有收到 model.permit：model.reserve 必须有应答")
+	}
+	if permit.Allowed || permit.Reason != "budget gate not open" || permit.RequestID != "reserve-1" || permit.OperationID != "op-1" {
+		t.Errorf("model.permit 应为不许可并说明原因：%+v", permit)
+	}
+	if permit.ReplyTo == 0 {
+		t.Errorf("model.permit.replyTo 应是被应答的 model.reserve 的序号：%+v", permit)
+	}
+	// 工具路径未接通：回 unsupported（契约第 4 节第 4 条允许的情形：拒绝发生在 TGW 侧且如实声明）。
+	if result == nil {
+		t.Fatal("没有收到 tool.result：tool.request 必须有应答")
+	}
+	if result.Result.OK || result.Result.Code != workerproto.CodeUnsupported || result.RequestID != "tool-1" || result.CallID != "call-1" {
+		t.Errorf("tool.result 应为 ok:false、code:unsupported：%+v", result)
+	}
+	if result.ReplyTo == 0 {
+		t.Errorf("tool.result.replyTo 应是被应答的 tool.request 的序号：%+v", result)
+	}
+	// 关闭的路径不产生待办与决定：这两条请求是「请求—应答」，不是需要人处理的 interaction。
+	evs, err := f.st.ListWorkerEventsTx(context.Background(), nil, task.ID, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range evs {
+		if e.Kind == model.WorkerEventInteraction || e.Kind == model.WorkerEventDecision {
+			t.Errorf("关闭的路径不应产生 %s 事件：%+v", e.Kind, e)
+		}
+	}
+}
+
+// TestManagedRepeatedRequestIsProtocolError：同一个 requestId 的 model.reserve 用新的序号再发一次。
+// requestId 在一次运行内必须唯一（契约第 8.1 节）；对端重用请求号说明它的编号不可信，按协议错误处理：
+// 终止进程树、进入核对。重复的「帧」（同序号同字节）才被静默丢弃，那不是这条用例。
+func TestManagedRepeatedRequestIsProtocolError(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-y")
+		case workerproto.TypeInput:
+			st := startOf(t, h)
+			for i := 0; i < 2; i++ {
+				h.say(t, workerproto.TypeModelReserve, &workerproto.ReserveBody{
+					RequestID: "reserve-1", OperationID: "op-1", SubmissionID: st.SubmissionID, Purpose: workerproto.PurposeSummary,
+				})
+			}
+		}
+	})
+	f.submitManaged("重用请求号")
+	f.host(0)
+	assertReconcile(t, f, "重用请求号", "重用请求号")
+	assertNoEnd(t, f, "重用请求号", "重用请求号")
+}
+
 // TestManagedHandshakeTimeout：宿主握手不回 ready。30 秒后 TGW 终止进程树并进核对（契约第 2 节末）。
 // 这里不真的等 30 秒：只断言在超时之前任务一直是 running、进程没有被终止。
 func TestManagedHandshakeTimeout(t *testing.T) {
