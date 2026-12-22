@@ -200,8 +200,14 @@ func hostSession(t *testing.T, h *fakeHost, start workerproto.StartBody, session
 // hostEnd 让假宿主回终帧并退出。
 func hostEnd(t *testing.T, h *fakeHost, start workerproto.StartBody, sessionID string, status workerproto.EndStatus, code int) {
 	t.Helper()
+	hostEndDetail(t, h, start, sessionID, status, "", code)
+}
+
+// hostEndDetail 同 hostEnd，带终帧的脱敏说明 detail（如 limited 的 tgw_budget）。
+func hostEndDetail(t *testing.T, h *fakeHost, start workerproto.StartBody, sessionID string, status workerproto.EndStatus, detail string, code int) {
+	t.Helper()
 	h.say(t, workerproto.TypeEnd, &workerproto.EndBody{
-		Status: status, SubmissionID: start.SubmissionID, SessionID: sessionID, Cursor: 7, Pending: []string{},
+		Status: status, SubmissionID: start.SubmissionID, SessionID: sessionID, Cursor: 7, Pending: []string{}, Detail: detail,
 	})
 	h.exit(code)
 }

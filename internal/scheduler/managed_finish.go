@@ -12,6 +12,10 @@ package scheduler
 //	5. 非零退出且最后一条模型调用符合原额度规则 → waiting_quota / quota；
 //	6. 其余已确认的安全失败 → queued 或 failed（002 的一次自动重试）。
 //
+// 终帧 limited 的三种（契约 9.3）：TGW 的预算拒绝（detail 是 tgw_budget，且这次执行里 TGW 确实拒绝过
+// 预扣）→ paused，细因 budget，等人追加一整份或取消（FR-518）；许可不确定（detail 是
+// permit_uncertain）→ paused，细因 reconcile；引擎自带的限制与对不上的说法 → paused，细因 reconcile。
+//
 // judgeManaged 是纯函数（输入事实与调用记录，输出判定），finishManaged 负责把事实收齐并交给
 // conclude——任务迁移、执行记录、用量与 worker_* 的收尾记录在同一个事务里。
 
@@ -51,6 +55,11 @@ type managedFacts struct {
 	// seenPending 是这次执行里收到过的 SDK 交互号；终帧的 pending 必须是它的子集。
 	// graceExpired 表示给宿主收尾的宽限期到了，进程被本端终止。
 	graceExpired bool
+	// budgetDenied 为真表示这次执行里 TGW 确实以「余额不足」拒绝过预扣；reservesDenied 是拒绝过的次数
+	// （含提交号不符、参数冲突）。终帧报告 tgw_budget 时用它们核对宿主的说法：TGW 没有以余额不足
+	// 拒绝过，就不是预算的事，不能把任务停在等人追加预算上。
+	budgetDenied   bool
+	reservesDenied int
 }
 
 // managedVerdict 是裁决结果：任务怎么迁、worker_* 怎么收尾。
@@ -241,8 +250,36 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 		return reconcile("宿主在没有被要求停止的情况下报告已取消")
 
 	case workerproto.EndLimited:
-		// T505 没有预算闸门：引擎自带的限制不是 TGW 的预算拒绝，按原因核对（契约第 3 节）
-		return reconcile("受管引擎报告达到限制：" + f.end.Detail)
+		switch {
+		case f.end.Detail == workerproto.DetailBudget && f.budgetDenied:
+			// TGW 明确拒绝过预扣，引擎按预算耗尽正常收尾。
+			// 预扣记录与已用量在拒绝之前就已经持久：回合停在这里是确定的事实，不需要核对。
+			// 释放执行位，等人追加预算或取消；追加之后用新请求号重新请求被拒的动作（契约第 5 节）。
+			// 这一代收到了终帧，所以追加后启动的下一代按 managedMode 是续作（continue），不会把已结束的回合
+			// 当成未完成的来恢复。等待连接照旧记下这一代的代次（与待核对相同）。
+			if f.exitCode == nil || *f.exitCode != 0 {
+				return reconcile("终帧报告预算耗尽，但没有可信的正常退出记录（" + exitText(f.exitCode) + "）")
+			}
+			return managedVerdict{
+				verdict: verdict{EndReason: model.RunPaused,
+					Reason: "等待追加预算：受管引擎的请求被预算闸门拒绝（" + f.end.Detail + "）"},
+				settle:          model.WorkerSettleConcluded,
+				detail:          "预算不足，等待追加",
+				waitReason:      model.WaitBudget,
+				submissionState: model.SubmissionEnded,
+			}
+		case f.end.Detail == workerproto.DetailBudget && f.reservesDenied > 0:
+			// 宿主说是预算拒绝，TGW 也拒绝过预扣，但原因不是余额不足（提交号不符、参数冲突）：
+			// 两边对这一次执行的认识不一致。追加预算解决不了它，进核对。
+			return reconcile("终帧报告预算耗尽，但 TGW 拒绝预扣的原因不是余额不足")
+		case f.end.Detail == workerproto.DetailBudget:
+			// 宿主说是预算拒绝，但 TGW 这次没有拒绝过预扣：两边的认识不一致（或是一个不经闸门的宿主）。
+			// 追加预算解决不了它，进核对。
+			return reconcile("终帧报告预算耗尽，但这次执行里 TGW 没有拒绝过预扣")
+		default:
+			// 许可不确定（permit_uncertain），或引擎自带的限制：按原因核对（契约第 3 节）
+			return reconcile("受管引擎报告达到限制：" + f.end.Detail)
+		}
 	}
 	return reconcile("终帧的状态无法识别")
 }
@@ -277,6 +314,7 @@ func (m *managedRun) facts() managedFacts {
 		stop: m.stopReason(), mode: m.mode, workStarted: m.workStarted || m.mode == workerproto.ModeResume,
 		end: m.end, exitCode: m.exitCode, protoErr: m.protoErr, timedOut: m.timedOut, incompat: m.incompatible,
 		kinds: kinds, pendingKnown: m.pendingKnown, graceExpired: m.graceExpired,
+		budgetDenied: m.lastDenial == denyBudget, reservesDenied: m.reservesDenied,
 	}
 }
 

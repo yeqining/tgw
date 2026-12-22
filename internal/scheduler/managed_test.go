@@ -818,10 +818,11 @@ func TestManagedPauseKeepsPending(t *testing.T) {
 	}
 }
 
-// TestManagedClosedPathsStayClosed：T505 阶段一律关闭的两条路径——预算闸门与工具执行（契约第 8.4 节）。
-// 宿主发来 model.reserve 与 tool.request 时，TGW 如实拒绝；拒绝不中断执行，回合照常走到终帧。
-// T506、T505b 接通之前，这两条路径必须一直是这样。
-func TestManagedClosedPathsStayClosed(t *testing.T) {
+// TestManagedToolRequestStaysClosed：工具执行这条路径仍然关闭（契约第 8.4 节，T506 接通之前）。
+// 宿主发来 tool.request 时 TGW 回 unsupported；拒绝不中断执行，回合照常走到终帧。
+// 预算闸门那条路径自 T505b 起是真的闸门（同一次执行里的 model.reserve 被许可并带回余额，
+// 余额用尽的行为见 TestManagedBudgetGate…）。
+func TestManagedToolRequestStaysClosed(t *testing.T) {
 	var permit *workerproto.PermitBody
 	var result *workerproto.ToolResultBody
 	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
@@ -855,15 +856,22 @@ func TestManagedClosedPathsStayClosed(t *testing.T) {
 	f.host(0)
 	f.waitState("关闭的路径", model.TaskDone)
 
-	// 预算闸门未接通：不许可，原因如实告知（不是静默丢弃，也不是许可）。
+	// 预算闸门（T505b）：许可，带回扣减之后的余额（32 / 64 / 3 用掉一份模型请求），回显请求的身份。
 	if permit == nil {
 		t.Fatal("没有收到 model.permit：model.reserve 必须有应答")
 	}
-	if permit.Allowed || permit.Reason != "budget gate not open" || permit.RequestID != "reserve-1" || permit.OperationID != "op-1" {
-		t.Errorf("model.permit 应为不许可并说明原因：%+v", permit)
+	if !permit.Allowed || permit.Reason != "" || permit.RequestID != "reserve-1" || permit.OperationID != "op-1" {
+		t.Errorf("model.permit 应为许可并回显请求：%+v", permit)
+	}
+	if permit.Remaining != (workerproto.Budget{Model: 31, Tool: 64, Debug: 3}) {
+		t.Errorf("model.permit.remaining 应是扣减之后的余额 31/64/3：%+v", permit.Remaining)
 	}
 	if permit.ReplyTo == 0 {
 		t.Errorf("model.permit.replyTo 应是被应答的 model.reserve 的序号：%+v", permit)
+	}
+	// start.budget 是这一轮的预算总额。
+	if st := startOf(t, f.host(0)); st.Budget != (workerproto.Budget{Model: 32, Tool: 64, Debug: 3}) {
+		t.Errorf("start.budget 应是这一轮的预算总额 32/64/3：%+v", st.Budget)
 	}
 	// 工具路径未接通：回 unsupported（契约第 4 节第 4 条允许的情形：拒绝发生在 TGW 侧且如实声明）。
 	if result == nil {

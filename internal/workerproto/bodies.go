@@ -152,22 +152,42 @@ type ReserveBody struct {
 	Purpose      string `json:"purpose"` // inference / compaction / summary
 }
 
-// 预扣的用途。
+// 预扣的用途。8.3 定的三个值；引擎里其余几种用途（auto_approver、guardrail、helper、title、probe）
+// 如实上报引擎里的小写名称（契约 9.2）。
 const (
 	PurposeInference  = "inference"
 	PurposeCompaction = "compaction"
 	PurposeSummary    = "summary"
 )
 
+// maxPurposeLen 是 purpose 的字节上限。
+const maxPurposeLen = 64
+
+// purposeName 报告 s 是不是一个合法的用途名：非空、只含小写字母、数字、连字符与下划线。
+//
+// 不限定为已知的几个值（契约 9.2）：任何模型请求都要预扣，出现没见过的用途时照常预扣、照常记录，
+// 不能因为校验失败把请求挡在闸门的外面或里面。允许下划线是因为引擎的用途名是 snake_case
+// （`auto_approver`、`guardrail`）；上限仍然要有：它是写进数据库的键。
+func purposeName(s string) bool {
+	if s == "" || len(s) > maxPurposeLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 // Validate 核对 model.reserve。
 func (b ReserveBody) Validate() error {
 	if b.RequestID == "" || b.OperationID == "" || b.SubmissionID == "" {
 		return protoErr("model.reserve 缺少 requestId、operationId 或 submissionId")
 	}
-	switch b.Purpose {
-	case PurposeInference, PurposeCompaction, PurposeSummary:
-	default:
-		return protoErr("model.reserve.purpose 是 %q", b.Purpose)
+	if !purposeName(b.Purpose) {
+		return protoErr("model.reserve.purpose 是 %q，应为非空的小写名称", b.Purpose)
 	}
 	return nil
 }
@@ -379,6 +399,15 @@ type ProviderError struct {
 	HTTPStatus *int   `json:"http_status,omitempty"`
 	Code       string `json:"code,omitempty"`
 }
+
+// 终帧 status=limited 时 detail 的两个约定取值（契约 9.1、9.3）。其余取值是引擎自带的限制原因
+// （如 model_call_limit、output_token_limit），由 TGW 按原因核对。
+const (
+	// DetailBudget：请求被 TGW 的预算闸门拒绝（余额不足）。TGW 转 paused，细因 budget。
+	DetailBudget = "tgw_budget"
+	// DetailUncertain：宿主等不到 model.permit，或应答与请求对不上。TGW 转 paused，细因 reconcile。
+	DetailUncertain = "permit_uncertain"
+)
 
 // EndBody 是宿主的终帧。
 type EndBody struct {

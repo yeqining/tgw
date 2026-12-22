@@ -175,7 +175,7 @@ TGW 的判定顺序（前者优先）：
 
 ## 8. 协议 v1 实施细则（2026-12-21 补，T505 定稿；两端的实现以此为准。2026-12-22 按 T505 真实演练的结果补充了 8.4 的实测与 8.5）
 
-第 2 节给出帧的语义；这里把实现所需的字段、枚举、状态机与时限定死。冲突时以本节为准。除特别说明外，body 字段名是驼峰式，值里的标识符是 ASCII 的 `[a-z0-9-]`，长度上限按 UTF-8 字节。
+第 2 节给出帧的语义；这里把实现所需的字段、枚举、状态机与时限定死。冲突时以本节为准。除特别说明外，body 字段名是驼峰式，值里的标识符是 ASCII 的 `[a-z0-9_-]`，长度上限按 UTF-8 字节。允许下划线是因为引擎给出的标识符是 snake_case：`operationId` 取自引擎的 `crate::id(prefix)`，形状是 `<prefix>_<32 位十六进制>`（如 `attempt_…`），用途名如 `auto_approver`。TGW 自己生成的标识符（`requestId`、`runId`）不带下划线。
 
 ### 8.1 封装
 
@@ -204,7 +204,7 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 | `session` | `sessionId:string, submissionId:string, cursor:int`。`submissionId` 回显 `start` 的值；`cursor` 是会话日志当前游标（`Session::snapshot` 的 `cursor`） |
 | `input` | `submissionId:string, text:string`。`text` 是服务端过滤后的最终提示词，至多 1 MiB − 256 字节（封套开销留量）；超长由 TGW 拒绝提交而不是拆帧 |
 | `progress` | `kind:"plan"/"tool"/"text"/"wait"/"usage", summary:string(≤4096 字节，已脱敏), cursor:int`。长文本由宿主按完整 UTF-8 字符拆成多条 `text`，按 `seq` 顺序重接；`wait` 表示宿主在等模型或工具（TGW 暂停 30 秒计时）；`usage` 不入账（模型用量只按网关调用记录累计，FR-504） |
-| `model.reserve` | `requestId:string, operationId:string, submissionId:string, purpose:string`。受管执行里出现的是 `inference / compaction / summary`；其它用途如实上报小写名称，非空的 `[a-z0-9-]` 即可（9.2） |
+| `model.reserve` | `requestId:string, operationId:string, submissionId:string, purpose:string`。受管执行里出现的是 `inference / compaction / summary`；其它用途如实上报引擎里的小写名称，非空的 `[a-z0-9_-]` 即可（9.2） |
 | `model.permit` | `replyTo:int, requestId:string, operationId:string, allowed:bool, remaining:{model:int, tool:int, debug:int}, reason:string(拒绝原因；允许时为空串)` |
 | `interaction` | `requestId:string, sessionId:string, turnId:string, sdkInteractionId:string, kind:"approval"/"question"/"safety"`；approval 另带 `tool:string, args:object`；question 另带 `question:string, options:[string]`；safety 另带 `code:string`。SDK 一次给出多条中断时，每条一个 `interaction` 帧（seq 递增），TGW 逐条决定 |
 | `decision` | `replyTo:int, requestId:string, sdkInteractionId:string, action:"approve_once"/"deny"/"answer"/"suspend"/"cancel"`；answer 另带 `answer:string`（必须逐字命中 `options` 之一） |
@@ -296,7 +296,7 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 | 字段 | 取值 |
 | --- | --- |
-| `operationId` | 引擎这一次发送的稳定 ID：`CallContext.action`（`runtime.rs:930` 的 `crate::id("attempt")`）。压缩请求的 `action` 在 `runtime.rs:1586`。同一 `operationId` 重放（断线后宿主重发同一条请求）得到同一个答复，不重新发放许可 |
+| `operationId` | 引擎这一次发送的稳定 ID：`CallContext.action`（`runtime.rs:930` 的 `crate::id("attempt")`），形状是 `attempt_<32 位十六进制>`。压缩请求的 `action` 在 `runtime.rs:1586`（前缀不同）。同一 `operationId` 重放（断线后宿主重发同一条请求）得到同一个答复，不重新发放许可。TGW 用它做预扣记录业务键的一部分，并连同 `purpose`、`submissionId` 算参数指纹：同一个 `operationId` 换了用途或提交号再来是冲突，不是重放 |
 | `requestId` | 宿主生成，`reserve-<序号>`，一次运行内唯一（8.1） |
 | `submissionId` | 当前提交号（`start` 带来的，续作时是新提交号） |
 | `purpose` | 见下表 |
@@ -317,7 +317,7 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 - 整个 `harness/` 里没有发起点：`Helper`、`Title`、`Probe`。
 - `Helper`、`Title`、`Probe`：整个 `harness/` 里没有发起点，只有 `accounting.rs` 里的枚举定义和一个示例程序（2026-12-23 全仓库检索 `ModelPurpose::` 的使用点）。
 
-所以 8.3 的三个值对受管执行是够用的，原枚举不改。**TGW 一侧的校验要放宽**：`purpose` 是非空的 `[a-z0-9-]` 即可，不限定三个值——出现没见过的用途时照常预扣、照常记录，不能因为校验失败把请求挡在闸门外面或里面。这是 FR-518（每次请求发送前持久预扣）与 FR-504（引擎无权另算费用）的要求：任何模型请求都要预扣，宁可多记一种用途，不能漏掉一次请求。
+所以 8.3 的三个值对受管执行是够用的，原枚举不改。**TGW 一侧的校验要放宽**：`purpose` 是非空的 `[a-z0-9_-]` 即可（至多 64 字节），不限定三个值——出现没见过的用途时照常预扣、照常记录，不能因为校验失败把请求挡在闸门外面或里面。这是 FR-518（每次请求发送前持久预扣）与 FR-504（引擎无权另算费用）的要求：任何模型请求都要预扣，宁可多记一种用途，不能漏掉一次请求。
 
 **实测边界（如实记录）**。宿主的 `baseUrl` 指向 TGW 网关，任何模型请求都会出现在网关的调用记录里。T505 的两条演练里假上游请求数、网关调用记录数与回合数相等（`TestV4DrillManagedRunCompleted` 为 1、1、1，`TestV4DrillManagedUnknownToolName` 为 2、2、2），即两回合以内没有额外用途的请求。
 

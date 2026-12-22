@@ -12,8 +12,8 @@ package scheduler
 //   - finishManaged（managed_finish.go）：按第 3 节的优先级裁决——先排除停止、中断与不确定，
 //     再看终帧与退出码；worker_* 的收尾记录与任务迁移在同一个事务里。
 //
-// T505 阶段一律关闭的路径（契约第 8.4 节）：宿主不注册应用工具，每条 interaction 都回 suspend，
-// model.reserve 一律不许可，tool.request 一律回 unsupported。
+// 仍然关闭的路径（契约第 8.4 节）：宿主不注册应用工具，每条 interaction 都回 suspend，tool.request
+// 一律回 unsupported（T506 接工具）。model.reserve 自 T505b 起是真的预算闸门（契约第 9 节，见 onReserve）。
 
 import (
 	"context"
@@ -60,8 +60,20 @@ const (
 )
 
 // defaultWorkerBudget 是每次提交的预算（规格评审决定：32 次模型请求、64 次工具调用、3 次调试检查）。
-// T505 阶段宿主不使用它，仅记录；预扣在 T505b。
+// 与 store.DefaultBudgetShare 是同一个值：那一处是追加预算时用的份额，这里是写进 start.budget 的形状。
 var defaultWorkerBudget = workerproto.Budget{Model: 32, Tool: 64, Debug: 3}
+
+// budgetOf 把一轮的预算总额与余额写成 start.budget 与 model.permit.remaining 的形状。
+// remaining 是扣减之后的余额（总额减已用量，下限为 0）；total 是这一轮的总额。
+func budgetOf(b *model.WorkerBinding) (total, remaining workerproto.Budget) {
+	if b == nil {
+		return
+	}
+	total = workerproto.Budget{Model: b.BudgetModel, Tool: b.BudgetTool, Debug: b.BudgetDebug}
+	left := b.BudgetLeft()
+	remaining = workerproto.Budget{Model: left.Model, Tool: left.Tool, Debug: left.Debug}
+	return total, remaining
+}
 
 // errManagedWaiting 表示任务有未解除的等待连接（待批准、待回答、待核对），这一轮不启动它：
 // 等待不占执行位，普通「继续」不能跳过待办（FR-510）。决定在 T507 落地。
@@ -73,6 +85,18 @@ const (
 	mstAwaitSession = "await-session"
 	mstRunning      = "running"
 	mstEnd          = "end"
+)
+
+// denyKind 是 TGW 拒绝一次预扣的细因。宿主把 allowed:false 一律当作预算不足；TGW 自己要分得清。
+type denyKind string
+
+const (
+	// denyBudget：余额不足。这是唯一一种「追加预算能解决」的拒绝。
+	denyBudget denyKind = "budget"
+	// denySubmission：提交号不是本次启动带来的（宿主发的请求对不上这次执行）。
+	denySubmission denyKind = "submission"
+	// denyConflict：同一个操作号带着不同的参数又来了。
+	denyConflict denyKind = "conflict"
 )
 
 // managedRun 是一代受管进程在 TGW 侧的状态。
@@ -138,6 +162,11 @@ type managedRun struct {
 	lastOwnAck int
 	// lastFrameWasWait 报告最近一帧是不是 progress{kind:"wait"}（serve 据此暂停握手计时）。
 	lastFrameWasWait bool
+	// reservesDenied 是这次执行里被 TGW 拒绝的预扣次数；lastDenial 是最近一次拒绝的细因。
+	// 终帧报告 tgw_budget 时，裁决拿它核对宿主的说法：只有 TGW 确实以余额不足拒绝过，才把任务停在
+	// 「等人追加预算」上（契约 9.3）。
+	reservesDenied int
+	lastDenial     denyKind
 	// incompatible 记下 ready 帧与发行清单不符时的说明。
 	incompatible string
 
@@ -378,6 +407,11 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		if _, err := s.store.UpdateWorkerBindingTx(ctx, tx, t.ID, round, store.WorkerBindingPatch{
 			AgentID: &agentID, ScopeID: &scopeID, StateDir: &stateDir, BaseURL: &in.baseURL,
 		}); err != nil {
+			return err
+		}
+		// 这一轮的第一份预算在这里分配（data-model 第 3 节第 2 条：启动事务持久化预算）。只对还没有预算的
+		// 轮次生效：审批、回答、重启、续作、额度恢复、重试都沿用同一份余额，用户追加过的也保持追加后的值。
+		if _, err := s.store.AllocateWorkerBudgetTx(ctx, tx, t.ID, round, store.DefaultBudgetShare); err != nil {
 			return err
 		}
 		// 稳定提交号先落库再发送：不允许在引用未持久化时向 SDK 发输入（data-model 第 1 节）。

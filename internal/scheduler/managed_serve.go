@@ -25,6 +25,7 @@ import (
 	"database/sql"
 
 	"tgw/internal/model"
+	"tgw/internal/store"
 	"tgw/internal/workerproto"
 )
 
@@ -40,10 +41,18 @@ func (m *managedRun) serve(s *Scheduler, rt *runningTask) {
 		m.persistRun(s, rt)
 	}()
 
+	// start.budget 是这一轮的预算总额：第一代进程看到的是刚分配的 32 / 64 / 3，用户追加过的是追加后的值。
+	// 启动事务刚刚分配过预算，这里读不到就退回默认值（只为不让 start 发不出去；预扣时还会再核对余额）。
+	budget := defaultWorkerBudget
+	if b, err := s.store.GetWorkerBindingTx(s.ctx(), nil, m.taskID, m.round); err == nil && b != nil {
+		if total, _ := budgetOf(b); total != (workerproto.Budget{}) {
+			budget = total
+		}
+	}
 	if err := m.send(workerproto.TypeStart, &workerproto.StartBody{
 		TaskID: strconv.FormatInt(m.taskID, 10), Round: m.round, SubmissionID: m.submissionID,
 		Mode: m.mode, SessionID: m.resumeSession(), Cursor: int(m.resumeCursor(s)), Model: m.model, BaseURL: m.baseURL,
-		Tools: []string{}, Budget: defaultWorkerBudget,
+		Tools: []string{}, Budget: budget,
 	}); err != nil {
 		return
 	}
@@ -225,7 +234,7 @@ func (m *managedRun) dispatch(s *Scheduler, rt *runningTask, f workerproto.Frame
 		case workerproto.TypeProgress:
 			return m.onProgress(s, rt, f)
 		case workerproto.TypeModelReserve:
-			return m.onReserve(f)
+			return m.onReserve(s, f)
 		case workerproto.TypeInteraction:
 			return m.onInteraction(s, rt, f)
 		case workerproto.TypeToolRequest:
@@ -362,8 +371,19 @@ func (m *managedRun) afterProgress() {
 	}
 }
 
-// onReserve 处理预扣请求。T505 阶段预算闸门未接通：一律不许可，原因如实告知（契约第 8.4 节）。
-func (m *managedRun) onReserve(f workerproto.Frame) bool {
+// onReserve 处理预扣请求：TGW 一侧的预算闸门（契约第 9 节）。
+//
+// 预扣事务（store.ReserveWorkerBudgetTx）在同一个事务里查重、核对余额、写预扣记录与已用量与事件，
+// 之后才回 model.permit。这里只做运行写入前提的核对（契约 9.5 第 2 步）——serve goroutine 持有运行态：
+//
+//   - 调度器已经要求停止：不再回应新的预扣，也不写预扣记录（契约 9.4）。不回一条「不许可」是有意的：
+//     宿主把 allowed:false 一律当作预算不足，那会给一次正在被取消的执行留下「预算拒绝」的假象。
+//     回合随 cancel 被引擎丢弃，闸门的等待也随之结束；结果仍是取消。
+//   - 提交号不是本次启动带来的：宿主发的请求对不上这次执行。照常回一条不许可（宿主会按预算耗尽
+//     收尾），裁决时发现拒绝的原因不是余额不足，转去核对。
+//
+// 被拒的事实记在 managedRun 上：终帧报告 tgw_budget 时，裁决要拿它核对宿主的说法（见 judgeManaged）。
+func (m *managedRun) onReserve(s *Scheduler, f workerproto.Frame) bool {
 	var b workerproto.ReserveBody
 	if err := workerproto.DecodeBody(f, &b); err != nil {
 		m.fail(err)
@@ -372,10 +392,57 @@ func (m *managedRun) onReserve(f workerproto.Frame) bool {
 	if !m.newRequest(f.Seq, b.RequestID) {
 		return false
 	}
-	_ = m.send(workerproto.TypeModelPermit, &workerproto.PermitBody{
-		ReplyTo: f.Seq, RequestID: b.RequestID, OperationID: b.OperationID, Allowed: false,
-		Reason: "budget gate not open",
+	permit := workerproto.PermitBody{ReplyTo: f.Seq, RequestID: b.RequestID, OperationID: b.OperationID}
+	// kind 是拒绝的细因（denyBudget / denySubmission / denyConflict），进裁决；reason 是给宿主看的原因。
+	deny := func(kind denyKind, reason string) bool {
+		m.reservesDenied++
+		m.lastDenial = kind
+		permit.Reason = reason
+		_ = m.send(workerproto.TypeModelPermit, &permit)
+		return false
+	}
+	note := func(summary, refs string) {
+		if err := s.recordEventTx(m, model.WorkerEventReserve, summary, refs); err != nil {
+			slogErr("记录预扣被拒的事件失败", "task", m.taskID, "err", err)
+		}
+	}
+	if reason := m.stopReason(); reason != "" {
+		// 运行写入前提不成立：不回应、不写预扣记录、不扣。事件照记，事后能看出来。
+		note("预扣没有处理：调度器已要求停止（"+reason+"）",
+			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":"stopping"}`, b.Purpose, b.OperationID))
+		return false
+	}
+	if b.SubmissionID != m.submissionID {
+		note("预扣不许可：提交号不是本次启动的",
+			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":"submission","given":%q,"expected":%q}`,
+				b.Purpose, b.OperationID, b.SubmissionID, m.submissionID))
+		return deny(denySubmission, "submission mismatch")
+	}
+	// 模型请求的扣减向量是 (1,0,0)（数据模型第 3 节第 3 条）。参数指纹是用途与提交号：同一个操作号换了
+	// 用途或提交号再来是冲突，不是重放。
+	res, err := s.store.ReserveWorkerBudgetTx(s.ctx(), nil, store.ReserveInput{
+		TaskID: m.taskID, ExecutionRound: m.round, Kind: model.ReserveModel,
+		OperationID: b.OperationID, RunID: m.runID, Fingerprint: b.Purpose + "\x00" + b.SubmissionID,
+		CostModel: 1,
 	})
+	if err != nil {
+		if errors.Is(err, store.ErrBudgetVersion) {
+			// 同一个操作号带着不同的参数又来了：宿主与 TGW 对这一次发送的认识不一致。不许可，
+			// 由宿主按「许可不确定」收尾，TGW 转去核对。
+			return deny(denyConflict, "operation replayed with different parameters")
+		}
+		// 写库失败：预扣没有落库就不能放行（FR-518：每次请求发送前持久预扣）。这次运行无法继续可信地
+		// 预算，按内部错误终止——不发终帧，由退出报告裁决并进核对。
+		m.fail(fmt.Errorf("预扣事务失败（操作 %s）：%w", b.OperationID, err))
+		return false
+	}
+	if !res.Allowed {
+		// 余额不足：预扣事务已经写了事件。这里记下细因，终帧报告 tgw_budget 时裁决要用。
+		return deny(denyBudget, res.Reason)
+	}
+	_, permit.Remaining = budgetOf(res.Binding)
+	permit.Allowed = true
+	_ = m.send(workerproto.TypeModelPermit, &permit)
 	return false
 }
 

@@ -294,10 +294,40 @@ func TestBodyValidators(t *testing.T) {
 			t.Errorf("非法的 progress #%d 应被拒绝", i)
 		}
 	}
-	for i, b := range []ReserveBody{{}, {RequestID: "r", OperationID: "o", SubmissionID: "s", Purpose: "bogus"}} {
+	// purpose 不限定为已知的三个值（契约 9.2）：没见过的用途照常预扣。非法的是空的、带大写或符号的、过长的。
+	// 引擎的标识符是 snake_case（crate::id 生成 `attempt_<十六进制>`，用途名如 auto_approver）：
+	// operationId 带下划线，没见过的用途名也照常接受。
+	for i, b := range []ReserveBody{
+		{RequestID: "reserve-1", OperationID: "attempt_0123456789abcdef0123456789abcdef", SubmissionID: "sub-1", Purpose: PurposeInference},
+		{RequestID: "reserve-2", OperationID: "compaction_0123456789abcdef", SubmissionID: "sub-1", Purpose: PurposeCompaction},
+		{RequestID: "reserve-3", OperationID: "attempt_x", SubmissionID: "sub-1", Purpose: PurposeSummary},
+		{RequestID: "reserve-4", OperationID: "review_x", SubmissionID: "sub-1", Purpose: "auto_approver"},
+		{RequestID: "reserve-5", OperationID: "o", SubmissionID: "sub-1", Purpose: "guardrail"},
+		{RequestID: "reserve-6", OperationID: "o", SubmissionID: "sub-1", Purpose: "some-new-purpose-2"},
+		{RequestID: "reserve-7", OperationID: "o", SubmissionID: "sub-1", Purpose: strings.Repeat("a", maxPurposeLen)},
+	} {
+		if err := b.Validate(); err != nil {
+			t.Errorf("合法的 reserve #%d 不应被拒绝：%v", i, err)
+		}
+	}
+	for i, b := range []ReserveBody{
+		{},
+		{RequestID: "r", OperationID: "o", SubmissionID: "s"},
+		{RequestID: "r", OperationID: "o", SubmissionID: "s", Purpose: "bogus!"},
+		{RequestID: "r", OperationID: "o", SubmissionID: "s", Purpose: "Auto_Approver"},
+		{RequestID: "r", OperationID: "o", SubmissionID: "s", Purpose: "a b"},
+		{RequestID: "r", OperationID: "o", SubmissionID: "s", Purpose: "自动审批"},
+		{RequestID: "r", OperationID: "o", SubmissionID: "s", Purpose: strings.Repeat("a", maxPurposeLen+1)},
+		{RequestID: "", OperationID: "o", SubmissionID: "s", Purpose: PurposeInference},
+		{RequestID: "r", OperationID: "", SubmissionID: "s", Purpose: PurposeInference},
+		{RequestID: "r", OperationID: "o", SubmissionID: "", Purpose: PurposeInference},
+	} {
 		if err := b.Validate(); err == nil {
 			t.Errorf("非法的 reserve #%d 应被拒绝", i)
 		}
+	}
+	if !purposeName(strings.Repeat("a", maxPurposeLen)) || purposeName("") {
+		t.Error("purpose 的长度上限应当正好是 maxPurposeLen")
 	}
 	for i, b := range []PermitBody{{}, {ReplyTo: 1, RequestID: "r"}} {
 		if err := b.Validate(); err == nil {
