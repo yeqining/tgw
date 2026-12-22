@@ -55,6 +55,17 @@ if ($LASTEXITCODE -ne 0) { throw '变更格式错误' }
   ```
 
   `scripts/openworker-build.ps1` 在生成 `dist/` 前核对 `cargo metadata` 解析出的 `openworker-runtime` 特性集里确有 `tgw-single-attempt`（正式开关），没有就拒绝出包。T505a 的 `cargo test --locked` 覆盖的是宿主工程现有的 11 项单元测试（自检入口的纯函数、版本解析、协议与能力常量）；「单次生成、辅助请求许可、乱序」的桥接行为随 T505、T505b 的协议实现加入，单次生成本身在 T502 的补丁前后对照里已实测。
+  **回填（2026-12-22，T505）**：宿主实现受管进程协议之后，上面 `cargo test` 那一条现在是 **41 项**（封套编解码 13、握手 4、主循环 10、引擎投影 3，加上原有的 11 项）。真实引擎演练增加六条，与登记启用那条在同一个包里：
+
+  ```powershell
+  cd tools/openworker-bridge
+  cargo test --locked --release --features tgw-single-attempt --offline --target-dir $hostTarget   # 41 项（见上）
+  cd ../..
+  # TEMP、TMP 若是 8.3 短路径，SC-204 的演练会失败（与本任务无关）；设成完整路径，具体值见本机的 .local/NOTES.md
+  go test ./tests/drill/ -run 'TestV4DrillManaged' -count=1 -v   # 真实 TGW 进程 + 发行包里的宿主（需 dist/；不在时跳过）
+  ```
+
+  「乱序」已在 T505 覆盖（同序号同字节重复丢弃、同序号不同内容与跳号都是协议错误）；「辅助请求许可」是 `model.reserve / model.permit`，两端已实现并有测试，宿主侧真正发送要等 T505b 接入请求边界。
 - T505 至 T512 新增的真实引擎演练使用专用测试配置，正式验证入口必须检查引擎存在、版本、哈希及能力。缺项即失败。原有不装 Rust 的开发检查可单独运行，不能据此签发 006 通过。所有新增演练将独立断言的数值、任务号、round 和 runId 写入脱敏证据。
 - 看板或路由变更必须先构建，再用真实浏览器验证。T510 起受管场景须把本次验证过的两个引擎文件和清单放入同一独立发行目录。下面只展示 TGW 构建和浏览器调用，执行受管场景前先完成上述配套打包。
 
