@@ -515,6 +515,22 @@ func TestV4DrillManagedProviderFailure(t *testing.T) {
 				!second.Received || second.ExitCode == nil || *second.ExitCode != 0 || second.Settle != "concluded" {
 				t.Errorf("自动重试应起第 2 代（continue 模式）并完成：%+v", second)
 			}
+			// SC-502「每次均能按执行编号找到调用，续接后使用新执行编号」：重试是新一代，执行编号是新的；
+			// 两次模型调用各自归到所属的那一代（网关调用记录的 task_run_id）。
+			if first.RunID == "" || second.RunID == "" || first.RunID == second.RunID {
+				t.Errorf("第 2 代应使用新的执行编号：第 1 代 %q，第 2 代 %q", first.RunID, second.RunID)
+			}
+			byRun := map[string]int{}
+			for _, c := range w.g.calls("") {
+				if c.TaskRunID == nil || *c.TaskRunID == "" {
+					t.Errorf("有一条调用记录没有执行编号：%+v", c)
+					continue
+				}
+				byRun[*c.TaskRunID]++
+			}
+			if byRun[first.RunID] != 1 || byRun[second.RunID] != 1 || len(byRun) != 2 {
+				t.Errorf("两代应各有 1 次调用归到自己的执行编号（%s、%s），实测 %v", first.RunID, second.RunID, byRun)
+			}
 			// 第 2 代不重发原指令：发的是续作提示，原提示词只作为剩余目标跟在后面。
 			calls := w.up.calls()
 			if n := len(calls); n >= 2 {
