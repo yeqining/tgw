@@ -257,29 +257,36 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 ### 9.1 闸门落在引擎的哪里
 
-**所有模型发送都经过一个窄口。** runtime crate 里真正发出模型请求的函数是 `Model::request`（`model.rs:224`）：流式的 `next`、`next_limited`，非流式的 `text_response*`、`summarize*`、`review*`、`judge_text`、`compaction_response`，以及连通性测试 `probe`，最终都调它；它往下经 `request_with_key` → `request_plain` → `request_endpoint`（发 HTTP），`request_endpoint` 只有 `model.rs` 内的两个调用者。安全检查（`runtime_safety.rs`）与自动审批（`runtime.rs:4094`）也各自经 `Model` 上的这些方法。2026-12-23 对着调用图核实。
+**所有模型发送都经过一个窄口。** runtime crate 里真正发出模型请求的函数是 `Model::request`（`model.rs:293`）：流式的 `next`、`next_limited`，非流式的 `text_response*`、`summarize*`、`review*`、`judge_text`、`compaction_response`，以及连通性测试 `probe`，最终都调它；它往下经 `request_with_key` → `request_plain` → `request_endpoint`（发 HTTP），`request_endpoint` 只有 `model.rs` 内的两个调用者。安全检查（`runtime_safety.rs`）与自动审批（`runtime.rs:4173`）也各自经 `Model` 上的这些方法。2026-12-23 对着调用图核实。
 
-**闸门是 `Model` 上的一个字段。** `Model` 是 `#[derive(Clone)]`，runtime 每次发送都用 `self.model.clone()` 出来的值（`session_model`，`runtime.rs:617`）。闸门做成随 `Clone` 复制的闭包，装在 `Runtime` 构造时的 `self.model` 上，之后无论哪个路径取模型都带着它。
+**闸门是 `Model` 上的一个字段。** `Model` 是 `#[derive(Clone)]`，runtime 每次发送都用 `self.model.clone()` 出来的值（`session_model`，`runtime.rs:691`）。闸门做成随 `Clone` 复制的闭包，装在 `Runtime` 构造时的 `self.model` 上，之后无论哪个路径取模型都带着它。
 
 **第二个上游补丁**：`third_party/openworker/patches/0002-tgw-request-gate.patch`，特性 `tgw-request-gate`，与 `0001-tgw-single-attempt` 同样只在这个特性下编译，原版行为不变。它做三件事：
 
 1. `Model` 加闸门字段；`Model::request` 开头先 `await` 闸门，再取 key、发请求。
-2. 闸门拿到的信息来自 `Model` 自己：`observation`（`CallContext`，`model.rs:57`）里有 `session`、`turn`、`action`（一次发送的稳定 ID，`runtime.rs:856` 用 `crate::id("attempt")` 生成）、`purpose`、`attempt`；`budget_summary` 标记这次是不是收尾摘要（`runtime.rs:886`）。
+2. 闸门拿到的信息来自 `Model` 自己：`observation`（`CallContext`，`model.rs:98`）里有 `session`、`turn`、`action`（一次发送的稳定 ID，`runtime.rs:930` 用 `crate::id("attempt")` 生成）、`purpose`、`attempt`；`budget_summary` 标记这次是不是收尾摘要（`runtime.rs:960`）。
 3. 闸门拒绝时，引擎把自己的回合预算置为耗尽（`turn.budget.stop_reason = "tgw_budget"`），然后返回一个独立的错误 `TgwBudgetDenied{reason}`。
 
-**为什么拒绝时要动引擎自己的预算。** 引擎在三处用同一个判定 `budget_exhausted(sid)`（`runtime.rs:1301`：`stop_reason` 或 `reason()` 有值）决定这是预算耗尽、不是失败：
+**为什么拒绝时要动引擎自己的预算。** 引擎在三处用同一个判定 `budget_exhausted(sid)`（`runtime.rs:1375`：`stop_reason` 或 `reason()` 有值）决定这是预算耗尽、不是失败：
 
 | 路径 | 判定 | 置了预算之后的结果 |
 | --- | --- | --- |
-| 主请求（主循环 `runtime.rs:5032`） | `Err(_) if budget_exhausted(sid) => continue` | 回到循环开头，`drain_tool_queue` 返回 `Summarize` → `finish_budget` |
-| 压缩（`runtime.rs:1597`） | 摘要为空且 `budget_exhausted` | `CompactResult::Skipped`，不再请求、不弹待办 |
-| 收尾摘要（`finish_budget` 内，`runtime.rs:764`） | `Err(_) => (Vec::new(), None)` | 摘要失败不算错，回合照常结束 |
+| 主请求（主循环 `runtime.rs:5106`） | `Err(_) if budget_exhausted(sid) => continue` | 回到循环开头，`drain_tool_queue` 返回 `Summarize` → `finish_budget` |
+| 压缩（`runtime.rs:1671`） | 摘要为空且 `budget_exhausted` | `CompactResult::Skipped`，不再请求、不弹待办 |
+| 收尾摘要（`finish_budget` 内，`runtime.rs:838`） | `Err(_) => (Vec::new(), None)` | 摘要失败不算错，回合照常结束 |
 
 不置的话：主请求的错误走到 `Err(e) => return Err(e)`，回合 `Failed`（TGW 会按 002 自动重试，重试起来又被拒）；压缩会弹「压缩失败怎么办」的待办或自动裁剪后反复被拒。置了之后三条路径都沿引擎自己的预算耗尽逻辑走，不需要给任何一条单独打补丁。
 
-`finish_budget(reason)`（`runtime.rs:683`）做的正是预扣拒绝要的：本回合尚未执行的工具调用全部以 `turn_limit_exceeded` 拒绝（没有副作用）；发 `turn_budget_exceeded`，带 `limit_reached{reason, limits, model_calls, charged_output_tokens}`；本回合未决的待办以「因回合预算而拒」结掉；然后尝试一次收尾摘要。
+`finish_budget(reason)`（`runtime.rs:757`）做的正是预扣拒绝要的：本回合尚未执行的工具调用全部以 `turn_limit_exceeded` 拒绝（没有副作用）；发 `turn_budget_exceeded`，带 `limit_reached{reason, limits, model_calls, charged_output_tokens}`；本回合未决的待办以「因回合预算而拒」结掉；然后尝试一次收尾摘要。
 
-**不能用别的错误表达拒绝。** `provider::Failure::SafetyBlocked` 会让引擎置 `provider_blocked` 与 `review_required`（`runtime.rs:1262–1272`、`:1572–1584`），那是输出被安全策略拦下、需要人审查的状态；任何 `provider::Error` 都会走 `provider_error` 事件与 `finish_attempt("failed")`（`:1240–1261`）。`TgwBudgetDenied` 是独立的 `anyhow` 错误类型，不进 provider 的账。
+**不能用别的错误表达拒绝。** `provider::Failure::SafetyBlocked` 会让引擎置 `provider_blocked` 与 `review_required`（`runtime.rs:1336–1346`、`:1646–1658`），那是输出被安全策略拦下、需要人审查的状态；任何 `provider::Error` 都会走 `provider_error` 事件与 `finish_attempt("failed")`（`:1320–1335`）。`TgwBudgetDenied` 是独立的 `anyhow` 错误类型，不进 provider 的账。
+
+**闸门装得上、也拦得住的三条边界**（2026-12-23 对着引擎源码与测试核实，行号是打过两个补丁的合成副本）：
+
+- **询问器的注册表是 runtime 模块级的一个 `static`**（`runtime.rs` 的 `TGW_REQUEST_GATE`，`Runtime::set_request_gate` 写它，闸门读它），进程级、只允许注册一次，第二次注册返回错误。不能写成「安装处」与「注册处」各一个函数内的 `static`：那是两个互不相干的槽，闸门永远读到空、恒放行。补丁带的测试正是从这一点失败开始的（撤回成函数内的 static，`gate_denial_ends_the_turn_as_budget_exhausted` 在 `stop_reason` 的断言上失败）。
+- **闸门挂在基础模型上，所以每个 `Runtime` 实例都有自己的闸门闭包，读的是同一个注册表。** `Harness` 在宿主进程内构造 `Runtime`（`harness-sdk/src/host.rs:583`，重建 profile 时 `:861`），一个 profile 一个实例；回合任务由宿主进程的异步运行时执行，闸门里可以直接等宿主的协议循环。
+- **没有账目上下文的请求带不了稳定编号。** `GateInfo` 的 `session`、`turn`、`action` 取自 `Model.observation`（`CallContext`），它只在 `Model::accounted` 里设置。受管执行的五个发送点都带上下文：主请求（`runtime.rs:933`）、压缩（`:1586`）、自动审批（`:4168`）、安全检查（`runtime_safety.rs:565`、`:715`）。唯一不带的是连通性测试 `Model::probe`，宿主对这类请求（`action` 为空）直接拒绝、不发 `model.reserve`：没有稳定编号的请求在重放时得不到同一答复，不能许可。
+- **`Harness::test_model_provider`（`provider/test`）不经过闸门。** 它在 `host.rs:1213` 用 `Model::new` 新建一个模型再调 `probe`，不是 runtime 的模型克隆，`tgw_gate` 为空。整个 `harness/` 里它的调用者只有 SDK 自己的公开方法，受管宿主不调用。**受管宿主不得调用它**（也不得新增别的绕开 `Runtime` 的模型发送）：那会多出一次没有预扣的模型请求，违反 FR-504。
 
 **终帧不变。** 回合以 `Completed + limit_reached{reason:"tgw_budget"}` 结束；宿主按 8.3 已有的映射发 `end{status:"limited", detail:"tgw_budget"}`，退出码 0；TGW 按第 3 节「明确的预算拒绝转 budget」把任务转 `paused`、细因 `budget`，释放执行位，等人追加一整份或取消（FR-518）。
 
@@ -289,7 +296,7 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 | 字段 | 取值 |
 | --- | --- |
-| `operationId` | 引擎这一次发送的稳定 ID：`CallContext.action`（`runtime.rs:856` 的 `crate::id("attempt")`）。压缩请求的 `action` 在 `runtime.rs:1516`。同一 `operationId` 重放（断线后宿主重发同一条请求）得到同一个答复，不重新发放许可 |
+| `operationId` | 引擎这一次发送的稳定 ID：`CallContext.action`（`runtime.rs:930` 的 `crate::id("attempt")`）。压缩请求的 `action` 在 `runtime.rs:1586`。同一 `operationId` 重放（断线后宿主重发同一条请求）得到同一个答复，不重新发放许可 |
 | `requestId` | 宿主生成，`reserve-<序号>`，一次运行内唯一（8.1） |
 | `submissionId` | 当前提交号（`start` 带来的，续作时是新提交号） |
 | `purpose` | 见下表 |
@@ -306,13 +313,21 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 **受管执行里实际会出现哪几种。** 宿主以 `Agent::new("worker")`、`approvals(Always)`、`planning(true)`、`memory(false)`、`scheduling(false)` 启动引擎，读代码的结论是：
 
 - 会发出：`inference`（每次主请求）、`summary`（回合因预算或步数结束时引擎保留的一次收尾摘要）、`compaction`（上下文超过阈值时）。
-- 不会发出：`AutoApprover`（只在权限模式为自动审批时，`runtime.rs:4050–4075`；宿主用的是逐次询问）、`Guardrail`（要配置安全模型，`runtime_safety.rs` 的 `detect` 走独立的模型引用）。
+- 不会发出：`AutoApprover`（只在权限模式为自动审批时，`runtime.rs:4131–4177`；宿主用的是逐次询问）、`Guardrail`（要配置安全模型，`runtime_safety.rs` 的 `detect` 走独立的模型引用）。
 - 整个 `harness/` 里没有发起点：`Helper`、`Title`、`Probe`。
 - `Helper`、`Title`、`Probe`：整个 `harness/` 里没有发起点，只有 `accounting.rs` 里的枚举定义和一个示例程序（2026-12-23 全仓库检索 `ModelPurpose::` 的使用点）。
 
 所以 8.3 的三个值对受管执行是够用的，原枚举不改。**TGW 一侧的校验要放宽**：`purpose` 是非空的 `[a-z0-9-]` 即可，不限定三个值——出现没见过的用途时照常预扣、照常记录，不能因为校验失败把请求挡在闸门外面或里面。这是 FR-518（每次请求发送前持久预扣）与 FR-504（引擎无权另算费用）的要求：任何模型请求都要预扣，宁可多记一种用途，不能漏掉一次请求。
 
-**实测边界（如实记录）**。宿主的 `baseUrl` 指向 TGW 网关，任何模型请求都会出现在网关的调用记录里。T505 的两条演练里假上游请求数、网关调用记录数与回合数相等（`TestV4DrillManagedRunCompleted` 为 1、1、1，`TestV4DrillManagedUnknownToolName` 为 2、2、2），即两回合以内没有额外用途的请求。**压缩与收尾摘要至今没有被触发过**；上表「会发出」的三种里只有 `inference` 有实测。闸门实现后要用多回合任务逐条对应请求数、预扣记录与用途，结果回填到本节与 T505b 的完成记录；在那之前，本节关于 `summary` 与 `compaction` 的说法是读源码得出的。
+**实测边界（如实记录）**。宿主的 `baseUrl` 指向 TGW 网关，任何模型请求都会出现在网关的调用记录里。T505 的两条演练里假上游请求数、网关调用记录数与回合数相等（`TestV4DrillManagedRunCompleted` 为 1、1、1，`TestV4DrillManagedUnknownToolName` 为 2、2、2），即两回合以内没有额外用途的请求。
+
+| 用途 | 引擎里是否经过闸门 | 经 TGW 的端到端 |
+| --- | --- | --- |
+| `inference` | 实测：拒绝测试里闸门被问到的第一次（`summary == false`） | T505 的两条演练各 1 到 2 次 |
+| `summary` | **实测（2026-12-23）**：主请求被拒、回合按预算耗尽收尾时，引擎保留的那次收尾摘要请求同样走到闸门（同一个测试里闸门被问到的第二次，`summary == true`），也被拦住、没有发出请求 | 没有触发过 |
+| `compaction` | 没有触发过；依据是 `.accounted(` 的调用点与 `Model::request` 的调用链（读源码） | 没有触发过 |
+
+上表的两个实测来自补丁自带的测试 `runtime_tgw_gate_tests.rs` 的 `gate_denial_ends_the_turn_as_budget_exhausted`（打开特性 `tgw-request-gate` 才编译）。闸门接到 TGW 之后，要用多回合任务逐条对应网关请求数、预扣记录与用途，结果回填到本节与 T505b 的完成记录。
 
 ### 9.3 许可的四种结果
 
@@ -331,7 +346,7 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 ### 9.4 等许可时被取消
 
-回合任务在引擎的 `spawn` 里是这样跑的（`runtime.rs:2639–2673`）：`drive`（整个回合，含所有模型请求）放在 `tokio::select!` 的一侧，另一侧是取消令牌。令牌触发时 `drive` 的 future 被直接丢弃，它正在等待的任何东西——HTTP 请求，或闸门对 `model.permit` 的等待——随之中止，然后走 `cancel_finish`。所以闸门不需要自己处理取消：宿主收到 TGW 的 `cancel` 后调 `session.cancel_by`（T505 已实现），闸门的等待自然被打断。被丢弃的 future 不走返回路径，`turn.budget.stop_reason` 只在闸门返回 `Err` 时才置，不会出现被取消却记成预算耗尽。
+回合任务在引擎的 `spawn` 里是这样跑的（`runtime.rs:2734–2747`）：`drive`（整个回合，含所有模型请求）放在 `tokio::select!` 的一侧，另一侧是取消令牌。令牌触发时 `drive` 的 future 被直接丢弃，它正在等待的任何东西——HTTP 请求，或闸门对 `model.permit` 的等待——随之中止，然后走 `cancel_finish`。所以闸门不需要自己处理取消：宿主收到 TGW 的 `cancel` 后调 `session.cancel_by`（T505 已实现），闸门的等待自然被打断。被丢弃的 future 不走返回路径，`turn.budget.stop_reason` 只在闸门返回 `Err` 时才置，不会出现被取消却记成预算耗尽。
 
 宿主侧另有一条独立约束：TGW 发 `cancel` 之后不再回应新的 `model.reserve`（9.5 的预扣事务以「运行写入前提」核对停止标志）。闸门在取消到达的瞬间正好发出 `model.reserve` 时，它等不到应答，按 9.3 的「不确定」处理；此时回合已经在被取消，结果仍是取消。
 

@@ -173,22 +173,27 @@ function Invoke-Cargo([string]$name, [string]$dir, [string[]]$extra, [string]$ta
 $runnerTarget = Join-Path $Target 'runner'
 $hostTarget = Join-Path $Target 'host'
 $runner = Invoke-Cargo 'runner' $buildDir @('-p', 'openworker-sdk', '--bin', 'openworker-harness') $runnerTarget (Join-Path $runnerTarget 'release\openworker-harness.exe')
-# 宿主：SDK 版本经环境变量传入（--version 报告它）。开启 tgw-single-attempt：正式发行包必须打开
-# （quickstart：禁止把正式开关关闭的构建装入发布包）。
+# 宿主：SDK 版本经环境变量传入（--version 报告它）。正式发行包必须打开两个开关（quickstart：禁止把正式
+# 开关关闭的构建装入发布包）：tgw-single-attempt（同一次模型生成只尝试 1 次，补丁 0001）与
+# tgw-request-gate（每一次模型请求发出前先经发送前闸门向 TGW 预算，补丁 0002；它隐含前一个，
+# 这里仍然显式写出来，两个开关都一眼可见）。
 $sdkVersion = (& cargo metadata --format-version 1 --locked --offline --manifest-path (Join-Path $bridge 'Cargo.toml') |
     ConvertFrom-Json).packages | Where-Object { $_.name -eq 'openworker-sdk' } | Select-Object -ExpandProperty version
 if (-not $sdkVersion) { throw 'cargo metadata 里没有 openworker-sdk 的版本' }
 Write-Host "== openworker-sdk 版本 $sdkVersion"
-$hostBin = Invoke-Cargo 'host' $bridge @('--features', 'tgw-single-attempt') $hostTarget (Join-Path $hostTarget 'release\tgw-openworker.exe')
+$releaseFeatures = @('tgw-single-attempt', 'tgw-request-gate')
+$hostBin = Invoke-Cargo 'host' $bridge (@('--features', ($releaseFeatures -join ','))) $hostTarget (Join-Path $hostTarget 'release\tgw-openworker.exe')
 
-# 发布门禁：正式开关（tgw-single-attempt）必须真的进到宿主的依赖图里（quickstart：禁止把正式开关关闭的
-# 构建装入发布包）。cargo metadata 解析出的 openworker-runtime 特性集里必须有它——这是构建命令以外的独立核对。
-$meta = & cargo metadata --format-version 1 --locked --offline --filter-platform 'x86_64-pc-windows-gnu' --features tgw-single-attempt --manifest-path (Join-Path $bridge 'Cargo.toml') | ConvertFrom-Json
+# 发布门禁：两个正式开关都必须真的进到宿主的依赖图里（quickstart：禁止把正式开关关闭的构建装入发布包）。
+# cargo metadata 解析出的 openworker-runtime 特性集里必须都有——这是构建命令以外的独立核对。
+# 逐个报出缺的是哪一个：少开任何一个，引擎的行为都不符合规格（一个管重试，一个管预扣）。
+$meta = & cargo metadata --format-version 1 --locked --offline --filter-platform 'x86_64-pc-windows-gnu' --features ($releaseFeatures -join ',') --manifest-path (Join-Path $bridge 'Cargo.toml') | ConvertFrom-Json
 $feat = @($meta.resolve.nodes | Where-Object { $_.id -match 'harness[\\/]runtime#openworker-runtime' } | ForEach-Object { $_.features })
-if ($feat -notcontains 'tgw-single-attempt') {
-  throw "宿主的依赖图里 openworker-runtime 没有打开 tgw-single-attempt（实际：$($feat -join ', ')），拒绝生成发行清单"
+$missing = @($releaseFeatures | Where-Object { $feat -notcontains $_ })
+if ($missing.Count -gt 0) {
+  throw "宿主的依赖图里 openworker-runtime 没有打开：$($missing -join '、')（实际：$($feat -join ', ')），拒绝生成发行清单"
 }
-Write-Host "== 发布门禁：openworker-runtime 已启用 tgw-single-attempt"
+Write-Host "== 发布门禁：openworker-runtime 已启用 $($releaseFeatures -join '、')"
 
 # ---- 4. 自检：宿主报告的版本、协议、能力必须与清单一致 ----
 $ver = & $hostBin.Path --version | ConvertFrom-Json

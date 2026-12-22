@@ -28,6 +28,10 @@ default = []
 # 正式发行包必须打开：引擎对同一次生成只尝试一次，由 TGW 的网关负责切换与重试
 #（third_party/openworker/patches/0001-tgw-single-attempt.patch）。
 tgw-single-attempt = ["openworker-sdk/tgw-single-attempt"]
+# 正式发行包必须打开：每一次模型请求发出前先经发送前闸门向 TGW 预算（契约第 9 节；
+# third_party/openworker/patches/0002-tgw-request-gate.patch）。runtime 侧的特性隐含单次尝试，
+# 这里把宿主自己的 tgw-single-attempt 也带上，两个开关不会各开一半。
+tgw-request-gate = ["openworker-runtime/tgw-request-gate", "tgw-single-attempt"]
 
 [profile.release]
 # 引擎启动时整读宿主、每次续跑整读 runner，各算一次摘要：体积直接变成延迟。

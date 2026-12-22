@@ -12,6 +12,11 @@
    "file": "patches/0001-tgw-single-attempt.patch",
    "sha256": "83357623a382e7e2c452840d0058d070971ec0a9a7f8715bfd7699a2332654ab",
    "purpose": "TGW 构建专用特性 tgw-single-attempt：同一次模型生成只尝试 1 次（FR-504、SC-502）"
+  },
+  {
+   "file": "patches/0002-tgw-request-gate.patch",
+   "sha256": "184a530afddae6b92f5b02842a310acef66b13b240dc0ef7da14ccc28c384773",
+   "purpose": "TGW 构建专用特性 tgw-request-gate：每一次模型请求发出之前先经过发送前闸门，由宿主向 TGW 预算（FR-518、FR-504；契约第 9 节）"
   }
  ],
  "files": {
@@ -1140,8 +1145,10 @@
   "WINDOWS.md": "d2f75418e21d5e547c63f06a489c027762adeb0b58b859d6fdac61d952d583b6"
  },
  "afterPatch": {
-  "runtime/Cargo.toml": "ccc2df176f8303306c9a2fc89c0fe66d450ded5d1141cc201349a064768292a8",
-  "harness-sdk/Cargo.toml": "7bcdb256b5e0d04bdd91cae008218c8047d5d355a7b526cb73104a5c41ad65c0",
-  "runtime/src/runtime.rs": "f5afe5de6f04f998092aaa900943e7e423ab5c6acdf58bdc9b22695a7bda9f04"
+  "runtime/Cargo.toml": "c9bc610edb86656a10dcaf6aaa5a1ee8460948abb823107e126f593e4dff3351",
+  "harness-sdk/Cargo.toml": "756e110b8499b7f00c2196964561791a758762605fe7cd979dbc80a173e3e784",
+  "runtime/src/runtime.rs": "252732f0fa5c28d57d393a23f760c608d57b815165ebff75ad3fcd8976f1f3c5",
+  "runtime/src/model.rs": "6b9d777a0e9a7caca0d0273aaed135fc293d5749ddfaf73dd7e77dadec1d7dae",
+  "runtime/src/runtime_tgw_gate_tests.rs": "87e109fb0d5e74d48d6f858f2445943d970267c153e2d044c0c8f7102c5aaac7"
  }
 }

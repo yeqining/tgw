@@ -8,7 +8,7 @@ TGW v0.4 的受管执行引擎来自 [OpenWorker](https://github.com/andrewyng/o
 | 路径 | 内容 | 入库 |
 | --- | --- | --- |
 | `LICENSE` | 上游仓库根的许可（MIT，Copyright (c) 2024 Andrew Ng） | 是 |
-| `manifest.json` | 来源清单：URL、固定提交、许可、补丁顺序、1123 个文件的 SHA-256，以及打补丁后那三个文件的摘要 | 是 |
+| `manifest.json` | 来源清单：URL、固定提交、许可、补丁顺序、1123 个文件的 SHA-256，以及打补丁后受影响的那五个文件的摘要 | 是 |
 | `upstream/harness/` | 上游原文，与固定提交逐字节相同（LF） | 是 |
 | `patches/` | 对原文的补丁，按文件名顺序应用 | 是 |
 | `licenses-supplement/` | 11 个发布包里没有附许可文件的依赖的许可全文，来源见其中的 [SOURCES.md](licenses-supplement/SOURCES.md) | 是 |
@@ -32,9 +32,12 @@ TGW v0.4 的受管执行引擎来自 [OpenWorker](https://github.com/andrewyng/o
 | 补丁 | 作用 |
 | --- | --- |
 | `patches/0001-tgw-single-attempt.patch` | 新增 TGW 构建专用特性 `tgw-single-attempt`：同一次模型生成只尝试 1 次（上游默认 3 次，压缩摘要 2 次）。引擎不得另行重试同一次请求（FR-504、SC-502）。默认关闭，保留上游默认模式的测试 |
+| `patches/0002-tgw-request-gate.patch` | 新增 TGW 构建专用特性 `tgw-request-gate`（隐含前一个）：引擎在每一次模型请求发出之前先经过发送前闸门——`Model::request` 的开头，取 key 与发请求之前。宿主注册的询问器被拒时，闸门把该会话的回合预算置为耗尽（`stop_reason = "tgw_budget"`），回合沿引擎自己的预算耗尽逻辑收尾，不是失败（FR-518、FR-504；[契约第 9 节](../../specs/006-openworker-execution/contracts/execution.md)）。默认关闭，原版行为不变。补丁里带两个测试（`runtime_tgw_gate_tests.rs`），只在打开这个特性的测试构建里编译 |
 
-补丁顺序由 `manifest.json` 的 `patches` 数组固定，每个补丁记 SHA-256。`afterPatch` 记下打补丁后受影响的三个文件的摘要
-（`runtime/Cargo.toml`、`harness-sdk/Cargo.toml`、`runtime/src/runtime.rs`），合成后逐个核对。
+补丁顺序由 `manifest.json` 的 `patches` 数组固定，每个补丁记 SHA-256。`afterPatch` 记下**全部补丁打完之后**受影响的五个文件的摘要
+（`runtime/Cargo.toml`、`harness-sdk/Cargo.toml`、`runtime/src/runtime.rs`、`runtime/src/model.rs`、`runtime/src/runtime_tgw_gate_tests.rs`），
+合成后逐个核对。两个补丁按顺序应用：0002 改的 `runtime/Cargo.toml`、`harness-sdk/Cargo.toml`、`runtime/src/runtime.rs` 是打过 0001 之后的版本，
+所以它不能单独应用到原文上。
 
 注意 `git apply` 在 `core.autocrlf=true` 的机器上会把打补丁的文件写成 CRLF（仓库内的工作区文件也一样）。
 合成脚本把这些文件转回 LF 再核对摘要。
@@ -46,7 +49,7 @@ pwsh -NoProfile -File scripts/openworker-build.ps1             # 核对清单 �
 pwsh -NoProfile -File scripts/openworker-build.ps1 -VerifyOnly # 只核对上游副本与清单
 ```
 
-构建命令是 `cargo build --locked --release -j 1`，宿主打开 `tgw-single-attempt`。两个可执行文件放在 `dist/`，
+构建命令是 `cargo build --locked --release -j 1`，宿主打开 `tgw-single-attempt` 与 `tgw-request-gate`。两个可执行文件放在 `dist/`，
 `dist/openworker-manifest.json` 记录它们的 SHA-256、协议版本与引擎版本。产物大小、哈希与用时记在
 [tasks.md 的 T505a 记录](../../specs/006-openworker-execution/tasks.md)里。
 
