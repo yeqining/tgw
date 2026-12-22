@@ -196,6 +196,10 @@ func taskErr(err error) error {
 			return coded(http.StatusConflict, "invalid_state",
 				"任务当前是「"+labelOfState(se.State)+"」，不能"+se.Action)
 		}
+		var pd *scheduler.PendingDecisionError
+		if errors.As(err, &pd) {
+			return coded(http.StatusConflict, "pending_decision_required", pd.Error())
+		}
 		return coded(http.StatusConflict, "invalid_state", "当前状态不允许这个操作")
 	}
 	return err

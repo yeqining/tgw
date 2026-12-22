@@ -138,6 +138,21 @@ func (f *managedFixture) startPipe(_ context.Context, spec taskexec.PipeSpec) (t
 	return h, nil
 }
 
+// restartAt 关掉调度器，再用另一个接入地址在同一个存储与发行目录上重建（模拟重启后监听地址变了）。
+func (f *managedFixture) restartAt(baseURL string) {
+	f.t.Helper()
+	if err := f.sched.Close(); err != nil {
+		f.t.Fatalf("关闭调度器失败：%v", err)
+	}
+	f.t.Cleanup(func() { _ = f.sched.Close() })
+	f.sched = New(Options{
+		Store: f.st, Clock: f.clock, DataDir: f.testSched.dir, BaseURL: baseURL,
+		ManagedDir: f.dir, StartPipe: f.startPipe,
+		Notify: func(id int64) { f.notify(id) },
+	})
+	f.sched.Start()
+}
+
 // host 返回第 n 次启动的假宿主（从 0 数）；还没启动则终止测试。
 func (f *managedFixture) host(n int) *fakeHost {
 	f.t.Helper()

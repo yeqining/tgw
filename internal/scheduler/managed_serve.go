@@ -118,7 +118,7 @@ func (m *managedRun) readLines() {
 // finish 在「这次执行不再需要新帧」之后收尾：读完剩余的帧（核对恰好一个终帧），等进程自己退出；
 // 到时还没有退出就终止整棵进程树（graceExpired 置位）。
 //
-// 全部在 serve goroutine 里做，不与别的 goroutine 共享状态。契约第 8.5 节：end 已收但进程未退出时，
+// 全部在 serve goroutine 里做，不与别的 goroutine 共享状态。契约第 8.6 节：end 已收但进程未退出时，
 // TGW 至多等 managedExitGrace 再终止。
 func (m *managedRun) finish(s *Scheduler, rt *runningTask, grace time.Duration) {
 	t := time.NewTimer(grace)

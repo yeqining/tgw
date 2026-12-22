@@ -171,3 +171,74 @@ func TestMigration011WorkerTables(t *testing.T) {
 		t.Errorf("合并更新丢了原有字段：%+v", wr2)
 	}
 }
+
+// TestWorkerWaitFollowsReason：等待连接与待处理标志的一致性。
+//
+// 等待连接存在的标志是 wait_reason 非空。待批准、待回答带代次（要连到提出请求的那一代进程），
+// 待核对不带代次；两种都算未解除的等待：worker_tasks.pending 置位，清除等待时一起复位。
+// 只看代次会把待核对漏掉，普通的「继续」就能跳过它（FR-510）。
+func TestWorkerWaitFollowsReason(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	key, err := crypto.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(ctx, dir, model.NewFake(time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	task, err := s.CreateTask(ctx, &TaskInput{Cwd: t.TempDir(), UserPrompt: "p", FullPrompt: "full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := task.ID
+
+	read := func(what string) (*model.WorkerTask, *model.WorkerBinding) {
+		t.Helper()
+		wt, err := s.WorkerTaskTx(ctx, nil, id)
+		if err != nil {
+			t.Fatalf("%s：读 worker_tasks 失败：%v", what, err)
+		}
+		b, err := s.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound)
+		if err != nil || b == nil {
+			t.Fatalf("%s：读绑定失败：%+v %v", what, b, err)
+		}
+		return wt, b
+	}
+
+	// 1. 待回答：带代次。
+	gen := 1
+	if err := s.SetWorkerWaitTx(ctx, nil, id, &gen, model.WaitQuestion); err != nil {
+		t.Fatal(err)
+	}
+	wt, b := read("待回答")
+	if !wt.Pending || !b.Waiting() || b.WaitReason != model.WaitQuestion || b.WaitingGeneration == nil || *b.WaitingGeneration != 1 {
+		t.Errorf("待回答应置待处理标志并带代次：workerTask=%+v binding=%+v", wt, b)
+	}
+	// 2. 清除：标志复位，细因与代次一起清空。
+	if err := s.SetWorkerWaitTx(ctx, nil, id, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	wt, b = read("清除后")
+	if wt.Pending || b.Waiting() || b.WaitReason != "" || b.WaitingGeneration != nil {
+		t.Errorf("清除等待后不应再有待处理标志：workerTask=%+v binding=%+v", wt, b)
+	}
+	// 3. 待核对：不带代次，同样是未解除的等待。
+	if err := s.SetWorkerWaitTx(ctx, nil, id, nil, model.WaitReconcile); err != nil {
+		t.Fatal(err)
+	}
+	wt, b = read("待核对")
+	if !wt.Pending || !b.Waiting() || b.WaitReason != model.WaitReconcile || b.WaitingGeneration != nil {
+		t.Errorf("待核对应置待处理标志（不绑定代次）：workerTask=%+v binding=%+v", wt, b)
+	}
+	// 4. 带代次却没有细因不是等待：标志不置位。
+	if err := s.SetWorkerWaitTx(ctx, nil, id, &gen, ""); err != nil {
+		t.Fatal(err)
+	}
+	wt, b = read("无细因")
+	if wt.Pending || b.Waiting() {
+		t.Errorf("没有细因就不算等待：workerTask=%+v binding=%+v", wt, b)
+	}
+}

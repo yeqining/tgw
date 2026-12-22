@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"strconv"
 
 	"tgw/internal/model"
 	"tgw/internal/store"
@@ -90,6 +91,11 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 	case evResume:
 		switch cur.State {
 		case model.TaskPaused:
+			// 受管任务有未解除的等待连接时不能跳过待办（FR-510；006 契约第 3 节）。
+			// 放回排队的话调度器每轮都会因为等待连接而不启动它，任务会无声地停在排队中。
+			if rt, err := s.managedWaitReason(cur); err == nil && rt != "" {
+				return nil, &PendingDecisionError{TaskID: id, WaitReason: rt}
+			}
 			// queued_at 保持不变（不算新的尝试）
 			return s.transition(id, model.TaskQueued, "使用者继续")
 		case model.TaskYielding:
@@ -163,6 +169,21 @@ func mapTaskErr(err error) error {
 	}
 	return err
 }
+
+// PendingDecisionError 报告受管任务（OpenWorker）有未处理的待办（等待批准、回答或核对）：
+// 普通的「继续」不能跳过待办，要先处理待办（006 契约第 3 节：普通 resume 返回 409；FR-510）。
+// 决定接口在 T507 接通，在那之前这些任务停在已暂停。
+type PendingDecisionError struct {
+	TaskID     int64
+	WaitReason string
+}
+
+func (e *PendingDecisionError) Error() string {
+	return "任务有未处理的待办（等待" + waitReasonText(e.WaitReason) + "），普通的「继续」不能跳过它：先处理待办（任务 #" +
+		strconv.FormatInt(e.TaskID, 10) + "）"
+}
+
+func (e *PendingDecisionError) Unwrap() error { return ErrInvalidState }
 
 // StateError 是「当前状态不允许这个操作」的结构化形式：接口层据 Action 与 State 区分错误码
 // （contracts/dashboard-api.md 第 1.5 节：对终态任务取消是 already_finished，对已完成或已取消的任务

@@ -62,6 +62,13 @@ type WorkerBinding struct {
 	UpdatedAt         int64
 }
 
+// Waiting 报告这一轮是否有未解除的等待连接（待批准、待回答、待核对……）。
+//
+// 等待连接存在的标志是 WaitReason 非空，不是 WaitingGeneration 非空：待批准、待回答要连到提出请求的
+// 那一代进程（有代次），而「待核对」不绑定到某一代（代次为空）。只看代次会把待核对漏掉——
+// 普通的「继续」就能跳过它（FR-510）。两者由 SetWorkerWaitTx 一起写入、一起清除。
+func (b *WorkerBinding) Waiting() bool { return b != nil && b.WaitReason != "" }
+
 // WorkerRun 是每代进程一行（worker_runs）。
 type WorkerRun struct {
 	RunID           string

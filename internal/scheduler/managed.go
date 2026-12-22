@@ -8,7 +8,7 @@ package scheduler
 //   - launchManaged：分配代次、绑定 runId 与稳定提交号（与 StartRunTx 同一事务），起进程，交给 serve；
 //   - serve（managed_serve.go）：在一个独立 goroutine 里读写管道。TGW 侧的状态机是
 //     await-ready → ready → await-session → session → running → end。它只把「进程已回收、可以裁决」
-//     作为事件递交给调度器循环，处理帧的过程绝不阻塞事件循环（契约第 8.5 节）；
+//     作为事件递交给调度器循环，处理帧的过程绝不阻塞事件循环（契约第 8.6 节）；
 //   - finishManaged（managed_finish.go）：按第 3 节的优先级裁决——先排除停止、中断与不确定，
 //     再看终帧与退出码；worker_* 的收尾记录与任务迁移在同一个事务里。
 //
@@ -34,7 +34,7 @@ import (
 	"tgw/internal/workerproto"
 )
 
-// 受管进程的时限与上限（契约第 2 节末、第 8.2 与 8.5 节）。
+// 受管进程的时限与上限（契约第 2 节末、第 8.2 与 8.6 节）。
 const (
 	// managedHandshakeTimeout 是握手与关键控制应答的上限：start 发出后等 ready，以及之后每一步等
 	// 对端的下一个帧。等模型或工具的时间不计——宿主先发 progress{kind:"wait"}，TGW 收到后暂停计时。
@@ -43,7 +43,7 @@ const (
 	managedExitGrace = 10 * time.Second
 	// managedCancelGrace 是发出 cancel 后等宿主回终帧并退出的上限。
 	managedCancelGrace = 10 * time.Second
-	// managedStderrLimit 是保留的标准错误诊断的字节上限（契约第 8.5 节：256 KiB）。
+	// managedStderrLimit 是保留的标准错误诊断的字节上限（契约第 8.6 节：256 KiB）。
 	managedStderrLimit = 256 << 10
 	// managedAckEvery 是每收到多少帧回一个 ack（告知已持久化到哪一帧；不对 ack 回 ack）。
 	managedAckEvery = 16
@@ -51,7 +51,7 @@ const (
 	managedEventLimit = 512
 )
 
-// 受管进程的环境变量（契约第 8.5 节）。Key 明文只经环境变量进入宿主，不进帧、不落盘。
+// 受管进程的环境变量（契约第 8.6 节）。Key 明文只经环境变量进入宿主，不进帧、不落盘。
 const (
 	envOWState  = "TGW_OPENWORKER_STATE"
 	envOWWorksp = "TGW_OPENWORKER_WORKSPACE"
@@ -204,7 +204,7 @@ func (s *Scheduler) managedDir() string {
 }
 
 // managedEnv 构造受管进程的环境：系统环境去掉 OPENWORKER_* 与上一次残留的 TGW_OPENWORKER_*，
-// 追加本次执行的四个变量（契约第 8.5 节）。
+// 追加本次执行的四个变量（契约第 8.6 节）。
 //
 // PipeSpec.Env 是完整白名单，不继承父进程的环境。这里保留系统环境的基础项（PATH、SystemRoot、
 // TEMP 等：没有它们 Windows 上连进程都起不来，runner 也找不到系统工具），去掉的只有能改变引擎
@@ -329,8 +329,8 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		return fmt.Errorf("受管引擎的发行清单不可用：%w", err)
 	}
 	// 有未解除的等待连接：不启动（FR-510）。端点变了的话把细因改成核对并说明（FR-512）。
-	if binding != nil && binding.WaitingGeneration != nil {
-		if binding.BaseURL != "" && binding.BaseURL != in.baseURL {
+	if binding.Waiting() {
+		if binding.BaseURL != "" && binding.BaseURL != in.baseURL && binding.WaitReason != model.WaitReconcile {
 			s.parkReconcile(t, binding.WaitingGeneration,
 				fmt.Sprintf("网关接入地址已从 %s 变为 %s：续接必须使用创建会话时的同一地址，旧会话不可续接", binding.BaseURL, in.baseURL))
 			return nil
@@ -472,6 +472,36 @@ func runIDOf(run *model.TaskRun) string {
 	return run.RunID
 }
 
+// managedWaitReason 返回一个已暂停的受管任务未解除的等待细因；没有等待连接（或不是受管任务）时返回空串。
+// 只对 paused 状态有意义：其他状态下等待连接随执行一起结束或被重新调度。
+func (s *Scheduler) managedWaitReason(t *model.Task) (string, error) {
+	if t.AgentID == nil {
+		return "", nil
+	}
+	prof, err := s.store.GetAgent(context.Background(), *t.AgentID)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if prof.Kind != model.KindOpenWorker {
+		return "", nil
+	}
+	wt, err := s.store.WorkerTaskTx(context.Background(), nil, t.ID)
+	if err != nil {
+		return "", err
+	}
+	b, err := s.store.GetWorkerBindingTx(context.Background(), nil, t.ID, wt.ExecutionRound)
+	if err != nil || b == nil {
+		return "", err
+	}
+	if !b.Waiting() {
+		return "", nil
+	}
+	return b.WaitReason, nil
+}
+
 // managedHistory 读任务当前轮次的绑定与最近一代进程的记录（都没有时返回 nil）。
 func (s *Scheduler) managedHistory(taskID int64) (*model.WorkerBinding, *model.WorkerRun, error) {
 	ctx := context.Background()
@@ -535,7 +565,7 @@ func (nopParser) SessionID() string      { return "" }
 func (nopParser) Outcome() agent.Outcome { return agent.Unknown }
 
 // requestStop 请求终止一次执行：其他 agent 直接终止整棵进程树；受管执行（OpenWorker）先发 cancel
-// 帧让宿主排空事件、发终帧并正常关闭会话存储，宽限期后才终止整棵树（契约第 2、3、8.5 节）。
+// 帧让宿主排空事件、发终帧并正常关闭会话存储，宽限期后才终止整棵树（契约第 2、3、8.6 节）。
 // 记下终止原因（以第一个已接受者为准），迁移留给退出报告。
 // 同一代次上只取第一个停止原因：已受理的停止不因后来的请求改变。
 func (s *Scheduler) requestStop(rt *runningTask, reason string) {

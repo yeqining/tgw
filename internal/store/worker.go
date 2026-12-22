@@ -514,8 +514,10 @@ func (s *Store) SetWorkerWaitTx(ctx context.Context, tx *sql.Tx, taskID int64, g
 	if err != nil {
 		return finish(err)
 	}
+	// 待处理标志跟随「是否有等待连接」，不是「是否有代次」：待核对不绑定到某一代进程，
+	// 但同样是未解除的等待（worker_tasks.pending，data-model 第 1 节）。
 	pending := 0
-	if generation != nil {
+	if reason != "" {
 		pending = 1
 	}
 	if _, err := own.ExecContext(ctx, `UPDATE worker_tasks SET pending = ?, updated_at = ? WHERE task_id = ?`, pending, now, taskID); err != nil {

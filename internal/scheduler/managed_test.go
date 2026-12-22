@@ -5,6 +5,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -204,6 +205,180 @@ func TestManagedSuspendOnInteraction(t *testing.T) {
 	if wr == nil || wr.EndStatus != string(workerproto.EndInterrupted) || wr.SettleState != model.WorkerSettleConcluded {
 		t.Errorf("运行记录不对：%+v", wr)
 	}
+	// 普通的「继续」不能跳过待办（FR-510；006 契约第 3 节）：返回结构化错误，任务仍是 paused，
+	// 不重启宿主。决定接口在 T507 接通。
+	_, err := f.sched.Resume(context.Background(), id)
+	var pd *PendingDecisionError
+	if !errors.As(err, &pd) || pd.WaitReason != model.WaitQuestion || !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("有待办的受管任务被「继续」应报 PendingDecisionError，实测：%v", err)
+	}
+	if got := f.task(id); got.State != model.TaskPaused {
+		t.Errorf("被拒绝的继续不应改变任务状态，实测 %s", got.State)
+	}
+	f.Drain()
+	if f.hostCount() != 2 {
+		t.Errorf("被拒绝的继续不应重启宿主：宿主启动 %d 次（提问 1 次 + 另一个任务 1 次）", f.hostCount())
+	}
+}
+
+// TestManagedResumeWithoutPending：手动暂停的受管任务没有待办时，「继续」照常放回排队并重启宿主，
+// 新一代以 resume 模式启动（恢复原回合），会话引用与上一代相同，代次加 1。
+func TestManagedResumeWithoutPending(t *testing.T) {
+	var gen2 []workerproto.Frame
+	var wantMode string
+	seen := make(chan struct{})
+	f := newManagedRaw(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			st := startOf(t, h)
+			if st.Mode == workerproto.ModeResume {
+				// 第二代：此刻 TGW 发给它的帧应只有 start 一帧（resume 不发 input，也没有 session/ack）。
+				gen2 = h.sent()
+				wantMode = st.Mode
+				close(seen)
+				return
+			}
+			handshake(t, h, fr, "sess-r")
+		case workerproto.TypeCancel:
+			// 被暂停时正在等模型：宿主来不及回终帧（由 TGW 终止）
+		}
+	})
+	task := f.submitManaged("暂停后续接")
+	id := task.ID
+	h0 := f.host(0)
+	waitHost(t, func() bool {
+		for _, fr := range h0.sent() {
+			if fr.Type == workerproto.TypeInput {
+				return true
+			}
+		}
+		return false
+	}, "宿主收到指令")
+	if _, err := f.sched.Pause(context.Background(), id); err != nil {
+		t.Fatalf("暂停失败：%v", err)
+	}
+	// 宿主在等模型、不回终帧：TGW 给它 managedCancelGrace（10 秒）收尾，到时终止整棵进程树后裁决。
+	waitHostFor(t, func() bool { return f.task(id).State == model.TaskPaused }, "暂停后进入 paused", 15*time.Second)
+	ctx := context.Background()
+	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, id)
+	if wr == nil || wr.EndReceived || wr.SettleState != model.WorkerSettleAborted || wr.StopIntent != workerproto.CancelPaused {
+		t.Fatalf("被暂停的一代应没有终帧、收尾 aborted、停止意图 paused：%+v", wr)
+	}
+	if got := f.task(id); got.SessionID == nil || *got.SessionID != "sess-r" {
+		t.Fatalf("暂停后会话标识应保留：%+v", got.SessionID)
+	}
+	// 继续：没有待办，放回排队；新一代以 resume 模式启动，带上原会话引用，TGW 不发 input。
+	if _, err := f.sched.Resume(context.Background(), id); err != nil {
+		t.Fatalf("继续失败：%v", err)
+	}
+	select {
+	case <-seen:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("第二代宿主没有收到 start；启动了 %d 个宿主", f.hostCount())
+	}
+	if wantMode != workerproto.ModeResume {
+		t.Fatalf("第二代的 start 应为 resume 模式，实测 %q", wantMode)
+	}
+	if len(gen2) != 1 || gen2[0].Generation != 2 {
+		t.Errorf("resume 模式在宿主就绪之前只应发 start（第 2 代），实测 %d 帧：%v 代次 %d", len(gen2), frameTypes(gen2), firstGeneration(gen2))
+	}
+	for _, fr := range gen2 {
+		if fr.Type == workerproto.TypeInput {
+			t.Errorf("resume 模式不应发 input")
+		}
+	}
+	if st := startOf(t, f.host(1)); st.Mode != workerproto.ModeResume || st.SessionID != "sess-r" {
+		t.Errorf("第二代的 start 应为 resume 模式、带原会话 sess-r：%+v", st)
+	}
+}
+
+// firstGeneration 返回第一帧的代次，没有帧时返回 0。
+// TestManagedEndpointChanged（FR-512）：会话是在一个网关地址上创建的；重启后监听地址变了，
+// 这时「继续」不能拿旧会话去续接（引擎会拒绝换地址续接）。任务停在待核对，事件里写明新旧地址，
+// 宿主不被启动。
+func TestManagedEndpointChanged(t *testing.T) {
+	f := newManagedRaw(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			handshake(t, h, fr, "sess-e")
+		case workerproto.TypeCancel:
+			// 不回应：等 TGW 终止
+		}
+	})
+	task := f.submitManaged("换端口")
+	id := task.ID
+	h0 := f.host(0)
+	waitHost(t, func() bool {
+		for _, fr := range h0.sent() {
+			if fr.Type == workerproto.TypeInput {
+				return true
+			}
+		}
+		return false
+	}, "宿主收到指令")
+	if _, err := f.sched.Pause(context.Background(), id); err != nil {
+		t.Fatalf("暂停失败：%v", err)
+	}
+	waitHostFor(t, func() bool { return f.task(id).State == model.TaskPaused }, "暂停后进入 paused", 15*time.Second)
+	ctx := context.Background()
+	wt, _ := f.st.WorkerTaskTx(ctx, nil, id)
+	b, _ := f.st.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound)
+	if b == nil || b.SessionID != "sess-e" || b.BaseURL != "http://127.0.0.1:8787/v1" {
+		t.Fatalf("绑定里应记下会话与创建它时的网关地址：%+v", b)
+	}
+	// 重启，监听地址换了端口。
+	const moved = "http://127.0.0.1:8799"
+	f.restartAt(moved)
+	if _, err := f.sched.Resume(context.Background(), id); err != nil {
+		t.Fatalf("继续失败：%v", err)
+	}
+	// 任务此刻就是 paused：要等的是「它被放回排队之后又被裁决停下」，所以等那一条待核对的事件。
+	const why = "待核对：网关接入地址已从"
+	waitHostFor(t, func() bool { return f.hasEvent(id, model.TaskPaused, why) }, "停在待核对", 10*time.Second)
+	if got := f.task(id); got.State != model.TaskPaused {
+		t.Errorf("地址变化后任务应停在 paused，实测 %s", got.State)
+	}
+	// 原因写进任务事件：使用者从事件里看到新旧两个地址。
+	var noted string
+	for _, e := range f.events(id) {
+		if e.ToState == model.TaskPaused && strings.Contains(e.Reason, why) {
+			noted = e.Reason
+		}
+	}
+	if !strings.Contains(noted, "127.0.0.1:8787/v1") || !strings.Contains(noted, "127.0.0.1:8799/v1") {
+		t.Errorf("原因里应写明新旧接入地址，实测：%q", noted)
+	}
+	wt, _ = f.st.WorkerTaskTx(ctx, nil, id)
+	b, _ = f.st.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound)
+	if b == nil || b.WaitReason != model.WaitReconcile {
+		t.Errorf("应停在待核对：%+v", b)
+	}
+	// 任务被放回排队过（继续），然后被裁决停下：这中间不能有宿主被启动。
+	f.Drain()
+	if n := f.hostCount(); n != 1 {
+		t.Errorf("地址变了不应启动宿主续接，实测共启动 %d 个", n)
+	}
+	// 待核对不是可以用普通「继续」越过的。
+	_, err := f.sched.Resume(context.Background(), id)
+	var pd *PendingDecisionError
+	if !errors.As(err, &pd) || pd.WaitReason != model.WaitReconcile {
+		t.Errorf("待核对的受管任务被「继续」应报 PendingDecisionError（reconcile），实测：%v", err)
+	}
+}
+
+func firstGeneration(frames []workerproto.Frame) int {
+	if len(frames) == 0 {
+		return 0
+	}
+	return frames[0].Generation
+}
+
+func frameTypes(frames []workerproto.Frame) []string {
+	out := make([]string, 0, len(frames))
+	for _, f := range frames {
+		out = append(out, f.Type)
+	}
+	return out
 }
 
 // handshake 让宿主按契约第 8.2 节回应 start：回 ready；新建模式再回 session（续接与续作跳过 session/ack）。
