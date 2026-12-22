@@ -122,7 +122,7 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 不修改已发布迁移。表、主键、唯一性、消费顺序、检查点和保留规则以[数据模型](data-model.md)为准。主库只存 TGW 业务事实和必要引用。迁移按下列拆分，每份只放已经确定且不会再变的部分：
 
 - `010_openworker_kind.sql`：扩展 `agent_profiles.kind` 的 CHECK，并给 `task_drafts` 加可空的执行策略列。T504 交付。
-- `010_openworker_tables.sql`（名称以 T505 实施时为准）：数据模型第 1 节的 `worker_*` 表。它们的列设计取决于 T505 至 T507 的受管进程协议与工具授权细节，在那之前不定列，避免写出一份以后必须改的已发布迁移。
+- `011_worker_tables.sql`（T505 实施时定的名字）：数据模型第 1 节里与受管进程、会话、事件、轮次有关的五张表——`worker_tasks`、`worker_bindings`、`worker_runs`、`worker_submissions`、`worker_events`。`worker_interactions`、`worker_actions`、`worker_reservations`、`worker_decisions`、`worker_effects` 的列取决于 T506 起的工具与授权细节，在各自任务里另加迁移，不回头改这一份。编号取 011 是因为 v0.3 合并进来的 `009_member_runtime.sql` 占了 009，`010_openworker_kind.sql` 是 T504 的那一份（见 tasks.md 的「编号顺延」）。
 
 - `agent_profiles.kind` 需扩展 CHECK。**不要按 SQLite 重建表流程（建新表、搬数据、DROP、RENAME）做**：它是被引用方（`agent_tiers` 级联删除，`projects`、`task_drafts` 置空）。2026-12-20 用 TGW 同一驱动（modernc.org/sqlite 3.54.1）实测，在外键开启的单个事务里 DROP 被引用的父表**不报错**，但会把它当成删除了全部行，触发全部级联动作：`agent_tiers` 三行全部消失、两个引用被置空，提交后 `foreign_key_check` 零违规。迁移 007 的重建可用，只因为 `group_members` 是子表、没有被谁引用。
 - 也不要在事务外关外键来绕开：现有迁移器经连接池执行 SQL（`store.go` 设 4 条连接），`PRAGMA foreign_keys` 只作用于拿到的那条连接，随后的迁移事务可能落在另一条仍开着外键的连接上。

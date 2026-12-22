@@ -26,6 +26,20 @@ func TestMigration004UpgradesFromV01(t *testing.T) {
 	}
 	ctx := context.Background()
 	db := s.DB()
+	// v0.4 的 worker_* 表（迁移 011）引用 task_runs 与 tasks：还原到 v0.1 之前先删它们，否则
+	// 外键开启时 DROP 被引用的父表会触发级联、留下半残的结构（见 006 plan.md 第 5 节的实测）。
+	for _, stmt := range []string{
+		"DROP TABLE worker_events",
+		"DROP TABLE worker_submissions",
+		"DROP TABLE worker_runs",
+		"DROP TABLE worker_bindings",
+		"DROP TABLE worker_tasks",
+		"DELETE FROM schema_migrations WHERE version = '011_worker_tables'",
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("还原到升级前的结构失败（%s）：%v", stmt, err)
+		}
+	}
 	for _, stmt := range []string{
 		"DROP TABLE task_events",
 		"DROP TABLE task_runs",

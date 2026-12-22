@@ -59,3 +59,18 @@
 - 升级后 `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规。
 
 `worker_*` 表的迁移在 T505 起的各自任务里按同一格式补充断言。
+
+`011_worker_tables.sql`（T505，2026-12-21）的逐项断言，由 [store.TestMigration011WorkerTables](../../internal/store/migrate011_test.go) 承担，升级路径（先迁移到 010 再到 011）由 [store.TestMigration010WidensAgentKind](../../internal/store/migrate010_test.go) 与 `TestMigration004UpgradesFromV01` 覆盖：
+
+| 断言 | 结果 |
+| --- | --- |
+| 代次跨启动递增：`StartWorkerRunTx` 首次返回 `1/1`，第二次返回 2；绑定与运行记录随之建立 | 通过 |
+| `worker_runs` 的 `(task_id, generation)` 唯一、`run_id` 引用 `task_runs` | 通过（同代第二条被 UNIQUE 拒绝；`run_id` 不存在被外键拒绝） |
+| `worker_bindings` 的主键 `(task_id, execution_round)`；`has_session` 只能 0/1 | 通过 |
+| `worker_runs` 的 `end_status` 与 `settle_state` 的 CHECK | 通过（非法取值被拒） |
+| 事件序号由 store 分配且单调（首条为 1）；未登记的 `kind` 被拒 | 通过 |
+| 提交号的主键 `(scope_id, session_id, submission_id)`；`ON CONFLICT` 更新状态与 turnId | 通过 |
+| 删除任务时五张表级联删除 | 通过 |
+| `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 通过 |
+| `FinishWorkerRunTx` 只在 `pending` 状态下生效一次（以第一次为准） | 通过 |
+| `UpdateWorkerRunTx` 的合并语义；记录不存在报 `ErrWorkerConflict` | 通过 |
