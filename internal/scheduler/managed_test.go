@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"tgw/internal/model"
+	"tgw/internal/store"
+	"tgw/internal/taskexec"
 	"tgw/internal/workerproto"
 )
 
@@ -851,6 +853,64 @@ func TestManagedFailBeforeInput(t *testing.T) {
 	}
 	if f.hostCount() != 2 {
 		t.Errorf("应启动两次（一次自动重试），实测 %d", f.hostCount())
+	}
+}
+
+// TestManagedStderrMaskedBeforeSettle：进程回收时立刻落库的诊断已经是脱敏的。
+//
+// persistRun 在 serve 结束时写一次进程事实（TGW 在裁决之前被杀也不丢）；收尾事务随后再写一次。
+// 两个写入点各自都要脱敏：只靠收尾那一次的话，TGW 恰好在两步之间被杀，库里就会留下 Key 明文
+// （FR-137 在崩溃窗口下的缺口）。这条用例直接调 persistRun，不等收尾，断言刚写进去的值。
+func TestManagedStderrMaskedBeforeSettle(t *testing.T) {
+	const key = "sk-tgw-0123456789abcdef0123456789abcdef01234567" // 40 位十六进制，与 TGW 签发的格式相同
+	f := newManaged(t, nil)
+	// 这条用例只测 persistRun 这一个写入点：不需要调度，先停掉调度器，免得它把任务拿去启动宿主。
+	if err := f.sched.Close(); err != nil {
+		t.Fatalf("关闭调度器失败：%v", err)
+	}
+	ctx := context.Background()
+	agentID := f.agentID
+	task, err := f.st.CreateTask(ctx, &store.TaskInput{
+		Cwd: f.workdir(), AgentID: &agentID, UserPrompt: "回收时脱敏", FullPrompt: "full:回收时脱敏",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := task.ID
+	// 不启动宿主：手工构造一代已回收的进程记录，诊断里带 Key 明文。
+	if _, _, err := f.st.StartWorkerRunTx(ctx, nil, id, workerproto.ModeNew); err != nil {
+		t.Fatal(err)
+	}
+	run, err := f.st.StartRunTx(ctx, nil, id, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.CreateWorkerRunTx(ctx, nil, &model.WorkerRun{
+		RunID: run.RunID, TaskID: id, ExecutionRound: 1, Generation: 1, Mode: workerproto.ModeNew,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := newFakeHost(taskexec.PipeSpec{})
+	h.stderr = "warn: provider rejected key " + key + "\n"
+	m := newManagedRun(id, run.RunID, 1, 1, workerproto.ModeNew, scopeIDForTask(id), f.dir)
+	m.proc, m.tracker = h, workerproto.NewTracker()
+	code := 3
+	m.exitCode = &code
+	m.persistRun(f.sched, nil)
+
+	wr, err := f.st.GetWorkerRunTx(ctx, nil, run.RunID)
+	if err != nil || wr == nil {
+		t.Fatalf("读运行记录失败：%+v %v", wr, err)
+	}
+	if wr.StderrTail != "warn: provider rejected key "+model.MaskKeyInText(key)+"\n" {
+		t.Errorf("进程回收时落库的诊断应已脱敏，实测 %q", wr.StderrTail)
+	}
+	if strings.Contains(wr.StderrTail, key) {
+		t.Error("收尾之前库里就有 Key 明文：TGW 在两步之间被杀会把它留在运行记录里")
+	}
+	// 这一次写入的是进程事实，不是收尾结论：收尾状态仍是 pending。
+	if wr.SettleState != model.WorkerSettlePending || wr.ExitCode == nil || *wr.ExitCode != 3 {
+		t.Errorf("persistRun 只写进程事实（退出码已记、收尾仍待裁决）：%+v", wr)
 	}
 }
 

@@ -235,7 +235,6 @@ func (p *pipeProc) CloseStdin() {
 func (p *pipeProc) drainStderr() {
 	br := bufio.NewReaderSize(p.stderrReader, 16*1024)
 	var kept int
-	overflow := false
 	for {
 		var line []byte
 		truncated := false
@@ -255,12 +254,12 @@ func (p *pipeProc) drainStderr() {
 			}
 			if err == io.EOF {
 				if len(line) == 0 {
-					p.finishStderr(kept, overflow)
+					p.finishStderr(kept)
 					return
 				}
 				break // 没有换行的最后一行
 			}
-			p.finishStderr(kept, overflow)
+			p.finishStderr(kept)
 			return
 		}
 		if p.tail != nil {
@@ -271,16 +270,14 @@ func (p *pipeProc) drainStderr() {
 			}
 			n := p.tail.Add(text)
 			kept += n
-			if kept > p.tail.Limit() {
-				overflow = true
-			}
 		}
 	}
 }
 
-// finishStderr 在标准错误读完后记一条溢出标记（有缓冲且确实溢出时）。
-func (p *pipeProc) finishStderr(kept int, overflow bool) {
-	if p.tail != nil && (overflow || kept > p.tail.Limit()) {
+// finishStderr 在标准错误读完后，累计写入量超过保留上限时记一条溢出标记。
+// 判据只有这一个：缓冲保留的是末尾，`kept` 是写过的总量，两者之差就是被丢掉的部分。
+func (p *pipeProc) finishStderr(kept int) {
+	if p.tail != nil && kept > p.tail.Limit() {
 		p.tail.Add("[诊断溢出：后续标准错误已丢弃]")
 	}
 }
