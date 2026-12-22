@@ -425,6 +425,21 @@ func (s *Store) UpsertWorkerSubmissionTx(ctx context.Context, tx *sql.Tx, sub *m
 	return finish(nil)
 }
 
+// GetWorkerSubmission 按主键取一个提交号（不存在返回 nil, nil）。
+func (s *Store) GetWorkerSubmission(ctx context.Context, tx *sql.Tx, scopeID, sessionID, submissionID string) (*model.WorkerSubmission, error) {
+	q := s.queryer(tx)
+	sub := &model.WorkerSubmission{}
+	err := q.QueryRowContext(ctx,
+		`SELECT scope_id, session_id, submission_id, task_id, execution_round, state, turn_id, created_at, updated_at
+		   FROM worker_submissions WHERE scope_id = ? AND session_id = ? AND submission_id = ?`,
+		scopeID, sessionID, submissionID).
+		Scan(&sub.ScopeID, &sub.SessionID, &sub.SubmissionID, &sub.TaskID, &sub.ExecutionRound, &sub.State, &sub.TurnID, &sub.CreatedAt, &sub.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return sub, err
+}
+
 // AppendWorkerEventTx 追加一条任务级事件：last_seq 加 1 并在同一事务里写 worker_events 行。
 // 返回新事件的序号。kind 必须是登记过的种类。
 func (s *Store) AppendWorkerEventTx(ctx context.Context, tx *sql.Tx, ev *model.WorkerEvent) (int64, error) {

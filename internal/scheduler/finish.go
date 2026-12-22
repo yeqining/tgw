@@ -19,6 +19,11 @@ func (s *Scheduler) finish(taskID int64) {
 	if rt == nil || rt.exited {
 		return
 	}
+	if rt.managed != nil {
+		// 受管执行（OpenWorker）：裁决只看终帧、退出码与停止原因，没有输出流解析器（managed_finish.go）
+		s.finishManaged(rt)
+		return
+	}
 	rt.exited = true
 	delete(s.running, taskID)
 	// 进程已退出：它的运行目录不再算「执行中」，.tmp 清理不必再跳过它。
@@ -97,6 +102,8 @@ type finishExtra struct {
 	stopped bool
 	// runDir 是这次执行的运行目录；空串表示没有建（兼容模式或创建失败）。
 	runDir string
+	// managed 非空表示这是受管执行（OpenWorker）的一次收尾：worker_* 的收尾记录与任务迁移在同一个事务里写。
+	managed *managedSettle
 }
 
 // conclude 按判定结果迁移任务并写完执行记录。无论进程有没有起来都走这里。
@@ -183,6 +190,11 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 			evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID)
 			if e != nil {
 				return e
+			}
+		}
+		if ex.managed != nil {
+			if err := s.settleWorkerTx(ctx, tx, t.ID, run.RunID, ex.managed); err != nil {
+				return err
 			}
 		}
 		return s.writeSessionTx(ctx, tx, t, run, ex)

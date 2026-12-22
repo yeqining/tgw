@@ -344,6 +344,9 @@ func (s *Scheduler) launch(t *model.Task, agentID int64) error {
 	if err != nil {
 		return err
 	}
+	if prof.Kind == model.KindOpenWorker {
+		return s.launchManaged(t, prof)
+	}
 	ad, ok := s.pickAdapter(prof.Kind)
 	if !ok {
 		return ErrNoAgent

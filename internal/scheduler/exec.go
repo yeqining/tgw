@@ -64,8 +64,7 @@ func (s *Scheduler) checkTimeouts() {
 	now := s.clock.Now()
 	for _, rt := range s.running {
 		if rt.deadline != nil && now >= *rt.deadline && rt.stop == "" {
-			rt.stop = stopTimeout
-			rt.proc.Terminate()
+			s.requestStop(rt, stopTimeout)
 		}
 	}
 }
@@ -75,8 +74,7 @@ func (s *Scheduler) checkTimeouts() {
 func (s *Scheduler) beginShutdown() {
 	s.shuttingDown = true
 	for _, rt := range s.running {
-		rt.stop = stopShutdown
-		rt.proc.Terminate()
+		s.requestStop(rt, stopShutdown)
 	}
 	s.maybeFinishShutdown()
 }

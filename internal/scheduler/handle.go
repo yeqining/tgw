@@ -31,6 +31,8 @@ func (s *Scheduler) handle(ev event) {
 		s.recordSession(ev.taskID, ev.arg.(string))
 	case evExited:
 		s.finish(ev.taskID)
+	case evManagedDone:
+		s.finish(ev.taskID)
 	case evShutdown:
 		// 正常关闭：终止全部执行，running 清空后循环退出（见 beginShutdown / maybeFinishShutdown）
 		s.beginShutdown()
@@ -67,8 +69,7 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 			return nil, stateErr(cur, "取消")
 		}
 		if rt != nil {
-			rt.stop = stopCancel
-			rt.proc.Terminate()
+			s.requestStop(rt, stopCancel)
 			return s.store.GetTask(ctx, id)
 		}
 		return s.transition(id, model.TaskCancelled, "使用者取消")
@@ -81,8 +82,7 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 		case model.TaskQueued, model.TaskWaitingQuota, model.TaskYielding:
 			return s.transition(id, model.TaskPaused, "使用者暂停")
 		case model.TaskRunning:
-			rt.stop = stopPause
-			rt.proc.Terminate()
+			s.requestStop(rt, stopPause)
 			return s.store.GetTask(ctx, id)
 		}
 		return nil, stateErr(cur, "暂停")
@@ -131,8 +131,7 @@ func (s *Scheduler) pauseAgent(agentID int64) error {
 		if rt.task.AgentID == nil || *rt.task.AgentID != agentID {
 			continue
 		}
-		rt.stop = stopPause
-		rt.proc.Terminate()
+		s.requestStop(rt, stopPause)
 	}
 	return nil
 }

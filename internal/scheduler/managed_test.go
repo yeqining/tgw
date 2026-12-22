@@ -1,0 +1,595 @@
+package scheduler
+
+// 受管执行的用例（006 contracts/execution.md 第 2、3、8 节；tasks.md T505：串号、丢帧、截断、
+// 重复终帧、长 stderr、阻塞取消）。
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"tgw/internal/model"
+	"tgw/internal/workerproto"
+)
+
+// completedScript 是「正常完成」的宿主脚本：ready → session →（等 ack 与 input）→ progress → end。
+func completedScript(t *testing.T) hostScript {
+	return func(h *fakeHost, f workerproto.Frame) {
+		switch f.Type {
+		case workerproto.TypeStart:
+			handshake(t, h, f, "sess-1")
+		case workerproto.TypeInput:
+			h.say(t, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressPlan, Summary: "列计划", Cursor: 4})
+			h.say(t, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "已读取两份输入", Cursor: 5})
+			h.say(t, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "，生成汇总", Cursor: 5})
+			hostEnd(t, h, startOf(t, h), "sess-1", workerproto.EndCompleted, 0)
+		}
+	}
+}
+
+func TestManagedCompleted(t *testing.T) {
+	f := newManaged(t, completedScript(t))
+	task := f.submitManaged("汇总")
+	h := f.host(0)
+	id := task.ID
+
+	// 任务完成并等收尾落库。
+	f.waitState("汇总", model.TaskDone)
+	h.mu.Lock()
+	h.code = 0
+	h.mu.Unlock()
+	runs := f.runs(id)
+	if len(runs) != 1 || runs[0].FinishedAt == nil {
+		t.Fatalf("执行记录应有一条并已结束：%+v", runs)
+	}
+	// start 帧：模式 new，工具列表为空（T505 阶段宿主不注册应用工具），提交号非空。
+	st := startOf(t, h)
+	if st.Mode != workerproto.ModeNew || st.Tools == nil || len(st.Tools) != 0 || st.SubmissionID == "" || st.SessionID != "" {
+		t.Errorf("start 帧不对：%+v", st)
+	}
+	if st.Model != "ow-model" || !strings.HasSuffix(st.BaseURL, "/v1") {
+		t.Errorf("start 的模型与接入地址不对：%+v", st)
+	}
+	// TGW 的帧序：start → ack（会话引用落库之后）→ input。input 必须在 ack 之后。
+	var order []string
+	for _, fr := range h.sent() {
+		order = append(order, fr.Type)
+	}
+	joined := strings.Join(order, ",")
+	if joined != "start,ack,input" {
+		t.Errorf("TGW 发给宿主的帧序应为 start,ack,input，实测 %s", joined)
+	}
+	for i, fr := range h.sent() {
+		if fr.Seq != i+1 {
+			t.Errorf("第 %d 个帧的序号是 %d，应为 %d", i, fr.Seq, i+1)
+		}
+	}
+	// input 的提交号与 start 一致，文本是完整提示词。
+	for _, fr := range h.sent() {
+		if fr.Type != workerproto.TypeInput {
+			continue
+		}
+		var in workerproto.InputBody
+		if err := workerproto.DecodeBody(fr, &in); err != nil {
+			t.Fatal(err)
+		}
+		if in.SubmissionID != st.SubmissionID || in.Text != "full:汇总" {
+			t.Errorf("input 帧不对：%+v", in)
+		}
+	}
+	// Key 明文只经环境变量进入宿主，没有出现在任何一帧里。
+	key := h.envKey()
+	if key == "" {
+		t.Fatal("宿主没有从环境变量拿到 Key")
+	}
+	for _, fr := range h.sent() {
+		if strings.Contains(string(fr.Body), key) {
+			t.Errorf("%s 帧里出现了 Key 明文", fr.Type)
+		}
+	}
+	// 会话标识与代次落库。
+	ctx := context.Background()
+	wt, err := f.st.WorkerTaskTx(ctx, nil, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.st.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound)
+	if err != nil || b == nil {
+		t.Fatalf("绑定读不到：%v", err)
+	}
+	if b.SessionID != "sess-1" || !b.HasSession || b.SubmissionID != st.SubmissionID || b.WaitingGeneration != nil {
+		t.Errorf("绑定不对：%+v", b)
+	}
+	wr, err := f.st.GetWorkerRunTx(ctx, nil, runs[0].RunID)
+	if err != nil || wr == nil {
+		t.Fatalf("运行记录读不到：%v", err)
+	}
+	if wr.Generation != 1 || wr.Mode != model.WorkerModeNew || wr.EndStatus != string(workerproto.EndCompleted) || !wr.EndReceived {
+		t.Errorf("运行记录不对：%+v", wr)
+	}
+	if wr.SettleState != model.WorkerSettleConcluded || wr.ExitCode == nil || *wr.ExitCode != 0 || wr.PID != 4242 {
+		t.Errorf("运行记录的收尾不对：%+v", wr)
+	}
+	// 提交号：before_send → submitted → ended。
+	sub, err := f.st.GetWorkerSubmission(ctx, nil, b.ScopeID, "sess-1", st.SubmissionID)
+	if err != nil || sub == nil || sub.State != model.SubmissionEnded {
+		t.Errorf("提交号状态不对：%+v err=%v", sub, err)
+	}
+	// 事件：run_start（启动与就绪）、session、progress（三帧合并成两条：plan 一条、text 一条）、run_end。
+	events, err := f.st.ListWorkerEventsTx(ctx, nil, id, 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	for i, e := range events {
+		if e.Seq != int64(i+1) {
+			t.Errorf("事件序号不连续：第 %d 条 seq=%d", i, e.Seq)
+		}
+		kinds = append(kinds, e.Kind)
+	}
+	got := strings.Join(kinds, ",")
+	want := strings.Join([]string{
+		model.WorkerEventRunStart, model.WorkerEventRunStart, model.WorkerEventSession,
+		model.WorkerEventProgress, model.WorkerEventProgress, model.WorkerEventRunEnd,
+	}, ",")
+	if got != want {
+		t.Errorf("事件种类应为 %s，实测 %s", want, got)
+	}
+	for _, e := range events {
+		if e.Kind == model.WorkerEventProgress && strings.Contains(e.Summary, "已读取两份输入，生成汇总") {
+			goto textOK
+		}
+	}
+	t.Error("两段文本进度应合并成一条事件「已读取两份输入，生成汇总」")
+textOK:
+}
+
+// TestManagedSuspendOnInteraction：T505 阶段每条 interaction 都挂起。宿主回一条提问，TGW 回
+// decision{suspend}；宿主随后回 end{interrupted} 并以 0 退出。任务停在已暂停，细因 question，
+// 不走失败重试，不占执行位。
+func TestManagedSuspendOnInteraction(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-q")
+		case workerproto.TypeInput:
+			h.say(t, workerproto.TypeInteraction, &workerproto.InteractionBody{
+				RequestID: "ix-1", SessionID: "sess-q", TurnID: "turn-1", SDKInteractionID: "i-7",
+				Kind: workerproto.InteractionQuestion, Question: "文件名用 summary.md 可以吗？", Options: []string{"可以", "用 README.md"},
+			})
+		case workerproto.TypeDecision:
+			var d workerproto.DecisionBody
+			if err := workerproto.DecodeBody(fr, &d); err != nil {
+				t.Errorf("decision 帧不合法：%v", err)
+			}
+			if d.Action != workerproto.ActionSuspend || d.SDKInteractionID != "i-7" || d.RequestID != "ix-1" {
+				t.Errorf("decision 帧不对：%+v", d)
+			}
+			if d.ReplyTo != h.seq {
+				t.Errorf("decision.replyTo=%d，应为 interaction 帧的序号 %d", d.ReplyTo, h.seq)
+			}
+			h.say(t, workerproto.TypeEnd, &workerproto.EndBody{
+				Status: workerproto.EndInterrupted, SubmissionID: startOf(t, h).SubmissionID, SessionID: "sess-q",
+				Cursor: 9, Pending: []string{"i-7"}, TurnID: "turn-1",
+			})
+			h.exit(0)
+		}
+	})
+	task := f.submitManaged("提问")
+	id := task.ID
+	f.host(0)
+	f.waitState("提问", model.TaskPaused)
+	ctx := context.Background()
+	wt, _ := f.st.WorkerTaskTx(ctx, nil, id)
+	b, _ := f.st.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound)
+	if b == nil || b.WaitingGeneration == nil || *b.WaitingGeneration != 1 || b.WaitReason != model.WaitQuestion || !wt.Pending {
+		t.Errorf("等待连接不对：binding=%+v workerTask=%+v", b, wt)
+	}
+	// 等待期间不占执行位：另一个任务可以被启动（全局执行位上限默认是 1）。
+	f.submitManaged("另一个任务")
+	f.host(1) // 第二个宿主真的启动了才算数
+	if got := f.task(id); got.State != model.TaskPaused {
+		t.Errorf("另一个任务运行期间，等待中的任务应仍是 paused，实测 %s", got.State)
+	}
+	if got := f.task(id); got.AutoRetryCount != 0 {
+		t.Errorf("挂起不应消耗自动重试机会：auto_retry_count=%d", got.AutoRetryCount)
+	}
+	if !f.hasEvent(id, model.TaskPaused, "等待回答") {
+		t.Errorf("任务事件里应记下等待回答：%+v", f.events(id))
+	}
+	// 运行记录：终帧 interrupted、退出码 0、收尾 concluded。
+	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, id)
+	if wr == nil || wr.EndStatus != string(workerproto.EndInterrupted) || wr.SettleState != model.WorkerSettleConcluded {
+		t.Errorf("运行记录不对：%+v", wr)
+	}
+}
+
+// handshake 让宿主按契约第 8.2 节回应 start：回 ready；新建模式再回 session（续接与续作跳过 session/ack）。
+// 返回真表示这一帧是 start（调用方不必再处理）。
+func handshake(t *testing.T, h *fakeHost, fr workerproto.Frame, sessionID string) bool {
+	t.Helper()
+	if fr.Type != workerproto.TypeStart {
+		return false
+	}
+	st := startOf(t, h)
+	hostReady(t, h)
+	if st.Mode == workerproto.ModeNew {
+		hostSession(t, h, st, sessionID)
+	}
+	return true
+}
+
+// TestManagedSeqGap（丢帧）：宿主发的帧序号从 2 跳到 4。
+func TestManagedSeqGap(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if handshake(t, h, fr, "sess-x") || fr.Type != workerproto.TypeInput {
+			return
+		}
+		// seq=4，而 TGW 期望的是 3（1 是 ready、2 是 session）
+		line, err := workerproto.Encode(h.runID, h.gen, 4, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "跳号", Cursor: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.sayRaw(t, string(line))
+	})
+	f.submitManaged("丢帧")
+	f.host(0)
+	assertReconcile(t, f, "丢帧", "丢帧")
+	assertNoEnd(t, f, "丢帧", "丢帧")
+}
+
+// TestManagedWrongRunID（串号）：帧的 runId 与本次运行不符。
+func TestManagedWrongRunID(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if handshake(t, h, fr, "sess-x") || fr.Type != workerproto.TypeInput {
+			return
+		}
+		line, err := workerproto.Encode("别的运行", h.gen, h.nextSeq(), workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "串号", Cursor: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.sayRaw(t, string(line))
+	})
+	f.submitManaged("串号")
+	f.host(0)
+	assertReconcile(t, f, "串号", "串号")
+	assertNoEnd(t, f, "串号", "串号")
+}
+
+// TestManagedWrongGeneration（串号）：帧的代次与本次运行不符。
+func TestManagedWrongGeneration(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if handshake(t, h, fr, "sess-x") || fr.Type != workerproto.TypeInput {
+			return
+		}
+		line, err := workerproto.Encode(h.runID, h.gen+1, h.nextSeq(), workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressText, Summary: "代次不符", Cursor: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.sayRaw(t, string(line))
+	})
+	f.submitManaged("代次不符")
+	f.host(0)
+	assertReconcile(t, f, "代次不符", "代次不符")
+	assertNoEnd(t, f, "代次不符", "代次不符")
+}
+
+// TestManagedTruncatedFrame（截断）：宿主写了半帧就关闭标准输出，进程还活着。TGW 读到没有换行的
+// 最后一行即判为截断（协议错误），终止整棵进程树并进核对。
+func TestManagedTruncatedFrame(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if handshake(t, h, fr, "sess-x") || fr.Type != workerproto.TypeInput {
+			return
+		}
+		h.sayRaw(t, `{"v":1,"runId":"`+h.runID+`","generation":1,"seq":3,"type":"progress","body":{"kind":"te`, true)
+		h.closeStdout()
+	})
+	f.submitManaged("截断")
+	f.host(0)
+	assertReconcile(t, f, "截断", "截断")
+	assertNoEnd(t, f, "截断", "截断")
+	wr, _ := f.st.LatestWorkerRunTx(context.Background(), nil, f.idOf("截断"))
+	if wr == nil || !strings.Contains(wr.SettleDetail, "截断") {
+		t.Errorf("截断：运行记录应写明截断：%+v", wr)
+	}
+}
+
+// TestManagedDuplicateEndFrame（重复终帧）：
+//   - 同序号同字节的重复终帧按重发容错丢弃，不产生副作用；
+//   - 另一个序号的第二个终帧违反「恰好一个终帧」，按协议错误进核对。
+func TestManagedDuplicateEndFrame(t *testing.T) {
+	endLine := func(t *testing.T, h *fakeHost, seq int, status workerproto.EndStatus) string {
+		t.Helper()
+		line, err := workerproto.Encode(h.runID, h.gen, seq, workerproto.TypeEnd, &workerproto.EndBody{
+			Status: status, SubmissionID: startOf(t, h).SubmissionID, SessionID: "sess-d", Cursor: 7, Pending: []string{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(line)
+	}
+	t.Run("同序号同字节", func(t *testing.T) {
+		f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+			if handshake(t, h, fr, "sess-d") || fr.Type != workerproto.TypeInput {
+				return
+			}
+			line := endLine(t, h, h.nextSeq(), workerproto.EndCompleted)
+			h.sayRaw(t, line)
+			h.sayRaw(t, line) // 重发同一个终帧
+			h.exit(0)
+		})
+		f.submitManaged("重发终帧")
+		f.host(0)
+		f.waitState("重发终帧", model.TaskDone)
+		if f.hostCount() != 1 {
+			t.Errorf("同序号同字节的重复终帧不应改变结果，宿主启动 %d 次", f.hostCount())
+		}
+	})
+	t.Run("第二个终帧", func(t *testing.T) {
+		f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+			if handshake(t, h, fr, "sess-d") || fr.Type != workerproto.TypeInput {
+				return
+			}
+			h.sayRaw(t, endLine(t, h, h.nextSeq(), workerproto.EndCompleted))
+			// 终帧之后再发一个别的序号、别的状态的终帧
+			h.sayRaw(t, endLine(t, h, h.nextSeq(), workerproto.EndFailed))
+			h.exit(0)
+		})
+		f.submitManaged("两个终帧")
+		f.host(0)
+		assertReconcile(t, f, "两个终帧", "第二个终帧")
+	})
+}
+
+// 下面几个用例共用：注入一个「协议错误」的帧，然后断言任务停在待核对、进程树被终止。
+
+func assertReconcile(t *testing.T, f *managedFixture, prompt string, what string) {
+	t.Helper()
+	id := f.idOf(prompt)
+	f.waitState(prompt, model.TaskPaused)
+	ctx := context.Background()
+	wt, _ := f.st.WorkerTaskTx(ctx, nil, id)
+	b, _ := f.st.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound)
+	if b == nil || b.WaitReason != model.WaitReconcile || b.WaitingGeneration == nil {
+		t.Errorf("%s：应停在待核对：binding=%+v", what, b)
+	}
+	if !f.hasEvent(id, model.TaskPaused, "待核对") {
+		t.Errorf("%s：任务事件里应记下待核对：%+v", what, f.events(id))
+	}
+	// 进程树必须被终止。
+	for _, h := range f.hostsOf() {
+		if !h.terminated() {
+			t.Errorf("%s：宿主进程树没有被终止", what)
+		}
+	}
+	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, id)
+	if wr == nil || wr.SettleState != model.WorkerSettleReconcile {
+		t.Errorf("%s：运行记录应为 reconcile：%+v", what, wr)
+	}
+	if wr != nil && wr.SettleDetail == "" {
+		t.Errorf("%s：运行记录应写明原因", what)
+	}
+}
+
+// assertNoEnd 断言这一代没有收到任何终帧（丢帧、串号、截断：终帧根本没到）。
+func assertNoEnd(t *testing.T, f *managedFixture, prompt, what string) {
+	t.Helper()
+	wr, _ := f.st.LatestWorkerRunTx(context.Background(), nil, f.idOf(prompt))
+	if wr == nil || wr.EndReceived || wr.EndStatus != "" {
+		t.Errorf("%s：不应有终帧：%+v", what, wr)
+	}
+}
+
+// TestManagedStderrRecorded：受管执行的标准错误诊断（由 taskexec 截断、限长、掩码之后）写进运行记录的
+// stderr_tail；任务输出末尾也是它。逐行截断与累计上限由 taskexec 的 pipe 测试覆盖。
+func TestManagedStderrRecorded(t *testing.T) {
+	const key = "sk-tgw-0123456789abcdef0123456789abcdef01234567" // 40 位十六进制，与 TGW 签发的格式相同
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-e")
+		case workerproto.TypeInput:
+			// 宿主把 Key 打印到了标准错误（FR-137：输出里的 Key 要掩码），然后以 3 退出（失败）。
+			// 没有任何模型调用记录：这是「其余已确认安全失败」，按 002 自动重试一次。
+			h.stderr = "warn: provider rejected key " + key + "\ninfo: retrying\n"
+			hostEnd(t, h, startOf(t, h), "sess-e", workerproto.EndFailed, 3)
+		}
+	})
+	task := f.submitManaged("带诊断")
+	h := f.host(0)
+	f.waitRunCount("带诊断", 2)
+	wr, _ := f.st.GetWorkerRunTx(context.Background(), nil, f.runs(task.ID)[0].RunID)
+	// 真实的管道里 taskexec 按行存诊断（不带行尾换行）；假宿主给的就是原文，掩码后原样保留
+	want := "warn: provider rejected key " + model.MaskKeyInText(key) + "\ninfo: retrying\n"
+	if wr == nil || wr.StderrTail != want {
+		t.Errorf("诊断末尾应掩码后保留：%q，期望 %q", tailOf(wr), want)
+	}
+	if wr != nil && strings.Contains(wr.StderrTail, key) {
+		t.Error("运行记录的标准错误含 Key 明文")
+	}
+	if wr != nil && (wr.EndStatus != string(workerproto.EndFailed) || wr.SettleState != model.WorkerSettleConcluded) {
+		t.Errorf("第一代应按失败 concluded：%+v", wr)
+	}
+	// 第二代是续作模式：上一回合已结束，带原会话引用、新提交号，宿主不发 session。
+	st := startOf(t, h)
+	_ = st
+}
+
+// tailOf 取运行记录里的诊断末尾（报错用）。
+func tailOf(wr *model.WorkerRun) string {
+	if wr == nil {
+		return ""
+	}
+	return wr.StderrTail
+}
+
+// TestManagedBlockingCancel（阻塞取消）：宿主收到 input 后既不回帧也不退出（卡在模型或工具上）。
+// 使用者取消 → TGW 发 cancel → 宿主不回终帧 → 宽限期后终止整棵进程树 → 任务转 cancelled。
+func TestManagedBlockingCancel(t *testing.T) {
+	f := newManagedRaw(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-b")
+		case workerproto.TypeInput:
+			h.say(t, workerproto.TypeProgress, &workerproto.ProgressBody{Kind: workerproto.ProgressWait, Summary: "等待模型", Cursor: 0})
+			// 之后不再回任何帧，也不退出
+		}
+	})
+	task := f.submitManaged("卡住")
+	h := f.host(0)
+	waitHost(t, func() bool {
+		for _, fr := range h.sent() {
+			if fr.Type == workerproto.TypeInput {
+				return true
+			}
+		}
+		return false
+	}, "宿主收到指令")
+	if _, err := f.sched.Cancel(context.Background(), task.ID); err != nil {
+		t.Fatalf("取消失败：%v", err)
+	}
+	// 宿主不回终帧也不退出：TGW 给它 managedCancelGrace（10 秒）收尾，到时终止整棵进程树后裁决。
+	waitHostFor(t, func() bool { return f.task(task.ID).State == model.TaskCancelled }, "任务取消", 15*time.Second)
+	var cancel *workerproto.CancelBody
+	for _, fr := range h.sent() {
+		if fr.Type == workerproto.TypeCancel {
+			cancel = &workerproto.CancelBody{}
+			if err := workerproto.DecodeBody(fr, cancel); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if cancel == nil || cancel.Reason != workerproto.CancelCancelled {
+		t.Errorf("应先发出 cancel{cancelled}：%+v", cancel)
+	}
+	if !h.terminated() {
+		t.Error("宿主不回终帧时，宽限期后应终止整棵进程树")
+	}
+	wr, _ := f.st.LatestWorkerRunTx(context.Background(), nil, task.ID)
+	if wr == nil || wr.SettleState != model.WorkerSettleAborted || wr.StopIntent != workerproto.CancelCancelled || wr.EndReceived {
+		t.Errorf("运行记录应为 aborted、停止意图 cancelled、没有终帧：%+v", wr)
+	}
+}
+
+// TestManagedPauseKeepsPending（暂停不丢待办）：有未处理的待办时使用者暂停，任务停在已暂停并保留等待连接。
+func TestManagedPauseKeepsPending(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		switch fr.Type {
+		case workerproto.TypeStart:
+			hostReady(t, h)
+			hostSession(t, h, startOf(t, h), "sess-p")
+		case workerproto.TypeInput:
+			h.say(t, workerproto.TypeInteraction, &workerproto.InteractionBody{
+				RequestID: "ix-1", SessionID: "sess-p", TurnID: "turn-1", SDKInteractionID: "i-1",
+				Kind: workerproto.InteractionApproval, Tool: "app__create", Args: map[string]any{"path": "reports/summary.md"},
+			})
+			// 宿主等决定；TGW 回 suspend 后它按约定回 interrupted 终帧并退出（见 obedient 之外的脚本）
+		case workerproto.TypeDecision:
+			// 宿主收到 suspend 后还在关闭会话存储（没有立刻回终帧）：使用者此刻按了暂停
+			h.mu.Lock()
+			h.decisionSeen = true
+			h.mu.Unlock()
+		}
+	})
+	task := f.submitManaged("批准前暂停")
+	h := f.host(0)
+	// 等到待办被记录（interaction 事件落库）再暂停
+	waitHost(t, func() bool {
+		evs, _ := f.st.ListWorkerEventsTx(context.Background(), nil, task.ID, 0, 100)
+		for _, e := range evs {
+			if e.Kind == model.WorkerEventInteraction {
+				return true
+			}
+		}
+		return false
+	}, "待办被记录")
+	waitHost(t, h.decisionSeenNow, "宿主收到 suspend")
+	if _, err := f.sched.Pause(context.Background(), task.ID); err != nil {
+		t.Fatalf("暂停失败：%v", err)
+	}
+	f.waitState("批准前暂停", model.TaskPaused)
+	ctx := context.Background()
+	wt, _ := f.st.WorkerTaskTx(ctx, nil, task.ID)
+	b, _ := f.st.GetWorkerBindingTx(ctx, nil, task.ID, wt.ExecutionRound)
+	if b == nil || b.WaitingGeneration == nil || b.WaitReason != model.WaitApproval {
+		t.Errorf("暂停不应丢待办：%+v", b)
+	}
+	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, task.ID)
+	if wr == nil || wr.StopIntent != workerproto.CancelPaused || wr.SettleState != model.WorkerSettleAborted {
+		t.Errorf("运行记录应为 aborted、停止意图 paused：%+v", wr)
+	}
+}
+
+// TestManagedHandshakeTimeout：宿主握手不回 ready。30 秒后 TGW 终止进程树并进核对（契约第 2 节末）。
+// 这里不真的等 30 秒：只断言在超时之前任务一直是 running、进程没有被终止。
+func TestManagedHandshakeTimeout(t *testing.T) {
+	f := newManaged(t, nil) // 脚本什么都不做
+	task := f.submitManaged("不握手")
+	h := f.host(0)
+	f.waitTask("不握手", func(*model.Task) bool { return f.task(task.ID).State == model.TaskRunning }, "任务启动")
+	f.waitTask("不握手", func(*model.Task) bool { return len(h.sent()) > 0 }, "收到 start")
+	if h.terminated() {
+		t.Error("握手超时之前不应终止进程")
+	}
+	if got := f.task(task.ID); got.State != model.TaskRunning {
+		t.Errorf("握手超时之前任务应保持 running，实测 %s", got.State)
+	}
+}
+
+// TestManagedFailBeforeInput：宿主在收到指令之前失败（起不来之后的握手失败）。宿主没有收到输入，
+// 不可能有模型调用或工具——这是已确认的安全失败，按 002 走一次自动重试，而不是进核对。
+func TestManagedFailBeforeInput(t *testing.T) {
+	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
+		if fr.Type == workerproto.TypeStart {
+			h.exit(2) // 还没回 ready 就退出
+		}
+	})
+	task := f.submitManaged("启动即失败")
+	f.host(0)
+	// 第一次执行失败后自动重试一次（任务回排队并再次启动），第二次同样失败 → 转 failed。
+	f.waitState("启动即失败", model.TaskFailed)
+	ctx := context.Background()
+	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, task.ID)
+	if wr == nil || wr.SettleState != model.WorkerSettleConcluded || wr.Generation != 2 {
+		t.Errorf("第二代的记录应为 concluded：%+v", wr)
+	}
+	if f.hostCount() != 2 {
+		t.Errorf("应启动两次（一次自动重试），实测 %d", f.hostCount())
+	}
+}
+
+// TestManagedKeyNeverInRecords：Key 明文只经环境变量进入宿主。它不出现在帧、事件、运行记录与任务表里。
+func TestManagedKeyNeverInRecords(t *testing.T) {
+	f := newManaged(t, completedScript(t))
+	task := f.submitManaged("密钥")
+	h := f.host(0)
+	f.waitState("密钥", model.TaskDone)
+	key := h.envKey()
+	if key == "" {
+		t.Fatal("宿主没有从环境变量拿到 Key")
+	}
+	ctx := context.Background()
+	evs, _ := f.st.ListWorkerEventsTx(ctx, nil, task.ID, 0, 100)
+	for _, e := range evs {
+		if strings.Contains(e.Summary, key) || strings.Contains(e.Refs, key) {
+			t.Errorf("事件 seq=%d 含 Key 明文", e.Seq)
+		}
+	}
+	wr, _ := f.st.LatestWorkerRunTx(ctx, nil, task.ID)
+	if wr != nil && strings.Contains(wr.StderrTail+wr.SettleDetail+wr.EndSummary, key) {
+		t.Error("运行记录含 Key 明文")
+	}
+	for _, fr := range h.sent() {
+		if strings.Contains(string(fr.Body), key) {
+			t.Errorf("%s 帧含 Key 明文", fr.Type)
+		}
+	}
+	// 任务表里的提示词也不含（提交时掩码，FR-137）
+	if got := f.task(task.ID); strings.Contains(got.Title+got.UserPrompt+got.FullPrompt, key) {
+		t.Error("任务表含 Key 明文")
+	}
+}

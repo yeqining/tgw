@@ -145,26 +145,10 @@ func discover(ctx context.Context, baseDir string, opt managedOptions) Managed {
 	m.ExePath, m.Present = host, true
 
 	// ---- 2. 清单可读且合法 ----
-	raw, err := os.ReadFile(manifestPath)
+	mf, err := ReadManifest(baseDir)
 	if err != nil {
-		m.Reason = fmt.Sprintf("发行清单 %s 读不了：%v", ManagedManifestFile, err)
+		m.Reason = err.Error()
 		return m
-	}
-	var mf Manifest
-	if err := json.Unmarshal(raw, &mf); err != nil {
-		m.Reason = fmt.Sprintf("发行清单 %s 不是合法的 JSON：%v", ManagedManifestFile, err)
-		return m
-	}
-	if mf.Protocol <= 0 || mf.EngineVersion == "" || len(mf.Files) == 0 || len(mf.Capabilities) == 0 {
-		m.Reason = fmt.Sprintf("发行清单 %s 缺少必要的字段（protocol、engineVersion、files、capabilities）", ManagedManifestFile)
-		return m
-	}
-	for _, name := range []string{ManagedHostFile, ManagedRunnerFile} {
-		want, ok := mf.Files[name]
-		if !ok || !isSHA256(want) {
-			m.Reason = fmt.Sprintf("发行清单 %s 里没有 %s 的 SHA-256", ManagedManifestFile, name)
-			return m
-		}
 	}
 	m.Version, m.Protocol, m.Capabilities = mf.EngineVersion, mf.Protocol, append([]string(nil), mf.Capabilities...)
 
@@ -228,6 +212,30 @@ func discover(ctx context.Context, baseDir string, opt managedOptions) Managed {
 	m.SelfTest = SelfTestOK
 	m.Reason = ""
 	return m
+}
+
+// ReadManifest 读 baseDir 里的发行清单并校验必要的字段。调度器启动受管宿主之前用它核对 ready 帧，
+// 与 Discover 共用同一份解析，避免两处对「清单合法」的判断不一致。
+func ReadManifest(baseDir string) (*Manifest, error) {
+	manifestPath := filepath.Join(baseDir, ManagedManifestFile)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("发行清单 %s 读不了：%v", ManagedManifestFile, err)
+	}
+	var mf Manifest
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		return nil, fmt.Errorf("发行清单 %s 不是合法的 JSON：%v", ManagedManifestFile, err)
+	}
+	if mf.Protocol <= 0 || mf.EngineVersion == "" || len(mf.Files) == 0 || len(mf.Capabilities) == 0 {
+		return nil, fmt.Errorf("发行清单 %s 缺少必要的字段（protocol、engineVersion、files、capabilities）", ManagedManifestFile)
+	}
+	for _, name := range []string{ManagedHostFile, ManagedRunnerFile} {
+		want, ok := mf.Files[name]
+		if !ok || !isSHA256(want) {
+			return nil, fmt.Errorf("发行清单 %s 里没有 %s 的 SHA-256", ManagedManifestFile, name)
+		}
+	}
+	return &mf, nil
 }
 
 // missingReason 是某个包内文件不存在时的原因与修复步骤（规格 FR-501）。

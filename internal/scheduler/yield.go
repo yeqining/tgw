@@ -195,8 +195,7 @@ func (s *Scheduler) pauseForBlocker(blockerID int64) {
 		}
 	}
 	for _, rt := range targets {
-		rt.stop = stopYield
-		rt.proc.Terminate()
+		s.requestStop(rt, stopYield)
 	}
 	_ = s.store.SetYieldPauseDoneTx(ctx, nil, blockerID, true)
 }

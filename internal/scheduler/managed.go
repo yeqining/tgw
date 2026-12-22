@@ -1,0 +1,551 @@
+package scheduler
+
+// 受管引擎（OpenWorker）的执行路径（specs/006-openworker-execution/contracts/execution.md 第 2、3、8 节）。
+//
+// 与其他 agent 的区别：受管进程不是「一条命令行 + 一次性标准输入」，而是 TGW 启动后用双向管道
+// 按 NDJSON 帧对话的宿主。这里做的事：
+//
+//   - launchManaged：分配代次、绑定 runId 与稳定提交号（与 StartRunTx 同一事务），起进程，交给 serve；
+//   - serve（managed_serve.go）：在一个独立 goroutine 里读写管道。TGW 侧的状态机是
+//     await-ready → ready → await-session → session → running → end。它只把「进程已回收、可以裁决」
+//     作为事件递交给调度器循环，处理帧的过程绝不阻塞事件循环（契约第 8.5 节）；
+//   - finishManaged（managed_finish.go）：按第 3 节的优先级裁决——先排除停止、中断与不确定，
+//     再看终帧与退出码；worker_* 的收尾记录与任务迁移在同一个事务里。
+//
+// T505 阶段一律关闭的路径（契约第 8.4 节）：宿主不注册应用工具，每条 interaction 都回 suspend，
+// model.reserve 一律不许可，tool.request 一律回 unsupported。
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"tgw/internal/agent"
+	"tgw/internal/model"
+	"tgw/internal/store"
+	"tgw/internal/taskexec"
+	"tgw/internal/workerproto"
+)
+
+// 受管进程的时限与上限（契约第 2 节末、第 8.2 与 8.5 节）。
+const (
+	// managedHandshakeTimeout 是握手与关键控制应答的上限：start 发出后等 ready，以及之后每一步等
+	// 对端的下一个帧。等模型或工具的时间不计——宿主先发 progress{kind:"wait"}，TGW 收到后暂停计时。
+	managedHandshakeTimeout = 30 * time.Second
+	// managedExitGrace 是管道关闭后等进程自己退出的上限，超过就终止整棵树。
+	managedExitGrace = 10 * time.Second
+	// managedCancelGrace 是发出 cancel 后等宿主回终帧并退出的上限。
+	managedCancelGrace = 10 * time.Second
+	// managedStderrLimit 是保留的标准错误诊断的字节上限（契约第 8.5 节：256 KiB）。
+	managedStderrLimit = 256 << 10
+	// managedAckEvery 是每收到多少帧回一个 ack（告知已持久化到哪一帧；不对 ack 回 ack）。
+	managedAckEvery = 16
+	// managedEventLimit 是 worker_events 里一条进度摘要的字节上限（脱敏后）。
+	managedEventLimit = 512
+)
+
+// 受管进程的环境变量（契约第 8.5 节）。Key 明文只经环境变量进入宿主，不进帧、不落盘。
+const (
+	envOWState  = "TGW_OPENWORKER_STATE"
+	envOWWorksp = "TGW_OPENWORKER_WORKSPACE"
+	envOWKey    = "TGW_OPENWORKER_KEY"
+	envOWRunID  = "TGW_OPENWORKER_RUN_ID"
+)
+
+// defaultWorkerBudget 是每次提交的预算（规格评审决定：32 次模型请求、64 次工具调用、3 次调试检查）。
+// T505 阶段宿主不使用它，仅记录；预扣在 T505b。
+var defaultWorkerBudget = workerproto.Budget{Model: 32, Tool: 64, Debug: 3}
+
+// errManagedWaiting 表示任务有未解除的等待连接（待批准、待回答、待核对），这一轮不启动它：
+// 等待不占执行位，普通「继续」不能跳过待办（FR-510）。决定在 T507 落地。
+var errManagedWaiting = errors.New("受管任务有未处理的等待连接，本轮不启动")
+
+// TGW 侧的状态（契约第 8.2 节）。
+const (
+	mstAwaitReady   = "await-ready"
+	mstAwaitSession = "await-session"
+	mstRunning      = "running"
+	mstEnd          = "end"
+)
+
+// managedRun 是一代受管进程在 TGW 侧的状态。
+//
+// 并发约定：serve goroutine 拥有除下面两组字段之外的全部状态——
+//   - stopMu 保护的停止请求（循环 goroutine 任何时刻都可以 requestStop）；
+//   - 两个 atomic 标志（看门狗 goroutine 写、serve 在进程回收后读）。
+//
+// finishManaged 在 serve 投递 evManagedDone 之后才运行，那时 serve 已经返回，不再碰这些字段。
+type managedRun struct {
+	taskID     int64
+	runID      string
+	generation int
+	round      int
+	mode       string
+	// submissionID 是这次启动的稳定提交号：发送前就已持久化（data-model 第 1 节 worker_submissions）。
+	submissionID string
+	// scopeID 是 SDK 状态目录的名字；stateDir 是它的绝对路径（数据根下 agents/openworker/<agentId>/<scopeId>）。
+	scopeID  string
+	stateDir string
+	// baseURL 是交给引擎的网关地址（含 /v1）；model 是主组模型名。
+	baseURL string
+	model   string
+	// inputText 是发给宿主的指令文本。
+	inputText string
+
+	proc taskexec.PipeProcess
+	out  *workerproto.LineReader
+	in   *workerproto.Writer
+	// tracker 核对对端的序号；sender 给本端的帧编号。
+	tracker *workerproto.Tracker
+	sender  *workerproto.Sender
+	// lines 是读行 goroutine 送来的帧；serveDone 关闭后读行 goroutine 退出。
+	lines     chan managedLine
+	serveDone chan struct{}
+	// unacked 是自上一个 ack 以来收到的帧数。
+	unacked int
+
+	// state 是 TGW 侧的状态机。
+	state string
+	// ready 是握手时宿主报告的版本信息；engineDigest 是宿主文件的 SHA-256（取自发行清单）。
+	ready        *workerproto.ReadyBody
+	engineDigest string
+	// workStarted 表示指令已经发出（new / continue 模式），或这一代本就要接着跑原回合（resume 模式）。
+	// 在它为真之前宿主不可能有任何副作用——没有输入就没有模型调用，也没有工具——
+	// 所以那之前的失败都是「已确认的安全失败」，之后的任何不确定都要进核对。
+	workStarted bool
+	// end 是收到的终帧；nil 表示还没收到。
+	end *workerproto.EndBody
+	// interactions 记录这次执行里收到的待办，裁决与终帧核对用。
+	interactions []workerproto.InteractionBody
+	// seenRequests 是已处理过的请求号（requestId → 它所在的帧序号）：同一运行内必须唯一。
+	seenRequests map[string]int
+	// seenPending 是这次执行里收到过的 SDK 交互号；挂起终帧的 pending 必须是它的子集。
+	seenPending map[string]bool
+	// pendingKnown 报告终帧列出的每个待办都在这次执行里收到过。
+	pendingKnown bool
+	// manifest 是发行清单里宿主应当报告的版本与能力（ready 帧必须与它一致）。
+	manifest *agent.Manifest
+	// text 是尚未落库的文本进度（连续的 text 片段合并成一条事件）。
+	text strings.Builder
+	// lastOwnAck 是宿主 ack 过的本端最大帧序号。
+	lastOwnAck int
+	// lastFrameWasWait 报告最近一帧是不是 progress{kind:"wait"}（serve 据此暂停握手计时）。
+	lastFrameWasWait bool
+	// incompatible 记下 ready 帧与发行清单不符时的说明。
+	incompatible string
+
+	// exitCode 是进程退出后 Wait 的结果；nil 表示没能取到；被本端终止时是 -1。waitErr 是 Wait 的错误。
+	exitCode *int
+	waitErr  error
+	// protoErr 是协议错误（串号、缺帧、截断、非法帧、状态机之外的帧……）。
+	protoErr error
+	// timedOut 表示握手或关键控制应答超时；graceExpired 表示给宿主收尾的宽限期到了、进程被本端终止。
+	timedOut     bool
+	graceExpired bool
+
+	stopMu        sync.Mutex
+	stopRequested string // 调度器要求停止的原因（cancel.reason）；空串表示没有
+	stopCh        chan struct{}
+	cancelSent    bool
+
+	// sessionID 与 cursor 是这次执行拿到的会话引用与游标（session 帧写入；end 帧更新）。
+	sessionID string
+	cursor    int64
+}
+
+// managedLine 是读行 goroutine 交给 serve 的一行结果：err 为 nil 时 raw 是去掉换行的一帧。
+type managedLine struct {
+	raw []byte
+	err error
+}
+
+// lastFrameWasWait 报告最近一帧是不是 progress{kind:"wait"}（serve 据此暂停握手计时）。
+
+func newManagedRun(taskID int64, runID string, generation, round int, mode, scopeID, stateDir string) *managedRun {
+	return &managedRun{taskID: taskID, runID: runID, generation: generation, round: round, mode: mode,
+		submissionID: "sub-" + runID, scopeID: scopeID, stateDir: stateDir,
+		state: mstAwaitReady, stopCh: make(chan struct{}), seenRequests: map[string]int{}, seenPending: map[string]bool{}}
+}
+
+// requestStop 记下调度器要求停止的原因：同一代次以第一个已接受者为准（契约第 3 节）。
+// 任何 goroutine 都可以调用。
+func (m *managedRun) requestStop(reason string) {
+	m.stopMu.Lock()
+	defer m.stopMu.Unlock()
+	if m.stopRequested == "" {
+		m.stopRequested = reason
+		close(m.stopCh)
+	}
+}
+
+// stopReason 返回已接受的停止原因；空串表示没有。
+func (m *managedRun) stopReason() string {
+	m.stopMu.Lock()
+	defer m.stopMu.Unlock()
+	return m.stopRequested
+}
+
+// scopeIDForTask 给任务生成 scopeId：普通任务按任务隔离（plan.md 第 5 节）。规范任务在 T509 共享。
+func scopeIDForTask(taskID int64) string { return "task-" + strconv.FormatInt(taskID, 10) }
+
+// managedDir 是受管引擎所在目录：Options.ManagedDir 优先，否则 tgw.exe 所在的目录。
+func (s *Scheduler) managedDir() string {
+	if s.opts.ManagedDir != "" {
+		return s.opts.ManagedDir
+	}
+	return agent.ManagedDir()
+}
+
+// managedEnv 构造受管进程的环境：系统环境去掉 OPENWORKER_* 与上一次残留的 TGW_OPENWORKER_*，
+// 追加本次执行的四个变量（契约第 8.5 节）。
+//
+// PipeSpec.Env 是完整白名单，不继承父进程的环境。这里保留系统环境的基础项（PATH、SystemRoot、
+// TEMP 等：没有它们 Windows 上连进程都起不来，runner 也找不到系统工具），去掉的只有能改变引擎
+// 行为的 OPENWORKER_* 一族。引擎自己用 no_proxy 且禁止重定向，代理变量对它不生效。
+func managedEnv(stateDir, workspace, key, runID string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		name := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			name = kv[:i]
+		}
+		up := strings.ToUpper(name)
+		if strings.HasPrefix(up, "OPENWORKER_") || strings.HasPrefix(up, "TGW_OPENWORKER_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out,
+		envOWState+"="+stateDir,
+		envOWWorksp+"="+workspace,
+		envOWKey+"="+key,
+		envOWRunID+"="+runID,
+	)
+}
+
+// managedInput 是启动一次受管执行需要的、写库之前就要备好的输入。
+type managedInput struct {
+	exe     string
+	model   string
+	key     string
+	baseURL string
+}
+
+// buildManagedInput 备好受管执行的输入：主组模型名、Key 明文、网关地址。
+// 受管引擎没有适配器，也不建 agent 配置目录（状态目录在写库之后才知道 scope）。
+func (s *Scheduler) buildManagedInput(prof *model.AgentProfile) (managedInput, error) {
+	ctx := context.Background()
+	in := managedInput{baseURL: strings.TrimRight(s.opts.BaseURL, "/") + "/v1"}
+	if s.opts.BaseURL == "" {
+		return in, errors.New("没有网关接入地址：无法启动受管引擎")
+	}
+	tiers, err := s.store.TiersOf(ctx, prof.ID)
+	if err != nil {
+		return in, err
+	}
+	for _, tr := range tiers {
+		if tr.Tier != model.TierMain {
+			continue
+		}
+		g, err := s.store.GetGroup(ctx, tr.TokenGroupID)
+		if err != nil {
+			return in, err
+		}
+		in.model = g.ModelName
+	}
+	if in.model == "" {
+		return in, fmt.Errorf("受管 agent「%s」没有主 Token 组", prof.Name)
+	}
+	key, err := s.store.AgentKeySecret(ctx, prof.ID)
+	if err != nil {
+		return in, err
+	}
+	in.key = key
+	return in, nil
+}
+
+// managedMode 按上一代进程留下的事实决定这一代的启动模式（契约第 2 节 start.mode）：
+//
+//	没有会话引用            → new      新建会话
+//	上一代没有收到终帧      → resume   恢复原回合（被调度器终止或 TGW 崩溃）
+//	上一代的回合已经结束    → continue 续作：新提交号，只传已核实进度和剩余目标
+func managedMode(b *model.WorkerBinding, last *model.WorkerRun) string {
+	if b == nil || b.SessionID == "" {
+		return workerproto.ModeNew
+	}
+	if last != nil && !last.EndReceived {
+		return workerproto.ModeResume
+	}
+	return workerproto.ModeContinue
+}
+
+// managedInputText 是发给宿主的指令文本。
+//
+//   - new：任务说明本身。
+//   - resume：恢复原回合，没有新指令（已决事项由 decision 帧投递，T507）。
+//   - continue：上一回合已结束。T505 没有应用工具，宿主没有可核实的进度，所以如实写「没有已核实的
+//     进度」，剩余目标是原任务说明——不是把原指令原样重发给已结束的回合，而是新提交号的新回合。
+//     T506 接通工具后，这里换成已核实的进度。
+func managedInputText(mode string, t *model.Task, last *model.WorkerRun) string {
+	switch mode {
+	case workerproto.ModeResume:
+		return ""
+	case workerproto.ModeContinue:
+		why := "已结束"
+		if last != nil && last.EndStatus != "" {
+			why = "已结束（" + last.EndStatus + "）"
+		}
+		return "续作：上一回合" + why + "，没有已核实的进度。剩余目标：\n" + t.FullPrompt
+	}
+	return t.FullPrompt
+}
+
+// launchManaged 启动一次受管执行：备好输入 → 一个事务里写库（queued → running、task_runs、代次、
+// 绑定、提交号）→ 起进程 → 起 serve goroutine。
+//
+// 写库之后进程若起不来，任务已经处于 running：这里自己结束它（与 launch 相同的规格边界情况
+// 「agent 进程启动失败」），不留一个没有进程的 running 任务。
+func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error {
+	ctx := context.Background()
+	in, err := s.buildManagedInput(prof)
+	if err != nil {
+		return err
+	}
+	binding, last, err := s.managedHistory(t.ID)
+	if err != nil {
+		return err
+	}
+	// ready 帧必须与发行清单一致（契约第 8.3 节）。清单读不了或不合法时不启动：包坏了，
+	// 不能让一个来历不明的宿主跑起来（agent 启用时已经核对过一次，这里防的是启用之后包被换）。
+	mf, err := agent.ReadManifest(s.managedDir())
+	if err != nil {
+		return fmt.Errorf("受管引擎的发行清单不可用：%w", err)
+	}
+	// 有未解除的等待连接：不启动（FR-510）。端点变了的话把细因改成核对并说明（FR-512）。
+	if binding != nil && binding.WaitingGeneration != nil {
+		if binding.BaseURL != "" && binding.BaseURL != in.baseURL {
+			s.parkReconcile(t, binding.WaitingGeneration,
+				fmt.Sprintf("网关接入地址已从 %s 变为 %s：续接必须使用创建会话时的同一地址，旧会话不可续接", binding.BaseURL, in.baseURL))
+			return nil
+		}
+		return errManagedWaiting
+	}
+	if binding != nil && binding.SessionID != "" && binding.BaseURL != "" && binding.BaseURL != in.baseURL {
+		s.parkReconcile(t, nil,
+			fmt.Sprintf("网关接入地址已从 %s 变为 %s：续接必须使用创建会话时的同一地址，旧会话不可续接", binding.BaseURL, in.baseURL))
+		return nil
+	}
+	mode := managedMode(binding, last)
+	inputText := managedInputText(mode, t, last)
+	// 指令必须能放进一帧（契约第 8.3 节：超长由 TGW 拒绝，而不是拆帧）。
+	if _, err := workerproto.Encode("x", 1, 1, workerproto.TypeInput,
+		&workerproto.InputBody{SubmissionID: "x", Text: inputText}); err != nil {
+		return fmt.Errorf("发给受管引擎的指令超过一帧的上限：%w", err)
+	}
+
+	s.checkSpecModified(ctx, t)
+	wasBlocked := t.QuotaBlocked
+	scopeID := scopeIDForTask(t.ID)
+	stateDir := filepath.Join(s.opts.DataDir, "agents", "openworker", strconv.FormatInt(prof.ID, 10), scopeID)
+
+	var (
+		run               *model.TaskRun
+		generation, round int
+	)
+	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
+		// 任务处于 queued 说明上一代进程已回收（它的退出报告处理完任务才离开 running）。
+		generation, round, err = s.store.StartWorkerRunTx(ctx, tx, t.ID, mode)
+		if err != nil {
+			return err
+		}
+		run, err = s.store.StartRunTx(ctx, tx, t.ID, t.AutoRetryCount > 0, mode != workerproto.ModeNew)
+		if err != nil {
+			return err
+		}
+		if err := s.store.CreateWorkerRunTx(ctx, tx, &model.WorkerRun{
+			RunID: run.RunID, TaskID: t.ID, ExecutionRound: round, Generation: generation, Mode: mode,
+		}); err != nil {
+			return err
+		}
+		agentID := prof.ID
+		if _, err := s.store.UpdateWorkerBindingTx(ctx, tx, t.ID, round, store.WorkerBindingPatch{
+			AgentID: &agentID, ScopeID: &scopeID, StateDir: &stateDir, BaseURL: &in.baseURL,
+		}); err != nil {
+			return err
+		}
+		// 稳定提交号先落库再发送：不允许在引用未持久化时向 SDK 发输入（data-model 第 1 节）。
+		return s.store.UpsertWorkerSubmissionTx(ctx, tx, &model.WorkerSubmission{
+			ScopeID: scopeID, SessionID: bindingSession(binding), SubmissionID: "sub-" + run.RunID,
+			TaskID: t.ID, ExecutionRound: round, State: model.SubmissionBeforeSend,
+		})
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		s.abortLaunch(t, run, runIDOf(run), "受管引擎的状态目录建不出来："+err.Error())
+		return err
+	}
+	runDir := s.prepareRunDir(t, run.RunID)
+	if runDir != "" {
+		s.trackRunDir(runDir, t.ID)
+	}
+	proc, err := s.pipeFn(ctx, taskexec.PipeSpec{
+		Exe: prof.ExePath, Args: []string{"--run"}, Cwd: t.Cwd,
+		Env:         managedEnv(stateDir, t.Cwd, in.key, run.RunID),
+		StderrLimit: managedStderrLimit,
+	})
+	if err != nil {
+		s.abortLaunch(t, run, run.RunID, "受管宿主启动失败："+err.Error())
+		return err
+	}
+	m := newManagedRun(t.ID, run.RunID, generation, round, mode, scopeID, stateDir)
+	m.baseURL, m.model, m.inputText = in.baseURL, in.model, inputText
+	m.manifest, m.engineDigest = mf, mf.Files[agent.ManagedHostFile]
+	// 续接与续作带上上一代的会话引用与游标（启动前已读过绑定）
+	if binding != nil {
+		m.sessionID, m.cursor = binding.SessionID, binding.Cursor
+	}
+	m.proc = proc
+	m.in = workerproto.NewWriter(proc.Stdin())
+	m.out = workerproto.NewLineReader(proc.Stdout())
+	m.tracker = workerproto.NewTracker()
+	m.sender = workerproto.NewSender(run.RunID, generation)
+	rt := &runningTask{
+		task: t, run: run, prof: prof, proc: proc, parser: nopParser{}, buf: newRing(s.tailLine),
+		runDir: runDir, managed: m,
+	}
+	if prof.MaxRunMS != nil && *prof.MaxRunMS > 0 {
+		d := s.clock.Now() + *prof.MaxRunMS
+		rt.deadline = &d
+	}
+	rt.monoAtStart = s.clock.Mono()
+	rt.wasBlocked = wasBlocked
+	s.running[t.ID] = rt
+	s.busyAdd()
+	pid := proc.PID()
+	if err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		_, e := s.store.UpdateWorkerRunTx(ctx, tx, run.RunID, store.WorkerRunPatch{PID: &pid})
+		if e != nil {
+			return e
+		}
+		_, e = s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
+			TaskID: t.ID, ExecutionRound: round, RunID: run.RunID, Kind: model.WorkerEventRunStart,
+			Summary: fmt.Sprintf("启动受管宿主：第 %d 代，模式 %s", generation, mode),
+			Refs:    fmt.Sprintf(`{"runId":%q,"generation":%d,"mode":%q}`, run.RunID, generation, mode),
+		})
+		return e
+	}); err != nil {
+		slogErr("记录受管宿主启动失败", "task", t.ID, "err", err)
+	}
+	s.notify(t.ID)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		m.serve(s, rt)
+		// serve 返回时进程已回收。把「可以裁决」交给循环：它按自己的节奏调用 finish。
+		_ = s.enqueue(event{kind: evManagedDone, taskID: t.ID})
+	}()
+	return nil
+}
+
+// bindingSession 取绑定里的会话引用（没有绑定或没有会话时为空串）。
+func bindingSession(b *model.WorkerBinding) string {
+	if b == nil {
+		return ""
+	}
+	return b.SessionID
+}
+
+func runIDOf(run *model.TaskRun) string {
+	if run == nil {
+		return ""
+	}
+	return run.RunID
+}
+
+// managedHistory 读任务当前轮次的绑定与最近一代进程的记录（都没有时返回 nil）。
+func (s *Scheduler) managedHistory(taskID int64) (*model.WorkerBinding, *model.WorkerRun, error) {
+	ctx := context.Background()
+	wt, err := s.store.WorkerTaskTx(ctx, nil, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	b, err := s.store.GetWorkerBindingTx(ctx, nil, taskID, wt.ExecutionRound)
+	if err != nil {
+		return nil, nil, err
+	}
+	last, err := s.store.LatestWorkerRunTx(ctx, nil, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, last, nil
+}
+
+// parkReconcile 把一个排队中的受管任务停在「待核对」：任务转 paused，绑定记下等待连接与细因，
+// 并写一条事件。同一事务里完成（data-model 第 3 节「收尾」与「事件」）。
+func (s *Scheduler) parkReconcile(t *model.Task, generation *int, detail string) {
+	ctx := context.Background()
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		if _, err := s.store.TransitionTx(ctx, tx, t.ID, model.TaskPaused, "待核对："+detail, model.SourceAuto); err != nil {
+			return err
+		}
+		if err := s.store.SetWorkerWaitTx(ctx, tx, t.ID, generation, model.WaitReconcile); err != nil {
+			return err
+		}
+		_, err := s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
+			TaskID: t.ID, Kind: model.WorkerEventStop, Summary: "待核对：" + detail,
+			Refs: `{"waitReason":"reconcile"}`,
+		})
+		return err
+	})
+	if err != nil {
+		slogErr("把受管任务停在待核对失败", "task", t.ID, "err", err)
+		return
+	}
+	s.notify(t.ID)
+}
+
+// abortLaunch 结束一次没能起进程的受管执行：运行记录记为「被调度器中止」，任务按启动失败处理。
+func (s *Scheduler) abortLaunch(t *model.Task, run *model.TaskRun, runID, detail string) {
+	ctx := context.Background()
+	if err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		_, err := s.store.FinishWorkerRunTx(ctx, tx, runID, model.WorkerSettleAborted, detail)
+		return err
+	}); err != nil {
+		slogErr("记录受管执行启动失败时出错", "task", t.ID, "err", err)
+	}
+	s.conclude(t, run, classify(classifyInput{StartError: detail}), finishExtra{})
+	s.kickNow()
+}
+
+// nopParser 是受管执行用的空解析器：受管进程没有「输出流解析器」，完成与否只看终帧。
+type nopParser struct{}
+
+func (nopParser) Feed(string)            {}
+func (nopParser) SessionID() string      { return "" }
+func (nopParser) Outcome() agent.Outcome { return agent.Unknown }
+
+// requestStop 请求终止一次执行：其他 agent 直接终止整棵进程树；受管执行（OpenWorker）先发 cancel
+// 帧让宿主排空事件、发终帧并正常关闭会话存储，宽限期后才终止整棵树（契约第 2、3、8.5 节）。
+// 记下终止原因（以第一个已接受者为准），迁移留给退出报告。
+// 同一代次上只取第一个停止原因：已受理的停止不因后来的请求改变。
+func (s *Scheduler) requestStop(rt *runningTask, reason string) {
+	if rt.stop != "" {
+		return
+	}
+	rt.stop = reason
+	if rt.managed != nil {
+		rt.managed.requestStop(reason)
+		return
+	}
+	rt.proc.Terminate()
+}
