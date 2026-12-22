@@ -21,8 +21,8 @@ const (
 	WorkerSettleAborted = "aborted"
 )
 
-// WorkerWaitReason 是等待连接的细因（第 3 节）：「paused 细因」。T505 只用到 approval / question /
-// reconcile；safety / budget 属于后续任务。
+// WorkerWaitReason 是等待连接的细因（第 3 节）：「paused 细因」。approval / question / reconcile 由 T505
+// 交付；budget 由 T505b 交付（预算不足时等人追加）；safety 属于后续任务。
 const (
 	WaitApproval  = "approval"
 	WaitQuestion  = "question"
@@ -30,6 +30,57 @@ const (
 	WaitSafety    = "safety"
 	WaitBudget    = "budget"
 )
+
+// 预扣的种类（worker_reservations.kind）与每种的扣减向量（data-model 第 3 节第 3 条）。
+// 三种计数分开：预算是「次数」，用量是网关调用记录里的 token（FR-504：不能用预扣数代替）。
+const (
+	ReserveModel = "model" // 模型请求 (1,0,0)
+	ReserveTool  = "tool"  // 实际执行的工具 (0,1,0)
+	ReserveDebug = "debug" // 调试检查 (0,1,1)
+)
+
+// WorkerReservation 是一次成功的预扣（worker_reservations）。被拒的预扣不写行、不扣，只记事件
+// （「预算不足的拒绝仅记录待办与事件，不占成功预扣唯一键」）。
+type WorkerReservation struct {
+	TaskID         int64
+	ExecutionRound int
+	Kind           string
+	OperationID    string
+	RunID          string
+	Fingerprint    string
+	CostModel      int
+	CostTool       int
+	CostDebug      int
+	BudgetVersion  int
+	Allowed        bool
+	Reason         string
+	CreatedAt      int64
+}
+
+// 决定的动作（worker_decisions.action）。判重域是 (task_id, request_id)，跨轮次唯一。
+const (
+	DecisionExtendBudget = "extend_budget"
+)
+
+// 决定的响应状态（worker_decisions.status）。
+const (
+	DecisionApplied  = "applied"  // 首次成功
+	DecisionRejected = "rejected" // 业务上拒绝（如预算版本过期）
+	DecisionConflict = "conflict" // 同请求号、不同内容
+)
+
+// WorkerDecision 是一条请求的决定（worker_decisions）：同一个请求号重放时返回它，不重复生效。
+type WorkerDecision struct {
+	TaskID         int64
+	RequestID      string
+	Action         string
+	RequestHash    string
+	ExecutionRound int
+	Version        int
+	Status         string
+	Result         string // JSON 对象文本（脱敏）
+	CreatedAt      int64
+}
 
 // WorkerTask 是每任务一行的运行态（worker_tasks）。
 type WorkerTask struct {
@@ -58,8 +109,32 @@ type WorkerBinding struct {
 	WaitReason        string
 	HasSession        bool
 	BaseURL           string
-	CreatedAt         int64
-	UpdatedAt         int64
+	// 预算总额、已用量与预算版本（data-model 第 2 节）。预算按执行轮次分配：首次提交是 32 / 64 / 3，
+	// 审批、回答、重启、续作、额度恢复、重试都沿用同一份余额；用户明确追加时三项总额各加一份、
+	// 版本加 1、已用量不变；确认返工开新轮才新分配一份。0 表示这一轮还没有分配预算。
+	BudgetModel   int
+	BudgetTool    int
+	BudgetDebug   int
+	UsedModel     int
+	UsedTool      int
+	UsedDebug     int
+	BudgetVersion int
+	// 这一轮的活动毫秒（跨进程累计，单调时钟；契约 9.6）与尝试编号（失败重试开始新的尝试）。
+	ActiveMs  int64
+	Attempt   int
+	CreatedAt int64
+	UpdatedAt int64
+}
+
+// BudgetVec 是预算的三元组（模型、工具、调试）。
+type BudgetVec struct{ Model, Tool, Debug int }
+
+// BudgetLeft 报告三项余额：总额减已用量，下限为 0。
+func (b *WorkerBinding) BudgetLeft() BudgetVec {
+	if b == nil {
+		return BudgetVec{}
+	}
+	return BudgetVec{Model: max(b.BudgetModel-b.UsedModel, 0), Tool: max(b.BudgetTool-b.UsedTool, 0), Debug: max(b.BudgetDebug-b.UsedDebug, 0)}
 }
 
 // Waiting 报告这一轮是否有未解除的等待连接（待批准、待回答、待核对……）。
@@ -93,8 +168,10 @@ type WorkerRun struct {
 	StopIntent      string
 	SettleDetail    string
 	StderrTail      string
-	CreatedAt       int64
-	UpdatedAt       int64
+	// 这一代进程的活动时长（毫秒）：运行中每秒固化一次，回收时补齐尾段（契约 9.6）。
+	ActiveMs  int64
+	CreatedAt int64
+	UpdatedAt int64
 }
 
 // WorkerSubmission 是提交号的状态（worker_submissions.state）。
@@ -141,4 +218,8 @@ const (
 	WorkerEventSubmission  = "submission"
 	WorkerEventSession     = "session"
 	WorkerEventStop        = "stop"
+	// 预扣：允许与被拒各一条（T505b）。被拒的预扣不占预扣表的唯一键，结果只留在这里。
+	WorkerEventReserve = "reserve"
+	// 预算：分配第一份、用户追加（T505b）。
+	WorkerEventBudget = "budget"
 )

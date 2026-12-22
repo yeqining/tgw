@@ -84,14 +84,26 @@
 | `worker_bindings`（加列） | 预算总额 `budget_model / budget_tool / budget_debug`、已用量 `used_model / used_tool / used_debug`、预算版本 `budget_version`、活动毫秒 `active_ms`、尝试编号 `attempt` |
 | `worker_runs`（加列） | `active_ms`：这一代进程的活动时长（运行中每秒固化，回收时补齐尾段） |
 
-下面是迁移测试要逐项断言的内容。**结果一栏待回填**——迁移与测试随 T505b 的实现交付，交付前不写「通过」。
+下面是迁移测试逐项断言的内容与结果（2026-12-23），由 [store.TestMigration012WorkerBudget](../../internal/store/worker_budget_test.go) 承担。升级路径的做法与 010 的测试相同：先让全部迁移跑完，再把库还原成 011 的结构（删两张新表、去掉新列、删登记），用 011 的列灌入两个任务的数据，关闭后重新打开触发 012。
 
 | 断言 | 结果 |
 | --- | --- |
-| 升级到 012 后，011 建立的五张表的行数、主键与引用不变；`worker_bindings` 与 `worker_runs` 的旧行在新列上取默认值（预算 0、已用量 0、预算版本 0、`active_ms` 0） | 待回填 |
-| `worker_reservations` 的主键 `(task_id, execution_round, kind, operation_id)`：同一业务键的第二条插入被拒绝 | 待回填 |
-| `worker_reservations.run_id` 引用 `task_runs`，`task_id` 引用 `tasks`；删除任务时级联删除 | 待回填 |
-| `worker_reservations` 的三项扣减与 `worker_bindings` 的三项已用量、总额都拒绝负数 | 待回填 |
-| `worker_decisions` 的主键 `(task_id, request_id)`：同一请求号跨轮次也只允许一行 | 待回填 |
-| 删除任务时 `worker_reservations` 与 `worker_decisions` 级联删除 | 待回填 |
-| `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 待回填 |
+| 升级到 012 后，011 建立的五张表的行数、主键与引用不变；`worker_bindings` 与 `worker_runs` 的旧行在新列上取默认值（预算 0、已用量 0、预算版本 0、`active_ms` 0） | 通过（五张表共 15 条快照逐条相同；旧绑定行的九个新列是 0/0/0、0/0/0、0、0，尝试编号 1；旧运行记录 `active_ms` 0） |
+| `worker_reservations` 的主键 `(task_id, execution_round, kind, operation_id)`：同一业务键的第二条插入被拒绝 | 通过（第二条被拒；种类不同的另一条可以写入） |
+| `worker_reservations.run_id` 引用 `task_runs`，`task_id` 引用 `tasks`；删除任务时级联删除 | 通过（`run_id` 不存在被外键拒绝；级联见下） |
+| `worker_reservations` 的三项扣减与 `worker_bindings` 的三项已用量、总额都拒绝负数 | 通过（另外核对了 `active_ms`、`worker_runs.active_ms` 拒绝负数，尝试编号不能为 0，`kind` 与 `allowed` 只能取规定值） |
+| `worker_decisions` 的主键 `(task_id, request_id)`：同一请求号跨轮次也只允许一行 | 通过（换了轮次仍被拒；另一个任务可以用同一个请求号） |
+| 删除任务时 `worker_reservations` 与 `worker_decisions` 级联删除 | 通过（七张 `worker_*` 表里该任务的行都是 0；另一个任务的决定保留） |
+| `PRAGMA foreign_keys` 为 1，`foreign_key_check` 零违规 | 通过 |
+
+存储层的行为（[契约第 9 节](contracts/execution.md)的 9.5 到 9.7），同一个测试文件里逐条断言：
+
+| 行为 | 测试 | 结果 |
+| --- | --- | --- |
+| 这一轮还没有分配预算时预扣不许可、不写预扣记录；分配第一份 32 / 64 / 3 后重复分配不叠加 | `TestWorkerBudgetAllocateAndReserve` | 通过 |
+| 模型请求 `(1,0,0)`：32 次用满后第 33 次被拒，原因写明是模型预算，不扣、不写预扣记录；工具 `(0,1,0)` 与调试 `(0,1,1)` 各用自己的余额（调试 3 份，第 4 次被拒） | `TestWorkerBudgetAllocateAndReserve` | 通过 |
+| 重放同一个业务键读回原来的允许，不重新扣减、不新建记录；同操作号带着不同参数或不同运行是冲突，不是重放 | `TestWorkerBudgetReserveReplay` | 通过 |
+| 扣减向量全为 0 或为负在入口被拒（零向量会是一次不计数的许可） | `TestWorkerBudgetReserveReplay` | 通过 |
+| 追加预算：版本过期是冲突且不写决定；首次追加三项总额各加一份、版本加 1、已用量不变；同请求号同内容返回原结果不叠加；同请求号不同内容是冲突；追加后被拒过的操作号可以重新预扣 | `TestWorkerBudgetExtend` | 通过 |
+| 活动毫秒只增不减：迟到的旧值不回退、不重复计；这一代的值与这一轮的累计（跨代相加）都对 | `TestWorkerActiveMsIsMonotonic` | 通过 |
+| 两个事务抢最后一份预算，只有一个许可，已用量是 1 | `TestWorkerBudgetReserveRace` | 通过 |

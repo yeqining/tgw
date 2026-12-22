@@ -32,6 +32,7 @@ var workerEventKindOK = map[string]bool{
 	model.WorkerEventRunStart: true, model.WorkerEventRunEnd: true, model.WorkerEventProgress: true,
 	model.WorkerEventInteraction: true, model.WorkerEventDecision: true, model.WorkerEventSubmission: true,
 	model.WorkerEventSession: true, model.WorkerEventStop: true,
+	model.WorkerEventReserve: true, model.WorkerEventBudget: true,
 }
 
 // ensureWorkerTaskTx 取任务的 worker_tasks 行，没有就建一行（execution_round=1, next_generation=1）。
@@ -71,16 +72,14 @@ func (s *Store) WorkerTaskTx(ctx context.Context, tx *sql.Tx, taskID int64) (*mo
 func ensureWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, now int64) (*model.WorkerBinding, error) {
 	b := &model.WorkerBinding{}
 	err := scanWorkerBinding(tx.QueryRowContext(ctx,
-		`SELECT task_id, execution_round, agent_id, project_id, scope_id, state_dir, session_id, submission_id, cursor,
-		        waiting_generation, COALESCE(wait_reason, ''), has_session, base_url, created_at, updated_at
-		   FROM worker_bindings WHERE task_id = ? AND execution_round = ?`, taskID, round), b)
+		`SELECT `+workerBindingColumns+` FROM worker_bindings WHERE task_id = ? AND execution_round = ?`, taskID, round), b)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(ctx,
 			`INSERT INTO worker_bindings (task_id, execution_round, created_at, updated_at) VALUES (?, ?, ?, ?)`, taskID, round, now, now)
 		if err != nil {
 			return nil, err
 		}
-		return &model.WorkerBinding{TaskID: taskID, ExecutionRound: round, CreatedAt: now, UpdatedAt: now}, nil
+		return &model.WorkerBinding{TaskID: taskID, ExecutionRound: round, Attempt: 1, CreatedAt: now, UpdatedAt: now}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -88,11 +87,20 @@ func ensureWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID int64, round 
 	return b, nil
 }
 
+// workerBindingColumns 与 scanWorkerBinding 的顺序必须一致。预算、已用量、版本、活动毫秒、尝试编号
+// 由迁移 012 加入（T505b）；旧的绑定行在这些列上是表定义的默认值。
+const workerBindingColumns = `task_id, execution_round, agent_id, project_id, scope_id, state_dir, session_id, submission_id, cursor,
+	waiting_generation, COALESCE(wait_reason, ''), has_session, base_url,
+	budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms, attempt,
+	created_at, updated_at`
+
 func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
 	var waitGen sql.NullInt64
 	var hasSession int
 	if err := r.Scan(&b.TaskID, &b.ExecutionRound, &b.AgentID, &b.ProjectID, &b.ScopeID, &b.StateDir,
 		&b.SessionID, &b.SubmissionID, &b.Cursor, &waitGen, &b.WaitReason, &hasSession, &b.BaseURL,
+		&b.BudgetModel, &b.BudgetTool, &b.BudgetDebug, &b.UsedModel, &b.UsedTool, &b.UsedDebug,
+		&b.BudgetVersion, &b.ActiveMs, &b.Attempt,
 		&b.CreatedAt, &b.UpdatedAt); err != nil {
 		return err
 	}
@@ -109,9 +117,7 @@ func (s *Store) GetWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID int64
 	q := s.queryer(tx)
 	b := &model.WorkerBinding{}
 	err := scanWorkerBinding(q.QueryRowContext(ctx,
-		`SELECT task_id, execution_round, agent_id, project_id, scope_id, state_dir, session_id, submission_id, cursor,
-		        waiting_generation, COALESCE(wait_reason, ''), has_session, base_url, created_at, updated_at
-		   FROM worker_bindings WHERE task_id = ? AND execution_round = ?`, taskID, round), b)
+		`SELECT `+workerBindingColumns+` FROM worker_bindings WHERE task_id = ? AND execution_round = ?`, taskID, round), b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -176,7 +182,7 @@ func (s *Store) CreateWorkerRunTx(ctx context.Context, tx *sql.Tx, r *model.Work
 
 const workerRunColumns = `run_id, task_id, execution_round, generation, attempt, mode, started_at, reaped_at, pid,
 	protocol_version, engine_version, engine_digest, last_peer_seq, last_own_seq,
-	COALESCE(end_status, ''), end_summary, end_received, exit_code, settle_state, stop_intent, settle_detail, stderr_tail,
+	COALESCE(end_status, ''), end_summary, end_received, exit_code, settle_state, stop_intent, settle_detail, stderr_tail, active_ms,
 	created_at, updated_at`
 
 func scanWorkerRun(r rowScanner, wr *model.WorkerRun) error {
@@ -185,7 +191,7 @@ func scanWorkerRun(r rowScanner, wr *model.WorkerRun) error {
 	if err := r.Scan(&wr.RunID, &wr.TaskID, &wr.ExecutionRound, &wr.Generation, &wr.Attempt, &wr.Mode,
 		&wr.StartedAt, &reaped, &wr.PID, &wr.ProtocolVersion, &wr.EngineVersion, &wr.EngineDigest,
 		&wr.LastPeerSeq, &wr.LastOwnSeq, &wr.EndStatus, &wr.EndSummary, &endReceived, &wr.ExitCode,
-		&wr.SettleState, &wr.StopIntent, &wr.SettleDetail, &wr.StderrTail, &wr.CreatedAt, &wr.UpdatedAt); err != nil {
+		&wr.SettleState, &wr.StopIntent, &wr.SettleDetail, &wr.StderrTail, &wr.ActiveMs, &wr.CreatedAt, &wr.UpdatedAt); err != nil {
 		return err
 	}
 	if reaped.Valid {
@@ -302,11 +308,11 @@ func (s *Store) UpdateWorkerRunTx(ctx context.Context, tx *sql.Tx, runID string,
 	_, err = own.ExecContext(ctx,
 		`UPDATE worker_runs SET reaped_at = ?, pid = ?, protocol_version = ?, engine_version = ?, engine_digest = ?,
 		        last_peer_seq = ?, last_own_seq = ?, end_status = ?, end_summary = ?, end_received = ?, exit_code = ?,
-		        settle_state = ?, stop_intent = ?, settle_detail = ?, stderr_tail = ?, updated_at = ?
+		        settle_state = ?, stop_intent = ?, settle_detail = ?, stderr_tail = ?, active_ms = ?, updated_at = ?
 		  WHERE run_id = ?`,
 		wr.ReapedAt, wr.PID, wr.ProtocolVersion, wr.EngineVersion, wr.EngineDigest, wr.LastPeerSeq, wr.LastOwnSeq,
 		nullIfEmpty(wr.EndStatus), wr.EndSummary, boolInt(wr.EndReceived), wr.ExitCode, wr.SettleState, wr.StopIntent,
-		wr.SettleDetail, wr.StderrTail, now, runID)
+		wr.SettleDetail, wr.StderrTail, wr.ActiveMs, now, runID)
 	if err != nil {
 		return nil, finish(err)
 	}
@@ -392,12 +398,18 @@ func (s *Store) UpdateWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID in
 	if b.WaitingGeneration != nil {
 		waitGen = *b.WaitingGeneration
 	}
+	// 整行合并写回：预算、已用量、版本、活动毫秒与尝试编号也带回去（它们由 worker_budget.go 里的
+	// 专用函数在各自的事务里修改；这里读出来的是最新值）。不带的话这次更新会把它们冲成 0。
 	_, err = own.ExecContext(ctx,
 		`UPDATE worker_bindings SET agent_id = ?, project_id = ?, scope_id = ?, state_dir = ?, session_id = ?,
-		        submission_id = ?, cursor = ?, waiting_generation = ?, wait_reason = ?, has_session = ?, base_url = ?, updated_at = ?
+		        submission_id = ?, cursor = ?, waiting_generation = ?, wait_reason = ?, has_session = ?, base_url = ?,
+		        budget_model = ?, budget_tool = ?, budget_debug = ?, used_model = ?, used_tool = ?, used_debug = ?,
+		        budget_version = ?, active_ms = ?, attempt = ?, updated_at = ?
 		  WHERE task_id = ? AND execution_round = ?`,
 		b.AgentID, b.ProjectID, b.ScopeID, b.StateDir, b.SessionID, b.SubmissionID, b.Cursor, waitGen,
-		nullIfEmpty(b.WaitReason), boolInt(b.HasSession), b.BaseURL, now, taskID, round)
+		nullIfEmpty(b.WaitReason), boolInt(b.HasSession), b.BaseURL,
+		b.BudgetModel, b.BudgetTool, b.BudgetDebug, b.UsedModel, b.UsedTool, b.UsedDebug,
+		b.BudgetVersion, b.ActiveMs, b.Attempt, now, taskID, round)
 	if err != nil {
 		return nil, finish(err)
 	}
