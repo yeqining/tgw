@@ -441,11 +441,19 @@ func TestWorkerBudgetReserveReplay(t *testing.T) {
 	if r, err := s.ReserveWorkerBudgetTx(ctx, nil, in); err != nil || r == nil || !r.Allowed || r.Replayed {
 		t.Fatalf("首次预扣：%+v err=%v", r, err)
 	}
-	// 重放：同操作号、同指纹、同运行 → 允许、Replayed、不扣。
+	// 重放：同操作号、同指纹、同运行 → 允许、Replayed、不扣。读回的余额与首次预扣之后相同：
+	// 调度器用它回 model.permit.remaining，重放时宿主看到的余额不能变。
 	for i := 0; i < 3; i++ {
 		r, err := s.ReserveWorkerBudgetTx(ctx, nil, in)
 		if err != nil || r == nil || !r.Allowed || !r.Replayed {
 			t.Fatalf("第 %d 次重放应为允许且标记重放：%+v err=%v", i+1, r, err)
+		}
+		if r.Binding == nil {
+			t.Fatalf("第 %d 次重放的结果应带绑定：%+v", i+1, r)
+		}
+		if left := r.Binding.BudgetLeft(); left != (model.BudgetVec{Model: 31, Tool: 64, Debug: 3}) {
+			t.Errorf("第 %d 次重放读回的余额应为 31/64/3（一次预扣之后），实际 %v：已用量 %d/%d/%d",
+				i+1, left, r.Binding.UsedModel, r.Binding.UsedTool, r.Binding.UsedDebug)
 		}
 	}
 	if b := bindingOf(t, s, taskID, 1); b.UsedModel != 1 {
