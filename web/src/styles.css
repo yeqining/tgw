@@ -522,16 +522,25 @@ body {
   color: var(--sea);
 }
 .traffic.ant-card {
+  display: flex;
+  flex-direction: column;
   height: 100%;
 }
-/* 左侧调用趋势与右侧两张卡片等高：让图表填满卡片剩余高度，不在底部留空白。 */
+/* 左侧调用趋势与右侧两张卡片等高：卡片主体撑满高度，图表填满剩余空间，不在底部留空白。 */
 .traffic .ant-card-body {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
 }
 .traffic-chart {
+  position: relative;
   flex: 1 1 auto;
   min-height: 238px;
+}
+/* ResponsiveContainer 需要父容器有确定高度才能测量；用绝对定位铺满 flex 出来的区域。 */
+.traffic-chart > .recharts-responsive-container {
+  position: absolute;
+  inset: 0;
 }
 .range-note {
   font-size: 12px;

@@ -300,6 +300,10 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     await expect(page.getByText('自定义时间段')).toBeHidden();
     await expect(page.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
     await expect(page.getByText('(模型列表)')).toBeVisible();
+    // 调用趋势卡片与右侧卡片等高，趋势图要填满卡片剩余高度（不能因为容器高度为 0 而消失）。
+    const chart = page.locator('.traffic-chart svg.recharts-surface[role="application"]');
+    await expect(chart).toBeVisible();
+    expect((await chart.boundingBox())?.height ?? 0).toBeGreaterThan(300);
     await expect(page.getByText('按上游的调用情况')).toBeVisible();
 
     const upstreamCard = page.locator('.ant-card', { hasText: '按上游的调用情况' });
