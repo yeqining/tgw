@@ -390,6 +390,17 @@ FR-519 与数据模型第 3 节第 5 条的要求，落到现有的代码上：
 - **运行中每秒固化一次**：`serve` goroutine 每秒把累计值写进 `worker_runs.active_ms` 与轮次的累计。正常停止时补齐尾段（进程回收时刻减启动时刻）。
 - **重启后无法核实时**：上一代的 `worker_runs` 有 `reaped_at` 说明进程被正常回收，计时可信；`reaped_at` 为空说明 TGW 在它还活着时被杀——保留最后一次固化过的 `active_ms` 作为下界，任务停在待核对，不把离线时长算进去。核对时使用者确认采用展示的下界或取消。
 
+**实施细则（2026-12-23 实现时定稿）**
+
+- **「已用」是当前尝试的累计**：`worker_bindings.active_ms` 记当前尝试的累计活动毫秒（与同行的 `attempt` 配对）；每一代进程自己的 `worker_runs.active_ms` 各自保留，要整轮总量时按代求和。同一尝试内跨进程累计（暂停、让路、关闭重启、额度等待、预算等待、待核对恢复、同轮续作都沿用）；只有新尝试开始时归零。
+- **新尝试的判定**：启动时读上一代的 `task_runs.end_reason`。上一代是 `timeout` 或 `agent_failed` 结束的（002 的自动重试，或使用者对失败任务的手动重试随后把它重新排队），这一代是新尝试：`worker_runs.attempt` 与 `worker_bindings.attempt` 取上一代加一，`worker_bindings.active_ms` 归零。其他结束原因沿用同一个尝试。预算的已用量不受新尝试影响（数据模型第 2 节：失败重试的预算继承，只有时限从零计）。
+- **启动时的剩余时限**：`剩余 = maxRunMs − worker_bindings.active_ms`。非正时不启动进程：启动事务照常记下这一代（代次、`worker_runs` 行），随即按超时裁决（`EndReason = timeout`、失败，不产生模型调用），运行记录收尾 `concluded`，说明是时限已用完。`prof.MaxRunMS` 为空或非正表示不限时。
+- **超时看单调截止**：受管执行不再用墙钟的 `rt.deadline`；启动时记下 `rt.monoDeadline = Mono() + 剩余`。`checkTimeouts` 与 `armTimer` 对受管执行都按单调读数判断与定时（定时器仍用真实时长，到点时以单调读数为准）。
+- **运行中固化**：`serve` 的帧循环与收尾等待（`finish`）各带一个每秒的 ticker（包级变量 `managedActiveTick`，测试可调短），到期把 `Mono() − 启动读数` 经 `SetWorkerActiveMsTx` 写进 `worker_runs.active_ms` 与当前尝试的累计。进程回收后在 `persistRun` 里先写 `reaped_at`，再补最后一段（截到回收时刻的单调读数）；两者都只增不减，迟到的旧值不回退。
+- **重启恢复（`Recover`）**：对 `settle_state = 'pending'` 的 `worker_runs`：
+  - `reaped_at` 为空（TGW 在宿主进程还活着时被杀）：不把离线时长算进去。这一代保留最后一次固化的 `active_ms` 作下界，`worker_runs` 收尾 `reconcile`，原在 `running` 的任务转 `paused`、记等待连接 `reconcile`，`task_runs` 结束原因记 `paused`，事件写明下界与「离线区间未计入」。使用者确认采用下界或取消是 T507 的待办动作。
+  - `reaped_at` 非空（进程已被回收、还没裁决就被杀）：回收时刻可信，用 `reaped_at − started_at`（墙钟毫秒）补足这一代的活动时长（大于固化值时经 `SetWorkerActiveMsTx` 写入），任务照常按 002 的 restart 规则回排队（不消耗自动重试机会）。
+
 **范围**：只改受管路径。非受管 agent 的超时（002 的 FR-119，每次执行不超过 `max_run_ms`）是既有行为，本任务不动。
 
 ### 9.7 用量对账
