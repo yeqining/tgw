@@ -116,3 +116,22 @@
 | 追加预算：版本过期是冲突且不写决定；首次追加三项总额各加一份、版本加 1、已用量不变；同请求号同内容返回原结果不叠加；同请求号不同内容是冲突；追加后被拒过的操作号可以重新预扣 | `TestWorkerBudgetExtend` | 通过 |
 | 活动毫秒只增不减：迟到的旧值不回退、不重复计；这一代的值与这一轮的累计（跨代相加）都对 | `TestWorkerActiveMsIsMonotonic` | 通过 |
 | 两个事务抢最后一份预算，只有一个许可，已用量是 1 | `TestWorkerBudgetReserveRace` | 通过 |
+| 迁移 013：旧绑定与旧运行记录的新列取默认值（用量 0、未核实 0、对账数 0、对账结论空串），升级前的列不变；用量与对账数拒绝负数，`usage_reconcile` 只取空串、`ok`、`defect` | `TestMigration013WorkerUsage` | 通过 |
+| 轮次用量只累计已核实的代；未核实的一代不写进累计（不把未知记为零）、只把未核实的代数加一；负数被拒且不改动库里的数；新一轮的绑定行从零计、旧轮封存 | `TestWorkerUsageAccumulates` | 通过 |
+| 关联不明的调用只数这个 Key 在时间窗内、没有执行标识、非探活的调用（窗口含端点）；别的 Key、窗口外、探活与已有执行标识的不算 | `TestCountUnassociatedCalls` | 通过 |
+
+调度器一侧（[internal/scheduler/managed_usage_test.go](../../internal/scheduler/managed_usage_test.go)、`managed_timing_test.go`）对计时（9.6）与对账（9.7）的断言，2026-12-23 全部通过：
+
+| 行为 | 测试 | 结果 |
+| --- | --- | --- |
+| 运行中每秒固化活动毫秒（这一代与当前尝试的累计），回收时补齐尾段 | `TestManagedActiveMsPersistedWhileRunning` | 通过 |
+| 受管超时看单调截止；超时的自动重试是新尝试（`attempt` 加一、活动毫秒归零、预算继承）；第二次超时转失败 | `TestManagedTimeoutUsesMonoDeadlineAndNewAttemptResetsActive` | 通过 |
+| 暂停再继续沿用同一尝试与剩余时限（已用 4000、剩余 6000）；超时后的自动重试才归零 | `TestManagedResumeKeepsActiveMsAndRemainingTime` | 通过 |
+| 启动时剩余时限非正（上限被调到低于已用）：不启动进程、直接按超时裁决；重试是新尝试 | `TestManagedRemainingTimeExhaustedDoesNotLaunch` | 通过 |
+| 重启恢复：`reaped_at` 为空 → 保留下界、停在待核对（等待连接 reconcile、事件写下界与未计入的离线区间、不重启宿主） | `TestManagedRecoverWithoutReapedParksAtReconcile` | 通过 |
+| 重启恢复：`reaped_at` 非空 → 用回收时刻与启动时刻之差补齐尾段、收尾 aborted、按重启回排队（同一尝试） | `TestManagedRecoverReapedRunRefillsTailAndRequeues` | 通过 |
+| 对账计数：两次预扣没有网关记录 → ok（unsent 2，预扣保留）；结论写进运行记录与 run_end 事件 | `TestManagedUsageReconcileCountsReservationsAndCalls` | 通过 |
+| 网关有记录没有预扣（泄漏）→ 进核对、轮次用量不累计（未核实加一）、任务级 tokens 照旧按调用记录汇总 | `TestManagedUsageLeakGoesToReconcile` | 通过 |
+| 执行期间这个 Key 有调用没有归属到任何执行 → 计费关联尚未核实，进核对 | `TestManagedUsageUnassociatedCallGoesToReconcile` | 通过 |
+| 有停止原因时按停止原因迁移（取消），对账缺陷写进这一代的说明、运行记录与事件 | `TestManagedUsageLeakWithStopKeepsStopVerdict` | 通过 |
+| 同一轮两代核实的用量累加到轮次用量（任务级与轮次一致） | `TestManagedUsageAccumulatesAcrossGenerations` | 通过 |
