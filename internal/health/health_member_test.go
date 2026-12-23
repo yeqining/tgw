@@ -239,3 +239,38 @@ func TestStatusFollowsUpstreamLevel(t *testing.T) {
 		t.Errorf("上游级下架解除后应回到部分可用：%+v", st)
 	}
 }
+
+// TestBackoffCountsAsUnavailable 对应规格 FR-013（2026-12-23 修订）：限流退避中的模型不可承接调用；
+// 上游没有可承接调用的模型（全部下架、全部退避中或二者并存）时显示「下架」，退避到期后自动恢复。
+func TestBackoffCountsAsUnavailable(t *testing.T) {
+	f := newFixture(t)
+	// 4 号上游只有一个模型：进入限流退避后没有模型可承接调用，上游显示下架、原因留空、恢复时间取退避截止时刻。
+	f.m.Observe(4, "m1", signals.Result{Kind: signals.KindRateLimited, RetryAfter: 20 * time.Second})
+	st := f.m.Status(4)
+	if st.State != model.StateEjected || st.Reason != "" || st.RecoverAt == nil || *st.RecoverAt != f.clock.Now()+20_000 {
+		t.Fatalf("单模型限流退避时上游应显示下架并给出退避截止时刻：%+v", st)
+	}
+	if ms := byModel(st, "m1"); ms.State != model.StateServing || ms.BackoffUntil == nil {
+		t.Errorf("模型自己的状态仍是在架（带限流退避中标记）：%+v", ms)
+	}
+	f.clock.Advance(20 * time.Second)
+	if st := f.m.Status(4); st.State != model.StateServing || st.RecoverAt != nil {
+		t.Errorf("退避结束后应回到在架：%+v", st)
+	}
+
+	// 1 号上游：m1 下架（故障），m2 在限流退避中 → 没有可承接调用的模型，显示下架而不是部分可用。
+	f.fail(1, "m1", 3)
+	f.m.Observe(1, "m2", signals.Result{Kind: signals.KindRateLimited, RetryAfter: 30 * time.Second})
+	st = f.m.Status(1)
+	if st.State != model.StateEjected || st.Reason != model.ReasonFailure {
+		t.Errorf("下架与退避并存时上游应显示下架：%+v", st)
+	}
+	if byModel(st, "m1").State != model.StateEjected || byModel(st, "m2").BackoffUntil == nil {
+		t.Errorf("各模型自己的状态应分别保留：%+v", st.Models)
+	}
+	// 退避结束、m2 恢复承接 → 回到部分可用（m1 仍在下架）。
+	f.clock.Advance(30 * time.Second)
+	if st := f.m.Status(1); st.State != model.StatePartial || byModel(st, "m1").Reason != model.ReasonFailure {
+		t.Errorf("退避结束后 m2 照常承接，上游回到部分可用：%+v", st)
+	}
+}

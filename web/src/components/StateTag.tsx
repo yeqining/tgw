@@ -11,7 +11,7 @@ interface Props {
 }
 
 /**
- * 上游的服务状态标签：在架（绿色）、部分可用（橙色，部分模型下架、其余照常承接调用）、
+ * 上游的服务状态标签：在架（绿色）、部分可用（橙色，部分模型不可用、其余照常承接调用）、
  * 下架（红色，带原因）、人工下架（灰色）。
  */
 export function StateTag({ state, reason, inRecovery }: Props) {

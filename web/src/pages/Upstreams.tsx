@@ -646,7 +646,7 @@ export default function Upstreams() {
       {contextHolder}
       <PageTitle
         title="上游"
-        hint="各家厂商的 token API。健康状态按「上游 + 模型」判断：某个模型失效时网关只下架它并切换到其他成员，同一上游的其他模型照常承接调用，此时显示为「部分可用」；恢复后自动上架。这里可以查看原因并手动干预。"
+        hint="各家厂商的 token API。健康状态按「上游 + 模型」判断：某个模型失效时网关只下架它并切换到其他成员，同一上游的其他模型照常承接调用，此时显示为「部分可用」；没有模型能承接调用时（全部下架或其余都在限流退避中）显示为「下架」，恢复后自动上架。这里可以查看原因并手动干预。"
         extra={
           <Button type="primary" onClick={openCreate}>
             新增上游

@@ -108,10 +108,18 @@ func (m *Manager) statusLocked(u *upstream) *Status {
 		if ms.BackoffUntil != nil && (st.BackoffUntil == nil || *ms.BackoffUntil < *st.BackoffUntil) {
 			st.BackoffUntil = ms.BackoffUntil
 		}
-		if ms.State != model.StateEjected {
+		// 不可用 = 已下架，或在限流退避中（退避期间不承接调用，规格 FR-013）。
+		if ms.State != model.StateEjected && ms.BackoffUntil == nil {
 			continue
 		}
 		down++
+		if ms.State != model.StateEjected {
+			// 只在限流退避中的模型：没有下架原因与开始时间，预计恢复时间取退避截止时刻。
+			if st.RecoverAt == nil || *ms.BackoffUntil < *st.RecoverAt {
+				st.RecoverAt = ms.BackoffUntil
+			}
+			continue
+		}
 		// 原因与错误摘要取最早下架的模型；各模型自己的原因见 Models。
 		if st.Since == nil || *ms.Since < *st.Since {
 			st.Since, st.Reason, st.LastErrorHint = ms.Since, ms.Reason, ms.LastErrorHint

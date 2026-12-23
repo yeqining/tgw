@@ -392,3 +392,31 @@ func TestTimeBasedTransitionsWithoutTraffic(t *testing.T) {
 		}
 	}
 }
+
+// TestMiniMaxQuotaCodeInMessage：2026-12-23 线上见到的 MiniMax 429 把业务码 (2056) 写在文案末尾，
+// 要按配额耗尽下架（规格 FR-021）；模型都不可用时上游显示「下架」（规格 FR-013）。
+func TestMiniMaxQuotaCodeInMessage(t *testing.T) {
+	e := New(t)
+	up := e.Custom("mm", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","type":"rate_limit_error"}}`)
+	})
+	uid := e.AddUpstream("mm", up.URL(), model.ProtocolOpenAI, modelFake, "second")
+	g := e.AddGroup("mm", Member{Upstream: uid, Model: modelFake}, Member{Upstream: uid, Model: "second"})
+	_, key := e.AddKey("k", g)
+	e.wants(e.Chat(key, "mm", false), http.StatusBadGateway, "配额耗尽")
+	c := e.lastDetail()
+	if len(c.Attempts) != 2 || c.Attempts[0].Outcome != model.AttemptQuotaExhausted || c.Attempts[1].Outcome != model.AttemptQuotaExhausted {
+		t.Fatalf("两个模型都应归为配额耗尽：%+v", c.Attempts)
+	}
+	rt := e.runtimeOf(uid)
+	if rt.EffectiveState != "ejected" {
+		t.Fatalf("模型都被配额耗尽下架后上游应显示下架：%+v", rt)
+	}
+	for _, m := range rt.Models {
+		if m.EffectiveState != "ejected" || m.Reason != "quota_exhausted" {
+			t.Errorf("模型 %s 应按配额耗尽下架：%+v", m.Model, m)
+		}
+	}
+}

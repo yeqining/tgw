@@ -235,8 +235,9 @@ func TestS5RateLimitAndQuota(t *testing.T) {
 	}
 	assertOpaque(t, last)
 	u := gw.upstream(upA)
-	if u.Runtime.EffectiveState != "serving" || u.Runtime.ConsecutiveFailures != 0 || u.Runtime.BackoffUntil == nil {
-		t.Errorf("瞬时限流不应记失败，上游应处于限流退避：%+v", u.Runtime)
+	// 没有可承接调用的模型（唯一的模型在退避中）时上游显示下架（规格 FR-013）。
+	if u.Runtime.EffectiveState != "ejected" || u.Runtime.ConsecutiveFailures != 0 || u.Runtime.BackoffUntil == nil {
+		t.Errorf("瞬时限流不应记失败；没有可承接调用的模型时上游显示下架并处于限流退避：%+v", u.Runtime)
 	}
 	hits := fakeA.requests()
 	for i := 0; i < 8; i++ {

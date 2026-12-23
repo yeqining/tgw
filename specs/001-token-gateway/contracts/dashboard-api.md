@@ -111,8 +111,8 @@
 
 `runtime` 是上游级的汇总，`models` 逐个模型给出状态（2026-12-21 起健康判定按「上游 + 模型」进行，规格 FR-013、data-model.md 2.10 节）。
 
-- `effectiveState`：人工下架是 `pinned_off`；整个上游因凭据失效或阈值达到上限被下架是 `ejected`，此时 `reason`、`since`、`recoverAt` 是上游级的。否则由各模型的状态汇总：全部在架是 `serving`，部分在架是 `partial`，全部下架是 `ejected`（`reason` 取最早下架的模型的原因，各模型的原因见 `models`）。
-- `partial` 与按模型汇总的 `ejected`：`since`、`recoverAt` 取不可用模型里最早的；`consecutiveFailures`、`consecutiveEjections` 取各模型的最大值；`backoffUntil` 是在架模型里最早的退避截止时刻。
+- `effectiveState`：人工下架是 `pinned_off`；整个上游因凭据失效或阈值达到上限被下架是 `ejected`，此时 `reason`、`since`、`recoverAt` 是上游级的。否则由各模型的状态汇总：全部可承接调用（在架且不在限流退避中）是 `serving`，部分可承接是 `partial`，没有任何模型可承接调用（全部下架，或其余都在限流退避中）是 `ejected`（`reason` 取最早下架的模型的原因，都在退避中时为空；2026-12-23 起退避中的模型不计入可承接调用的模型）。
+- `partial` 与按模型汇总的 `ejected`：`since`、`recoverAt` 取不可用模型里最早的（退避中的模型贡献它的退避截止时刻）；`consecutiveFailures`、`consecutiveEjections` 取各模型的最大值；`backoffUntil` 是在架模型里最早的退避截止时刻。
 - `inRecovery` 表示至少有一个模型处于恢复期；`needsManual` 表示上游级或至少一个模型需要人工处理。
 - `models` 覆盖上游模型列表里的每一个模型，顺序与列表一致。上游被人工下架或整个上游被下架时，每个模型的 `effectiveState` 与 `reason` 跟随上游级。
 - 模型级的 `nextTrialAt` 只在因配额耗尽下架时出现，是下一次放行试探的时刻；进程重启后到期的试探可以立即进行，此时为空。`lastErrorHint` 是该模型最近一次上游错误的一句话摘要。

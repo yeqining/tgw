@@ -152,11 +152,13 @@ func isConnectionRefused(err error) bool {
 
 // builtinQuota 列出已核实的厂商配额耗尽特征（research.md 第 7 节、research/sweep-09）。
 // 正则按响应体匹配；厂商响应体的精确结构未逐一抓包核实，所以模式写得较宽。
+// MiniMax 的业务码不一定在 status_code 字段里：2026-12-23 实测 api.minimax.cn/v1 的 429 把它写在文案末尾，
+// 形如「已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)」，所以也匹配括号里的业务码。
 var builtinQuota = []struct {
 	name    string
 	pattern *regexp.Regexp
 }{
-	{"MiniMax 套餐资源限制或额度用完（2056 / 2067）", regexp.MustCompile(`"status_code"\s*:\s*(2056|2067)\b`)},
+	{"MiniMax 套餐资源限制或额度用完（2056 / 2067）", regexp.MustCompile(`"status_code"\s*:\s*"?(?:2056|2067)\b|[（(]\s*(?:2056|2067)\s*[）)]`)},
 	{"智谱 5 小时 / 7 天 / 每周每月上限（1316 / 1317 / 1310）", regexp.MustCompile(`"code"\s*:\s*"?(1316|1317|1310)"?\b`)},
 	{"阿里云百炼套餐额度用尽", regexp.MustCompile(`(hour|week|month)\s+allocated quota exceeded`)},
 	{"OpenAI 额度用尽（insufficient_quota）", regexp.MustCompile(`"code"\s*:\s*"insufficient_quota"`)},
