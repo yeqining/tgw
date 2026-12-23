@@ -120,10 +120,14 @@ type WorkerBinding struct {
 	UsedDebug     int
 	BudgetVersion int
 	// 这一轮的活动毫秒（跨进程累计，单调时钟；契约 9.6）与尝试编号（失败重试开始新的尝试）。
-	ActiveMs  int64
-	Attempt   int
-	CreatedAt int64
-	UpdatedAt int64
+	ActiveMs int64
+	Attempt  int
+	// 当前轮的用量（契约 9.7）：只累计已核实的代；UsageUnverified 是这一轮里有几代的用量未核实。
+	InputTokens     int64
+	OutputTokens    int64
+	UsageUnverified int
+	CreatedAt       int64
+	UpdatedAt       int64
 }
 
 // BudgetVec 是预算的三元组（模型、工具、调试）。
@@ -169,10 +173,20 @@ type WorkerRun struct {
 	SettleDetail    string
 	StderrTail      string
 	// 这一代进程的活动时长（毫秒）：运行中每秒固化一次，回收时补齐尾段（契约 9.6）。
-	ActiveMs  int64
-	CreatedAt int64
-	UpdatedAt int64
+	ActiveMs int64
+	// 这一代的对账事实（契约 9.7）：允许预扣数、网关调用数、对账结论（空串 未对账 / ok / defect）。
+	ReservedCount  int
+	CallCount      int
+	UsageReconcile string
+	CreatedAt      int64
+	UpdatedAt      int64
 }
+
+// 对账结论（worker_runs.usage_reconcile，契约 9.7）。
+const (
+	UsageReconcileOK     = "ok"
+	UsageReconcileDefect = "defect"
+)
 
 // WorkerSubmission 是提交号的状态（worker_submissions.state）。
 const (

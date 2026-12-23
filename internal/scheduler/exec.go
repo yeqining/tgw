@@ -126,6 +126,7 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 			}
 			endReason := model.RunRestart
 			reconcileDetail := ""
+			var runTokens *store.TokenSum
 			if wr != nil && wr.SettleState == model.WorkerSettlePending {
 				if wr.ReapedAt == nil {
 					endReason = model.RunPaused
@@ -137,16 +138,39 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 							return err
 						}
 					}
-					// 这一代不再裁决：进程已退出，任务将按重启回排队并由下一代续接。
-					if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleAborted,
-						"TGW 重启：这一代进程已回收但尚未裁决，按重启恢复（计时按回收时刻补齐）"); err != nil {
+					// 这一代没有走收尾：用量与对账在这里补上（契约 9.7）。对账有缺陷时同样先核对，不按重启回排队。
+					tok, usage, e := s.recoveredUsage(ctx, tx, run, wr)
+					if e != nil {
+						return e
+					}
+					runTokens = &tok
+					if usage.defect() {
+						endReason = model.RunPaused
+						reconcileDetail = "用量对账异常：" + usage.defectText()
+					} else {
+						// 这一代不再裁决：进程已退出，任务将按重启回排队并由下一代续接。
+						if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleAborted,
+							"TGW 重启：这一代进程已回收但尚未裁决，按重启恢复（计时按回收时刻补齐）"); err != nil {
+							return err
+						}
+					}
+					if err := s.writeRecoveredUsageTx(ctx, tx, run, wr, usage, tok); err != nil {
 						return err
 					}
 				}
 			}
-			if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{EndReason: endReason}); err != nil &&
+			rf := &store.RunFinish{EndReason: endReason}
+			if runTokens != nil {
+				rf.InputTokens, rf.OutputTokens = &runTokens.In, &runTokens.Out
+			}
+			if err := s.store.FinishRunTx(ctx, tx, run.RunID, rf); err != nil &&
 				!errors.Is(err, store.ErrRunFinished) {
 				return err
+			}
+			if runTokens != nil {
+				if err := s.store.AddTaskTokensTx(ctx, tx, run.TaskID, *runTokens); err != nil {
+					return err
+				}
 			}
 			if reconcileDetail != "" {
 				if err := s.parkRecoveredRunTx(ctx, tx, run, wr, reconcileDetail); err != nil {
@@ -181,6 +205,10 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 // 并写一条事件写明下界与未计入的离线区间。与任务迁移、结束记录在同一个事务里。
 func (s *Scheduler) parkRecoveredRunTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun, wr *model.WorkerRun, detail string) error {
 	if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleReconcile, detail); err != nil {
+		return err
+	}
+	// 这一代的用量没有核实（离线区间里的调用无从对账）：不写进轮次累计，只把未核实的代数加一。
+	if err := s.store.AddWorkerUsageTx(ctx, tx, run.TaskID, wr.ExecutionRound, 0, 0, false); err != nil {
 		return err
 	}
 	if err := s.store.SetWorkerWaitTx(ctx, tx, run.TaskID, &wr.Generation, model.WaitReconcile); err != nil {
@@ -218,4 +246,39 @@ func (s *Scheduler) parkRecoveredRunTx(ctx context.Context, tx *sql.Tx, run *mod
 	}
 	_, err = s.store.TransitionTx(ctx, tx, run.TaskID, model.TaskPaused, "待核对："+detail, model.SourceRestart)
 	return err
+}
+
+// recoveredUsage 收齐「进程已回收、还没裁决就被杀」的一代的对账事实与网关记录的用量（契约 9.7）。
+func (s *Scheduler) recoveredUsage(ctx context.Context, tx *sql.Tx, run *model.TaskRun, wr *model.WorkerRun) (store.TokenSum, usageReconcile, error) {
+	tok, err := s.store.RunTokens(ctx, run.RunID)
+	if err != nil {
+		return store.TokenSum{}, usageReconcile{}, err
+	}
+	calls, err := s.store.CallsForRun(ctx, run.RunID)
+	if err != nil {
+		return store.TokenSum{}, usageReconcile{}, err
+	}
+	var keyID *int64
+	if b, e := s.store.GetWorkerBindingTx(ctx, tx, run.TaskID, wr.ExecutionRound); e == nil && b != nil && b.AgentID != nil {
+		if a, e := s.store.GetAgent(ctx, *b.AgentID); e == nil && a != nil {
+			keyID = a.KeyID
+		}
+	}
+	to := wr.StartedAt
+	if wr.ReapedAt != nil {
+		to = *wr.ReapedAt
+	}
+	return tok, s.reconcileUsage(ctx, run.RunID, keyID, wr.StartedAt, to, calls), nil
+}
+
+// writeRecoveredUsageTx 把恢复时补做的对账写进运行记录与轮次用量（契约 9.7）：核实则累加，
+// 有缺陷则不累加、只记未核实的代数。任务级用量由调用方累加。
+func (s *Scheduler) writeRecoveredUsageTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun, wr *model.WorkerRun, usage usageReconcile, tok store.TokenSum) error {
+	reserved, calls, status := usage.Reserved, usage.Calls, usage.status()
+	if _, err := s.store.UpdateWorkerRunTx(ctx, tx, run.RunID, store.WorkerRunPatch{
+		ReservedCount: &reserved, CallCount: &calls, UsageReconcile: &status,
+	}); err != nil {
+		return err
+	}
+	return s.store.AddWorkerUsageTx(ctx, tx, run.TaskID, wr.ExecutionRound, tok.In, tok.Out, !usage.defect())
 }

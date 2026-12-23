@@ -92,6 +92,7 @@ func ensureWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID int64, round 
 const workerBindingColumns = `task_id, execution_round, agent_id, project_id, scope_id, state_dir, session_id, submission_id, cursor,
 	waiting_generation, COALESCE(wait_reason, ''), has_session, base_url,
 	budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms, attempt,
+	input_tokens, output_tokens, usage_unverified,
 	created_at, updated_at`
 
 func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
@@ -101,6 +102,7 @@ func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
 		&b.SessionID, &b.SubmissionID, &b.Cursor, &waitGen, &b.WaitReason, &hasSession, &b.BaseURL,
 		&b.BudgetModel, &b.BudgetTool, &b.BudgetDebug, &b.UsedModel, &b.UsedTool, &b.UsedDebug,
 		&b.BudgetVersion, &b.ActiveMs, &b.Attempt,
+		&b.InputTokens, &b.OutputTokens, &b.UsageUnverified,
 		&b.CreatedAt, &b.UpdatedAt); err != nil {
 		return err
 	}
@@ -183,6 +185,7 @@ func (s *Store) CreateWorkerRunTx(ctx context.Context, tx *sql.Tx, r *model.Work
 const workerRunColumns = `run_id, task_id, execution_round, generation, attempt, mode, started_at, reaped_at, pid,
 	protocol_version, engine_version, engine_digest, last_peer_seq, last_own_seq,
 	COALESCE(end_status, ''), end_summary, end_received, exit_code, settle_state, stop_intent, settle_detail, stderr_tail, active_ms,
+	reserved_count, call_count, usage_reconcile,
 	created_at, updated_at`
 
 func scanWorkerRun(r rowScanner, wr *model.WorkerRun) error {
@@ -191,7 +194,8 @@ func scanWorkerRun(r rowScanner, wr *model.WorkerRun) error {
 	if err := r.Scan(&wr.RunID, &wr.TaskID, &wr.ExecutionRound, &wr.Generation, &wr.Attempt, &wr.Mode,
 		&wr.StartedAt, &reaped, &wr.PID, &wr.ProtocolVersion, &wr.EngineVersion, &wr.EngineDigest,
 		&wr.LastPeerSeq, &wr.LastOwnSeq, &wr.EndStatus, &wr.EndSummary, &endReceived, &wr.ExitCode,
-		&wr.SettleState, &wr.StopIntent, &wr.SettleDetail, &wr.StderrTail, &wr.ActiveMs, &wr.CreatedAt, &wr.UpdatedAt); err != nil {
+		&wr.SettleState, &wr.StopIntent, &wr.SettleDetail, &wr.StderrTail, &wr.ActiveMs,
+		&wr.ReservedCount, &wr.CallCount, &wr.UsageReconcile, &wr.CreatedAt, &wr.UpdatedAt); err != nil {
 		return err
 	}
 	if reaped.Valid {
@@ -242,6 +246,9 @@ type WorkerRunPatch struct {
 	StopIntent      *string
 	SettleDetail    *string
 	StderrTail      *string
+	ReservedCount   *int
+	CallCount       *int
+	UsageReconcile  *string
 }
 
 // UpdateWorkerRunTx 更新一代进程记录的若干字段（整行合并：读出来改再写回）。
@@ -303,16 +310,26 @@ func (s *Store) UpdateWorkerRunTx(ctx context.Context, tx *sql.Tx, runID string,
 	if p.StderrTail != nil {
 		wr.StderrTail = *p.StderrTail
 	}
+	if p.ReservedCount != nil {
+		wr.ReservedCount = *p.ReservedCount
+	}
+	if p.CallCount != nil {
+		wr.CallCount = *p.CallCount
+	}
+	if p.UsageReconcile != nil {
+		wr.UsageReconcile = *p.UsageReconcile
+	}
 	now := s.Now()
 	wr.UpdatedAt = now
 	_, err = own.ExecContext(ctx,
 		`UPDATE worker_runs SET reaped_at = ?, pid = ?, protocol_version = ?, engine_version = ?, engine_digest = ?,
 		        last_peer_seq = ?, last_own_seq = ?, end_status = ?, end_summary = ?, end_received = ?, exit_code = ?,
-		        settle_state = ?, stop_intent = ?, settle_detail = ?, stderr_tail = ?, active_ms = ?, updated_at = ?
+		        settle_state = ?, stop_intent = ?, settle_detail = ?, stderr_tail = ?, active_ms = ?, reserved_count = ?,
+		        call_count = ?, usage_reconcile = ?, updated_at = ?
 		  WHERE run_id = ?`,
 		wr.ReapedAt, wr.PID, wr.ProtocolVersion, wr.EngineVersion, wr.EngineDigest, wr.LastPeerSeq, wr.LastOwnSeq,
 		nullIfEmpty(wr.EndStatus), wr.EndSummary, boolInt(wr.EndReceived), wr.ExitCode, wr.SettleState, wr.StopIntent,
-		wr.SettleDetail, wr.StderrTail, wr.ActiveMs, now, runID)
+		wr.SettleDetail, wr.StderrTail, wr.ActiveMs, wr.ReservedCount, wr.CallCount, wr.UsageReconcile, now, runID)
 	if err != nil {
 		return nil, finish(err)
 	}
@@ -413,12 +430,13 @@ func (s *Store) UpdateWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID in
 		`UPDATE worker_bindings SET agent_id = ?, project_id = ?, scope_id = ?, state_dir = ?, session_id = ?,
 		        submission_id = ?, cursor = ?, waiting_generation = ?, wait_reason = ?, has_session = ?, base_url = ?,
 		        budget_model = ?, budget_tool = ?, budget_debug = ?, used_model = ?, used_tool = ?, used_debug = ?,
-		        budget_version = ?, active_ms = ?, attempt = ?, updated_at = ?
+		        budget_version = ?, active_ms = ?, attempt = ?, input_tokens = ?, output_tokens = ?, usage_unverified = ?,
+		        updated_at = ?
 		  WHERE task_id = ? AND execution_round = ?`,
 		b.AgentID, b.ProjectID, b.ScopeID, b.StateDir, b.SessionID, b.SubmissionID, b.Cursor, waitGen,
 		nullIfEmpty(b.WaitReason), boolInt(b.HasSession), b.BaseURL,
 		b.BudgetModel, b.BudgetTool, b.BudgetDebug, b.UsedModel, b.UsedTool, b.UsedDebug,
-		b.BudgetVersion, b.ActiveMs, b.Attempt, now, taskID, round)
+		b.BudgetVersion, b.ActiveMs, b.Attempt, b.InputTokens, b.OutputTokens, b.UsageUnverified, now, taskID, round)
 	if err != nil {
 		return nil, finish(err)
 	}

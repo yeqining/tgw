@@ -60,6 +60,9 @@ type managedFacts struct {
 	// 拒绝过，就不是预算的事，不能把任务停在等人追加预算上。
 	budgetDenied   bool
 	reservesDenied int
+	// usage 是收尾时对账得到的事实（契约 9.7）。网关有记录没有预扣、或有关联不明的调用时是缺陷：
+	// 没有调度器停止原因的执行进核对（不能悄悄算成功）。
+	usage usageReconcile
 }
 
 // managedVerdict 是裁决结果：任务怎么迁、worker_* 怎么收尾。
@@ -151,10 +154,19 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 			v.waitReason = pendingReason
 			v.detail += "（有未处理的待办）"
 		}
+		if f.usage.defect() {
+			// 停止原因决定任务怎么迁移；对账异常写进这一代的说明里，事件与运行记录如实记下。
+			v.detail += "；对账异常：" + f.usage.defectText()
+		}
 		return v
 	}
 
 	// 2. 结果不确定的事实。
+	// 对账发现网关有记录没有预扣（闸门漏了或请求不经闸门发出）、或有关联不明的调用（计费关联尚未核实）：
+	// 先核对，不能算成功（契约 9.7）；额度判定等其余分支也不越过它。
+	if f.usage.defect() {
+		return reconcile(f.usage.defectText())
+	}
 	if f.incompat != "" {
 		return reconcile("宿主与发行清单不符：" + f.incompat)
 	}
@@ -305,7 +317,7 @@ func failedDetail(end *workerproto.EndBody) string {
 }
 
 // facts 收齐这一代进程的事实。
-func (m *managedRun) facts() managedFacts {
+func (m *managedRun) facts(usage usageReconcile) managedFacts {
 	kinds := make(map[string]int, len(m.interactions))
 	for _, ix := range m.interactions {
 		kinds[ix.Kind]++
@@ -314,7 +326,7 @@ func (m *managedRun) facts() managedFacts {
 		stop: m.stopReason(), mode: m.mode, workStarted: m.workStarted || m.mode == workerproto.ModeResume,
 		end: m.end, exitCode: m.exitCode, protoErr: m.protoErr, timedOut: m.timedOut, incompat: m.incompatible,
 		kinds: kinds, pendingKnown: m.pendingKnown, graceExpired: m.graceExpired,
-		budgetDenied: m.lastDenial == denyBudget, reservesDenied: m.reservesDenied,
+		budgetDenied: m.lastDenial == denyBudget, reservesDenied: m.reservesDenied, usage: usage,
 	}
 }
 
@@ -336,7 +348,22 @@ func (s *Scheduler) finishManaged(rt *runningTask) {
 		slogErr("读取执行的调用记录失败", "run", rt.run.RunID, "err", err)
 	}
 	tail := model.MaskKeyInText(m.proc.StderrTail())
-	v := judgeManaged(m.facts(), calls)
+	// 用量对账（契约 9.7）：核对这一代的预扣记录与网关调用记录。时间窗是这一代从启动到回收的墙钟区间。
+	usage := usageReconcile{}
+	if wr, e := s.store.GetWorkerRunTx(ctx, nil, rt.run.RunID); e != nil {
+		slogErr("读取运行记录失败", "run", rt.run.RunID, "err", e)
+	} else if wr != nil {
+		to := s.clock.Now()
+		if wr.ReapedAt != nil {
+			to = *wr.ReapedAt
+		}
+		var keyID *int64
+		if rt.prof != nil {
+			keyID = rt.prof.KeyID
+		}
+		usage = s.reconcileUsage(ctx, rt.run.RunID, keyID, wr.StartedAt, to, calls)
+	}
+	v := judgeManaged(m.facts(usage), calls)
 	gen := m.generation
 	st := &managedSettle{
 		round: m.round, generation: gen, scopeID: m.scopeID, sessionID: m.sessionID, cursor: m.cursor,
@@ -344,6 +371,7 @@ func (s *Scheduler) finishManaged(rt *runningTask) {
 		waitGeneration: &gen, endStatus: "", endReceived: m.end != nil, exitCode: m.exitCode,
 		stopIntent: m.stopReason(), peerSeq: m.tracker.Through(), ownSeq: m.lastOwnAck,
 		stderrTail: tail, submissionState: v.submissionState,
+		usage: usage, inTokens: tokens.In, outTokens: tokens.Out,
 	}
 	if m.end != nil {
 		st.endStatus = string(m.end.Status)
@@ -393,6 +421,10 @@ type managedSettle struct {
 	ownSeq          int
 	stderrTail      string
 	submissionState string
+	// 用量与对账（契约 9.7）：这一代的对账事实与网关记录的用量。
+	usage     usageReconcile
+	inTokens  int64
+	outTokens int64
 }
 
 // settleWorkerTx 写 worker_* 的收尾记录：运行记录（以 runId 判重，第一次为准）、绑定的会话与等待连接、
@@ -400,14 +432,24 @@ type managedSettle struct {
 func (s *Scheduler) settleWorkerTx(ctx context.Context, tx *sql.Tx, taskID int64, runID string, st *managedSettle) error {
 	// 诊断末尾在 persistRun 里已经写过一次（进程回收时立刻落库，TGW 在裁决之前被杀也不丢）。
 	// 这里与任务迁移同一个事务再写一次：persistRun 失败时只记日志，这一处是它的兜底。
+	reserved, calls, usageStatus := st.usage.Reserved, st.usage.Calls, st.usage.status()
 	if _, err := s.store.UpdateWorkerRunTx(ctx, tx, runID, store.WorkerRunPatch{
 		EndStatus: &st.endStatus, EndSummary: &st.endSummary, EndReceived: &st.endReceived, ExitCode: st.exitCode,
 		LastPeerSeq: &st.peerSeq, LastOwnSeq: &st.ownSeq, StopIntent: &st.stopIntent, StderrTail: &st.stderrTail,
+		ReservedCount: &reserved, CallCount: &calls, UsageReconcile: &usageStatus,
 	}); err != nil {
 		return err
 	}
-	if _, err := s.store.FinishWorkerRunTx(ctx, tx, runID, st.settle, st.detail); err != nil {
+	hit, err := s.store.FinishWorkerRunTx(ctx, tx, runID, st.settle, st.detail)
+	if err != nil {
 		return err
+	}
+	if hit {
+		// 轮次用量：核实的代累加到 worker_bindings.input_tokens / output_tokens；未核实的代（对账有缺陷）
+		// 不写进累计（不把未知记为零），只把未核实的代数加一（契约 9.7）。
+		if err := s.store.AddWorkerUsageTx(ctx, tx, taskID, st.round, st.inTokens, st.outTokens, !st.usage.defect()); err != nil {
+			return err
+		}
 	}
 	if st.sessionID != "" {
 		hasSession := true
@@ -438,11 +480,14 @@ func (s *Scheduler) settleWorkerTx(ctx context.Context, tx *sql.Tx, taskID int64
 	if st.detail != "" {
 		summary += "（" + workerproto.Clip(st.detail, 200) + "）"
 	}
-	_, err := s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
+	if n := st.usage.note(); n != "" {
+		summary += "；" + n
+	}
+	_, err = s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
 		TaskID: taskID, ExecutionRound: st.round, RunID: runID, Kind: model.WorkerEventRunEnd,
 		Summary: clipBytes(model.MaskKeyInText(summary), managedEventLimit),
-		Refs: fmt.Sprintf(`{"runId":%q,"generation":%d,"endStatus":%q,"settle":%q,"waitReason":%q}`,
-			runID, st.generation, st.endStatus, st.settle, st.waitReason),
+		Refs: fmt.Sprintf(`{"runId":%q,"generation":%d,"endStatus":%q,"settle":%q,"waitReason":%q,%s}`,
+			runID, st.generation, st.endStatus, st.settle, st.waitReason, st.usage.refs()),
 	})
 	return err
 }

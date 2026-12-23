@@ -97,7 +97,13 @@ func TestMigration012WorkerBudget(t *testing.T) {
 	for _, stmt := range []string{
 		"DROP TABLE worker_reservations",
 		"DROP TABLE worker_decisions",
+		"ALTER TABLE worker_runs DROP COLUMN usage_reconcile",
+		"ALTER TABLE worker_runs DROP COLUMN call_count",
+		"ALTER TABLE worker_runs DROP COLUMN reserved_count",
 		"ALTER TABLE worker_runs DROP COLUMN active_ms",
+		"ALTER TABLE worker_bindings DROP COLUMN usage_unverified",
+		"ALTER TABLE worker_bindings DROP COLUMN output_tokens",
+		"ALTER TABLE worker_bindings DROP COLUMN input_tokens",
 		"ALTER TABLE worker_bindings DROP COLUMN attempt",
 		"ALTER TABLE worker_bindings DROP COLUMN active_ms",
 		"ALTER TABLE worker_bindings DROP COLUMN budget_version",
@@ -107,6 +113,7 @@ func TestMigration012WorkerBudget(t *testing.T) {
 		"ALTER TABLE worker_bindings DROP COLUMN budget_debug",
 		"ALTER TABLE worker_bindings DROP COLUMN budget_tool",
 		"ALTER TABLE worker_bindings DROP COLUMN budget_model",
+		"DELETE FROM schema_migrations WHERE version = '013_worker_usage'",
 		"DELETE FROM schema_migrations WHERE version = '012_worker_budget'",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
