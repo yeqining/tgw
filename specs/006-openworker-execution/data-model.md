@@ -86,7 +86,14 @@
 | `worker_bindings`（加列） | 预算总额 `budget_model / budget_tool / budget_debug`、已用量 `used_model / used_tool / used_debug`、预算版本 `budget_version`、活动毫秒 `active_ms`、尝试编号 `attempt` |
 | `worker_runs`（加列） | `active_ms`：这一代进程的活动时长（运行中每秒固化，回收时补齐尾段） |
 
-下面是迁移测试逐项断言的内容与结果（2026-12-23），由 [store.TestMigration012WorkerBudget](../../internal/store/worker_budget_test.go) 承担。升级路径的做法与 010 的测试相同：先让全部迁移跑完，再把库还原成 011 的结构（删两张新表、去掉新列、删登记），用 011 的列灌入两个任务的数据，关闭后重新打开触发 012。
+`013_worker_usage.sql`（T505b，2026-12-23 定稿）增加按轮次的用量与逐条对账要的列（第 3 节第 6 条收尾；实施细则在契约[9.7](contracts/execution.md)）。
+
+| 对象 | 内容 |
+| --- | --- |
+| `worker_bindings`（加列） | 当前轮的用量 `input_tokens / output_tokens`（只累计已核实的代）与 `usage_unverified`（这一轮里有几代的用量未核实；大于 0 表示轮次用量不完整，要核对）。三列默认 0、`CHECK (>= 0)` |
+| `worker_runs`（加列） | 这一代的对账事实：`reserved_count`（这一代的允许预扣数）、`call_count`（这一代的网关调用数）、`usage_reconcile`（`''` 未对账 / `ok` / `defect`） |
+
+下面是迁移测试逐项断言的内容与结果（2026-12-23），由 [store.TestMigration012WorkerBudget](../../internal/store/worker_budget_test.go) 承担。升级路径的做法与 010 的测试相同：先让全部迁移跑完，再把库还原成 011 的结构（删 012 与 013 的新表与新列、删登记），用 011 的列灌入两个任务的数据，关闭后重新打开触发 012 与 013。
 
 | 断言 | 结果 |
 | --- | --- |

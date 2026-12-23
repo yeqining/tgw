@@ -422,3 +422,16 @@ FR-519 与数据模型第 3 节第 5 条的要求，落到现有的代码上：
    - 「额度不足的已发请求仍计数」；「计费关联尚未核实时先核对，禁止把未知记为零」。
 
 对账的结果写进这一代的 `run_end` 事件与运行记录，供 T508 的强杀演练复核每次写入、计费和收尾。
+
+**实施细则（2026-12-23 定稿）**
+
+- **按轮次记录**（迁移 013）：`worker_bindings.input_tokens / output_tokens` 是当前轮从**已核实**的代累计的用量，`usage_unverified` 是这一轮里有几代的用量未核实。每代收尾在 `settleWorkerTx`（与任务迁移同一事务）里写：核实的代计入轮次累计；未核实的代**不写进轮次累计**（不把未知记为零），只把 `usage_unverified` 加一。确认返工开新轮时新绑定行从零计，旧行封存。
+- **对账的事实**（`finishManaged` 在裁决之前算）：
+  - `reserved`：`worker_reservations` 里 `run_id` 是这一代的允许记录数（模型请求一种）。
+  - `calls`：`calls` 里 `task_run_id` 是这一代的记录数（含失败的调用：已发出的请求仍计数，如额度不足被拒的那次）。
+  - `unsent = max(0, reserved − calls)`：预扣了、网关没有记录。许可送达之前崩溃或被取消；预扣保留、不退款。只记数，不算缺陷。
+  - `unreserved = max(0, calls − reserved)`：网关有记录、没有预扣。闸门漏了，或请求不是经闸门发出的。缺陷。
+  - `unassociated`：这个 agent 的 Key 在这一代从启动到回收的时间窗里（`worker_runs.started_at` 到 `reaped_at`，排除探活 `is_probe`）、`task_run_id` 为空或不属于任何执行的调用数。计费关联尚未核实（请求没带执行标识，或不是这次执行发的）。缺陷。
+  - 结论：`unreserved = 0` 且 `unassociated = 0` → `ok`；否则 `defect`。
+- **落库**：`worker_runs` 记 `reserved_count`、`call_count`、`usage_reconcile`（`ok` / `defect`）；`run_end` 事件的 Refs 带 `reserved / calls / unsent / unreserved / unassociated / usage`，摘要带一句对账结论。任务级的 `tasks.input_tokens / output_tokens` 照旧按 `task_run_id` 汇总累加（002 的口径），不受对账结论影响；轮次用量只计已核实的代。
+- **裁决**（契约第 3 节的优先级不变）：没有调度器停止原因时，`defect` → `paused`，细因 `reconcile`（先核对，不能悄悄算成功；额度判定等其余分支也不越过它）。有停止原因（暂停、取消、超时、关闭、让路）时按停止原因迁移，`detail` 里带上对账异常。
