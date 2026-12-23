@@ -126,10 +126,22 @@ function AttemptLines({ attempts, probe }: { attempts: Attempt[] | undefined; pr
             {ATTEMPT_LABEL[a.outcome] ?? a.outcome}
           </Tag>
           {a.upstreamName}
+          {a.upstreamModel && (
+            <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
+              {a.upstreamModel}
+            </Typography.Text>
+          )}
           <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>
             {a.httpStatus !== null ? `HTTP ${a.httpStatus} · ` : ''}
             {fmtDuration(a.finishedAt - a.startedAt)}
           </Typography.Text>
+          {a.errorHint && (
+            <div>
+              <Typography.Text type="danger" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                {a.errorHint}
+              </Typography.Text>
+            </div>
+          )}
         </div>
       ))}
     </Space>
@@ -138,7 +150,20 @@ function AttemptLines({ attempts, probe }: { attempts: Attempt[] | undefined; pr
 
 const ATTEMPT_COLUMNS: ColumnsType<Attempt> = [
   { title: '#', dataIndex: 'seq', key: 'seq', width: 40 },
-  { title: '成员', dataIndex: 'upstreamName', key: 'upstreamName' },
+  {
+    title: '成员 / 上游模型',
+    key: 'member',
+    render: (_, a) => (
+      <span>
+        {a.upstreamName}
+        {a.upstreamModel && (
+          <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
+            {a.upstreamModel}
+          </Typography.Text>
+        )}
+      </span>
+    ),
+  },
   {
     title: '结果',
     key: 'outcome',
@@ -151,6 +176,12 @@ const ATTEMPT_COLUMNS: ColumnsType<Attempt> = [
     title: 'token（输入 / 输出）',
     key: 'tokens',
     render: (_, a) => `${a.inputTokens ?? '—'} / ${a.outputTokens ?? '—'}`,
+  },
+  {
+    title: '错误摘要',
+    dataIndex: 'errorHint',
+    key: 'errorHint',
+    render: (value: string) => (value ? <Typography.Text type="danger">{value}</Typography.Text> : '—'),
   },
 ];
 

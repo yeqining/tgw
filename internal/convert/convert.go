@@ -38,7 +38,12 @@ func Supported(from, to model.Protocol) bool {
 // Request 把入站请求体从 from 转换为 to。upstreamModel 是上游的真实模型名，
 // 会写进转换后的请求；stream 表示调用方是否要求流式响应。
 func Request(from, to model.Protocol, upstreamModel string, body []byte, stream bool) []byte {
-	return sdk.TranslateRequestByFormatName(format(from), format(to), upstreamModel, body, stream)
+	out := sdk.TranslateRequestByFormatName(format(from), format(to), upstreamModel, body, stream)
+	if from == model.ProtocolAnthropic && to == model.ProtocolOpenAI {
+		// 转换库会丢掉 assistant 消息里的 thinking 块；思考模式的上游要求回传 reasoning_content（见 reasoning.go）。
+		out = restoreReasoningContent(body, out)
+	}
+	return out
 }
 
 // 注意参数顺序：请求转换是「入站 → 上游」，响应转换相反，是「上游 → 入站」

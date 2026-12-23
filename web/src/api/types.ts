@@ -531,6 +531,7 @@ export interface Attempt {
   seq: number;
   upstreamId: number;
   upstreamName: string;
+  upstreamModel: string;
   startedAt: number;
   finishedAt: number;
   firstByteMs: number | null;
@@ -538,6 +539,7 @@ export interface Attempt {
   httpStatus: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  errorHint: string;
 }
 
 export interface Charge {

@@ -153,9 +153,9 @@ func (p *Prober) probeModel(ctx context.Context, snap *model.Snapshot, u *model.
 		}
 	}
 	// 与真实调用一样留下这次尝试的明细：成员、结果、状态码、耗时与用量。
-	call.Attempts = []model.Attempt{{Seq: 1, UpstreamID: u.ID, UpstreamName: u.Name, StartedAt: call.StartedAt,
-		FinishedAt: p.Clock.Now(), Outcome: out.Kind.AttemptOutcome(), HTTPStatus: &status,
-		InputTokens: usage.Input, OutputTokens: usage.Output}}
+	call.Attempts = []model.Attempt{{Seq: 1, UpstreamID: u.ID, UpstreamName: u.Name, UpstreamModel: name,
+		StartedAt: call.StartedAt, FinishedAt: p.Clock.Now(), Outcome: out.Kind.AttemptOutcome(), HTTPStatus: &status,
+		InputTokens: usage.Input, OutputTokens: usage.Output, ErrorHint: out.Hint}}
 	finish(outcome, status, out.Hint, usage)
 	res.DurationMS = call.FinishedAt - call.StartedAt
 	p.Health.RecordProbe(u.ID, name, out)

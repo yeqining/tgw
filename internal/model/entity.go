@@ -285,16 +285,18 @@ type MemberRuntime struct {
 
 // Attempt 是一次调用里对某个上游的一次尝试。
 type Attempt struct {
-	Seq          int64          `json:"seq"`
-	UpstreamID   int64          `json:"upstreamId"`
-	UpstreamName string         `json:"upstreamName"`
-	StartedAt    int64          `json:"startedAt"`
-	FinishedAt   int64          `json:"finishedAt"`
-	FirstByteMS  *int64         `json:"firstByteMs"`
-	Outcome      AttemptOutcome `json:"outcome"`
-	HTTPStatus   *int           `json:"httpStatus"`
-	InputTokens  *int64         `json:"inputTokens"`
-	OutputTokens *int64         `json:"outputTokens"`
+	Seq           int64          `json:"seq"`
+	UpstreamID    int64          `json:"upstreamId"`
+	UpstreamName  string         `json:"upstreamName"`
+	UpstreamModel string         `json:"upstreamModel"`
+	StartedAt     int64          `json:"startedAt"`
+	FinishedAt    int64          `json:"finishedAt"`
+	FirstByteMS   *int64         `json:"firstByteMs"`
+	Outcome       AttemptOutcome `json:"outcome"`
+	HTTPStatus    *int           `json:"httpStatus"`
+	InputTokens   *int64         `json:"inputTokens"`
+	OutputTokens  *int64         `json:"outputTokens"`
+	ErrorHint     string         `json:"errorHint"`
 }
 
 // Charge 记录一次调用对一条阈值的扣减。

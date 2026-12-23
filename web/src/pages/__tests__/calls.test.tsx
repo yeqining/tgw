@@ -28,6 +28,10 @@ describe('调用日志页', () => {
     expect(screen.getByText('失败')).toBeInTheDocument();
     expect(screen.getAllByText('成功')).toHaveLength(2);
     expect(screen.getByText('10 / 20')).toBeInTheDocument();
+    // 每次尝试带上游模型与错误摘要（2026-12-23：调用日志要能看出具体是哪个上游模型失败）。
+    expect(screen.getByText('glm-5.4')).toBeInTheDocument();
+    expect(screen.getByText('MiniMax-M4')).toBeInTheDocument();
+    expect(screen.getByText('上游返回 500')).toBeInTheDocument();
   });
 
   it('无对外 Key 的 SPEC 调用显示看板来源', async () => {
