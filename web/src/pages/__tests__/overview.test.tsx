@@ -1,4 +1,4 @@
-import { fireEvent, screen } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../api';
 import { group, issuedKey, overview, upstream } from '../../test/fixtures';
@@ -46,6 +46,57 @@ describe('总览页', () => {
     expect(await screen.findByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls?range=7d');
     expect(screen.getByRole('link', { name: /待我确认/ })).toHaveAttribute('href', '/tasks?acceptance=reviewing');
     expect(screen.getByRole('link', { name: /查看切换/ })).toHaveAttribute('href', '/calls?switched=1&range=7d');
+  });
+
+  it('自选开始与结束时间精确到分钟，快捷按钮取消选中，清除后回到最近 24 小时', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview());
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+    const from = new Date(2026, 11, 23, 14, 0).getTime();
+    const to = new Date(2026, 11, 23, 15, 30).getTime() + 59_999;
+    renderWith(`/?from=${from}&to=${to}`, <Overview />);
+
+    expect(await screen.findByRole('link', { name: '查看调用日志' })).toHaveAttribute(
+      'href',
+      `/calls?from=${from}&to=${to}`,
+    );
+    expect(screen.getByRole('link', { name: /查看切换/ })).toHaveAttribute(
+      'href',
+      `/calls?switched=1&from=${from}&to=${to}`,
+    );
+    expect(screen.getByText('自定义时间段')).toBeInTheDocument();
+    expect(api.overview).toHaveBeenCalledWith({ from, to });
+    expect(api.series).toHaveBeenCalledWith({ from, to, bucket: 'hour' });
+
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    await waitFor(() => expect(screen.queryByText('自定义时间段')).not.toBeInTheDocument());
+    expect(screen.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
+    expect(api.overview).toHaveBeenLastCalledWith(
+      expect.objectContaining({ from: expect.any(Number), to: expect.any(Number) }),
+    );
+  });
+
+  it('自选区间超过 48 小时时趋势按天汇总', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview());
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+    const from = new Date(2026, 11, 20, 0, 0).getTime();
+    const to = new Date(2026, 11, 23, 23, 59).getTime() + 59_999;
+    renderWith(`/?from=${from}&to=${to}`, <Overview />);
+    expect(await screen.findByRole('link', { name: '查看调用日志' })).toHaveAttribute(
+      'href',
+      `/calls?from=${from}&to=${to}`,
+    );
+    expect(api.series).toHaveBeenCalledWith({ from, to, bucket: 'day' });
+  });
+
+  it('自选参数不完整时回退到最近 24 小时', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue(overview());
+    vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
+    vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+    renderWith('/?from=1766470000000', <Overview />);
+    expect(await screen.findByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
+    expect(screen.queryByText('自定义时间段')).not.toBeInTheDocument();
   });
 
   it('已有配置时不再显示引导，改为展示总体指标与各模型的调用情况', async () => {

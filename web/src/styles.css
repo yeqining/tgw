@@ -524,6 +524,15 @@ body {
 .traffic.ant-card {
   height: 100%;
 }
+/* 左侧调用趋势与右侧两张卡片等高：让图表填满卡片剩余高度，不在底部留空白。 */
+.traffic .ant-card-body {
+  display: flex;
+  flex-direction: column;
+}
+.traffic-chart {
+  flex: 1 1 auto;
+  min-height: 238px;
+}
 .range-note {
   font-size: 12px;
   color: var(--muted);

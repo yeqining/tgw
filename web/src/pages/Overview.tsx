@@ -1,6 +1,20 @@
 // 总览：总体指标、上游状态、按 Token组 与按上游的调用情况及趋势（规格 FR-040、FR-051）。
 
-import { Alert, Button, Card, Col, Empty, Row, Segmented, Space, Statistic, Table, Tag, Typography } from 'antd';
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  DatePicker,
+  Empty,
+  Row,
+  Segmented,
+  Space,
+  Statistic,
+  Table,
+  Tag,
+  Typography,
+} from 'antd';
 import {
   ArrowRightOutlined,
   CheckCircleFilled,
@@ -12,15 +26,18 @@ import {
   QuestionCircleOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
+import dayjs from 'dayjs';
+import type { Dayjs } from 'dayjs';
 import { useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, RANGE_KINDS, RANGE_LABELS, rangeFromKind } from '../api';
 import type { RangeKind } from '../api';
-import type { ModelStats, UpstreamStats } from '../api/types';
+import type { ModelStats, TimeRange, UpstreamStats } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { TrendChart } from '../components/TrendChart';
 import { useResource } from '../hooks/useResource';
-import { fmtDuration, fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
+import { DAY_MS, MINUTE_MS, fmtDuration, fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
+import { minuteStart, parseCustomRange } from '../lib/timeRange';
 
 type ModelRow = ModelStats & { key: string };
 type UpstreamRow = UpstreamStats & { key: string };
@@ -53,7 +70,7 @@ const COLUMNS: ColumnsType<ModelRow> = [
   { title: '输出 token', dataIndex: 'outputTokens', key: 'outputTokens', align: 'right', render: fmtTokens },
 ];
 
-const upstreamColumns = (kind: RangeKind): ColumnsType<UpstreamRow> => [
+const upstreamColumns = (kind: RangeKind, custom: TimeRange | null): ColumnsType<UpstreamRow> => [
   {
     title: '上游',
     dataIndex: 'upstreamName',
@@ -61,7 +78,7 @@ const upstreamColumns = (kind: RangeKind): ColumnsType<UpstreamRow> => [
     render: (_, row) => {
       const label = row.upstreamName.trim() || '(未知上游)';
       return row.upstreamId > 0 ? (
-        <Link to={logsLink(kind, { upstreamId: String(row.upstreamId) })}>{label}</Link>
+        <Link to={logsLink(kind, custom, { upstreamId: String(row.upstreamId) })}>{label}</Link>
       ) : (
         <Typography.Text type="secondary">{label}</Typography.Text>
       );
@@ -87,9 +104,14 @@ const upstreamColumns = (kind: RangeKind): ColumnsType<UpstreamRow> => [
   { title: '输出 token', dataIndex: 'outputTokens', key: 'outputTokens', align: 'right', render: fmtTokens },
 ];
 
-function logsLink(kind: RangeKind, extra: Record<string, string> = {}) {
+function logsLink(kind: RangeKind, custom: TimeRange | null, extra: Record<string, string> = {}) {
   const params = new URLSearchParams(extra);
-  if (kind !== '24h') params.set('range', kind);
+  if (custom) {
+    params.set('from', String(custom.from));
+    params.set('to', String(custom.to));
+  } else if (kind !== '24h') {
+    params.set('range', kind);
+  }
   return params.size ? '/calls?' + params.toString() : '/calls';
 }
 
@@ -245,18 +267,63 @@ export default function Overview() {
   const [params, setParams] = useSearchParams();
   const range = params.get('range');
   const kind: RangeKind = range === '1h' || range === '7d' ? range : '24h';
+  const custom = parseCustomRange(params);
+  const queryKey = custom ? `custom:${custom.from}:${custom.to}` : kind;
+  const rangeOf = (): TimeRange => custom ?? rangeFromKind(kind);
   const overview = useResource(
-    () => api.overview(rangeFromKind(kind)),
-    [kind],
+    () => api.overview(rangeOf()),
+    [queryKey],
     ['calls.changed', 'runtime.changed', 'config.changed', 'reconnected'],
     30000,
   );
   const series = useResource(
-    () => api.series({ ...rangeFromKind(kind), bucket: kind === '7d' ? 'day' : 'hour' }),
-    [kind],
+    () => {
+      const r = rangeOf();
+      // 快捷范围沿用 7 天按天、其余按小时；自选区间超过 48 小时按天，否则按小时。
+      const bucket = custom ? (r.to - r.from > 2 * DAY_MS ? 'day' : 'hour') : kind === '7d' ? 'day' : 'hour';
+      return api.series({ ...r, bucket });
+    },
+    [queryKey],
     ['calls.changed', 'reconnected'],
     30000,
   );
+  const currentRange = rangeOf();
+  const kindOf = (p: URLSearchParams): RangeKind => {
+    const r = p.get('range');
+    return r === '1h' || r === '7d' ? r : '24h';
+  };
+  const changeStart = (value: Dayjs | null) => {
+    if (!value) return;
+    const start = minuteStart(value.valueOf());
+    setParams(
+      (prev) => {
+        const current = parseCustomRange(prev);
+        const base = current ?? rangeFromKind(kindOf(prev));
+        // 清除自选时间后受控值回到快捷范围，选择器失焦时可能再触发一次 onChange；值没变就忽略。
+        if (start === minuteStart(base.from)) return prev;
+        // 开始晚于结束时把结束拉到同一分钟。
+        const end = Math.max(start, minuteStart(base.to));
+        return { from: String(start), to: String(end + MINUTE_MS - 1) };
+      },
+      { replace: true },
+    );
+  };
+  const changeEnd = (value: Dayjs | null) => {
+    if (!value) return;
+    const end = minuteStart(value.valueOf());
+    setParams(
+      (prev) => {
+        const current = parseCustomRange(prev);
+        const base = current ?? rangeFromKind(kindOf(prev));
+        if (end === minuteStart(base.to)) return prev;
+        // 结束早于开始时把开始拉到同一分钟。
+        const start = Math.min(end, minuteStart(base.from));
+        return { from: String(start), to: String(end + MINUTE_MS - 1) };
+      },
+      { replace: true },
+    );
+  };
+  const clearCustom = () => setParams({}, { replace: true });
   const data = overview.data;
   const totals = data?.totals;
   return (
@@ -265,11 +332,43 @@ export default function Overview() {
         title="总览"
         hint="查看网关流量、上游健康状况与当前任务待办。"
         extra={
-          <Segmented
-            value={kind}
-            options={RANGE_KINDS.map((k) => ({ value: k, label: RANGE_LABELS[k] }))}
-            onChange={(value) => setParams(value === '24h' ? {} : { range: String(value) }, { replace: true })}
-          />
+          <>
+            <DatePicker
+              key={`start-${custom ? 'custom' : kind}`}
+              showTime={{ format: 'HH:mm' }}
+              format="YYYY-MM-DD HH:mm"
+              allowClear={false}
+              placeholder="开始时间"
+              aria-label="开始时间"
+              value={dayjs(minuteStart(currentRange.from))}
+              onChange={changeStart}
+              style={{ width: 172 }}
+            />
+            <DatePicker
+              key={`end-${custom ? 'custom' : kind}`}
+              showTime={{ format: 'HH:mm' }}
+              format="YYYY-MM-DD HH:mm"
+              allowClear={false}
+              placeholder="结束时间"
+              aria-label="结束时间"
+              value={dayjs(minuteStart(currentRange.to))}
+              onChange={changeEnd}
+              style={{ width: 172 }}
+            />
+            {custom && (
+              <>
+                <Tag color="blue">自定义时间段</Tag>
+                <Button type="link" size="small" onClick={clearCustom}>
+                  清除
+                </Button>
+              </>
+            )}
+            <Segmented
+              value={custom ? undefined : kind}
+              options={RANGE_KINDS.map((k) => ({ value: k, label: RANGE_LABELS[k] }))}
+              onChange={(value) => setParams(value === '24h' ? {} : { range: String(value) }, { replace: true })}
+            />
+          </>
         }
       />
       <ConnectGuide />
@@ -307,7 +406,7 @@ export default function Overview() {
       <div className="metrics">
         <section>
           <Statistic title="请求总数" value={totals?.requests ?? '—'} />
-          <Link to={logsLink(kind)}>
+          <Link to={logsLink(kind, custom)}>
             全部调用 <ArrowRightOutlined aria-hidden />
           </Link>
         </section>
@@ -324,13 +423,13 @@ export default function Overview() {
         </section>
         <section>
           <Statistic title="切换次数" value={totals?.switched ?? '—'} />
-          <Link to={logsLink(kind, { switched: '1' })}>
+          <Link to={logsLink(kind, custom, { switched: '1' })}>
             查看切换 <ArrowRightOutlined aria-hidden />
           </Link>
         </section>
         <section>
           <Statistic title="被阈值拒绝" value={totals?.rejectedThreshold ?? '—'} />
-          <Link to={logsLink(kind, { outcome: 'rejected_threshold' })}>
+          <Link to={logsLink(kind, custom, { outcome: 'rejected_threshold' })}>
             查看拒绝 <ArrowRightOutlined aria-hidden />
           </Link>
         </section>
@@ -363,12 +462,18 @@ export default function Overview() {
                 action={<Button onClick={series.refresh}>重试</Button>}
               />
             ) : (
-              <TrendChart data={series.data} height={238} />
+              <div className="traffic-chart">
+                <TrendChart data={series.data} height="100%" />
+              </div>
             )}
             {totals && (
               <div className="traffic-links">
-                <Link to={logsLink(kind, { outcome: 'rejected_auth' })}>鉴权失败 {fmtNumber(totals.rejectedAuth)}</Link>
-                <Link to={logsLink(kind, { outcome: 'cancelled' })}>调用方取消 {fmtNumber(totals.cancelled)}</Link>
+                <Link to={logsLink(kind, custom, { outcome: 'rejected_auth' })}>
+                  鉴权失败 {fmtNumber(totals.rejectedAuth)}
+                </Link>
+                <Link to={logsLink(kind, custom, { outcome: 'cancelled' })}>
+                  调用方取消 {fmtNumber(totals.cancelled)}
+                </Link>
               </div>
             )}
           </Card>
@@ -412,7 +517,7 @@ export default function Overview() {
         size="small"
         title="按 Token组 的调用情况"
         style={{ marginTop: 16 }}
-        extra={<Link to={logsLink(kind)}>查看调用日志</Link>}
+        extra={<Link to={logsLink(kind, custom)}>查看调用日志</Link>}
       >
         <Table<ModelRow>
           rowKey={(row) => `${row.groupId}:${row.modelName}`}
@@ -430,7 +535,7 @@ export default function Overview() {
         <Table<UpstreamRow>
           rowKey={(row) => `${row.upstreamId}:${row.upstreamName}`}
           size="small"
-          columns={upstreamColumns(kind)}
+          columns={upstreamColumns(kind, custom)}
           scroll={{ x: 760 }}
           dataSource={(data?.upstreamStats ?? []).map((u) => ({ ...u, key: `${u.upstreamId}:${u.upstreamName}` }))}
           loading={overview.loading}

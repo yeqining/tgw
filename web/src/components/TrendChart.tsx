@@ -6,7 +6,8 @@ import type { SeriesPoint } from '../api/types';
 
 interface Props {
   data: SeriesPoint[] | null;
-  height?: number;
+  /** 数字表示固定像素高度；'100%' 用于让图表填满父容器（父容器要有确定高度）。 */
+  height?: number | `${number}%`;
 }
 
 export function TrendChart({ data, height = 220 }: Props) {

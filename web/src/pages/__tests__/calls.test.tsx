@@ -123,6 +123,28 @@ describe('调用日志页', () => {
     );
   });
 
+  it('地址栏里的自定义起止时间原样传给接口，关闭时间标签回到最近 24 小时', async () => {
+    vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 });
+    const from = new Date(2026, 11, 23, 14, 0).getTime();
+    const to = new Date(2026, 11, 23, 14, 30).getTime() + 59_999;
+    renderWith(`/calls?from=${from}&to=${to}&keyId=3`, <Calls />);
+
+    const tag = await screen.findByText('时间 2026-12-23 14:00 至 2026-12-23 14:30');
+    expect(api.listCalls).toHaveBeenCalledWith(expect.objectContaining({ from, to, keyId: 3 }));
+    expect(screen.getByText('自定义时间段')).toBeInTheDocument();
+
+    const before = Date.now();
+    fireEvent.click(tag.querySelector('.ant-tag-close-icon')!);
+    await waitFor(() =>
+      expect(api.listCalls).toHaveBeenLastCalledWith(
+        expect.objectContaining({ keyId: 3, to: undefined, from: expect.any(Number) }),
+      ),
+    );
+    const last = vi.mocked(api.listCalls).mock.calls.at(-1)![0];
+    expect(last!.from!).toBeGreaterThanOrEqual(before - 86_400_000);
+    expect(screen.queryByText('自定义时间段')).not.toBeInTheDocument();
+  });
+
   it('筛选条件来自地址栏并原样传给接口', async () => {
     vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 });
 

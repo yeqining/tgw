@@ -13,7 +13,8 @@ import { CopyButton } from '../components/KeyConnectInfo';
 import { PageTitle } from '../components/PageTitle';
 import { useResource } from '../hooks/useResource';
 import { useUrlState } from '../hooks/useUrlState';
-import { fmtDuration, fmtNumber, fmtTime } from '../lib/format';
+import { fmtDuration, fmtMinute, fmtNumber, fmtTime } from '../lib/format';
+import { parseCustomRange } from '../lib/timeRange';
 import {
   ATTEMPT_COLOR,
   ATTEMPT_LABEL,
@@ -24,7 +25,7 @@ import {
   OUTCOME_OPTIONS,
 } from '../lib/labels';
 
-type Range = RangeKind | 'all';
+type Range = RangeKind | 'all' | 'custom';
 
 const RANGE_OPTIONS = [
   { value: 'all', label: '全部时间' },
@@ -43,6 +44,8 @@ const REFRESH_MS = 30_000;
 
 interface Filters {
   range: Range;
+  from?: number;
+  to?: number;
   taskRunId?: string;
   keyId?: number;
   groupId?: number;
@@ -61,10 +64,13 @@ function readFilters(params: URLSearchParams): Filters {
     return Number.isInteger(n) && n > 0 ? n : undefined;
   };
   const range = params.get('range');
+  const custom = parseCustomRange(params);
   const outcome = params.get('outcome') ?? '';
   const probe = params.get('probe');
   return {
-    range: range === '1h' || range === '24h' || range === '7d' || range === 'all' ? range : '24h',
+    range: custom ? 'custom' : range === '1h' || range === '24h' || range === '7d' || range === 'all' ? range : '24h',
+    from: custom?.from,
+    to: custom?.to,
     taskRunId: params.get('taskRunId')?.trim() || undefined,
     keyId: id('keyId'),
     groupId: id('groupId'),
@@ -78,7 +84,9 @@ function readFilters(params: URLSearchParams): Filters {
 
 function toConditions(f: Filters): Record<string, string | undefined> {
   return {
-    range: f.range === '24h' ? undefined : f.range,
+    range: f.range === '24h' || f.range === 'custom' ? undefined : f.range,
+    from: f.range === 'custom' && f.from !== undefined ? String(f.from) : undefined,
+    to: f.range === 'custom' && f.to !== undefined ? String(f.to) : undefined,
     taskRunId: f.taskRunId,
     keyId: optionalId(f.keyId),
     groupId: optionalId(f.groupId),
@@ -92,7 +100,8 @@ function toConditions(f: Filters): Record<string, string | undefined> {
 
 function queryOf(f: Filters): CallListQuery {
   return {
-    from: f.range === 'all' ? undefined : rangeFromKind(f.range).from,
+    from: f.range === 'all' ? undefined : f.range === 'custom' ? f.from : rangeFromKind(f.range).from,
+    to: f.range === 'custom' ? f.to : undefined,
     taskRunId: f.taskRunId,
     keyId: f.keyId,
     groupId: f.groupId,
@@ -458,6 +467,18 @@ export default function Calls() {
         }
       />
       <Space className="filters-bar" wrap>
+        {filters.range === 'custom' && filters.from !== undefined && filters.to !== undefined && (
+          <Tag
+            color="blue"
+            closable
+            onClose={(event) => {
+              event.preventDefault();
+              narrow({ range: '24h' });
+            }}
+          >
+            时间 {fmtMinute(filters.from)} 至 {fmtMinute(filters.to)}
+          </Tag>
+        )}
         {filters.taskRunId && (
           <Tag
             color="blue"
@@ -473,8 +494,14 @@ export default function Calls() {
         <Select
           aria-label="调用时间范围"
           value={filters.range}
-          options={RANGE_OPTIONS}
-          onChange={(value: Range) => narrow({ range: value })}
+          options={
+            filters.range === 'custom'
+              ? [{ value: 'custom', label: '自定义时间段', disabled: true }, ...RANGE_OPTIONS]
+              : RANGE_OPTIONS
+          }
+          onChange={(value: Range) => {
+            if (value !== 'custom') narrow({ range: value });
+          }}
           style={{ width: 140 }}
         />
         <Select

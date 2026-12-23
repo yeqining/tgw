@@ -17,6 +17,11 @@ export function fmtClock(ms: number | null | undefined): string {
   return ms === null || ms === undefined ? '—' : dayjs(ms).format('HH:mm');
 }
 
+/** '2026-12-23 15:30'，分钟级时间筛选的显示格式。 */
+export function fmtMinute(ms: number | null | undefined): string {
+  return ms === null || ms === undefined ? '—' : dayjs(ms).format('YYYY-MM-DD HH:mm');
+}
+
 /** 整数加千分位。 */
 export function fmtNumber(n: number | null | undefined): string {
   return n === null || n === undefined ? '—' : n.toLocaleString('zh-CN');

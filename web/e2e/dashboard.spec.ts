@@ -285,6 +285,20 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     await page.getByText('最近 7 天', { exact: true }).click();
     await expect(page.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls?range=7d');
     await page.getByText('最近 24 小时', { exact: true }).click();
+    // 自选开始与结束时间（精确到分钟）：快捷按钮取消选中，清除后回到默认最近 24 小时。
+    const start = page.getByPlaceholder('开始时间');
+    const end = page.getByPlaceholder('结束时间');
+    await start.click();
+    await start.fill('2026-12-23 09:00');
+    await start.press('Enter');
+    await end.click();
+    await end.fill('2026-12-23 10:30');
+    await end.press('Enter');
+    await expect(page.getByText('自定义时间段')).toBeVisible();
+    await expect(page.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', /\/calls\?from=\d+&to=\d+/);
+    await page.getByRole('button', { name: '清除' }).click();
+    await expect(page.getByText('自定义时间段')).toBeHidden();
+    await expect(page.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
     await expect(page.getByText('(模型列表)')).toBeVisible();
     await expect(page.getByText('按上游的调用情况')).toBeVisible();
 
