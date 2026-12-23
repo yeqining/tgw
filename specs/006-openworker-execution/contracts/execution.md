@@ -227,8 +227,8 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
   - **普通的「继续」不能跳过待办**（FR-510，2026-12-22 实现）：`POST /api/tasks/{id}/resume` 对有等待连接的受管任务返回 `409`、错误码 `pending_decision_required`，任务保持 `paused`，不启动宿主。在那之前它被放回排队，而调度器每轮都因为等待连接不启动它，任务无声地停在排队中。解除等待的命令在 T507 接通。证据：[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedPlainResumeRejected`。
   - **实测（2026-12-22）**：模型调用 `ask_user` 提问后，真实宿主发 `end{status:"interrupted"}` 并以 0 退出，运行记录 `concluded`，任务转 `paused`、细因 `question`。这一阶段的决定不单独落 `decision` 事件，记在 `run_end` 的摘要里（「待办 1 项」）；`decision` 事件留给 T507。证据：同上文件的 `TestV4DrillManagedSuspendOnQuestion`。
 - `model.reserve` **在 T505 阶段**宿主侧不发送（引擎的请求边界在 runtime 内部）；TGW 侧实现了解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`。`requestId` 在一次运行内重复出现按协议错误处理（静默丢弃的只是「同序号同字节」的重复帧）。宿主侧当时没有这两种帧的编解码。
-  - **T505b 起以第 9 节为准（2026-12-23 定稿，实现中）**：宿主经引擎里的发送前闸门对每一次模型请求发送 `model.reserve`，TGW 按轮次预算真实裁决。本条描述的「一律不许可」是 T505 阶段的行为；实现完成并在本节回填实测之前，代码的行为仍是本条。
-  - **证据（2026-12-22 核对后订正）**：本条原写「两端都有测试」，核对后不成立——宿主侧没有实现，TGW 侧当时只有协议库的 body 校验（[internal/workerproto/proto_test.go](../../../internal/workerproto/proto_test.go) 的 `TestBodyValidators`），调度器的应答路径没有用例发过这两种帧。现已补上 [internal/scheduler/managed_test.go](../../../internal/scheduler/managed_test.go) 的 `TestManagedClosedPathsStayClosed`（两种请求各得到如实拒绝，应答的关联字段与 `replyTo` 正确，拒绝不中断执行、不产生待办）与 `TestManagedRepeatedRequestIsProtocolError`。逐个改坏实现——把 `allowed` 改成 true、去掉拒绝原因、不回 `tool.result`、把 `ok` 改成 true 时 `TestManagedClosedPathsStayClosed` 失败；不查请求号时 `TestManagedRepeatedRequestIsProtocolError` 失败。
+  - **T505b 起以第 9 节为准（2026-12-23 实现，发行包已重建）**：宿主经引擎里的发送前闸门对每一次模型请求发送 `model.reserve`，TGW 按轮次预算真实裁决（预扣、许可与预算耗尽的裁决在 9.5，真实进程的实测在 9.2 的实测边界表）。本条描述的「一律不许可」是 T505 阶段的行为；带 `tgw-request-gate` 特性的发行包重建之后不再出现。
+  - **证据（2026-12-22 核对后订正）**：本条原写「两端都有测试」，核对后不成立——宿主侧没有实现，TGW 侧当时只有协议库的 body 校验（[internal/workerproto/proto_test.go](../../../internal/workerproto/proto_test.go) 的 `TestBodyValidators`），调度器的应答路径没有用例发过这两种帧。T505 当时补的是 `TestManagedClosedPathsStayClosed`（两种请求各得到如实拒绝）；T505b 接通预扣之后它改名并收窄为 [internal/scheduler/managed_test.go](../../../internal/scheduler/managed_test.go) 的 `TestManagedToolRequestStaysClosed`（只剩 `tool.request`：回 `ok:false, reason:"unsupported"`，应答的关联字段与 `replyTo` 正确，拒绝不中断执行、不产生待办；同一个用例断言 `model.reserve` 得到真实许可）。`TestManagedRepeatedRequestIsProtocolError` 不变。逐个改坏实现——把 `allowed` 改成 true、去掉拒绝原因、不回 `tool.result`、把 `ok` 改成 true 时 `TestManagedClosedPathsStayClosed` 失败；不查请求号时 `TestManagedRepeatedRequestIsProtocolError` 失败。
 - **`progress` 只映射 `TextDelta`**（2026-12-22 实测修正）。引擎的事件流里 `Message` 是合并后的助手消息，与逐段的 `TextDelta` 内容重复；两种都映射会让同一段文本在事件里出现两次。宿主只映射 `TextDelta`；`PlanUpdated / ToolStarted / ToolFinished / ProviderError` 映射为 `plan / tool` 步骤；其余事件在转发之前先发一条 `wait`（第 8.2 节的计时暂停）。
 - **运行编号不出网关**。`X-TGW-Task-Run` 由宿主带上，网关用它把调用记录归到这次执行（`calls.task_run_id`），不透传给上游——与 001 的既有设计一致（凭据与内部标识都在网关止步）。证据：`TestV4DrillManagedRunCompleted` 断言假上游没有看到这个请求头，而调用记录带 `task_run_id`。
 - **单次尝试下的失败与重试**（2026-12-22 实测）。上游报 503 或流中断时，引擎对同一次请求不再重发，宿主发 `end{status:"failed"}` 并以 3 退出；之后按 002 的一次自动重试起第 2 代（`continue` 模式，发续作提示而不是原指令）。所以**每次执行尝试恰好打上游 1 次**，全程的次数等于执行的代数。上游报 429 时网关下架该上游，引擎拿到「暂无可用上游」，按原额度规则转 `waiting_quota`，不起第 2 代、不计自动重试。证据：`TestV4DrillManagedProviderFailure`（三个子用例）。
@@ -321,13 +321,22 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 **实测边界（如实记录）**。宿主的 `baseUrl` 指向 TGW 网关，任何模型请求都会出现在网关的调用记录里。T505 的两条演练里假上游请求数、网关调用记录数与回合数相等（`TestV4DrillManagedRunCompleted` 为 1、1、1，`TestV4DrillManagedUnknownToolName` 为 2、2、2），即两回合以内没有额外用途的请求。
 
+**发行包重建后的真实进程实测（2026-12-23）**。宿主带 `tgw-single-attempt,tgw-request-gate` 两个特性（`tgw-openworker.exe` SHA-256 `b7ae85b1…1f23`，runner `abf18432…9a76`）。`tests/drill/v4_managed_run_test.go`：
+
+| 演练 | 假上游请求 | 预扣记录 | 网关调用记录 | 用途 | 对账 |
+| --- | --- | --- | --- | --- | --- |
+| `TestV4DrillManagedRunCompleted` | 1 | 1（`model`，向量 `(1,0,0)`，操作号 `attempt_…`） | 1 | `inference` | `ok`：预扣 1、调用 1；预算 32/64/3、模型已用 1；轮次用量 = 任务用量 = 网关记录之和 |
+| `TestV4DrillManagedSuspendOnQuestion` | 1 | 1（`model`） | 1 | `inference` | `ok`：预扣 1、调用 1 |
+
+每次模型请求恰好一条预扣记录、一条网关调用记录，没有漏经闸门的请求（否则对账会把任务停在待核对）。`TestV4DrillManaged*` 共 7 个用例全部通过（77 秒）。
+
 | 用途 | 引擎里是否经过闸门 | 经 TGW 的端到端 |
 | --- | --- | --- |
-| `inference` | 实测：拒绝测试里闸门被问到的第一次（`summary == false`） | T505 的两条演练各 1 到 2 次 |
+| `inference` | 实测：拒绝测试里闸门被问到的第一次（`summary == false`） | **实测（2026-12-23）**：上表两条演练各 1 次请求、1 条预扣记录、1 条网关调用 |
 | `summary` | **实测（2026-12-23）**：主请求被拒、回合按预算耗尽收尾时，引擎保留的那次收尾摘要请求同样走到闸门（同一个测试里闸门被问到的第二次，`summary == true`），也被拦住、没有发出请求 | 没有触发过 |
 | `compaction` | 没有触发过；依据是 `.accounted(` 的调用点与 `Model::request` 的调用链（读源码） | 没有触发过 |
 
-上表的两个实测来自补丁自带的测试 `runtime_tgw_gate_tests.rs` 的 `gate_denial_ends_the_turn_as_budget_exhausted`（打开特性 `tgw-request-gate` 才编译）。闸门接到 TGW 之后，要用多回合任务逐条对应网关请求数、预扣记录与用途，结果回填到本节与 T505b 的完成记录。
+上表的两个实测来自补丁自带的测试 `runtime_tgw_gate_tests.rs` 的 `gate_denial_ends_the_turn_as_budget_exhausted`（打开特性 `tgw-request-gate` 才编译）。闸门接到 TGW 之后，单回合（1 次请求）与带一次提问的真实演练已逐条对应：网关请求数 = 预扣记录数 = 网关调用记录数，用途都是 `inference`。**还没有用真实引擎做到的**：两次以上推理带工具回传的多回合任务要等应用工具（T506）；收尾摘要与压缩至今只在补丁的单元测试里触发过（摘要）或从未触发过（压缩），届时在 T506、T507 的演练里回填本节。
 
 ### 9.3 许可的四种结果
 

@@ -126,7 +126,7 @@ Rust 的 41 项在 2026-12-22 连跑 12 次全过，宿主工程自己的文件�
 | 重复终帧 | 终帧之后的帧不核对；收尾宽限期里不读宿主写的帧 | `TestManagedDuplicateEndFrame`；`TestManagedCancelSlowWrapUp` |
 | 长 stderr | 超限不留溢出标记；两处写入点各去掉脱敏 | `TestStartPipeLongStderrDoesNotBlock`；`TestManagedStderrRecorded`、`TestManagedStderrMaskedBeforeSettle` |
 | 阻塞取消 | 不发 `cancel` 就终止；宽限期满也不终止进程树；慢收尾记成 `aborted` | `TestManagedBlockingCancel`；`TestManagedCancelSlowWrapUp` |
-| 关闭的路径（8.4） | 预算闸门回 `allowed:true`；工具请求回 `ok:true`；请求号不查重 | `TestManagedClosedPathsStayClosed`；`TestManagedRepeatedRequestIsProtocolError` |
+| 关闭的路径（8.4） | 预算闸门回 `allowed:true`；工具请求回 `ok:true`；请求号不查重 | `TestManagedClosedPathsStayClosed`（T505b 接通预扣后改名并收窄为 `TestManagedToolRequestStaysClosed`，只剩 `tool.request`）；`TestManagedRepeatedRequestIsProtocolError` |
 | 终帧的可信度 | 终帧带别的会话也采纳 | `TestManagedEndWithForeignSession` |
 
 前两轮反向验证里有六条「改坏之后仍然通过」，逐条查过，分三类。**用例缺口**（三条，已补）：同序号不同内容、慢收尾、进程回收时的脱敏——分别是上面的 `TestManagedConflictingFrame`、`TestManagedCancelSlowWrapUp`、`TestManagedStderrMaskedBeforeSettle`。**改坏点选得不对**（两条）：把取消宽限期改成 0，和把「同序号不同内容」的那一支当成跳号；结论由表中正确的改坏点给出。**被改的那行本来不影响结果**（一条）：`drainStderr` 里的 `overflow` 与「累计写入量超过上限」是同一个谓词，已把冗余去掉（提交 `e3dbc35`）。另有一条（收尾事务不写诊断）查清是有意的重复写入：进程回收时写一次，收尾时与任务迁移同一个事务再写一次作为兜底，注释已写明。
