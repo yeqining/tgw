@@ -47,6 +47,34 @@ type Handler struct {
 
 	affMu    sync.Mutex
 	affinity map[string]affEntry
+
+	// replayMu 保护 reasoningReplay：已经证实要求回传 reasoning_content 的上游成员（上游 + 上游模型）。
+	// 进程内记住就够：重启后再遇到一次 400 会重新学会。
+	replayMu        sync.Mutex
+	reasoningReplay map[replayKey]bool
+}
+
+// replayKey 是「上游 + 上游模型」，与选路排除的单位一致。
+type replayKey struct {
+	upstreamID int64
+	model      string
+}
+
+// needsReasoningReplay 报告这个上游成员之前是否以「缺少 reasoning_content」为由拒绝过请求。
+func (h *Handler) needsReasoningReplay(upstreamID int64, modelName string) bool {
+	h.replayMu.Lock()
+	defer h.replayMu.Unlock()
+	return h.reasoningReplay[replayKey{upstreamID, modelName}]
+}
+
+// markReasoningReplay 记下这个上游成员要求回传 reasoning_content。
+func (h *Handler) markReasoningReplay(upstreamID int64, modelName string) {
+	h.replayMu.Lock()
+	defer h.replayMu.Unlock()
+	if h.reasoningReplay == nil {
+		h.reasoningReplay = map[replayKey]bool{}
+	}
+	h.reasoningReplay[replayKey{upstreamID, modelName}] = true
 }
 
 type credEntry struct {

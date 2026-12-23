@@ -218,6 +218,8 @@ requires_openai_auth = false
   思考签名与提示缓存不保证保留，OpenAI 请求里的 `temperature` 在转成 Anthropic 请求时没有映射。
   Anthropic 入站转 OpenAI 上游时，assistant 历史里的 thinking 文本会作为 `reasoning_content` 回传；
   带工具调用但没有可回传文本的 assistant 消息在思考模式下补一个空白占位（2026-12-23 起，见规格 FR-011）。
+  同协议的 OpenAI Chat Completions 上游在思考模式下也要求回传 `reasoning_content`：带工具调用而缺少它的
+  assistant 消息会补空白占位，上游因此返回 400 时自动补占位重试一次并记住该上游模型（见规格 FR-010）。
   调用日志里每次尝试带上游模型名与错误摘要，可以看出是哪个上游模型失败。
   OpenAI 请求不带 `max_tokens` 时，转出的 Anthropic 请求会用转换库的默认值 32000；上游模型的输出上限比它小时会返回 400，
   这时请让客户端自己带上 `max_tokens`。

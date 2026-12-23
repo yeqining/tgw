@@ -40,6 +40,8 @@ type outcome struct {
 	held bool
 	// midstream 为真表示流式响应输出到一半后失败。
 	midstream bool
+	// respHeader 是上游错误响应的原始响应头；held 的错误由 forward 写出时用它做透传过滤。
+	respHeader http.Header
 }
 
 // watchdog 在等待上游超时后取消请求。
@@ -109,31 +111,52 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, snap *model.Sn
 	} else if sent, injected, err = rewriteBody(body, upstreamModel, m.Stream, true); err != nil {
 		return outcome{res: signals.Result{Kind: signals.KindFailure, Hint: "无法构造发往上游的请求"}}
 	}
+	// 这个上游成员之前以「缺少 reasoning_content」拒绝过请求：之后的请求主动补占位（规格 FR-010 补充）。
+	if u.Protocol == model.ProtocolOpenAI && h.needsReasoningReplay(u.ID, upstreamModel) {
+		if patched, changed := convert.FillReasoningContent(sent); changed {
+			sent = patched
+		}
+	}
 
-	// 第一次尝试可能需要去掉 stream_options 重发，见 retryable。
+	// 第一次尝试可能需要去掉 stream_options 或补 reasoning_content 重发，见 retryable 与 FR-010 补充。
 	for try := 0; ; try++ {
-		out := h.exchange(ctx, w, r, wd, snap, u, upstreamModel, inbound, m, body, sent, injected, converted, t, cred, requestID,
-			try == 0 && retryable(injected, converted))
+		hold := try == 0 && (retryable(injected, converted) || u.Protocol == model.ProtocolOpenAI)
+		out := h.exchange(ctx, w, r, wd, snap, u, upstreamModel, inbound, m, body, sent, injected, converted, t, cred, requestID, hold)
 		// 有些厂商会在错误文案里回显 Key：把它从摘要里去掉，摘要会出现在看板上。
 		out.res.Hint = redactHint(out.res.Hint, cred)
 		if !out.held {
 			return out
 		}
 		// 走到这里：上游以调用方请求错误拒绝了这次请求，响应还没有写给调用方（exchange 在等这里的决定）。
-		if !bytes.Contains(bytes.ToLower(out.res.Body), []byte("stream_options")) {
-			// 不是 stream_options 引起的：按跨协议的约定改写成 400 返回（contracts/gateway-responses.md 4.2）。
-			writeCallerError(w, inbound, out.res.Hint, requestID, h.now())
-			out.held, out.final = false, true
-			return out
+		lower := bytes.ToLower(out.res.Body)
+		if retryable(injected, converted) && bytes.Contains(lower, []byte("stream_options")) {
+			// 对**已经发出去的请求**删键，而不是用入站请求体重新构造：跨协议时入站的形状与发出去的不同
+			// （Responses 入站的 input 在转换后已经是 messages），拿入站体重建会丢掉转换结果。
+			if sent, err = stripStreamOptions(sent); err == nil {
+				injected = false
+				continue
+			}
 		}
-		// 对**已经发出去的请求**删键，而不是用入站请求体重新构造：跨协议时入站的形状与发出去的不同
-		// （Responses 入站的 input 在转换后已经是 messages），拿入站体重建会丢掉转换结果。
-		if sent, err = stripStreamOptions(sent); err != nil {
-			writeCallerError(w, inbound, out.res.Hint, requestID, h.now())
-			out.held, out.final = false, true
-			return out
+		if try == 0 && u.Protocol == model.ProtocolOpenAI && convert.IsReasoningPassbackError(out.res.Body) {
+			// 思考模式的 OpenAI 兼容上游要求回传 reasoning_content：补占位重试同一成员，并记住它（FR-010 补充）。
+			if patched, changed := convert.FillReasoningContent(sent); changed {
+				sent = patched
+				h.markReasoningReplay(u.ID, upstreamModel)
+				continue
+			}
 		}
-		injected = false
+		// 不重发：按原来的方式把错误写给调用方。
+		if converted {
+			// 跨协议时上游的错误体是另一种协议的格式：改写成入站协议的格式，保留上游的错误文案（规格 FR-012）。
+			writeCallerError(w, inbound, out.res.Hint, requestID, h.now())
+		} else {
+			copyHeaders(w.Header(), protocol.PassthroughResponseHeaders(out.respHeader))
+			w.Header().Set("Content-Type", orDefault(out.respHeader.Get("Content-Type"), "application/json"))
+			w.WriteHeader(out.httpStatus)
+			w.Write(out.res.Body)
+		}
+		out.held, out.final = false, true
+		return out
 	}
 }
 
@@ -209,6 +232,7 @@ func (h *Handler) exchange(ctx context.Context, w http.ResponseWriter, r *http.R
 		res := signals.ClassifyResponse(resp.StatusCode, resp.Header, raw, rulesOf(u), h.now())
 		res.HTTPStatus = resp.StatusCode
 		out.res = res
+		out.respHeader = resp.Header
 		if res.Kind == signals.KindCallerError {
 			if hold {
 				out.held = true
