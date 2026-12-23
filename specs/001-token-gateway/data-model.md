@@ -232,8 +232,12 @@ call_attempts：
 | http_status | INTEGER | 上游返回的状态码，可空 |
 | first_byte_ms | INTEGER | 首字节耗时，可空 |
 | input_tokens / output_tokens | INTEGER | 可空 |
+| upstream_model | TEXT | 这次尝试实际发往上游的模型名（token group 的成员模型），迁移 `010_call_attempts_detail.sql` 增加；升级前的记录为空串 |
+| error_hint | TEXT | 这次尝试的错误摘要（一行，最多 200 字符，已脱敏），成功时为空串；迁移 `010_call_attempts_detail.sql` 增加 |
 
 主键 `(request_id, seq)`。请求与响应的正文不记录（Spec FR-053）。
+
+`calls.error_hint` 记录这次调用的错误摘要：有最终结果时取最后那次尝试的错误摘要，被拒绝的调用取拒绝原因。
 
 ### 2.12 events（事件）
 

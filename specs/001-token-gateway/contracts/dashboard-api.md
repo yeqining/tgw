@@ -221,13 +221,13 @@
 | `GET /api/calls/{requestId}` | 详情，含每次尝试与阈值扣减 |
 | `GET /api/events?from&to&type&objectType&objectId&page&pageSize` | 事件视图 |
 
-调用记录带每次尝试与阈值扣减。列表项就包含 `attempts`（看板的调用日志要在每条记录上直接看到每次尝试的成员、结果与耗时，规格 FR-045）；`charges` 只在详情里返回：
+每次尝试带 `upstreamModel`（实际发往上游的模型名）与 `errorHint`（错误摘要，成功时为空；升级前的历史记录为空串）。调用记录带每次尝试与阈值扣减。列表项就包含 `attempts`（看板的调用日志要在每条记录上直接看到每次尝试的成员、结果与耗时，规格 FR-045）；`charges` 只在详情里返回：
 
 ```json
 {
-  "attempts": [{"seq": 1, "upstreamId": 1, "upstreamName": "", "startedAt": 0, "finishedAt": 0,
+  "attempts": [{"seq": 1, "upstreamId": 1, "upstreamName": "", "upstreamModel": "", "startedAt": 0, "finishedAt": 0,
                 "firstByteMs": null, "outcome": "success", "httpStatus": 200,
-                "inputTokens": 0, "outputTokens": 0}],
+                "inputTokens": 0, "outputTokens": 0, "errorHint": ""}],
   "charges": [{"thresholdId": 1, "thresholdName": "", "chargedAt": 0, "refundedAt": null}]
 }
 ```

@@ -216,6 +216,9 @@ requires_openai_auth = false
   上游只支持前两种，所以 Responses 入站的调用一定经过协议转换。Gemini 协议（入站与上游）都不支持。
 - **跨协议转换有损失**：组内有同协议成员时优先选它，只有在没有时才转换。转换由第三方库完成：
   思考签名与提示缓存不保证保留，OpenAI 请求里的 `temperature` 在转成 Anthropic 请求时没有映射。
+  Anthropic 入站转 OpenAI 上游时，assistant 历史里的 thinking 文本会作为 `reasoning_content` 回传；
+  带工具调用但没有可回传文本的 assistant 消息在思考模式下补一个空白占位（2026-12-23 起，见规格 FR-011）。
+  调用日志里每次尝试带上游模型名与错误摘要，可以看出是哪个上游模型失败。
   OpenAI 请求不带 `max_tokens` 时，转出的 Anthropic 请求会用转换库的默认值 32000；上游模型的输出上限比它小时会返回 400，
   这时请让客户端自己带上 `max_tokens`。
 - **阈值按调用次数计量**：一次请求计 1 次，不按 token 或金额。

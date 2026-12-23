@@ -239,6 +239,7 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto model.Prot
 	// 否则用 RecordCall 直接写入最终状态。
 	reject := func(outcome model.CallOutcome, apiErr *protocol.APIError) {
 		call.Outcome, call.HTTPStatus, call.ErrorCode = outcome, apiErr.Status, apiErr.Code()
+		call.ErrorHint = apiErr.Message
 		protocol.WriteError(w, proto, apiErr, reqID, h.now())
 		call.FinishedAt = h.now()
 		var err error
@@ -383,9 +384,11 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 			continue
 		}
 
-		at := model.Attempt{Seq: int64(len(attempts) + 1), UpstreamID: up.ID, UpstreamName: up.Name, StartedAt: h.now()}
+		at := model.Attempt{Seq: int64(len(attempts) + 1), UpstreamID: up.ID, UpstreamName: up.Name,
+			UpstreamModel: cand.UpstreamModel, StartedAt: h.now()}
 		out := h.forward(w, r, snap, up, cand.UpstreamModel, proto, m, body, call.RequestID)
 		at.FinishedAt = h.now()
+		at.ErrorHint = out.res.Hint
 		at.Outcome = out.res.Kind.AttemptOutcome()
 		if out.midstream {
 			at.Outcome = model.AttemptMidstreamFailure
@@ -424,9 +427,11 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 			call.Switched = len(attempts) > 1
 			call.InputTokens, call.OutputTokens = out.usage.Input, out.usage.Output
 			h.chargeKeyTokens(snap, call, keyKnown, keyIn, keyOut)
+			call.ErrorHint = out.res.Hint
 			switch {
 			case out.res.Kind == signals.KindSuccess:
 				call.Outcome, call.HTTPStatus = model.OutcomeSuccess, http.StatusOK
+				call.ErrorHint = ""
 				h.rememberAffinity(m.Session, up.ID)
 			case out.midstream:
 				call.Outcome, call.HTTPStatus = model.OutcomeMidstreamFailure, http.StatusOK
@@ -437,6 +442,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 			default:
 				call.Outcome, call.HTTPStatus = model.OutcomeCancelled, 499
 				call.ErrorCode = "cancelled"
+				call.ErrorHint = ""
 			}
 			call.FinishedAt = h.now()
 			if err := h.Store.FinishCall(context.Background(), call); err != nil {
@@ -460,9 +466,11 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, snap *model.Snapsh
 	if len(attempts) > 0 {
 		call.Outcome = model.OutcomeFailed
 		apiErr = protocol.ErrUpstreamFailed()
+		call.ErrorHint = attempts[len(attempts)-1].ErrorHint
 	} else {
 		call.Outcome = model.OutcomeUnavailable
 		apiErr = protocol.ErrNoUpstream(h.earliestRecovery(group))
+		call.ErrorHint = apiErr.Message
 		// 没有任何成员能提供服务：退还对外 Key 这次的计数（规格 FR-031）。
 		if err := h.Threshold.Refund(context.Background(), call.RequestID); err != nil {
 			slog.Warn("退还阈值计数失败", "err", err)

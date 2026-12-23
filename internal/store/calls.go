@@ -44,10 +44,10 @@ func writeAttempts(ctx context.Context, tx *sql.Tx, requestID string, attempts [
 			out = *a.OutputTokens
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO call_attempts
-			(request_id, seq, upstream_id, upstream_name, started_at, finished_at, first_byte_ms,
-			 outcome, http_status, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			requestID, a.Seq, a.UpstreamID, a.UpstreamName, a.StartedAt, a.FinishedAt, fb,
-			a.Outcome, status, in, out); err != nil {
+			(request_id, seq, upstream_id, upstream_name, upstream_model, started_at, finished_at, first_byte_ms,
+			 outcome, http_status, input_tokens, output_tokens, error_hint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			requestID, a.Seq, a.UpstreamID, a.UpstreamName, a.UpstreamModel, a.StartedAt, a.FinishedAt, fb,
+			a.Outcome, status, in, out, redactHint(a.ErrorHint)); err != nil {
 			return err
 		}
 	}
@@ -230,13 +230,13 @@ func (s *Store) ListCalls(ctx context.Context, f CallFilter) ([]*model.Call, int
 	return out, total, nil
 }
 
-const attemptColumns = `seq, upstream_id, upstream_name, started_at, finished_at,
-	first_byte_ms, outcome, http_status, input_tokens, output_tokens`
+const attemptColumns = `seq, upstream_id, upstream_name, upstream_model, started_at, finished_at,
+	first_byte_ms, outcome, http_status, input_tokens, output_tokens, error_hint`
 
 // attemptDests 是读取一条尝试所需的全部目标列；多带前缀列的查询可以复用它。
 func attemptDests(a *model.Attempt, fb, status, in, out *sql.NullInt64) []any {
-	return []any{&a.Seq, &a.UpstreamID, &a.UpstreamName, &a.StartedAt, &a.FinishedAt,
-		fb, &a.Outcome, status, in, out}
+	return []any{&a.Seq, &a.UpstreamID, &a.UpstreamName, &a.UpstreamModel, &a.StartedAt, &a.FinishedAt,
+		fb, &a.Outcome, status, in, out, &a.ErrorHint}
 }
 
 func fillAttempt(a *model.Attempt, fb, status, in, out sql.NullInt64) {
