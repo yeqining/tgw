@@ -84,6 +84,20 @@ func TestBuiltinQuotaRules(t *testing.T) {
 	if mm.Kind != KindQuotaExhausted || mm.ResetAt != nil {
 		t.Errorf("MiniMax 2056 应归为配额耗尽且没有重置时刻：%+v", mm)
 	}
+	// 2026-12-23 实测 api.minimax.cn/v1：业务码只写在文案末尾的括号里，没有 status_code 字段。
+	mmText := classify(429, `{"error":{"message":"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)","type":"rate_limit_error"}}`, nil)
+	if mmText.Kind != KindQuotaExhausted || mmText.ResetAt != nil {
+		t.Errorf("文案末尾带 (2056) 的 MiniMax 429 应归为配额耗尽：%+v", mmText)
+	}
+	mmText2 := classify(429, `{"error":{"message":"套餐额度已用完 (2067)"}}`, nil)
+	if mmText2.Kind != KindQuotaExhausted {
+		t.Errorf("文案末尾带 (2067) 的 MiniMax 429 应归为配额耗尽：%+v", mmText2)
+	}
+	// 2062 是套餐速率限制，仍按瞬时限流处理。
+	mmRate := classify(429, `{"error":{"message":"超出 M Plan 速率限制 (2062)"}}`, nil)
+	if mmRate.Kind != KindRateLimited {
+		t.Errorf("文案末尾带 (2062) 的 MiniMax 429 应归为瞬时限流：%+v", mmRate)
+	}
 	glm := classify(429, `{"error":{"code":"1316","message":"已达到 5 小时使用上限。您的限额将在 2026-12-05 15:00:00 重置"}}`, nil)
 	want := time.Date(2026, 12, 5, 15, 0, 0, 0, tzShanghai).UnixMilli()
 	if glm.Kind != KindQuotaExhausted || glm.ResetAt == nil || *glm.ResetAt != want {
