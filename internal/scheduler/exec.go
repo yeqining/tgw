@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -60,10 +61,19 @@ func (s *Scheduler) readOutput(rt *runningTask) {
 
 // checkTimeouts 对超过 max_run_ms 的执行发起终止（stop = timeout）。进程退出的报告随后按超时处理。
 // 超时必须真正起作用：实测 agent 在上游不终止响应体时不报错也不结束（plan.md 第 5 节）。
+// 非受管执行看墙钟的 deadline；受管执行看单调截止（契约 9.6：时限用单调时钟，按当前尝试的累计扣减）。
 func (s *Scheduler) checkTimeouts() {
 	now := s.clock.Now()
+	mono := s.clock.Mono()
 	for _, rt := range s.running {
-		if rt.deadline != nil && now >= *rt.deadline && rt.stop == "" {
+		if rt.stop != "" {
+			continue
+		}
+		if rt.monoDeadline > 0 && mono >= rt.monoDeadline {
+			s.requestStop(rt, stopTimeout)
+			continue
+		}
+		if rt.deadline != nil && now >= *rt.deadline {
 			s.requestStop(rt, stopTimeout)
 		}
 	}
@@ -93,6 +103,12 @@ func (s *Scheduler) maybeFinishShutdown() {
 //  3. 让路重算由随后的一轮调度执行（applyYield）：yielding 的任务若已没有更高优先级的阻塞任务则解除。
 //  4. next_retry_at、wait_quota_ms、yield_ms、auto_retry_count 都保持（FR-126：重启不消耗自动重试机会）。
 //
+// 受管执行另按契约 9.6 处理还没收尾的那一代（worker_runs.settle_state = 'pending'）：
+//   - reaped_at 为空：TGW 在宿主进程还活着时被杀。不把离线时长算进去，保留最后固化的 active_ms 作下界，
+//     任务转 paused、等待连接记 reconcile，task_runs 的结束原因记 paused，事件写明下界与未计入的离线区间。
+//   - reaped_at 非空：进程已被回收、还没裁决就被杀。用 reaped_at − started_at 补足这一代的活动毫秒，
+//     然后照常回排队（restart）。
+//
 // 必须在 Start 之前调用（循环还没起来，不存在并发）。
 func (s *Scheduler) Recover(ctx context.Context) error {
 	if err := s.store.InterruptChecks(ctx); err != nil {
@@ -104,9 +120,39 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 	}
 	for _, run := range open {
 		err := s.store.InTx(ctx, func(tx *sql.Tx) error {
-			if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{EndReason: model.RunRestart}); err != nil &&
+			wr, err := s.store.GetWorkerRunTx(ctx, tx, run.RunID)
+			if err != nil {
+				return err
+			}
+			endReason := model.RunRestart
+			reconcileDetail := ""
+			if wr != nil && wr.SettleState == model.WorkerSettlePending {
+				if wr.ReapedAt == nil {
+					endReason = model.RunPaused
+					reconcileDetail = fmt.Sprintf("TGW 在受管宿主运行期间重启：这一代的活动时长采用最后一次固化的下界 %d 毫秒，离线区间未计入，需要核对", wr.ActiveMs)
+				} else {
+					// 进程已回收、还没裁决就被杀：回收时刻可信，用它与启动时刻之差补齐尾段（契约 9.6）。
+					if gap := *wr.ReapedAt - wr.StartedAt; gap > wr.ActiveMs {
+						if _, err := s.store.SetWorkerActiveMsTx(ctx, tx, run.RunID, gap); err != nil {
+							return err
+						}
+					}
+					// 这一代不再裁决：进程已退出，任务将按重启回排队并由下一代续接。
+					if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleAborted,
+						"TGW 重启：这一代进程已回收但尚未裁决，按重启恢复（计时按回收时刻补齐）"); err != nil {
+						return err
+					}
+				}
+			}
+			if err := s.store.FinishRunTx(ctx, tx, run.RunID, &store.RunFinish{EndReason: endReason}); err != nil &&
 				!errors.Is(err, store.ErrRunFinished) {
 				return err
+			}
+			if reconcileDetail != "" {
+				if err := s.parkRecoveredRunTx(ctx, tx, run, wr, reconcileDetail); err != nil {
+					return err
+				}
+				return nil
 			}
 			t, err := s.store.GetTask(ctx, run.TaskID)
 			if err != nil {
@@ -128,4 +174,48 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 		slogInfo("已恢复被打断的执行", "run", run.RunID, "task", run.TaskID)
 	}
 	return nil
+}
+
+// parkRecoveredRunTx 把重启时还在运行、计时只能给出下界的受管执行停在待核对（契约 9.6）：
+// 这一代收尾记 reconcile，任务的等待连接记 reconcile（原在 running 的转 paused），提交号记 reconcile，
+// 并写一条事件写明下界与未计入的离线区间。与任务迁移、结束记录在同一个事务里。
+func (s *Scheduler) parkRecoveredRunTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun, wr *model.WorkerRun, detail string) error {
+	if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleReconcile, detail); err != nil {
+		return err
+	}
+	if err := s.store.SetWorkerWaitTx(ctx, tx, run.TaskID, &wr.Generation, model.WaitReconcile); err != nil {
+		return err
+	}
+	b, err := s.store.GetWorkerBindingTx(ctx, tx, run.TaskID, wr.ExecutionRound)
+	if err != nil {
+		return err
+	}
+	if b != nil && b.SubmissionID != "" {
+		if err := s.store.UpsertWorkerSubmissionTx(ctx, tx, &model.WorkerSubmission{
+			ScopeID: b.ScopeID, SessionID: b.SessionID, SubmissionID: b.SubmissionID,
+			TaskID: run.TaskID, ExecutionRound: wr.ExecutionRound, State: model.SubmissionReconcile,
+		}); err != nil {
+			return err
+		}
+	}
+	if _, err := s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
+		TaskID: run.TaskID, ExecutionRound: wr.ExecutionRound, RunID: run.RunID, Kind: model.WorkerEventStop,
+		Summary: clipBytes(detail, managedEventLimit),
+		Refs: fmt.Sprintf(`{"runId":%q,"generation":%d,"waitReason":%q,"activeLowerBoundMs":%d}`,
+			run.RunID, wr.Generation, model.WaitReconcile, wr.ActiveMs),
+	}); err != nil {
+		return err
+	}
+	t, err := s.store.GetTask(ctx, run.TaskID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	if t.State != model.TaskRunning {
+		return nil
+	}
+	_, err = s.store.TransitionTx(ctx, tx, run.TaskID, model.TaskPaused, "待核对："+detail, model.SourceRestart)
+	return err
 }

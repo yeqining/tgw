@@ -173,9 +173,11 @@ type runningTask struct {
 	buf    *ring
 	// stop 是「调度器主动终止」的原因（stopPause 等）；为空表示进程是自己退出的。
 	stop string
-	// monoAtStart 是启动时的单调时钟读数；deadline 是超时时刻（墙钟毫秒），nil 表示不限。
+	// monoAtStart 是启动时的单调时钟读数；deadline 是超时时刻（墙钟毫秒），nil 表示不限（非受管 agent）。
 	monoAtStart time.Duration
 	deadline    *int64
+	// monoDeadline 是受管执行的单调超时读数（启动时的 Mono() + 剩余时限）；0 表示不限时（契约 9.6）。
+	monoDeadline time.Duration
 	// wasBlocked 表示这次执行启动前任务在阻塞集合里（quota_blocked = 1）：它再次受阻时触发让路的第二步。
 	wasBlocked bool
 	// exited 表示进程退出的报告已经处理过（以第一次为准）。

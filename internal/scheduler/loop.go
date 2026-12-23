@@ -97,8 +97,19 @@ func (s *Scheduler) armTimer() {
 	now := s.clock.Now()
 	next := int64(-1)
 	for _, rt := range s.running {
-		if rt.deadline != nil && (next < 0 || *rt.deadline < next) {
-			next = *rt.deadline
+		at := int64(-1)
+		if rt.monoDeadline > 0 {
+			// 受管执行：按离单调截止还剩多少真实时长定时；到点时 checkTimeouts 以单调读数为准。
+			left := rt.monoDeadline - s.clock.Mono()
+			if left < 0 {
+				left = 0
+			}
+			at = now + int64((left+time.Millisecond-1)/time.Millisecond)
+		} else if rt.deadline != nil {
+			at = *rt.deadline
+		}
+		if at >= 0 && (next < 0 || at < next) {
+			next = at
 		}
 	}
 	if s.nextWake > 0 && (next < 0 || s.nextWake < next) {

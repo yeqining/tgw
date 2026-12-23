@@ -350,6 +350,9 @@ type WorkerBindingPatch struct {
 	WaitReason        string
 	HasSession        *bool
 	BaseURL           *string
+	// Attempt 与 ActiveMs 只在启动事务里用（契约 9.6 的新尝试：尝试编号进位、活动毫秒归零）。
+	Attempt  *int
+	ActiveMs *int64
 }
 
 // UpdateWorkerBindingTx 按 patch 更新绑定行（不存在则先建）。
@@ -393,6 +396,12 @@ func (s *Store) UpdateWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID in
 	}
 	if p.BaseURL != nil {
 		b.BaseURL = *p.BaseURL
+	}
+	if p.Attempt != nil {
+		b.Attempt = *p.Attempt
+	}
+	if p.ActiveMs != nil {
+		b.ActiveMs = *p.ActiveMs
 	}
 	var waitGen any
 	if b.WaitingGeneration != nil {

@@ -472,6 +472,9 @@ func (m *managedRun) persistRun(s *Scheduler, rt *runningTask) {
 	if _, err := s.store.UpdateWorkerRunTx(ctx, nil, m.runID, patch); err != nil {
 		slogErr("记录受管宿主进程的事实失败", "task", m.taskID, "run", m.runID, "err", err)
 	}
+	// 回收后的最后一段：补到回收时刻的单调读数（契约 9.6）。先写 reaped_at 再补尾段：
+	// 两步之间被杀时 reaped_at 非空，重启恢复会用回收时刻与启动时刻之差补齐（见 Recover）。
+	m.persistActive(s, rt)
 }
 
 func intPtr(v int) *int       { return &v }

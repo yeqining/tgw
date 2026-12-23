@@ -59,10 +59,15 @@ func (m *managedRun) serve(s *Scheduler, rt *runningTask) {
 
 	timer := time.NewTimer(managedHandshakeTimeout)
 	defer timer.Stop()
+	// ticker 每秒把活动毫秒固化进库（契约 9.6）。
+	ticker := time.NewTicker(managedActiveTick)
+	defer ticker.Stop()
 	// waiting 为真表示宿主正在等模型或工具（它发过 progress{kind:"wait"}）：这段时间不计入 30 秒。
 	waiting := false
 	for {
 		select {
+		case <-ticker.C:
+			m.persistActive(s, rt)
 		case <-m.stopCh:
 			// 调度器要求停止：发 cancel，给宿主 managedCancelGrace 收尾；裁决只看停止原因。
 			m.cancel()
@@ -132,10 +137,15 @@ func (m *managedRun) readLines() {
 func (m *managedRun) finish(s *Scheduler, rt *runningTask, grace time.Duration) {
 	t := time.NewTimer(grace)
 	defer t.Stop()
+	// 收尾等待里进程还活着，计时照常固化（契约 9.6）。
+	ticker := time.NewTicker(managedActiveTick)
+	defer ticker.Stop()
 	expired := false
 read:
 	for {
 		select {
+		case <-ticker.C:
+			m.persistActive(s, rt)
 		case l, ok := <-m.lines:
 			if !ok {
 				break read
@@ -165,11 +175,17 @@ read:
 		return
 	}
 	// 管道已关闭：等进程自己退出，到时终止。
-	select {
-	case <-m.proc.Done():
-	case <-t.C:
-		m.graceExpired = true
-		m.proc.Terminate()
+	for {
+		select {
+		case <-ticker.C:
+			m.persistActive(s, rt)
+		case <-m.proc.Done():
+			return
+		case <-t.C:
+			m.graceExpired = true
+			m.proc.Terminate()
+			return
+		}
 	}
 }
 

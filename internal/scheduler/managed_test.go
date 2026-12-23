@@ -926,7 +926,9 @@ func TestManagedHandshakeTimeout(t *testing.T) {
 	task := f.submitManaged("不握手")
 	h := f.host(0)
 	f.waitTask("不握手", func(*model.Task) bool { return f.task(task.ID).State == model.TaskRunning }, "任务启动")
-	f.waitTask("不握手", func(*model.Task) bool { return len(h.sent()) > 0 }, "收到 start")
+	// 宿主收到 start 是宿主侧的事实，不是任务状态通知：waitTask 只在通知到达时重查条件，等它会偶发超时
+	// （2026-12-23 实测 HEAD 上 5 次里失败 4 次）。这里用轮询的 waitHost。
+	waitHost(t, func() bool { return len(h.sent()) > 0 }, "收到 start")
 	if h.terminated() {
 		t.Error("握手超时之前不应终止进程")
 	}

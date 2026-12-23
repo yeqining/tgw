@@ -384,9 +384,27 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	scopeID := scopeIDForTask(t.ID)
 	stateDir := filepath.Join(s.opts.DataDir, "agents", "openworker", strconv.FormatInt(prof.ID, 10), scopeID)
 
+	// 计时与尝试（契约 9.6）：上一代以 timeout 或 agent_failed 结束的是失败重试，这一代是新尝试——
+	// 尝试编号进位、当前尝试的活动毫秒从零计；其余结束原因（暂停、让路、关闭重启、额度等待、预算等待、
+	// 待核对恢复、同轮续作）沿用同一尝试。预算的已用量不受新尝试影响。
+	var prevEnd model.RunEndReason
+	if last != nil && last.RunID != "" {
+		if tr, e := s.store.GetRun(ctx, last.RunID); e == nil && tr != nil {
+			prevEnd = tr.EndReason
+		}
+	}
+	newAttempt := last != nil && (prevEnd == model.RunTimeout || prevEnd == model.RunAgentFailed)
+	attempt := 1
+	if last != nil && last.Attempt > 0 {
+		attempt = last.Attempt
+	}
+	if newAttempt {
+		attempt++
+	}
 	var (
 		run               *model.TaskRun
 		generation, round int
+		activeAfter       int64
 	)
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		// 任务处于 queued 说明上一代进程已回收（它的退出报告处理完任务才离开 running）。
@@ -399,16 +417,23 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 			return err
 		}
 		if err := s.store.CreateWorkerRunTx(ctx, tx, &model.WorkerRun{
-			RunID: run.RunID, TaskID: t.ID, ExecutionRound: round, Generation: generation, Mode: mode,
+			RunID: run.RunID, TaskID: t.ID, ExecutionRound: round, Generation: generation, Mode: mode, Attempt: attempt,
 		}); err != nil {
 			return err
 		}
 		agentID := prof.ID
-		if _, err := s.store.UpdateWorkerBindingTx(ctx, tx, t.ID, round, store.WorkerBindingPatch{
-			AgentID: &agentID, ScopeID: &scopeID, StateDir: &stateDir, BaseURL: &in.baseURL,
-		}); err != nil {
+		bp := store.WorkerBindingPatch{
+			AgentID: &agentID, ScopeID: &scopeID, StateDir: &stateDir, BaseURL: &in.baseURL, Attempt: &attempt,
+		}
+		if newAttempt {
+			var zero int64
+			bp.ActiveMs = &zero
+		}
+		bAfter, err := s.store.UpdateWorkerBindingTx(ctx, tx, t.ID, round, bp)
+		if err != nil {
 			return err
 		}
+		activeAfter = bAfter.ActiveMs
 		// 这一轮的第一份预算在这里分配（data-model 第 3 节第 2 条：启动事务持久化预算）。只对还没有预算的
 		// 轮次生效：审批、回答、重启、续作、额度恢复、重试都沿用同一份余额，用户追加过的也保持追加后的值。
 		if _, err := s.store.AllocateWorkerBudgetTx(ctx, tx, t.ID, round, store.DefaultBudgetShare); err != nil {
@@ -422,6 +447,16 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	})
 	if err != nil {
 		return err
+	}
+
+	// 启动时的剩余时限（契约 9.6）：maxRunMs − 当前尝试的累计活动毫秒。非正时不启动进程、直接按超时裁决。
+	var remaining time.Duration
+	if prof.MaxRunMS != nil && *prof.MaxRunMS > 0 {
+		remaining = time.Duration(*prof.MaxRunMS-activeAfter) * time.Millisecond
+		if remaining <= 0 {
+			s.timeoutBeforeLaunch(t, run, generation, round, scopeID, bindingSession(binding), activeAfter, *prof.MaxRunMS)
+			return nil
+		}
 	}
 
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
@@ -457,11 +492,11 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		task: t, run: run, prof: prof, proc: proc, parser: nopParser{}, buf: newRing(s.tailLine),
 		runDir: runDir, managed: m,
 	}
-	if prof.MaxRunMS != nil && *prof.MaxRunMS > 0 {
-		d := s.clock.Now() + *prof.MaxRunMS
-		rt.deadline = &d
-	}
+	// 受管执行的时限看单调时钟：启动读数 + 剩余（契约 9.6）。墙钟的 deadline 不用于受管执行。
 	rt.monoAtStart = s.clock.Mono()
+	if remaining > 0 {
+		rt.monoDeadline = rt.monoAtStart + remaining
+	}
 	rt.wasBlocked = wasBlocked
 	s.running[t.ID] = rt
 	s.busyAdd()
