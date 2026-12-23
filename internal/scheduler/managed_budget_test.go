@@ -368,7 +368,9 @@ func TestManagedReserveWithForeignSubmissionIsDenied(t *testing.T) {
 // allowed:false 一律当作预算不足，会给一次正在被取消的执行留下「预算拒绝」的假象。
 func TestManagedReserveAfterCancelIsNotAnswered(t *testing.T) {
 	const prompt = "取消后的预扣"
-	// 宿主收到 cancel 之后发一条预扣，然后守约收尾。收尾之前等一小会儿，看 TGW 会不会回 model.permit。
+	// 宿主收到 cancel 之后发一条预扣，过一小会儿再守约收尾，看这段时间里 TGW 会不会回 model.permit。
+	// 等待放在单独的 goroutine 里：脚本是读线程同步调用的，在它里面睡会挡住读线程，TGW 回的帧要等收尾之后
+	// 才被读到——那时 stdin 已经关了，回没回都看不见（2026-12-23 反向验证时发现这个盲点）。
 	const settle = 700 * time.Millisecond
 	// permits 在读线程（脚本）里加、在测试线程里读。
 	var permits int32
@@ -386,9 +388,12 @@ func TestManagedReserveAfterCancelIsNotAnswered(t *testing.T) {
 				RequestID: "reserve-late", OperationID: "attempt_late", SubmissionID: startOf(t, h).SubmissionID,
 				Purpose: workerproto.PurposeInference,
 			})
-			// 小于 managedCancelGrace（10 秒）。这段时间里读线程会继续把 TGW 的帧交给脚本。
-			time.Sleep(settle)
-			hostEnd(t, h, startOf(t, h), "sess-s", workerproto.EndCancelled, 0)
+			// 这段时间远小于 managedCancelGrace（10 秒）。读线程继续把 TGW 的帧交给脚本：TGW 真回了许可，这里会数到。
+			// 不能在脚本里睡：脚本由读线程同步调用，睡着的读线程读不到 TGW 的回帧。
+			go func() {
+				time.Sleep(settle)
+				hostEnd(t, h, startOf(t, h), "sess-s", workerproto.EndCancelled, 0)
+			}()
 		}
 	})
 	task := f.submitManaged(prompt)
@@ -404,10 +409,18 @@ func TestManagedReserveAfterCancelIsNotAnswered(t *testing.T) {
 	if got := atomic.LoadInt32(&permits); got != 1 {
 		t.Errorf("只应答复取消之前的那一条预扣（1 条 model.permit），实际 %d 条", got)
 	}
+	// 宿主是自己收尾退出的，没有被 TGW 终止。
+	if f.host(0).terminated() {
+		t.Error("守约收尾的宿主不应被 TGW 终止")
+	}
 	if n := countReservations(t, f, id); n != 1 {
 		t.Errorf("取消之后的预扣不写预扣记录，应有 1 行，实际 %d", n)
 	}
 	ctx := context.Background()
+	// 运行记录按终帧收尾（concluded），不是协议错误。
+	if wr, _ := f.st.LatestWorkerRunTx(ctx, nil, id); wr == nil || !wr.EndReceived || wr.SettleState != model.WorkerSettleConcluded {
+		t.Errorf("运行记录应按终帧收尾（concluded）：%+v", wr)
+	}
 	wt, _ := f.st.WorkerTaskTx(ctx, nil, id)
 	if b, _ := f.st.GetWorkerBindingTx(ctx, nil, id, wt.ExecutionRound); b == nil || b.UsedModel != 1 {
 		t.Errorf("取消之后的预扣不扣，已用量应为 1：binding=%+v", b)
