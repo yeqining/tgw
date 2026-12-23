@@ -86,6 +86,8 @@ type taskView struct {
 	FailureReason *string `json:"failureReason"`
 	SessionID     *string `json:"sessionId"`
 	AutoRetry     int     `json:"autoRetryCount"`
+	InputTokens   int64   `json:"inputTokens"`
+	OutputTokens  int64   `json:"outputTokens"`
 }
 
 func (w *managedWorld) task(t *testing.T, id int64) taskView {
@@ -143,10 +145,11 @@ func (w *managedWorld) openDB(t *testing.T) *sql.DB {
 
 // workerRows 读任务在 worker_* 表里的关键事实。
 type workerFacts struct {
-	runs      []workerRunRow
-	binding   map[string]any
-	events    []string
-	sessionID string
+	runs         []workerRunRow
+	reservations []reservationRow
+	binding      map[string]any
+	events       []string
+	sessionID    string
 }
 
 type workerRunRow struct {
@@ -158,6 +161,20 @@ type workerRunRow struct {
 	ExitCode   *int   `json:"exitCode"`
 	Settle     string `json:"settle"`
 	Detail     string `json:"detail"`
+	Attempt    int    `json:"attempt"`
+	ActiveMs   int64  `json:"activeMs"`
+	Reserved   int    `json:"reserved"`
+	Calls      int    `json:"calls"`
+	Usage      string `json:"usage"`
+}
+
+// reservationRow 是一条预扣记录（T505b）。purpose 取自参数指纹（用途与提交号）。
+type reservationRow struct {
+	Kind      string
+	Operation string
+	Purpose   string
+	Allowed   bool
+	CostModel int
 }
 
 func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
@@ -166,7 +183,8 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 	ctx := t.Context()
 	var f workerFacts
 	rows, err := db.QueryContext(ctx, `SELECT run_id, generation, mode, COALESCE(end_status,''), end_received, exit_code,
-		settle_state, settle_detail FROM worker_runs WHERE task_id = ? ORDER BY generation`, taskID)
+		settle_state, settle_detail, attempt, active_ms, reserved_count, call_count, usage_reconcile
+		FROM worker_runs WHERE task_id = ? ORDER BY generation`, taskID)
 	if err != nil {
 		t.Fatalf("读 worker_runs 失败：%v", err)
 	}
@@ -174,19 +192,48 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 	for rows.Next() {
 		var r workerRunRow
 		var received int
-		if err := rows.Scan(&r.RunID, &r.Generation, &r.Mode, &r.EndStatus, &received, &r.ExitCode, &r.Settle, &r.Detail); err != nil {
+		if err := rows.Scan(&r.RunID, &r.Generation, &r.Mode, &r.EndStatus, &received, &r.ExitCode, &r.Settle, &r.Detail,
+			&r.Attempt, &r.ActiveMs, &r.Reserved, &r.Calls, &r.Usage); err != nil {
 			t.Fatal(err)
 		}
 		r.Received = received == 1
 		f.runs = append(f.runs, r)
 	}
 	var waitGen, waitReason, sessionID sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT session_id, COALESCE(waiting_generation,''), COALESCE(wait_reason,'')
-		FROM worker_bindings WHERE task_id = ?`, taskID).Scan(&sessionID, &waitGen, &waitReason); err != nil && err != sql.ErrNoRows {
+	// 预算、计时与用量（T505b）：预算三项、已用三项、预算版本、活动毫秒、尝试编号、轮次用量、未核实的代数。
+	var budM, budT, budD, usedM, usedT, usedD, ver, activeMs, inTok, outTok, unverified int
+	if err := db.QueryRowContext(ctx, `SELECT session_id, COALESCE(waiting_generation,''), COALESCE(wait_reason,''),
+		budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms,
+		input_tokens, output_tokens, usage_unverified
+		FROM worker_bindings WHERE task_id = ?`, taskID).Scan(&sessionID, &waitGen, &waitReason,
+		&budM, &budT, &budD, &usedM, &usedT, &usedD, &ver, &activeMs, &inTok, &outTok, &unverified); err != nil && err != sql.ErrNoRows {
 		t.Fatalf("读 worker_bindings 失败：%v", err)
 	}
-	f.binding = map[string]any{"waitGeneration": waitGen.String, "waitReason": waitReason.String}
+	f.binding = map[string]any{"waitGeneration": waitGen.String, "waitReason": waitReason.String,
+		"budget": [3]int{budM, budT, budD}, "used": [3]int{usedM, usedT, usedD}, "budgetVersion": ver,
+		"activeMs": int64(activeMs), "inTokens": int64(inTok), "outTokens": int64(outTok), "unverified": unverified}
 	f.sessionID = sessionID.String
+	// 预扣记录：用途取自参数指纹（"用途\x00提交号"）。
+	res, err := db.QueryContext(ctx, `SELECT kind, operation_id, fingerprint, allowed, cost_model
+		FROM worker_reservations WHERE task_id = ? ORDER BY created_at, rowid`, taskID)
+	if err != nil {
+		t.Fatalf("读 worker_reservations 失败：%v", err)
+	}
+	defer res.Close()
+	for res.Next() {
+		var r reservationRow
+		var fp string
+		var allowed int
+		if err := res.Scan(&r.Kind, &r.Operation, &fp, &allowed, &r.CostModel); err != nil {
+			t.Fatal(err)
+		}
+		r.Purpose, _, _ = strings.Cut(fp, "\x00")
+		r.Allowed = allowed == 1
+		f.reservations = append(f.reservations, r)
+	}
+	if err := res.Err(); err != nil {
+		t.Fatal(err)
+	}
 	evs, err := db.QueryContext(ctx, `SELECT kind || ':' || summary FROM worker_events WHERE task_id = ? ORDER BY seq`, taskID)
 	if err != nil {
 		t.Fatalf("读 worker_events 失败：%v", err)
@@ -262,7 +309,7 @@ func TestV4DrillManagedRunCompleted(t *testing.T) {
 	if facts.binding["waitReason"] != "" || facts.binding["waitGeneration"] != "" {
 		t.Errorf("完成的任务不应有等待连接：%+v", facts.binding)
 	}
-	want := []string{"run_start", "run_start", "session", "progress", "run_end"}
+	want := []string{"run_start", "run_start", "session", "reserve", "progress", "run_end"}
 	if len(facts.events) != len(want) {
 		t.Errorf("事件应为 %d 条（%v），实测 %d 条：%q", len(want), want, len(facts.events), facts.events)
 	} else {
@@ -271,6 +318,37 @@ func TestV4DrillManagedRunCompleted(t *testing.T) {
 				t.Errorf("第 %d 条事件应为 %s，实测 %q（全部：%q）", i+1, kind, facts.events[i], facts.events)
 			}
 		}
+	}
+	// T505b（契约 9.5、9.7）：真实宿主的每次模型请求对应一条预扣记录、一条网关调用；对账 ok；
+	// 预算扣模型一份；用量三方一致——轮次用量 = 任务用量 = 网关调用记录之和（SC-502「用量等于网关记录之和」）。
+	if len(facts.reservations) != 1 {
+		t.Fatalf("应有 1 条预扣记录（1 次模型请求），实测 %d 条：%+v", len(facts.reservations), facts.reservations)
+	}
+	rv := facts.reservations[0]
+	if rv.Kind != "model" || !rv.Allowed || rv.CostModel != 1 || rv.Purpose != "inference" || !strings.HasPrefix(rv.Operation, "attempt_") {
+		t.Errorf("预扣记录应是模型请求 (1,0,0)、用途 inference、操作号是引擎这一次发送的编号：%+v", rv)
+	}
+	if run.Reserved != 1 || run.Calls != 1 || run.Usage != "ok" {
+		t.Errorf("运行记录的对账应是预扣 1、调用 1、ok：%+v", run)
+	}
+	budget, _ := facts.binding["budget"].([3]int)
+	used, _ := facts.binding["used"].([3]int)
+	if budget != [3]int{32, 64, 3} || used != [3]int{1, 0, 0} {
+		t.Errorf("预算应是 32/64/3、模型已用 1：%+v", facts.binding)
+	}
+	if got[0].InputTokens == nil || got[0].OutputTokens == nil {
+		t.Fatalf("成功的调用应有用量记录：%+v", got[0])
+	}
+	inTok, _ := facts.binding["inTokens"].(int64)
+	outTok, _ := facts.binding["outTokens"].(int64)
+	if inTok != *got[0].InputTokens || outTok != *got[0].OutputTokens {
+		t.Errorf("轮次用量应等于网关记录（%d / %d），实测 %d / %d", *got[0].InputTokens, *got[0].OutputTokens, inTok, outTok)
+	}
+	if task.InputTokens != inTok || task.OutputTokens != outTok {
+		t.Errorf("任务用量应等于网关记录之和：任务 %d / %d，网关 %d / %d", task.InputTokens, task.OutputTokens, inTok, outTok)
+	}
+	if facts.binding["unverified"] != 0 || facts.binding["budgetVersion"] != 0 || run.Attempt != 1 {
+		t.Errorf("首次执行：未核实 0、预算版本 0、尝试 1：%+v / %+v", facts.binding, run)
 	}
 	// 文本进度只出现一次（TextDelta 与 Message 两种事件只映射前一种）。
 	const said = "已读取两份输入并生成汇总，任务完成。"
@@ -310,8 +388,9 @@ func TestV4DrillManagedSuspendOnQuestion(t *testing.T) {
 	if facts.binding["waitReason"] != "question" || facts.binding["waitGeneration"] == "" {
 		t.Errorf("应有 question 的等待连接：%+v", facts.binding)
 	}
+	// 提问之前的那一次模型请求经过预算闸门，所以 session 之后有一条 reserve 事件（T505b）。
 	// T505 阶段的决定（一律 suspend）不单独落事件，记在 run_end 的摘要里；decision 事件留给 T507 接通决定之后。
-	want := []string{"run_start", "run_start", "session", "interaction", "run_end"}
+	want := []string{"run_start", "run_start", "session", "reserve", "interaction", "run_end"}
 	if len(facts.events) != len(want) {
 		t.Errorf("事件应为 %d 条（%v），实测 %d 条：%q", len(want), want, len(facts.events), facts.events)
 	} else {
@@ -323,6 +402,10 @@ func TestV4DrillManagedSuspendOnQuestion(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(facts.events, "\n"), "用哪种汇总方式？") {
 		t.Errorf("事件里应记下模型的问题：%q", facts.events)
+	}
+	// 提问前的一次模型调用对应一条预扣记录，对账 ok（T505b）。
+	if len(facts.reservations) != 1 || facts.reservations[0].Purpose != "inference" || run.Reserved != 1 || run.Calls != 1 || run.Usage != "ok" {
+		t.Errorf("提问前的一次模型调用应对应 1 条预扣记录、对账 ok：预扣 %+v，运行 %+v", facts.reservations, run)
 	}
 }
 
