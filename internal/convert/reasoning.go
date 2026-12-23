@@ -1,6 +1,7 @@
 package convert
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -183,4 +184,57 @@ func reasoningActive(root map[string]json.RawMessage) bool {
 	}
 	e := strings.ToLower(strings.TrimSpace(effort))
 	return e != "" && e != "none" && e != "0" && e != "false"
+}
+
+// FillReasoningContent 给 OpenAI Chat Completions 请求体里带 tool_calls、但缺少非空 reasoning_content 的
+// assistant 消息补一个空白占位（规格 FR-010 的补充，2026-12-23）。同协议直通时调用方没有回传思考内容，
+// 思考模式的 OpenAI 兼容上游（如 deepseek-v4.1）会以 400 拒绝；补占位与转换库 compat 的行为一致。
+// 已经带非空 reasoning_content 的消息原样保留，不带 tool_calls 的消息不动。返回是否有改动。
+func FillReasoningContent(body []byte) ([]byte, bool) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return body, false
+	}
+	var msgs []json.RawMessage
+	if err := json.Unmarshal(root["messages"], &msgs); err != nil || len(msgs) == 0 {
+		return body, false
+	}
+	changed := false
+	for i, raw := range msgs {
+		var msg map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &msg); err != nil || string(msg["role"]) != `"assistant"` {
+			continue
+		}
+		if len(toolCallIDs(msg["tool_calls"])) == 0 {
+			continue
+		}
+		if rc, ok := msg["reasoning_content"]; ok {
+			var text string
+			if json.Unmarshal(rc, &text) == nil && strings.TrimSpace(text) != "" {
+				continue
+			}
+		}
+		msg["reasoning_content"] = json.RawMessage(`" "`)
+		if out, err := json.Marshal(msg); err == nil {
+			msgs[i] = out
+			changed = true
+		}
+	}
+	if !changed {
+		return body, false
+	}
+	root["messages"], _ = json.Marshal(msgs)
+	out, err := json.Marshal(root)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// IsReasoningPassbackError 报告上游返回的 400 响应体是不是「思考模式下必须回传 reasoning_content」。
+func IsReasoningPassbackError(body []byte) bool {
+	lower := bytes.ToLower(body)
+	return bytes.Contains(lower, []byte("reasoning_content")) &&
+		bytes.Contains(lower, []byte("thinking mode")) &&
+		bytes.Contains(lower, []byte("passed back"))
 }

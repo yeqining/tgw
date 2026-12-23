@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"tgw/internal/model"
@@ -101,5 +102,100 @@ func TestCallRecordCarriesUpstreamModelAndHint(t *testing.T) {
 	}
 	if !strings.Contains(call.ErrorHint, "reasoning_content") {
 		t.Errorf("调用的错误摘要应保留上游文案，得到 %q", call.ErrorHint)
+	}
+}
+
+// TestOpenAIInboundReplaysReasoningContent：OpenAI 入站、同协议直通时，思考模式的上游以「缺少
+// reasoning_content」返回 400：TGW 补占位重试一次并记住该上游模型，之后的请求主动补（规格 FR-010 补充）。
+func TestOpenAIInboundReplaysReasoningContent(t *testing.T) {
+	e := New(t)
+	var mu sync.Mutex
+	var bodies []string
+	up := e.Custom("thinking", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		var req struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		for _, m := range req.Messages {
+			if m["role"] != "assistant" {
+				continue
+			}
+			if tc, ok := m["tool_calls"]; ok && tc != nil {
+				if rc, _ := m["reasoning_content"].(string); rc == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					io.WriteString(w, `{"error":{"message":"The `+"`reasoning_content`"+` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}`)
+					return
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"deepseek-v4.1-flash-1214",`+
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+	uo := e.AddUpstream("thinking", up.URL(), model.ProtocolOpenAI, "deepseek-v4.1-flash-1214")
+	g := e.AddGroup("m", Member{Upstream: uo, Model: "deepseek-v4.1-flash-1214"})
+	_, key := e.AddKey("k", g)
+	body := e.json(map[string]any{
+		"model": "m", "max_tokens": 32, "stream": false,
+		"messages": []any{
+			map[string]any{"role": "user", "content": "read a.txt"},
+			map[string]any{"role": "assistant", "content": "", "tool_calls": []any{
+				map[string]any{"id": "c1", "type": "function", "function": map[string]any{"name": "read", "arguments": "{}"}},
+			}},
+			map[string]any{"role": "tool", "tool_call_id": "c1", "content": "file body"},
+		},
+	})
+	call := func() Resp { return e.Raw(http.MethodPost, "/v1/chat/completions", key, body, nil) }
+	if r := call(); r.Status != http.StatusOK {
+		t.Fatalf("补占位重试后应成功：status=%d body=%s", r.Status, r.Body)
+	}
+	mu.Lock()
+	n := len(bodies)
+	last := bodies[n-1]
+	mu.Unlock()
+	if n != 2 {
+		t.Errorf("第一次调用应向上游发 2 次请求（原请求 400、补占位重试），实际 %d 次", n)
+	}
+	if !strings.Contains(last, `"reasoning_content":" "`) {
+		t.Errorf("重试请求应带 reasoning_content 占位：%s", last)
+	}
+	// 第二次调用：已记住该成员要求回传，第一次发往上游就带占位。
+	if r := call(); r.Status != http.StatusOK {
+		t.Fatalf("第二次调用应成功：status=%d body=%s", r.Status, r.Body)
+	}
+	mu.Lock()
+	n = len(bodies)
+	mu.Unlock()
+	if n != 3 {
+		t.Errorf("第二次调用应只向上游发 1 次请求（主动补占位，不再先 400），累计应为 3，实际 %d", n)
+	}
+}
+
+// TestOpenAIInboundOther400PassesThrough：其余 400 仍按同协议透传的约定原样返回，不重试。
+func TestOpenAIInboundOther400PassesThrough(t *testing.T) {
+	e := New(t)
+	up := e.Custom("badreq", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":{"message":"invalid params, unknown model","type":"invalid_request_error"}}`)
+	})
+	uo := e.AddUpstream("badreq", up.URL(), model.ProtocolOpenAI, "glm-5.4")
+	g := e.AddGroup("m", Member{Upstream: uo, Model: "glm-5.4"})
+	_, key := e.AddKey("k", g)
+	r := e.Raw(http.MethodPost, "/v1/chat/completions", key, e.json(map[string]any{
+		"model": "m", "max_tokens": 32, "stream": false,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}), nil)
+	if r.Status != http.StatusBadRequest {
+		t.Fatalf("应原样返回 400：status=%d body=%s", r.Status, r.Body)
+	}
+	if !strings.Contains(string(r.Body), "unknown model") {
+		t.Errorf("上游的 400 响应体应原样返回：%s", r.Body)
 	}
 }

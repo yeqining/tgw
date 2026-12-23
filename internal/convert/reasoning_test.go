@@ -95,3 +95,54 @@ func TestReasoningContentOnlyWhenThinking(t *testing.T) {
 		}
 	}
 }
+
+// TestFillReasoningContent 固定 OpenAI 直通路径的占位规则：带 tool_calls 的 assistant 消息缺非空
+// reasoning_content 时补一个空白占位；已有内容不覆盖；不带 tool_calls 的消息不动。
+func TestFillReasoningContent(t *testing.T) {
+	body := `{"model":"m","messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"c1","content":"ok"},` +
+		`{"role":"assistant","content":"done"}]}`
+	out, changed := FillReasoningContent([]byte(body))
+	if !changed {
+		t.Fatalf("应补上 reasoning_content")
+	}
+	var got struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if rc, _ := got.Messages[1]["reasoning_content"].(string); rc != " " {
+		t.Errorf("带 tool_calls 的 assistant 应补占位，得到 %v", got.Messages[1]["reasoning_content"])
+	}
+	if _, ok := got.Messages[3]["reasoning_content"]; ok {
+		t.Errorf("不带 tool_calls 的 assistant 不应补：%v", got.Messages[3])
+	}
+	if _, ok := got.Messages[0]["reasoning_content"]; ok {
+		t.Errorf("user 消息不应被改：%v", got.Messages[0])
+	}
+
+	// 已有非空 reasoning_content 时原样保留、不报改动。
+	withReasoning := `{"messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}],"reasoning_content":"想一想"}]}`
+	if out2, changed2 := FillReasoningContent([]byte(withReasoning)); changed2 || string(out2) != withReasoning {
+		t.Errorf("已有 reasoning_content 不应改动：changed=%v out=%s", changed2, out2)
+	}
+	// 空白 reasoning_content 视为缺失，补占位。
+	blank := `{"messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}],"reasoning_content":""}]}`
+	if out3, changed3 := FillReasoningContent([]byte(blank)); !changed3 {
+		t.Errorf("空 reasoning_content 应补占位，得到 %s", out3)
+	}
+}
+
+// TestIsReasoningPassbackError 只认「思考模式缺少 reasoning_content」这类 400 文案。
+func TestIsReasoningPassbackError(t *testing.T) {
+	yes := `{"error":{"message":"The ` + "`reasoning_content`" + ` in the thinking mode must be passed back to the API."}}`
+	if !IsReasoningPassbackError([]byte(yes)) {
+		t.Error("应识别为 reasoning_content 回传错误")
+	}
+	if IsReasoningPassbackError([]byte(`{"error":{"message":"invalid params, unknown model"}}`)) {
+		t.Error("其他 400 不应识别")
+	}
+}

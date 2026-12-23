@@ -93,6 +93,7 @@ Anthropic Messages：
 - 上游返回的 `retry-after`、`x-should-retry` 响应头透传给调用方。
 - 上游因调用方请求返回的错误（400、413、422、内容拦截等）：状态码与响应体原样返回，只剔除其中可能含凭据或账户信息的响应头；TGW 不改写文案，Claude Code 依赖匹配上游的错误文案做能力降级。
 - TGW 不转发调用方的 `Authorization`、`x-api-key`、`Host`，改用上游自己的凭据。
+- 思考模式兼容（2026-12-23）：OpenAI Chat Completions 上游要求回传 `reasoning_content` 时，TGW 给发往上游的请求里带 `tool_calls` 而缺少非空 `reasoning_content` 的 assistant 消息补一个空白占位（`" "`，与转换库的兼容行为一致）；调用方已带的 `reasoning_content` 原样保留，不带 `tool_calls` 的消息不动。上游因缺少 `reasoning_content` 返回 400 时，TGW 补占位重试一次同一成员，并把「该上游 + 上游模型需要回传」记在内存里，之后发往它的请求主动补。这不改变其它 400 的透传行为。
 
 为了统计用量，当入站与上游都是 OpenAI 协议且调用方没有要求用量时，TGW 在发往上游的请求里加上 `stream_options.include_usage`，并把因此多出的那个只含用量的数据段从发给调用方的流里去掉，调用方看到的事件序列与不加时相同。上游不支持该选项（返回 400）时，TGW 不再重试，用量记为空。
 
