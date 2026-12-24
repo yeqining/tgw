@@ -221,7 +221,7 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 - 宿主不注册任何应用工具（`tools` 恒为空数组），所以不存在应用工具回调，`tool.request` 在 T505 不会由回调产生。TGW 侧已实现 `tool.request / tool.result` 的编解码、校验与应答（`tool.result{ok:false, code:"unsupported"}`），并有测试覆盖；宿主侧按设计不发送，也还没有这两种帧的编解码。接通在 T506。
-  - **T506 起以第 10 节为准（2026-12-24）**：宿主注册五个应用工具并发送 `tool.request`，TGW 核对授权后执行、回 `tool.result`。本条其余内容是 T505 阶段的行为。
+  - **T506 起以第 10 节为准（2026-12-24）**：宿主注册五个应用工具并发送 `tool.request`，TGW 核对授权后执行、回 `tool.result`。**T506a 起注册第六个 `project.check`**（第 11 节）。本条其余内容是 T505 阶段的行为。
   - **实测（2026-12-22）**：假上游让模型输出一个不在工具列表里的调用名（`app__write`）时，引擎把它当作一次普通的内置工具调用——在下一次模型请求里带回一条 `role=tool` 的结果（`tool_call_id` 就是那个调用号），不产生 `tool.request`，回合照常结束。证据：[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedUnknownToolName`。T505 没有应用工具，所以这条路径碰不到 TGW 的工具执行，也没有写入。
 - `interaction` 仍然会发生（提问、计划的审批）。TGW 对 T505 阶段的每一条 `interaction` 都回 `decision{action:"suspend"}`：宿主收到后按第 4 节第 2 条挂起——先持久化（SDK 自己的会话存储已持久化待办），向 TGW 发 `ack{through:当前序号}`，然后发 `end{status:"interrupted", pending:[...], ...}` 并退出（退出码 0）。TGW 把任务转 `paused`（细因 `approval` 或 `question`），终帧核对通过后释放执行位。`decision` 的其余 action（`approve_once / deny / answer / cancel`）已实现并有测试，接通在 T507。
   - **等待连接存在与否看 `wait_reason`，不看代次**（2026-12-22 补）。待批准、待回答带 `waiting_generation`（要连到提出请求的那一代进程）；待核对（第 3 节的 reconcile，含 FR-512 的地址变化）不绑定代次。两种都是未解除的等待：`worker_tasks.pending` 置位、调度器不启动、普通的「继续」被拒。只看代次会把待核对漏掉。证据：[internal/store/migrate011_test.go](../../../internal/store/migrate011_test.go) 的 `TestWorkerWaitFollowsReason`。
@@ -457,7 +457,7 @@ FR-519 与数据模型第 3 节第 5 条的要求，落到现有的代码上：
 
 ## 10. 应用工具实施细则（2026-12-24 补，T506 部分；实现以此为准）
 
-plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `project.list / search / read / create / patch` 在两端的顺序、判定、持久化与时限定死。`project.check`（T506a）、`context.*`（T511）、人工决定与恢复投递（T507）不在本节。
+plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `project.list / search / read / create / patch` 在两端的顺序、判定、持久化与时限定死。`project.check`（T506a）在第 11 节，并已在宿主里注册为第六个工具（`start.tools` 是六个别名，agent 标识从 `worker-tools` 改为 `worker-check`）；`context.*`（T511）、人工决定与恢复投递（T507）不在本节。
 
 ### 10.1 注册的名字与描述符
 
@@ -653,7 +653,7 @@ T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`s
   2. 程序身份：`program` 仍是普通文件、非链接，SHA-256 与冻结的 `programDigest` 一致（程序被替换 → 拒绝）。
   3. 固定文件：每个 `protected` 路径的 SHA-256 与冻结一致（缺失、变化 → 拒绝）。
   4. 变更范围：重新列出快照清单并与冻结的 `snapshot` 比较。发生变化的路径（新增、内容变化、删除）必须在某个 `mutablePaths` 之下，并且每一条都能归属到本轮一条已确认的回执（`worker_actions` 里 `status = confirmed`、目标就是该路径、写后摘要等于当前摘要）；删除不允许。其余增删改、外部替换、无法归属的变更一律拒绝启动。
-- **双扣**：预扣向量 `(0,1,1)`，预扣记录 `kind = 'debug'`——同一次调用同时扣一份工具与一份调试，任一不足则两项都不扣，回 `denied`（「调试预算不足，等待追加」），授权作废不消费（`expire_reason = budget`），并置工具预算停表（10.6 的 `budgetStop`，之后的模型请求以预算拒绝）。启动前核对通过之后才预扣。
+- **双扣**：预扣向量 `(0,1,1)`，预扣记录 `kind = 'debug'`——同一次调用同时扣一份工具与一份调试，任一不足则两项都不扣，回 `denied`，说明写明是哪一项用完（「工具预算不足，等待追加」或「调试预算不足，等待追加」），授权作废不消费（`expire_reason = budget`），并置预算停表（10.6 的 `budgetStop`，之后的模型请求以预算拒绝，拒绝原因沿用用完的那一项）。启动前核对通过之后才预扣。
 - **运行**：对工作根算 `acceptance.Fingerprint`，用 `acceptance.Run(ctx, cwd, fingerprint, [预设])` 在独立副本上执行（副本核对、执行、复核原目录都由它完成）。结果映射：
 
   | 检查的结论 | `tool.result` | 动作行 |
@@ -665,6 +665,17 @@ T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`s
   执行之后再次核对程序身份与工作根；不一致时结果无效（按异常处理）。`diff` 列存脱敏证据 `{"kind":"check","preset":<摘要>,"status":…,"exitCode":…,"durationMs":…}`，不存进程输出与报告正文。
 - 事件：`decision` 写「已授权（策略内）：project__check <id>」；`tool` 写「工具成功/未成功：project__check <id>（<code>：…）」，引用里带 `checkId`。
 
+**T506a 调试检查在正式进程上的实测（2026-12-24）**。宿主重建后的发行包（`tgw-openworker.exe` 33,320,960 字节，SHA-256 `8f39c809…2f9`；runner 未变，仍是 `5a104f38…6bb5`）。[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedDebugCheckRepairAndRetest`（新建 `inputs/value.txt`（value=bad）→ 检查未通过 → 修改 → 复测通过 → 报告完成）；检查程序是 `cmd.exe /c scripts\check.cmd`，`scripts/check.cmd` 是固定的入口脚本，`inputs` 是可变路径：
+
+| 假上游请求 | 预扣记录 | 网关调用记录 | 用途与向量 | 对账 |
+| --- | --- | --- | --- | --- |
+| 5 | 9：`model` 5 条、`tool` 2 条、`debug` 2 条 | 5 | 模型请求的用途是 `inference`，向量 `(1,0,0)`；读写 `(0,1,0)`；调试检查的记录种类是 `debug`，参数指纹以 `project__check` 开头，向量 `(0,1,1)` | `ok`：预扣 9、调用 5；预算已用 5 / 4 / 2（两条调试检查各同时占一份工具与一份调试） |
+
+- 预览回显这一项检查（程序、固定文件 `scripts/check.cmd`、可变路径 `inputs`）并带着以 TGW 当前用户权限运行的提示；第 1 次请求的工具列表是六个别名。
+- 第一次检查以 `check_failed` 回到模型（非零退出，动作行 `confirmed`、`result_code = check_failed`），修复后的复测通过（`ok`）。两条动作里前一条的 `resolved_by` 指向后一条。
+- 两次检查都在独立副本上执行：`scripts/check.cmd` 逐字节未变，`inputs/value.txt` 是模型修好的内容；两次检查的 `tool` 事件引用都带 `checkId`。
+- 调度器用例补上正式进程没有覆盖的分支：没勾选的预设硬拒绝、提交后预设被停用/修改/删除、程序被替换、固定文件变化、范围之外与无法归属的变化、输入被删除、保护失效不消解、复测不在最终版本上不消解、结果不明的检查不记成功（收尾与重启恢复）、双扣的原子性与预算停表（`TestManagedCheckWithoutPreAuthIsHardDenied`、`TestManagedCheckPresetDriftIsHardDenied`、`TestManagedCheckProtectionFailuresBlockSuccess`、`TestManagedCheckProtectionFailureIsNeverResolved`、`TestManagedCheckRetestNotOnFinalVersionStaysUnresolved`、`TestManagedToolUnknownCheckLeadsToReconcile`、`TestManagedRecoverWithUnknownCheckParksAtReconcile`、`TestManagedCheckBudgetIsChargedAtomically`）。
+
 ### 11.4 失败消解（完整规则）
 
 `worker_actions` 加列 `resolved_by`（后续成功回执的动作键；`''` 未消解）。收尾（`finishManaged` 与 `Recover`）在结算事务里按登记顺序逐条判定并写入，原失败保留：
@@ -672,10 +683,10 @@ T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`s
 | 失败 | 消解条件 |
 | --- | --- |
 | 读（`list / search / read`，`failed`） | 同一目标上后续 `confirmed` 的同工具回执：规范化参数相同（同一段、同一分页），或从 offset 0 起、覆盖了原请求的范围 |
-| 写（`create / patch`，`failed`） | 同一目标上后续 `confirmed` 的写回执，且它的写后摘要等于原失败动作的预期写后摘要（达成原要求并回读） |
+| 写（`create / patch`，`failed`） | 同一目标上后续 `confirmed` 的写回执，且它的写后摘要等于原失败动作的预期写后摘要（达成原要求并回读）。预期写后摘要算不出来（修改的写前摘要不符）时，由同工具、同规范化参数的后续 `confirmed` 回执消解：同样的参数成功，等于达成了原要求 |
 | 调试断言失败（`confirmed` 且 `result_code = check_failed`） | 同一冻结预设（同一 id 与 `presetDigest`）后续在**最终交付版本**上复测通过：之后没有别的已确认写回执 |
 | 其余可重试错误（`failed`，`io / interrupted / too_large` 等） | 同工具、同规范化参数的后续 `confirmed` 回执 |
-| 保护机制失效（检查因程序替换、固定文件变化、范围变化、撤权而未启动） | 不消解 |
+| 保护机制失效（检查因程序替换、固定文件变化、范围变化、撤权而未启动） | 不消解，任务不记成功，停在待核对（追加预算或批准都不能清除它） |
 | 硬拒绝、用户拒绝、预算拒绝（`denied`） | 不消解，也不拦成功（未执行不是失败） |
 | 结果不明（`unknown`） | 不消解 |
 
@@ -683,7 +694,14 @@ T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`s
 
 ### 11.5 独立取证
 
-调试检查的结论只保存在 `worker_actions`（回执、`diff` 里的脱敏证据、`resolved_by`）与 `decision / tool` 事件里，只供模型修复与任务裁决使用。正式验收（004）不读它们：交付后按当前交付与当前设置里的预设定义重新取证，调试通过不代替验收通过，调试失败消解只影响执行能否记成功。同一预设的正式验收同样锁定程序与固定文件（替换或撤销记检查异常）。
+调试检查的结论只保存在 `worker_actions`（回执、`diff` 里的脱敏证据、`resolved_by`）与 `decision / tool` 事件里，只供模型修复与任务裁决使用。正式验收（004）不读它们：交付后按当前交付与当前设置里的预设定义重新取证，调试通过不代替验收通过，调试失败消解只影响执行能否记成功。
+
+受管任务的正式验收按 [004 检查边界](../../004-task-acceptance/evidence.md)第 5 点锁定程序与固定文件（与调试授权是否勾选无关）：
+
+- 提交时（`PrepareSubmit`）对验收计划里的每一项自动检查：程序固定成唯一的绝对路径并记摘要，声明的 `protectedPaths` 逐个记摘要，写进 `task_acceptance.locks`；冻结定义里的程序换成锁定的绝对路径。程序无法唯一确定或固定文件不可读 → 422，不受理。
+- 验收前逐项核对：程序被替换、固定文件缺失或变化 → 不运行，记检查异常（`error`，说明哪一项）；预设停用或移除按 004 现有的规则同样记检查异常。核对通过才在独立副本上按冻结定义执行。
+- 只对受管任务生效；既有 agent 的预设行为不变。
+- 预览（10.12）在验收计划含带 `mutablePaths` 的预设时提示同样的风险（「验收检查的可变路径里的项目代码会在验收时以 TGW 当前用户权限执行」）。
 
 ### 11.6 留给后续任务
 

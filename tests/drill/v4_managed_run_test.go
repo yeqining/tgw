@@ -9,12 +9,15 @@ package drill
 // 发行包不在时跳过（没有 Rust 工具链的开发环境照常跑其余演练）。
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -73,13 +76,19 @@ func (w *managedWorld) submit(t *testing.T, prompt string) int64 {
 	return w.submitIn(t, t.TempDir(), prompt, nil)
 }
 
-// submitIn 在指定的工作目录里提交任务。execution 非 nil 时带执行策略：先预览拿到策略摘要，再回送摘要提交
-// （契约 10.7、10.12）。返回任务编号。
-func (w *managedWorld) submitIn(t *testing.T, cwd, prompt string, execution map[string]any) int64 {
+// submitWith 在指定的工作目录里提交任务；project 非 0 时任务带项目（检查预设属于项目的验收配置）。
+// execution 非 nil 时带执行策略：先预览拿到策略摘要，再回送摘要提交（契约 10.7、10.12）。返回任务编号。
+func (w *managedWorld) submitWith(t *testing.T, cwd string, project int64, prompt string, execution map[string]any) int64 {
 	t.Helper()
 	body := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true}
+	if project != 0 {
+		body["projectId"] = project
+	}
 	if execution != nil {
 		req := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true, "execution": execution}
+		if project != 0 {
+			req["projectId"] = project
+		}
 		var preview struct {
 			Execution    json.RawMessage `json:"execution"`
 			PolicyDigest string          `json:"policyDigest"`
@@ -98,6 +107,12 @@ func (w *managedWorld) submitIn(t *testing.T, cwd, prompt string, execution map[
 		t.Fatalf("提交任务失败：status=%d body=%s", r.status, r.body)
 	}
 	return created.ID
+}
+
+// submitIn 在指定的工作目录里提交任务（不带项目）。
+func (w *managedWorld) submitIn(t *testing.T, cwd, prompt string, execution map[string]any) int64 {
+	t.Helper()
+	return w.submitWith(t, cwd, 0, prompt, execution)
 }
 
 // taskView 是断言要用的任务字段。
@@ -318,7 +333,7 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 // 断言（tasks.md T505「用正式进程重放 Phase 1」的第一段；SC-502 的前置）：
 //   - 握手、会话建立、指令投递、终帧、收尾全部走通；
 //   - 引擎的每次模型请求都带运行编号，网关把它归到这次执行（调用记录的 task_run_id）；
-//   - 假上游收到的请求里带着五个应用工具（T506 起注册，契约 10.1）；
+//   - 假上游收到的请求里带着六个应用工具（T506 注册五个读写工具，T506a 注册调试检查；契约 10.1、11.3）；
 //   - worker_* 表记下代次、模式、终帧、退出码与收尾状态；会话标识落到任务上。
 func TestV4DrillManagedRunCompleted(t *testing.T) {
 	w := newManagedWorld(t, map[int]scriptStep{
@@ -690,14 +705,14 @@ func TestV4DrillManagedProviderFailure(t *testing.T) {
 }
 
 // TestV4DrillManagedToolRoundtrip：应用工具的一整圈（契约第 10 节），按 quickstart 第 3 节场景 1 走：真实宿主把
-// 五个工具注册给模型；模型先读 inputs/a.txt（两行 A、B）与 inputs/b.txt（一行 A），TGW 按策略授权并执行，
+// 六个工具注册给模型；模型先读 inputs/a.txt（两行 A、B）与 inputs/b.txt（一行 A），TGW 按策略授权并执行，
 // 结果回到后续的模型请求；拿到两份真实、成功的工具结果之后，模型才在预授权目录里新建必交的 reports/summary.md，
 // 再回读一遍，最后报告完成。
 //
 // 断言（SC-502「两次推理之间有工具往返」；T506 的「冻结策略和基线，接入列表、搜索、读、写与回执」在正式进程上走通）：
 //   - 提交带执行策略（读 inputs 与 reports、写与免批新建只限 reports、必交 reports/summary.md 为新建），预览拿到的摘要
 //     就是冻结在绑定上的摘要；基线在启动之前冻结，必交文件当时不存在；
-//   - 假上游的 5 次请求：第 1 次带五个工具；第 3 次（写）之前带回了恰好两条工具结果；第 4、5 次各自带回上一步的结果；
+//   - 假上游的 5 次请求：第 1 次带六个工具；第 3 次（写）之前带回了恰好两条工具结果；第 4、5 次各自带回上一步的结果；
 //   - reports/summary.md 真的写入、回读到的内容一致；两份输入的 SHA-256 不变；
 //   - worker_events 有 baseline、4 条 decision、4 条 tool；待办 4 条都已消费；动作 4 条 confirmed（3 读 1 建）；
 //   - 预扣 9 条（5 次模型请求 + 4 次工具调用），预算已用 5 / 4 / 0；网关的 5 条调用都归到这次执行。
@@ -916,8 +931,201 @@ func TestV4DrillManagedToolHardDenied(t *testing.T) {
 	}
 }
 
-// appToolNames 是 T506 注册的五个应用工具的模型侧名字（契约 10.1）。
-var appToolNames = []string{"project__list", "project__search", "project__read", "project__create", "project__patch"}
+// managedDebugScript 是调试检查演练的检查入口：工作目录里的 inputs/value.txt 含 value=ok 才以 0 退出。
+const managedDebugScript = "@echo off\r\nfindstr /C:\"value=ok\" inputs\\value.txt >nul 2>&1\r\nif errorlevel 1 exit /b 1\r\nexit /b 0\r\n"
+
+// TestV4DrillManagedDebugCheckRepairAndRetest：预授权调试检查在正式进程上的一整圈（契约第 11 节，T506a）。
+// 真实宿主把第六个工具 project__check 注册给模型；模型先建 inputs/value.txt（value=bad），调用预先勾选的检查
+// 预设；TGW 完成启动前核对（程序与固定文件未被替换、变化都在可变路径里并能归属到本轮的写回执），在独立副本上
+// 运行真实的检查程序（cmd.exe 执行固定的 scripts/check.cmd），以非零退出得到 check_failed；模型修好后再测一次
+// 通过，前面的失败由最终版本上的复测通过消解，任务记成功。
+//
+// 断言：
+//   - 预览逐项回显这一项检查（程序、固定文件、可变路径）并提示以 TGW 当前用户权限运行；
+//   - 假上游的 5 次请求：第 1 次带六个工具；第 3 次带回 check_failed 的结果，第 5 次带回通过的结果；
+//   - 两次检查各在独立副本上执行：固定文件 scripts/check.cmd 没有被改动，inputs/value.txt 是模型修好的内容；
+//   - 待办 4 条都已消费；动作 4 条 confirmed（新建、检查失败、修改、检查通过），失败那条由复测通过消解；
+//   - 事件里两次检查的决定都是已授权，工具事件的引用带 checkId；
+//   - 预扣 9 条（5 次模型请求 + 2 次读写调用 + 2 条调试检查），预算已用 5 / 4 / 2（两条调试各同时扣工具与调试）。
+func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("检查程序是 cmd.exe 与批处理脚本，只在 Windows 上运行")
+	}
+	const bad, fixed = "value=bad\n", "value=ok\n"
+	sum := sha256.Sum256([]byte(bad))
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
+			Args: map[string]any{"path": "inputs/value.txt", "content": bad}}}},
+		2: {Kind: "tool", Calls: []scriptedCall{{ID: "call-check-1", Name: "project__check",
+			Args: map[string]any{"id": "content"}}}},
+		3: {Kind: "tool", Calls: []scriptedCall{{ID: "call-fix", Name: "project__patch",
+			Args: map[string]any{"path": "inputs/value.txt", "baseDigest": hex.EncodeToString(sum[:]), "oldText": "bad", "newText": "ok"}}}},
+		4: {Kind: "tool", Calls: []scriptedCall{{ID: "call-check-2", Name: "project__check",
+			Args: map[string]any{"id": "content"}}}},
+		5: {Kind: "text", Text: "检查未通过后已修复，复测通过，任务完成。"},
+	})
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "scripts", "check.cmd"), []byte(managedDebugScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := os.Getenv("ComSpec")
+	if cmd == "" {
+		cmd = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	}
+	var proj struct {
+		ID int64 `json:"id"`
+	}
+	if r := w.g.api(http.MethodPost, "/api/projects", map[string]any{"name": "调试检查项目", "cwd": cwd}, &proj); r.status >= 300 || proj.ID == 0 {
+		t.Fatalf("POST /api/projects 失败：status=%d body=%s", r.status, r.body)
+	}
+	preset := map[string]any{"id": "content", "name": "内容检查", "program": cmd, "args": []string{"/c", `scripts\check.cmd`},
+		"timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
+	if r := w.g.api(http.MethodPut, fmt.Sprintf("/api/projects/%d/acceptance", proj.ID),
+		map[string]any{"presets": []map[string]any{preset}}, nil); r.status != http.StatusOK {
+		t.Fatalf("PUT 验收配置失败：status=%d body=%s", r.status, r.body)
+	}
+	execution := map[string]any{
+		"readRoots": []string{"inputs", "scripts"}, "writeRoots": []string{"inputs"},
+		"createRoots": []string{"inputs"}, "modifyRoots": []string{"inputs"}, "debugCheckIds": []string{"content"},
+	}
+	// 预览逐项展示这一项检查（契约 11.2）。
+	var preview struct {
+		DebugChecks []struct {
+			ID        string   `json:"id"`
+			Program   string   `json:"program"`
+			Protected []string `json:"protected"`
+			Mutable   []string `json:"mutable"`
+		} `json:"debugChecks"`
+		Warnings []string `json:"warnings"`
+	}
+	req := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": "把输入改成能通过检查", "noSpec": true,
+		"projectId": proj.ID, "execution": execution}
+	if r := w.g.api(http.MethodPost, "/api/tasks/preview", req, &preview); r.status != http.StatusOK || len(preview.DebugChecks) != 1 {
+		t.Fatalf("预览应回显一项调试检查：status=%d body=%s", r.status, r.body)
+	}
+	shown := preview.DebugChecks[0]
+	if shown.ID != "content" || !strings.EqualFold(shown.Program, cmd) || len(shown.Protected) != 1 ||
+		shown.Protected[0] != "scripts/check.cmd" || len(shown.Mutable) != 1 || shown.Mutable[0] != "inputs" {
+		t.Errorf("预览回显的调试检查不对：%+v", shown)
+	}
+	warned := false
+	for _, s := range preview.Warnings {
+		if s == "检查以 TGW 当前用户权限运行；可变路径里的项目代码即使由模型生成也会在检查时执行" {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Errorf("预览应提示调试检查的信任边界：%v", preview.Warnings)
+	}
+
+	id := w.submitWith(t, cwd, proj.ID, "把输入改成能通过检查", execution)
+	task, ok := w.waitTaskState(t, id, "done", 150*time.Second)
+	if !ok {
+		t.Fatalf("带调试检查的任务应在 150 秒内完成，实测 %s（%v）；宿主诊断：\n%s；事件：%q",
+			task.State, deref(task.FailureReason), w.g.log.String(), w.workerFacts(t, id).events)
+	}
+	calls := w.up.waitCalls(t, 5, 10*time.Second)
+	if len(calls) != 5 {
+		t.Fatalf("假上游应收到 5 次模型请求（新建、检查、修复、复测、完成），实测 %d 次：%+v", len(calls), calls)
+	}
+	for _, name := range appToolNames {
+		if !containsString(calls[0].Tools, name) {
+			t.Errorf("第 1 次请求的工具列表应含 %s，实测 %v", name, calls[0].Tools)
+		}
+	}
+	if calls[2].ToolCalls != 2 || calls[2].LastToolID != "call-check-1" || !strings.Contains(calls[2].LastContent, "check_failed") {
+		t.Errorf("第 3 次（修复）请求应带回未通过的检查结果：%+v", calls[2])
+	}
+	// 上游只留最后一条消息的前 400 字节：工具结果的 summary 在其中，data 里的 status 被截掉了。
+	if calls[4].ToolCalls != 4 || calls[4].LastToolID != "call-check-2" || !strings.Contains(calls[4].LastContent, "调试检查通过") {
+		t.Errorf("第 5 次请求应带回通过的复测结果：%+v", calls[4])
+	}
+	// 检查在独立副本上执行：固定文件没有被改动，输入是模型修好的内容。
+	if b, err := os.ReadFile(filepath.Join(cwd, "scripts", "check.cmd")); err != nil || string(b) != managedDebugScript {
+		t.Errorf("固定文件 scripts/check.cmd 不应被改动：%q（%v）", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(cwd, "inputs", "value.txt")); err != nil || string(b) != fixed {
+		t.Errorf("inputs/value.txt 应是修好的内容：%q（%v）", b, err)
+	}
+
+	facts := w.workerFacts(t, id)
+	if len(facts.runs) != 1 || facts.runs[0].EndStatus != "completed" || facts.runs[0].Settle != "concluded" {
+		t.Fatalf("运行记录不对：%+v", facts.runs)
+	}
+	wantIx := []string{"project__create:approve_once:1", "project__check:approve_once:1",
+		"project__patch:approve_once:1", "project__check:approve_once:1"}
+	if strings.Join(facts.interactions, ",") != strings.Join(wantIx, ",") {
+		t.Errorf("待办应是四条已消费的授权：%v", facts.interactions)
+	}
+	wantActs := []string{"project__create:confirmed:create", "project__check:confirmed:", "project__patch:confirmed:modify",
+		"project__check:confirmed:"}
+	if strings.Join(facts.actions, ",") != strings.Join(wantActs, ",") {
+		t.Errorf("动作应是新建、检查未通过、修改、检查通过：%v", facts.actions)
+	}
+	events := strings.Join(facts.events, "\n")
+	for _, want := range []string{"decision:已授权（策略内）：project__check content",
+		"tool:工具未成功：project__check content（check_failed", "tool:工具成功：project__check content"} {
+		if !strings.Contains(events, want) {
+			t.Errorf("事件里应含 %q，实测：\n%s", want, events)
+		}
+	}
+	db := w.openDB(t)
+	ctx := t.Context()
+	var resultCodes, resolvedBy [2]string
+	rows, err := db.QueryContext(ctx, `SELECT result_code, resolved_by FROM worker_actions WHERE task_id = ? AND tool = 'project__check' ORDER BY rowid`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := 0
+	for rows.Next() {
+		if i >= 2 {
+			rows.Close()
+			t.Fatalf("只应有两条检查动作：%v", facts.actions)
+		}
+		if err := rows.Scan(&resultCodes[i], &resolvedBy[i]); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		i++
+	}
+	rows.Close()
+	if i != 2 || resultCodes[0] != "check_failed" || resultCodes[1] != "ok" || resolvedBy[0] == "" || resolvedBy[1] != "" {
+		t.Errorf("第一次检查应是 check_failed 并由复测通过消解，第二次是 ok：结果 %v、消解 %v", resultCodes, resolvedBy)
+	}
+	var withCheckID int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM worker_events WHERE task_id = ? AND kind = 'tool'
+		AND refs LIKE '%"checkId":"content"%'`, id).Scan(&withCheckID); err != nil || withCheckID != 2 {
+		t.Errorf("两次检查的工具事件引用都应带 checkId：count=%d err=%v", withCheckID, err)
+	}
+	var frozen string
+	if err := db.QueryRowContext(ctx, `SELECT debug_checks FROM worker_bindings WHERE task_id = ?`, id).Scan(&frozen); err != nil ||
+		!strings.Contains(frozen, `"id":"content"`) || !strings.Contains(frozen, `"path":"scripts/check.cmd"`) {
+		t.Errorf("绑定上应冻结调试清单（程序、固定文件、快照）：%q（%v）", frozen, err)
+	}
+	kinds := map[string]int{}
+	for _, r := range facts.reservations {
+		kinds[r.Kind]++
+		if !r.Allowed {
+			t.Errorf("预扣不应被拒：%+v", r)
+		}
+	}
+	if kinds["model"] != 5 || kinds["tool"] != 2 || kinds["debug"] != 2 || len(facts.reservations) != 9 {
+		t.Errorf("预扣应是 5 次模型请求、2 次读写调用与 2 条调试检查：%+v", facts.reservations)
+	}
+	used, _ := facts.binding["used"].([3]int)
+	if used != [3]int{5, 4, 2} {
+		t.Errorf("预算已用应是模型 5、工具 4、调试 2：%+v", facts.binding)
+	}
+	if facts.runs[0].Reserved != 9 || facts.runs[0].Calls != 5 || facts.runs[0].Usage != "ok" {
+		t.Errorf("对账应是预扣 9、调用 5、ok：%+v", facts.runs[0])
+	}
+}
+
+// appToolNames 是注册的应用工具的模型侧名字：T506 的五个读写工具（契约 10.1）与 T506a 的调试检查（契约 11.3）。
+var appToolNames = []string{"project__list", "project__search", "project__read", "project__create", "project__patch", "project__check"}
 
 func containsString(list []string, want string) bool {
 	for _, s := range list {
