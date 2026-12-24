@@ -27,7 +27,7 @@ TGW 不解析 agent 的思维过程，只以进程退出码、输出流里 agent
 
 **Language/Version**: Go 1.26.11 或更高（沿用 v0.1）；TypeScript 5.9 与 React 18（看板）
 
-**Primary Dependencies**: 不引入新的运行时依赖。沿用 v0.1 的 `modernc.org/sqlite` 与 CLIProxyAPI（协议转换）。
+**Primary Dependencies**: 复用 `modernc.org/sqlite` 与 CLIProxyAPI。按[开源方案复核](../001-token-gateway/research/2026-12-24-reuse.md)保留单一调度循环，避免建立第二套与现有让路、重启状态脱节的作业队列。
 agent 适配通过启动子进程与环境变量完成，不依赖任何 agent 的 SDK。
 
 **Storage**: SQLite 单文件 `data/tgw.db`。v0.2 新增迁移 `004_tasks.sql`（agent 定义、agent 两档配置、任务、执行、任务事件五张表），
