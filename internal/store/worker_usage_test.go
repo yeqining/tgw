@@ -36,12 +36,22 @@ func TestMigration013WorkerUsage(t *testing.T) {
 
 	// ---- 还原成 012 的结构 ----
 	for _, stmt := range []string{
+		"DROP TABLE worker_actions",
+		"DROP TABLE worker_interactions",
 		"ALTER TABLE worker_runs DROP COLUMN usage_reconcile",
 		"ALTER TABLE worker_runs DROP COLUMN call_count",
 		"ALTER TABLE worker_runs DROP COLUMN reserved_count",
 		"ALTER TABLE worker_bindings DROP COLUMN usage_unverified",
 		"ALTER TABLE worker_bindings DROP COLUMN output_tokens",
 		"ALTER TABLE worker_bindings DROP COLUMN input_tokens",
+		"ALTER TABLE worker_bindings DROP COLUMN baseline_at",
+		"ALTER TABLE worker_bindings DROP COLUMN baseline",
+		"ALTER TABLE worker_bindings DROP COLUMN root_identity",
+		"ALTER TABLE worker_bindings DROP COLUMN work_root",
+		"ALTER TABLE worker_bindings DROP COLUMN policy_version",
+		"ALTER TABLE worker_bindings DROP COLUMN policy_digest",
+		"ALTER TABLE worker_bindings DROP COLUMN policy",
+		"DELETE FROM schema_migrations WHERE version = '014_worker_tools'",
 		"DELETE FROM schema_migrations WHERE version = '013_worker_usage'",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

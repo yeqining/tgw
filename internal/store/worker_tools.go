@@ -1,0 +1,237 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"tgw/internal/model"
+)
+
+// 应用工具的持久操作（specs/006-openworker-execution/contracts/execution.md 第 10 节）：
+// 策略冻结、基线、待办（worker_interactions）与动作（worker_actions）。
+// 与 worker.go 的约定相同：全部是 *Tx 方法，tx 为 nil 时自己开事务，否则沿用调用方的事务。
+
+// FreezeWorkerPolicyTx 在受理事务里冻结第 1 轮的策略（plan.md 第 3 节「提交」）：建绑定行并写入规范
+// JSON、摘要与工作根。绑定行已经存在说明这项任务的策略冻结过：返回 ErrWorkerConflict，不覆盖
+// （放宽只影响新提交，FR-503）。
+func (s *Store) FreezeWorkerPolicyTx(ctx context.Context, tx *sql.Tx, taskID int64, policyJSON, digest, workRoot string) error {
+	own, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	now := s.Now()
+	res, err := own.ExecContext(ctx,
+		`INSERT OR IGNORE INTO worker_bindings (task_id, execution_round, policy, policy_digest, policy_version, work_root, created_at, updated_at)
+		 VALUES (?, 1, ?, ?, 1, ?, ?, ?)`, taskID, policyJSON, digest, workRoot, now, now)
+	if err != nil {
+		return finish(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return finish(err)
+	}
+	if n == 0 {
+		return finish(ErrWorkerConflict)
+	}
+	return finish(nil)
+}
+
+// SetWorkerBaselineTx 冻结这一轮的基线：首次启动之前调用一次（契约 10.7）。`baseline_at` 已经非 0 时
+// 返回 ErrWorkerConflict——基线冻结之后不再改写。
+func (s *Store) SetWorkerBaselineTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, rootIdentity, baseline string, at int64) error {
+	own, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	res, err := own.ExecContext(ctx,
+		`UPDATE worker_bindings SET root_identity = ?, baseline = ?, baseline_at = ?, updated_at = ?
+		  WHERE task_id = ? AND execution_round = ? AND baseline_at = 0`,
+		rootIdentity, baseline, at, s.Now(), taskID, round)
+	if err != nil {
+		return finish(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return finish(ErrWorkerConflict)
+	}
+	return finish(nil)
+}
+
+// ---- 待办 ----
+
+const workerInteractionColumns = `task_id, execution_round, interaction_id, sdk_interaction_id, session_id, turn_id, run_id,
+	kind, tool, args_digest, policy_version, root_identity, target, before_digest, after_digest, preview,
+	decision, authorization_id, decision_at, delivered, consumed, expire_reason, created_at, updated_at`
+
+func scanWorkerInteraction(r rowScanner, in *model.WorkerInteraction) error {
+	var delivered, consumed int
+	if err := r.Scan(&in.TaskID, &in.ExecutionRound, &in.InteractionID, &in.SDKInteractionID, &in.SessionID, &in.TurnID,
+		&in.RunID, &in.Kind, &in.Tool, &in.ArgsDigest, &in.PolicyVersion, &in.RootIdentity, &in.Target,
+		&in.BeforeDigest, &in.AfterDigest, &in.Preview, &in.Decision, &in.AuthorizationID, &in.DecisionAt,
+		&delivered, &consumed, &in.ExpireReason, &in.CreatedAt, &in.UpdatedAt); err != nil {
+		return err
+	}
+	in.Delivered, in.Consumed = delivered == 1, consumed == 1
+	return nil
+}
+
+// NextWorkerInteractionIDTx 生成下一个待办号：`in-<任务号>-<序号>`，序号是这一任务已有的待办数加一。
+func (s *Store) NextWorkerInteractionIDTx(ctx context.Context, tx *sql.Tx, taskID int64) (string, error) {
+	var n int
+	if err := s.queryer(tx).QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM worker_interactions WHERE task_id = ?`, taskID).Scan(&n); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("in-%d-%d", taskID, n+1), nil
+}
+
+// InsertWorkerInteractionTx 写入一条待办。同一个待办号或同一个 SDK 交互号（同一轮）已有记录时
+// 返回 ErrConflict——重复的 interaction 帧由调用方按重放处理，不走这里。
+func (s *Store) InsertWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *model.WorkerInteraction) error {
+	now := s.Now()
+	in.CreatedAt, in.UpdatedAt = now, now
+	_, err := s.queryer(tx).ExecContext(ctx,
+		`INSERT INTO worker_interactions (`+workerInteractionColumns+`)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.TaskID, in.ExecutionRound, in.InteractionID, in.SDKInteractionID, in.SessionID, in.TurnID, in.RunID,
+		in.Kind, in.Tool, in.ArgsDigest, in.PolicyVersion, in.RootIdentity, in.Target, in.BeforeDigest,
+		in.AfterDigest, in.Preview, in.Decision, in.AuthorizationID, in.DecisionAt, in.Delivered, in.Consumed,
+		in.ExpireReason, in.CreatedAt, in.UpdatedAt)
+	return mapErr(err)
+}
+
+// GetWorkerInteractionTx 按待办号取（不存在返回 nil, nil）。
+func (s *Store) GetWorkerInteractionTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, interactionID string) (*model.WorkerInteraction, error) {
+	in := &model.WorkerInteraction{}
+	err := scanWorkerInteraction(s.queryer(tx).QueryRowContext(ctx,
+		`SELECT `+workerInteractionColumns+` FROM worker_interactions
+		  WHERE task_id = ? AND execution_round = ? AND interaction_id = ?`, taskID, round, interactionID), in)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return in, err
+}
+
+// GetWorkerInteractionBySDKTx 按 SDK 交互号取这一轮的待办（不存在返回 nil, nil）。
+func (s *Store) GetWorkerInteractionBySDKTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, sdkID string) (*model.WorkerInteraction, error) {
+	in := &model.WorkerInteraction{}
+	err := scanWorkerInteraction(s.queryer(tx).QueryRowContext(ctx,
+		`SELECT `+workerInteractionColumns+` FROM worker_interactions
+		  WHERE task_id = ? AND execution_round = ? AND sdk_interaction_id = ?`, taskID, round, sdkID), in)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return in, err
+}
+
+// SaveWorkerInteractionTx 写回一条待办的决定与投递状态（行必须已存在）。只更新决定相关的列；
+// 待办的对象（工具、参数摘要、目标）写入之后不改。
+func (s *Store) SaveWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *model.WorkerInteraction) error {
+	res, err := s.queryer(tx).ExecContext(ctx,
+		`UPDATE worker_interactions SET decision = ?, authorization_id = ?, decision_at = ?, delivered = ?, consumed = ?,
+		        expire_reason = ?, updated_at = ?
+		  WHERE task_id = ? AND execution_round = ? AND interaction_id = ?`,
+		in.Decision, in.AuthorizationID, in.DecisionAt, in.Delivered, in.Consumed, in.ExpireReason, s.Now(),
+		in.TaskID, in.ExecutionRound, in.InteractionID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrWorkerConflict
+	}
+	return nil
+}
+
+// ---- 动作 ----
+
+const workerActionColumns = `task_id, execution_round, scope_id, session_id, turn_id, call_id, interaction_id, authorization_id,
+	run_id, generation, tool, args_digest, policy_version, target, change, status,
+	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, created_at, updated_at`
+
+func scanWorkerAction(r rowScanner, a *model.WorkerAction) error {
+	return r.Scan(&a.TaskID, &a.ExecutionRound, &a.ScopeID, &a.SessionID, &a.TurnID, &a.CallID, &a.InteractionID,
+		&a.AuthorizationID, &a.RunID, &a.Generation, &a.Tool, &a.ArgsDigest, &a.PolicyVersion, &a.Target,
+		&a.Change, &a.Status, &a.BeforeIdentity, &a.BeforeDigest, &a.ExpectedDigest, &a.AfterDigest,
+		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.CreatedAt, &a.UpdatedAt)
+}
+
+// ActionKey 是工具调用的业务键（契约 10.5）：scope、会话、回合与调用号。
+type ActionKey struct {
+	ScopeID, SessionID, TurnID, CallID string
+}
+
+// InsertWorkerActionTx 登记一个调用键的意图（或硬拒绝的事实）。同一个调用键已有记录时返回
+// ErrConflict——重放由调用方先查再决定，不走这里。
+func (s *Store) InsertWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.WorkerAction) error {
+	now := s.Now()
+	a.CreatedAt, a.UpdatedAt = now, now
+	_, err := s.queryer(tx).ExecContext(ctx,
+		`INSERT INTO worker_actions (`+workerActionColumns+`)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID, a.InteractionID, a.AuthorizationID,
+		a.RunID, a.Generation, a.Tool, a.ArgsDigest, a.PolicyVersion, a.Target, a.Change, a.Status,
+		a.BeforeIdentity, a.BeforeDigest, a.ExpectedDigest, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff,
+		a.CreatedAt, a.UpdatedAt)
+	return mapErr(err)
+}
+
+// GetWorkerActionTx 按调用键取动作（不存在返回 nil, nil）。
+func (s *Store) GetWorkerActionTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, key ActionKey) (*model.WorkerAction, error) {
+	a := &model.WorkerAction{}
+	err := scanWorkerAction(s.queryer(tx).QueryRowContext(ctx,
+		`SELECT `+workerActionColumns+` FROM worker_actions
+		  WHERE task_id = ? AND execution_round = ? AND scope_id = ? AND session_id = ? AND turn_id = ? AND call_id = ?`,
+		taskID, round, key.ScopeID, key.SessionID, key.TurnID, key.CallID), a)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return a, err
+}
+
+// SaveWorkerActionTx 写回动作的状态与结果（行必须已存在）：状态、实际写后摘要、结果码与说明、脱敏差异。
+func (s *Store) SaveWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.WorkerAction) error {
+	res, err := s.queryer(tx).ExecContext(ctx,
+		`UPDATE worker_actions SET status = ?, after_digest = ?, result_code = ?, result_summary = ?, diff = ?, updated_at = ?
+		  WHERE task_id = ? AND execution_round = ? AND scope_id = ? AND session_id = ? AND turn_id = ? AND call_id = ?`,
+		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, s.Now(),
+		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrWorkerConflict
+	}
+	return nil
+}
+
+// ListWorkerActionsTx 列出这一轮里状态在 statuses 中的动作（按登记顺序）。
+func (s *Store) ListWorkerActionsTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, statuses ...string) ([]*model.WorkerAction, error) {
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+	args := []any{taskID, round}
+	where := ""
+	for i, st := range statuses {
+		if i > 0 {
+			where += " OR "
+		}
+		where += "status = ?"
+		args = append(args, st)
+	}
+	rows, err := s.queryer(tx).QueryContext(ctx,
+		`SELECT `+workerActionColumns+` FROM worker_actions WHERE task_id = ? AND execution_round = ? AND (`+where+`) ORDER BY rowid`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.WorkerAction
+	for rows.Next() {
+		a := &model.WorkerAction{}
+		if err := scanWorkerAction(rows, a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

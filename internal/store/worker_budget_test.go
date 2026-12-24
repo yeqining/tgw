@@ -95,6 +95,8 @@ func TestMigration012WorkerBudget(t *testing.T) {
 
 	// ---- 还原成升级前的结构 ----
 	for _, stmt := range []string{
+		"DROP TABLE worker_actions",
+		"DROP TABLE worker_interactions",
 		"DROP TABLE worker_reservations",
 		"DROP TABLE worker_decisions",
 		"ALTER TABLE worker_runs DROP COLUMN usage_reconcile",
@@ -113,6 +115,14 @@ func TestMigration012WorkerBudget(t *testing.T) {
 		"ALTER TABLE worker_bindings DROP COLUMN budget_debug",
 		"ALTER TABLE worker_bindings DROP COLUMN budget_tool",
 		"ALTER TABLE worker_bindings DROP COLUMN budget_model",
+		"ALTER TABLE worker_bindings DROP COLUMN baseline_at",
+		"ALTER TABLE worker_bindings DROP COLUMN baseline",
+		"ALTER TABLE worker_bindings DROP COLUMN root_identity",
+		"ALTER TABLE worker_bindings DROP COLUMN work_root",
+		"ALTER TABLE worker_bindings DROP COLUMN policy_version",
+		"ALTER TABLE worker_bindings DROP COLUMN policy_digest",
+		"ALTER TABLE worker_bindings DROP COLUMN policy",
+		"DELETE FROM schema_migrations WHERE version = '014_worker_tools'",
 		"DELETE FROM schema_migrations WHERE version = '013_worker_usage'",
 		"DELETE FROM schema_migrations WHERE version = '012_worker_budget'",
 	} {

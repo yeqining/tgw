@@ -126,8 +126,17 @@ type WorkerBinding struct {
 	InputTokens     int64
 	OutputTokens    int64
 	UsageUnverified int
-	CreatedAt       int64
-	UpdatedAt       int64
+	// 冻结的执行策略与它的摘要、策略版本（契约 10.7）。Policy 是规范 JSON 文本；空串表示 T506 之前
+	// 提交的任务——按默认策略执行，不补造。
+	Policy        string
+	PolicyDigest  string
+	PolicyVersion int
+	WorkRoot      string
+	RootIdentity  string
+	Baseline      string
+	BaselineAt    int64
+	CreatedAt     int64
+	UpdatedAt     int64
 }
 
 // BudgetVec 是预算的三元组（模型、工具、调试）。
@@ -236,4 +245,8 @@ const (
 	WorkerEventReserve = "reserve"
 	// 预算：分配第一份、用户追加（T505b）。
 	WorkerEventBudget = "budget"
+	// 工具：一个调用得到了结果（T506）——成功回执或声明的失败。
+	WorkerEventTool = "tool"
+	// 基线：必交物与工作根身份在首次启动之前冻结（T506）。
+	WorkerEventBaseline = "baseline"
 )
