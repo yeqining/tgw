@@ -171,3 +171,7 @@
 ## 2026-12-16 · 执行成功与验收通过
 
 [004 验证清单](../../004-task-acceptance/checklists/requirements.md)补充原执行标准。`TestAcceptanceFailedCheckRetryThenRework` 区分非零检查、重跑与 agent 返工。`TestAcceptanceRestartAndConcurrentDecision` 覆盖重启与并发决定。`TestWaitAcceptanceFollowsReview` 覆盖等待验收。
+
+### v0.3 对 FR-147 会话选路的补充
+
+`TestResponsesParseMetaSession` 验证 Responses 取原生会话头与 prompt_cache_key，忽略 user。`TestCacheRoutingRebindAndStats` 覆盖显式会话头、同上游多模型改绑、前缀复用和缓存统计。`TestCacheProjectPreference` 验证执行标识兜底。

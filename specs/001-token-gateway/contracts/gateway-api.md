@@ -109,3 +109,7 @@ Anthropic Messages：
 | 上游返回错误状态码（4xx、5xx），尚未向调用方发送任何内容 | 分类后决定：可用性类错误切换成员；调用方请求类错误原样返回 |
 | 上游返回 200，但第一个内容事件之前就发来错误事件 | 记失败信号并切换成员（调用方尚未收到任何内容） |
 | 第一个内容事件已经发给调用方之后 | 不切换，按 4.4 结束 |
+
+## 会话与选路（v0.3）
+
+三个推理端点均接受本地提示 X-TGW-Session-ID。随后依次取协议原生 session-id / x-session-id、Anthropic metadata.user_id 中的会话部分（含 JSON session_id）、prompt_cache_key、X-TGW-Task-Run。非 Responses 的 user 仅为弱标识，旧策略保留原兼容行为。自定义会话头不外发。未识别时按组策略分配。协议转换不改变同协议直通契约，不透传未经确认支持的厂商扩展。

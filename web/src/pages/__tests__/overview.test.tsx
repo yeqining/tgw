@@ -10,6 +10,7 @@ const GUIDE = '开始使用：接入 agent 之前要完成的步骤';
 describe('总览页', () => {
   beforeEach(() => {
     vi.spyOn(api, 'series').mockResolvedValue([]);
+    vi.spyOn(api, 'cacheStats').mockResolvedValue([]);
     vi.spyOn(api, 'listGroups').mockResolvedValue([]);
     vi.spyOn(api, 'list').mockResolvedValue([]);
     vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], page: 1, pageSize: 1, total: 0 });
@@ -197,4 +198,51 @@ describe('总览页', () => {
     expect(await screen.findByText('无法读取总览')).toBeInTheDocument();
     expect(screen.getByText('无法连接网关，请确认 TGW 正在运行')).toBeInTheDocument();
   });
+});
+
+it('缓存分析仅按报告量汇总并区分未报告的写入量', async () => {
+  vi.spyOn(api, 'overview').mockResolvedValue(overview());
+  vi.spyOn(api, 'series').mockResolvedValue([]);
+  vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
+  vi.spyOn(api, 'listKeys').mockResolvedValue([]);
+  vi.spyOn(api, 'listGroups').mockResolvedValue([]);
+  vi.spyOn(api, 'list').mockResolvedValue([]);
+  vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], page: 1, pageSize: 1, total: 0 });
+  vi.spyOn(api, 'cacheStats').mockResolvedValue([
+    {
+      upstreamId: 1,
+      upstreamName: '测试上游',
+      upstreamModel: 'model-a',
+      requests: 2,
+      covered: 2,
+      hits: 1,
+      coveredInput: 1000,
+      read: 600,
+      written: 0,
+      writesReported: 0,
+      bound: 1,
+      reused: 1,
+      changed: 0,
+    },
+    {
+      upstreamId: 1,
+      upstreamName: '测试上游',
+      upstreamModel: 'model-b',
+      requests: 2,
+      covered: 1,
+      hits: 1,
+      coveredInput: 500,
+      read: 450,
+      written: 0,
+      writesReported: 0,
+      bound: 2,
+      reused: 1,
+      changed: 1,
+    },
+  ]);
+  renderWith('/', <Overview />);
+  expect(await screen.findByText('model-a')).toBeInTheDocument();
+  expect(screen.getByText('70.0%')).toBeInTheDocument();
+  expect(screen.getByText('75.0%')).toBeInTheDocument();
+  expect(screen.getByText(/1.1K \/ —/)).toBeInTheDocument();
 });

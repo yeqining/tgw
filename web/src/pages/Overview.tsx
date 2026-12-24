@@ -34,6 +34,7 @@ import { api, RANGE_KINDS, RANGE_LABELS, rangeFromKind } from '../api';
 import type { RangeKind } from '../api';
 import type { ModelStats, TimeRange, UpstreamStats } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
+import { CacheAnalysis } from '../components/CacheAnalysis';
 import { TrendChart } from '../components/TrendChart';
 import { useResource } from '../hooks/useResource';
 import { DAY_MS, MINUTE_MS, fmtDuration, fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
@@ -531,6 +532,7 @@ export default function Overview() {
         />
       </Card>
 
+      <CacheAnalysis rangeOf={rangeOf} queryKey={queryKey} groups={data?.models ?? []} />
       <Card size="small" title="按上游的调用情况" style={{ marginTop: 16 }} extra={<Link to="/events">查看事件</Link>}>
         <Table<UpstreamRow>
           rowKey={(row) => `${row.upstreamId}:${row.upstreamName}`}

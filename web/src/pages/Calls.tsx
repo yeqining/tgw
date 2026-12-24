@@ -14,6 +14,7 @@ import { PageTitle } from '../components/PageTitle';
 import { useResource } from '../hooks/useResource';
 import { useUrlState } from '../hooks/useUrlState';
 import { fmtDuration, fmtMinute, fmtNumber, fmtTime } from '../lib/format';
+import { routeLabel, strategyLabels } from '../lib/routing';
 import { parseCustomRange } from '../lib/timeRange';
 import {
   ATTEMPT_COLOR,
@@ -187,6 +188,17 @@ const ATTEMPT_COLUMNS: ColumnsType<Attempt> = [
     render: (_, a) => `${a.inputTokens ?? '—'} / ${a.outputTokens ?? '—'}`,
   },
   {
+    title: '选路 / 缓存读写',
+    key: 'cache',
+    render: (_, a) => (
+      <>
+        {routeLabel(a.routingReason)}
+        <br />
+        {a.cacheReadTokens ?? '—'} / {a.cacheWriteTokens ?? '—'}
+      </>
+    ),
+  },
+  {
     title: '错误摘要',
     dataIndex: 'errorHint',
     key: 'errorHint',
@@ -251,6 +263,36 @@ function CallDetail({ call }: { call: Call }) {
       ),
     },
   ];
+  if (call.routingStrategy)
+    items.push(
+      {
+        key: 'strategy',
+        label: '调度策略',
+        children: strategyLabels[call.routingStrategy] + ' · ' + routeLabel(call.routingReason),
+      },
+      {
+        key: 'session',
+        label: '会话来源与摘要',
+        children: (
+          <Space wrap>
+            {routeLabel(call.sessionSource)}
+            <Typography.Text code>{call.sessionHash || '无绑定标识'}</Typography.Text>
+            {call.affinityHit && <Tag color="green">复用原成员</Tag>}
+            {call.affinityChanged && <Tag color="orange">已更换成员</Tag>}
+          </Space>
+        ),
+      },
+      { key: 'reason', label: '切换原因', children: routeLabel(call.switchReason) },
+      {
+        key: 'cache',
+        label: '缓存 Token',
+        children: (
+          <span>
+            读取 {call.cacheReadTokens ?? '未知'} · 写入 {call.cacheWriteTokens ?? '未知'}
+          </span>
+        ),
+      },
+    );
   if (call.errorCode) items.push({ key: 'code', label: '错误类别', children: call.errorCode });
   if (call.errorHint) {
     items.push({
@@ -274,6 +316,7 @@ function CallDetail({ call }: { call: Call }) {
         size="small"
         pagination={false}
         columns={ATTEMPT_COLUMNS}
+        scroll={{ x: 940 }}
         dataSource={call.attempts ?? []}
         locale={{ emptyText: '没有发起尝试' }}
       />
@@ -423,6 +466,14 @@ export default function Calls() {
             </Tag>
           )}
           <AttemptLines attempts={row.attempts} probe={row.isProbe} />
+          {row.routingReason && (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {routeLabel(row.routingReason)}
+              {row.affinityChanged ? ' · 更换成员' : ''}
+              {row.switchReason ? ' · ' + routeLabel(row.switchReason) : ''}
+              {row.cacheReadTokens != null ? ' · 缓存读取 ' + row.cacheReadTokens.toLocaleString() : ''}
+            </Typography.Text>
+          )}
         </div>
       ),
     },

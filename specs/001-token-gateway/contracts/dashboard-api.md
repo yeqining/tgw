@@ -288,3 +288,9 @@
 
 `runtime.changed` 与 `config.changed` 在变化发生后立即发出；`calls.changed` 与 `thresholds.changed` 每秒合并发出一次，避免高峰时请求过多。到期的状态迁移（限流退避结束、故障冷却结束、配额或阈值下架到期）由服务端每秒主动推进，不依赖新请求；推进产生的变化同样发出 `runtime.changed`。
 连接建立后服务端先发一行 `retry: 2000`，并每 15 秒发一次 `ping`。从状态变化到事件发出在进程内完成，不落盘；前端收到后重新拉取数据。规格要求的变化在 5 秒内可见（Spec FR-049）由「事件推送 + 前端收到即拉取」保证，集成测试 `tests/integration/stream_test.go` 与端到端测试 `web/e2e/dashboard.spec.ts` 各验证一次。
+
+## 缓存分析与组策略
+
+组读写增加 routingStrategy，取 legacy / session / cache / random / primary。创建省略用 session，修改省略保留，非法值返回 422。调用记录增加 sessionSource、sessionHash、routingReason、switchReason、affinityHit、affinityChanged、routingStrategy，尝试含 routingReason。调用和尝试均有可空 cacheReadTokens、cacheWriteTokens。GET /api/stats/cache?from&to&groupId 按成功推理的最终成员汇总 requests、covered、hits、coveredInput、read、written、writesReported、bound、reused、changed；覆盖率分母含未报告调用，Token 和请求命中率仅取报告读取量的样本。
+
+切换原因 switchReason 区分 pinned_off（人工下架）、removed（组成员移除）、recovery（恢复期降份额）、protocol（同协议优先）、rate_limited（退避）、threshold、quota_exhausted、credential_invalid、model_not_found、failure 及旧策略下的 member_changed。若一次请求尝试多次，逐次查看 attempts 的结果和 HTTP 状态。

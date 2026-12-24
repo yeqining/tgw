@@ -10,12 +10,20 @@ import (
 
 // GroupInput 是创建或修改 token group 时的输入。
 type GroupInput struct {
-	ModelName string
-	Note      string
-	Members   []model.GroupMember
+	RoutingStrategy string
+	ModelName       string
+	Note            string
+	Members         []model.GroupMember
 }
 
-func (in *GroupInput) validateName() error { return model.ValidateModelName(in.ModelName) }
+func (in *GroupInput) validateName() error {
+	switch in.RoutingStrategy {
+	case "", model.RouteLegacy, model.RouteRandom, model.RouteSession, model.RouteCache, model.RoutePrimary:
+		return model.ValidateModelName(in.ModelName)
+	default:
+		return model.Invalid("未知的选路策略")
+	}
+}
 
 // replaceMembers 用输入的成员整体替换 token group 的成员，并逐条校验
 // 「成员的 upstream_model 必须属于该上游的模型列表」（data-model.md 第 5 节）。
@@ -71,6 +79,9 @@ func (s *Store) CreateGroup(ctx context.Context, in GroupInput) (*model.TokenGro
 	if err := in.validateName(); err != nil {
 		return nil, err
 	}
+	if in.RoutingStrategy == "" {
+		in.RoutingStrategy = model.RouteSession
+	}
 	now := s.Now()
 	tx, err := s.Begin(ctx)
 	if err != nil {
@@ -78,8 +89,8 @@ func (s *Store) CreateGroup(ctx context.Context, in GroupInput) (*model.TokenGro
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		"INSERT INTO token_groups (model_name, note, created_at, updated_at) VALUES (?, ?, ?, ?)",
-		in.ModelName, in.Note, now, now)
+		"INSERT INTO token_groups (model_name, note, created_at, updated_at, routing_strategy) VALUES (?, ?, ?, ?, ?)",
+		in.ModelName, in.Note, now, now, in.RoutingStrategy)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -104,8 +115,8 @@ func (s *Store) UpdateGroup(ctx context.Context, id int64, in GroupInput) (*mode
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx,
-		"UPDATE token_groups SET model_name = ?, note = ?, updated_at = ? WHERE id = ?",
-		in.ModelName, in.Note, s.Now(), id)
+		"UPDATE token_groups SET model_name = ?, note = ?, updated_at = ?, routing_strategy = COALESCE(NULLIF(?, ''),routing_strategy) WHERE id = ?",
+		in.ModelName, in.Note, s.Now(), in.RoutingStrategy, id)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -125,8 +136,8 @@ func (s *Store) UpdateGroup(ctx context.Context, id int64, in GroupInput) (*mode
 func (s *Store) GetGroup(ctx context.Context, id int64) (*model.TokenGroup, error) {
 	g := &model.TokenGroup{}
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, model_name, note, created_at, updated_at FROM token_groups WHERE id = ?",
-		id).Scan(&g.ID, &g.ModelName, &g.Note, &g.CreatedAt, &g.UpdatedAt)
+		"SELECT id, model_name, note, created_at, updated_at, routing_strategy FROM token_groups WHERE id = ?",
+		id).Scan(&g.ID, &g.ModelName, &g.Note, &g.CreatedAt, &g.UpdatedAt, &g.RoutingStrategy)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -156,7 +167,7 @@ func (s *Store) membersOfGroup(ctx context.Context, groupID int64) ([]model.Grou
 // ListGroups 返回全部 token group。
 func (s *Store) ListGroups(ctx context.Context) ([]*model.TokenGroup, error) {
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, model_name, note, created_at, updated_at FROM token_groups ORDER BY id")
+		"SELECT id, model_name, note, created_at, updated_at, routing_strategy FROM token_groups ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +175,7 @@ func (s *Store) ListGroups(ctx context.Context) ([]*model.TokenGroup, error) {
 	var out []*model.TokenGroup
 	for rows.Next() {
 		g := &model.TokenGroup{}
-		if err := rows.Scan(&g.ID, &g.ModelName, &g.Note, &g.CreatedAt, &g.UpdatedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.ModelName, &g.Note, &g.CreatedAt, &g.UpdatedAt, &g.RoutingStrategy); err != nil {
 			return nil, err
 		}
 		g.Members = []model.GroupMember{}
@@ -196,7 +207,7 @@ func (s *Store) DeleteGroup(ctx context.Context, id int64) error {
 // GroupsUsingUpstream 返回包含某个上游的 token group（删除上游前的引用检查）。
 // 同一个上游可以在一个组里有多条成员，所以按组去重。
 func (s *Store) GroupsUsingUpstream(ctx context.Context, upstreamID int64) ([]*model.TokenGroup, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT g.id, g.model_name, g.note, g.created_at, g.updated_at
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT g.id, g.model_name, g.note, g.created_at, g.updated_at, g.routing_strategy
 		FROM token_groups g JOIN group_members gm ON gm.token_group_id = g.id
 		WHERE gm.upstream_id = ? ORDER BY g.id`, upstreamID)
 	if err != nil {
@@ -206,7 +217,7 @@ func (s *Store) GroupsUsingUpstream(ctx context.Context, upstreamID int64) ([]*m
 	var out []*model.TokenGroup
 	for rows.Next() {
 		g := &model.TokenGroup{}
-		if err := rows.Scan(&g.ID, &g.ModelName, &g.Note, &g.CreatedAt, &g.UpdatedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.ModelName, &g.Note, &g.CreatedAt, &g.UpdatedAt, &g.RoutingStrategy); err != nil {
 			return nil, err
 		}
 		out = append(out, g)

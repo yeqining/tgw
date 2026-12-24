@@ -28,6 +28,7 @@ const (
 
 // outcome 是一次上游尝试的结果。
 type outcome struct {
+	sent        []byte
 	res         signals.Result
 	usage       protocol.Usage
 	httpStatus  int
@@ -97,27 +98,10 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, snap *model.Sn
 		return outcome{res: signals.Result{Kind: signals.KindFailure, Hint: "无法读取上游凭据"}}
 	}
 	converted := convert.Needed(inbound, u.Protocol)
-	injected := false
-	var sent []byte
-	if converted {
-		// 入站与上游协议不同：交给转换库（规格 FR-011）。
-		sent = convert.Request(inbound, u.Protocol, upstreamModel, body, m.Stream)
-		if u.Protocol == model.ProtocolOpenAI && m.Stream {
-			// 上游是 OpenAI 协议时，转换后的请求同样补上 include_usage，才能从上游事件里提取用量。
-			if withUsage, inj, err := rewriteBody(sent, upstreamModel, true, true); err == nil {
-				sent, injected = withUsage, inj
-			}
-		}
-	} else if sent, injected, err = rewriteBody(body, upstreamModel, m.Stream, true); err != nil {
+	sent, injected, err := h.prepareRequest(inbound, u, upstreamModel, m, body)
+	if err != nil {
 		return outcome{res: signals.Result{Kind: signals.KindFailure, Hint: "无法构造发往上游的请求"}}
 	}
-	// 这个上游成员之前以「缺少 reasoning_content」拒绝过请求：之后的请求主动补占位（规格 FR-010 补充）。
-	if u.Protocol == model.ProtocolOpenAI && h.needsReasoningReplay(u.ID, upstreamModel) {
-		if patched, changed := convert.FillReasoningContent(sent); changed {
-			sent = patched
-		}
-	}
-
 	// 第一次尝试可能需要去掉 stream_options 或补 reasoning_content 重发，见 retryable 与 FR-010 补充。
 	for try := 0; ; try++ {
 		hold := try == 0 && (retryable(injected, converted) || u.Protocol == model.ProtocolOpenAI)
@@ -125,6 +109,7 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request, snap *model.Sn
 		// 有些厂商会在错误文案里回显 Key：把它从摘要里去掉，摘要会出现在看板上。
 		out.res.Hint = redactHint(out.res.Hint, cred)
 		if !out.held {
+			out.sent = sent
 			return out
 		}
 		// 走到这里：上游以调用方请求错误拒绝了这次请求，响应还没有写给调用方（exchange 在等这里的决定）。
@@ -297,11 +282,13 @@ type relayParams struct {
 
 // relayStream 逐段转发上游的流式响应，同时做旁路观察（规格 FR-009、FR-010）。
 func (h *Handler) relayStream(ctx context.Context, w http.ResponseWriter, r *http.Request, wd *watchdog,
-	resp *http.Response, p relayParams) outcome {
+	resp *http.Response, p relayParams) (result outcome) {
 	rl := &relay{h: h, w: w, ctx: ctx, respHdr: resp.Header, inbound: p.inbound, upProto: p.upProto,
 		model: p.groupModel, upstreamModel: p.upstreamModel, groupModel: p.groupModel,
 		origBody: p.origBody, sent: p.sent, convert: p.converted}
 	rl.watch = protocol.NewWatch(p.upProto, p.injected)
+	// 即使流中断也保存实际报告的缓存量，不推测尚未收到的用量。
+	defer func() { result.usage.CacheUsage = rl.watch.Usage.CacheUsage }()
 	wd.arm(p.idle)
 	body := &idleReader{r: resp.Body, wd: wd, idle: p.idle}
 	parser := &protocol.Parser{}
@@ -709,4 +696,32 @@ func redactHint(hint, secret string) string {
 		return hint
 	}
 	return strings.ReplaceAll(hint, secret, "…")
+}
+
+// prepareRequest 供选路核对和实际发送共用，包含已学习的思考字段补全规则。
+func (h *Handler) prepareRequest(inbound model.Protocol, u *model.Upstream, upstreamModel string, m meta, body []byte) ([]byte, bool, error) {
+	converted := convert.Needed(inbound, u.Protocol)
+	injected := false
+	var sent []byte
+	var err error
+	if converted {
+		// 入站与上游协议不同：交给转换库（规格 FR-011）。
+		sent = convert.Request(inbound, u.Protocol, upstreamModel, body, m.Stream)
+		if u.Protocol == model.ProtocolOpenAI && m.Stream {
+			// 上游是 OpenAI 协议时，转换后的请求同样补上 include_usage，才能从上游事件里提取用量。
+			if withUsage, inj, err := rewriteBody(sent, upstreamModel, true, true); err == nil {
+				sent, injected = withUsage, inj
+			}
+		}
+	} else if sent, injected, err = rewriteBody(body, upstreamModel, m.Stream, true); err != nil {
+		return nil, false, err
+	}
+	// 这个上游成员之前以「缺少 reasoning_content」拒绝过请求：之后的请求主动补占位（规格 FR-010 补充）。
+	if u.Protocol == model.ProtocolOpenAI && h.needsReasoningReplay(u.ID, upstreamModel) {
+		if patched, changed := convert.FillReasoningContent(sent); changed {
+			sent = patched
+		}
+	}
+
+	return sent, injected, nil
 }

@@ -10,16 +10,18 @@ import (
 
 // Usage 是从上游响应里提取的用量。
 type Usage struct {
-	Input  *int64
-	Output *int64
+	model.CacheUsage
+	ordinary int64
+	Input    *int64
+	Output   *int64
 }
 
 func (u *Usage) set(in, out int64) {
-	if in > 0 || u.Input == nil {
+	if u.Input == nil || in > *u.Input {
 		v := in
 		u.Input = &v
 	}
-	if out > 0 || u.Output == nil {
+	if u.Output == nil || out > *u.Output {
 		v := out
 		u.Output = &v
 	}
@@ -72,18 +74,9 @@ func (w *Watch) observeAnthropic(ev Event, data []byte) (EventClass, bool, *sign
 			Message string `json:"message"`
 		} `json:"error"`
 		Message *struct {
-			Usage *struct {
-				InputTokens              int64 `json:"input_tokens"`
-				CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-				CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-			} `json:"usage"`
+			Usage *wireUsage `json:"usage"`
 		} `json:"message"`
-		Usage *struct {
-			InputTokens              int64 `json:"input_tokens"`
-			OutputTokens             int64 `json:"output_tokens"`
-			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-		} `json:"usage"`
+		Usage *wireUsage `json:"usage"`
 	}
 	if json.Unmarshal(data, &env) != nil {
 		return EventOther, false, nil
@@ -103,8 +96,7 @@ func (w *Watch) observeAnthropic(ev Event, data []byte) (EventClass, bool, *sign
 	switch typ {
 	case "message_start":
 		if env.Message != nil && env.Message.Usage != nil {
-			w.Usage.set(env.Message.Usage.InputTokens+env.Message.Usage.CacheCreationInputTokens+
-				env.Message.Usage.CacheReadInputTokens, 0)
+			w.Usage.merge(env.Message.Usage, model.ProtocolAnthropic)
 		}
 	case "message_delta":
 		// 输入用量在 message_start 与 message_delta 里都可能出现，而且两处不一定哪处准确：
@@ -112,8 +104,7 @@ func (w *Watch) observeAnthropic(ev Event, data []byte) (EventClass, bool, *sign
 		// message_start 里是占位的 0，真实的输入用量到 message_delta 才给。
 		// 所以这里也取 input，set 取两者中更大的那个，不丢已取到的值。
 		if env.Usage != nil {
-			w.Usage.set(env.Usage.InputTokens+env.Usage.CacheCreationInputTokens+env.Usage.CacheReadInputTokens,
-				env.Usage.OutputTokens)
+			w.Usage.merge(env.Usage, model.ProtocolAnthropic)
 		}
 		w.SawFinish = true
 	case "content_block_start", "content_block_delta", "content_block_stop":
@@ -140,10 +131,7 @@ func (w *Watch) observeOpenAI(data []byte) (EventClass, bool, *signals.Result) {
 			Message string `json:"message"`
 		} `json:"error"`
 		Choices []json.RawMessage `json:"choices"`
-		Usage   *struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-		} `json:"usage"`
+		Usage   *wireUsage        `json:"usage"`
 	}
 	if json.Unmarshal(data, &env) != nil {
 		return EventOther, false, nil
@@ -152,7 +140,7 @@ func (w *Watch) observeOpenAI(data []byte) (EventClass, bool, *signals.Result) {
 		return EventError, false, &signals.Result{Kind: signals.ErrorKind(env.Error.Type, codeString(env.Error.Code)), Hint: clip(env.Error.Message)}
 	}
 	if env.Usage != nil {
-		w.Usage.set(env.Usage.PromptTokens, env.Usage.CompletionTokens)
+		w.Usage.merge(env.Usage, model.ProtocolOpenAI)
 		// 注入 include_usage 后多出的那个数据段只有用量、choices 为空；调用方没要求用量时去掉它。
 		if w.injected && len(env.Choices) == 0 {
 			return EventOther, true, nil
@@ -207,22 +195,71 @@ func clip(s string) string {
 func ExtractUsage(proto model.Protocol, body []byte) Usage {
 	var u Usage
 	var env struct {
-		Usage *struct {
-			PromptTokens             int64 `json:"prompt_tokens"`
-			CompletionTokens         int64 `json:"completion_tokens"`
-			InputTokens              int64 `json:"input_tokens"`
-			OutputTokens             int64 `json:"output_tokens"`
-			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
-			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-		} `json:"usage"`
+		Usage *wireUsage `json:"usage"`
 	}
 	if json.Unmarshal(body, &env) != nil || env.Usage == nil {
 		return u
 	}
-	if proto == model.ProtocolAnthropic {
-		u.set(env.Usage.InputTokens+env.Usage.CacheCreationInputTokens+env.Usage.CacheReadInputTokens, env.Usage.OutputTokens)
-	} else {
-		u.set(env.Usage.PromptTokens, env.Usage.CompletionTokens)
-	}
+	u.merge(env.Usage, proto)
 	return u
+}
+
+// 每个流事件可能只给出部分累计值。读写分开合并，不能逐帧相加。
+type wireUsage struct {
+	PromptTokens     int64        `json:"prompt_tokens"`
+	CompletionTokens int64        `json:"completion_tokens"`
+	InputTokens      int64        `json:"input_tokens"`
+	OutputTokens     int64        `json:"output_tokens"`
+	Creation         *int64       `json:"cache_creation_input_tokens"`
+	Read             *int64       `json:"cache_read_input_tokens"`
+	Hit              *int64       `json:"prompt_cache_hit_tokens"`
+	Miss             *int64       `json:"prompt_cache_miss_tokens"`
+	PromptDetails    tokenDetails `json:"prompt_tokens_details"`
+	InputDetails     tokenDetails `json:"input_tokens_details"`
+}
+
+type tokenDetails struct {
+	Cached *int64 `json:"cached_tokens"`
+}
+
+func mergeTokens(dst **int64, n *int64) {
+	if n != nil && *n >= 0 && (*dst == nil || *n > **dst) {
+		*dst = n
+	}
+}
+
+func value(n *int64) int64 {
+	if n == nil {
+		return 0
+	}
+	return *n
+}
+
+func (u *Usage) merge(w *wireUsage, p model.Protocol) {
+	mergeTokens(&u.CacheWriteTokens, w.Creation)
+	if p == model.ProtocolAnthropic {
+		mergeTokens(&u.CacheReadTokens, w.Read)
+		u.ordinary = max(u.ordinary, w.InputTokens)
+		u.set(u.ordinary+value(u.CacheReadTokens)+value(u.CacheWriteTokens), w.OutputTokens)
+		return
+	}
+	read := w.PromptDetails.Cached
+	if read == nil {
+		read = w.Hit
+	}
+	if read == nil {
+		read = w.InputDetails.Cached
+	}
+	if read == nil {
+		read = w.Read
+	}
+	mergeTokens(&u.CacheReadTokens, read)
+	in, out := w.PromptTokens, w.CompletionTokens
+	if p == model.ProtocolResponses {
+		in, out = w.InputTokens, w.OutputTokens
+	}
+	if in == 0 && w.Hit != nil && w.Miss != nil {
+		in = *w.Hit + *w.Miss
+	}
+	u.set(in, out)
 }

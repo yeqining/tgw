@@ -162,3 +162,11 @@ func TestStreamClaudeToOpenAI(t *testing.T) {
 		t.Errorf("流式输出缺少 finish_reason=stop：%q", out)
 	}
 }
+
+func TestStableToolPrefix(t *testing.T) {
+	a := stableTools([]byte(`{"tools":[{"type":"function","function":{"name":"z","parameters":{"max":9007199254740993,"min":0}}},{"type":"function","function":{"name":"a"}}]}`))
+	b := stableTools([]byte(`{"tools":[{"function":{"parameters":{"min":0,"max":9007199254740993},"name":"z"},"type":"function"},{"function":{"name":"a"},"type":"function"}]}`))
+	if string(a) != string(b) || !strings.Contains(string(a), "9007199254740993") || strings.Index(string(a), `"z"`) > strings.Index(string(a), `"a"`) {
+		t.Fatalf("工具顺序、数字或稳定性异常 %s %s", a, b)
+	}
+}

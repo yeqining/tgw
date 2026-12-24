@@ -168,3 +168,7 @@
 ## 2026-12-16 · 验收写入边界
 
 [调度器](../../../internal/scheduler/acceptance.go)串行处理验收决定与检查回报。检查协程生成证据，任务写入、版本比较和放行使用同库事务。`TestAcceptanceBatchDependencies` 验证全局暂停下的放行，`TestAcceptanceCancelledPrerequisite` 验证重启后的阻塞。见[004 方案](../../004-task-acceptance/plan.md)。
+
+### v0.3 会话与项目选路补充
+
+网关不依赖调度器。缓存优先模式下由存储层按活动执行和当前 Key 查询项目，查询不到时继续普通选路。`TestCacheProjectPreference` 核对 Key 和项目隔离，`TestSessionSourcesAndIndexOrdering` 核对会话来源和过期。

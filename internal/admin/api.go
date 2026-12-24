@@ -93,6 +93,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)
 	mux.HandleFunc("GET /api/stats/series", a.series)
+	mux.HandleFunc("GET /api/stats/cache", a.cacheStats)
 
 	mux.HandleFunc("GET /api/upstreams", a.listUpstreams)
 	mux.HandleFunc("POST /api/upstreams", a.createUpstream)

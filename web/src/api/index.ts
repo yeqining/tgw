@@ -7,6 +7,7 @@ import { systemCalls } from './system';
 import { taskCalls } from './tasks';
 import type {
   Call,
+  CacheRow,
   CallListQuery,
   CreatedKey,
   DeleteImpact,
@@ -135,6 +136,7 @@ export const api = {
 
   // 总览与统计
   overview: (range: TimeRange) => apiGet<Overview>('/overview', { from: range.from, to: range.to }),
+  cacheStats: (range: TimeRange, groupId?: number) => apiGet<CacheRow[]>('/stats/cache', { ...range, groupId }),
   series: (query: SeriesQuery) => apiGet<SeriesPoint[]>('/stats/series', { ...query }),
 
   // 上游

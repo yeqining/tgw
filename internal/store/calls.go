@@ -45,9 +45,9 @@ func writeAttempts(ctx context.Context, tx *sql.Tx, requestID string, attempts [
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO call_attempts
 			(request_id, seq, upstream_id, upstream_name, upstream_model, started_at, finished_at, first_byte_ms,
-			 outcome, http_status, input_tokens, output_tokens, error_hint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 outcome, http_status, input_tokens, output_tokens, error_hint, cache_read_tokens, cache_write_tokens, routing_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			requestID, a.Seq, a.UpstreamID, a.UpstreamName, a.UpstreamModel, a.StartedAt, a.FinishedAt, fb,
-			a.Outcome, status, in, out, redactHint(a.ErrorHint)); err != nil {
+			a.Outcome, status, in, out, redactHint(a.ErrorHint), a.CacheReadTokens, a.CacheWriteTokens, a.RoutingReason); err != nil {
 			return err
 		}
 	}
@@ -56,11 +56,15 @@ func writeAttempts(ctx context.Context, tx *sql.Tx, requestID string, attempts [
 
 func finishCallTx(ctx context.Context, tx *sql.Tx, call *model.Call) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE calls SET finished_at = ?, converted = ?, switched = ?, outcome = ?,
-		http_status = ?, error_code = ?, error_hint = ?, attempt_count = ?, input_tokens = ?, output_tokens = ?
+		http_status = ?, error_code = ?, error_hint = ?, attempt_count = ?, input_tokens = ?, output_tokens = ?,
+		cache_read_tokens = ?, cache_write_tokens = ?, routing_reason = ?,
+		session_source = ?, session_hash = ?, switch_reason = ?, routing_strategy = ?, affinity_hit = ?, affinity_changed = ?
 		WHERE request_id = ?`,
 		call.FinishedAt, call.Converted, call.Switched, call.Outcome, call.HTTPStatus,
 		call.ErrorCode, redactHint(call.ErrorHint), len(call.Attempts),
-		nullInt64(call.InputTokens), nullInt64(call.OutputTokens), call.RequestID); err != nil {
+		nullInt64(call.InputTokens), nullInt64(call.OutputTokens),
+		call.CacheReadTokens, call.CacheWriteTokens, call.RoutingReason,
+		call.SessionSource, call.SessionHash, call.SwitchReason, call.RoutingStrategy, call.AffinityHit, call.AffinityChanged, call.RequestID); err != nil {
 		return err
 	}
 	return writeAttempts(ctx, tx, call.RequestID, call.Attempts)
@@ -173,7 +177,8 @@ func (f *CallFilter) where() (string, []any) {
 
 const callColumns = `request_id, started_at, finished_at, key_id, key_name, token_group_id, model_name,
 	inbound_protocol, converted, switched, outcome, http_status, error_code, error_hint,
-	attempt_count, input_tokens, output_tokens, is_probe, task_run_id`
+	attempt_count, input_tokens, output_tokens, is_probe, task_run_id,
+	cache_read_tokens, cache_write_tokens, routing_reason, session_source, session_hash, switch_reason, routing_strategy, affinity_hit, affinity_changed`
 
 func scanCall(sc rowScanner, c *model.Call) error {
 	var keyID, groupID, inTok, outTok sql.NullInt64
@@ -181,7 +186,9 @@ func scanCall(sc rowScanner, c *model.Call) error {
 	var conv, switched, probe int64
 	if err := sc.Scan(&c.RequestID, &c.StartedAt, &c.FinishedAt, &keyID, &c.KeyName, &groupID, &c.ModelName,
 		&c.InboundProtocol, &conv, &switched, &c.Outcome, &c.HTTPStatus, &c.ErrorCode, &c.ErrorHint,
-		&c.AttemptCount, &inTok, &outTok, &probe, &taskRunID); err != nil {
+		&c.AttemptCount, &inTok, &outTok, &probe, &taskRunID,
+		&c.CacheReadTokens, &c.CacheWriteTokens, &c.RoutingReason,
+		&c.SessionSource, &c.SessionHash, &c.SwitchReason, &c.RoutingStrategy, &c.AffinityHit, &c.AffinityChanged); err != nil {
 		return mapErr(err)
 	}
 	c.KeyID = ptrI64(keyID)
@@ -231,12 +238,12 @@ func (s *Store) ListCalls(ctx context.Context, f CallFilter) ([]*model.Call, int
 }
 
 const attemptColumns = `seq, upstream_id, upstream_name, upstream_model, started_at, finished_at,
-	first_byte_ms, outcome, http_status, input_tokens, output_tokens, error_hint`
+	first_byte_ms, outcome, http_status, input_tokens, output_tokens, error_hint, cache_read_tokens, cache_write_tokens, routing_reason`
 
 // attemptDests 是读取一条尝试所需的全部目标列；多带前缀列的查询可以复用它。
 func attemptDests(a *model.Attempt, fb, status, in, out *sql.NullInt64) []any {
 	return []any{&a.Seq, &a.UpstreamID, &a.UpstreamName, &a.UpstreamModel, &a.StartedAt, &a.FinishedAt,
-		fb, &a.Outcome, status, in, out, &a.ErrorHint}
+		fb, &a.Outcome, status, in, out, &a.ErrorHint, &a.CacheReadTokens, &a.CacheWriteTokens, &a.RoutingReason}
 }
 
 func fillAttempt(a *model.Attempt, fb, status, in, out sql.NullInt64) {
@@ -347,4 +354,12 @@ func (s *Store) AllCalls(ctx context.Context, f CallFilter) ([]*model.Call, erro
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// RunProject 只为使用该 Key 的活动执行提供项目偏好，查不到时仍按普通请求选路。
+func (s *Store) RunProject(ctx context.Context, run string, keyID int64) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT t.project_id FROM task_runs r JOIN tasks t ON t.id=r.task_id
+ JOIN agent_profiles a ON a.id=t.agent_id WHERE r.run_id=? AND r.finished_at IS NULL AND a.key_id=? AND t.project_id IS NOT NULL`, run, keyID).Scan(&id)
+	return id, err
 }

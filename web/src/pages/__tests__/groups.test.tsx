@@ -60,6 +60,9 @@ describe('Token组页', () => {
     fireEvent.click(screen.getByRole('button', { name: named('编辑') }));
 
     const drawer = await screen.findByRole('dialog');
+    fireEvent.mouseDown(within(drawer).getByRole('combobox', { name: '调度策略' }));
+    fireEvent.click(await optionOf('缓存优先'));
+    expect(await within(drawer).findByText(/新会话优先匹配/)).toBeInTheDocument();
     // 6 个上游都已列出，「添加成员」仍可点，也没有「全部上游均已列出」的提示（规格 FR-002）。
     expect(within(drawer).getByRole('button', { name: '添加成员' })).toBeEnabled();
     expect(within(drawer).queryByText(/当前已登记的全部/)).not.toBeInTheDocument();
@@ -89,6 +92,7 @@ describe('Token组页', () => {
       expect(patch).toHaveBeenCalledTimes(1);
     });
     expect(patch).toHaveBeenCalledWith(7, {
+      routingStrategy: 'cache',
       modelName: 'premium-model',
       note: '',
       members: [
@@ -150,6 +154,7 @@ describe('Token组页', () => {
       expect(patch).toHaveBeenCalledTimes(1);
     });
     expect(patch).toHaveBeenCalledWith(9, {
+      routingStrategy: 'legacy',
       modelName: 'budget-model',
       note: '',
       members: [
