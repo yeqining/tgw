@@ -144,3 +144,16 @@
 | 执行期间这个 Key 有调用没有归属到任何执行 → 计费关联尚未核实，进核对 | `TestManagedUsageUnassociatedCallGoesToReconcile` | 通过 |
 | 有停止原因时按停止原因迁移（取消），对账缺陷写进这一代的说明、运行记录与事件 | `TestManagedUsageLeakWithStopKeepsStopVerdict` | 通过 |
 | 同一轮两代核实的用量累加到轮次用量（任务级与轮次一致） | `TestManagedUsageAccumulatesAcrossGenerations` | 通过 |
+
+### 015_worker_debug_checks.sql（T506a，契约第 11 节）
+
+在 013、014 之上加两列：
+
+| 表（加列） | 变化 |
+| --- | --- |
+| `worker_bindings` | `debug_checks TEXT NOT NULL DEFAULT ''`：受理时冻结的调试清单（规范 JSON：固定程序与摘要、固定文件、可变路径、全量快照清单，契约 11.2）。`''` 表示没有调试授权 |
+| `worker_actions` | `resolved_by TEXT NOT NULL DEFAULT ''`：消解这条失败回执的后续成功动作的键 `session/turn/call`（契约 11.4）；`''` 未消解 |
+
+- 调试验证与新列有测试：`TestMigration015WorkerDebugChecks`（升级前数据不变、默认值、回退清单）。
+- 调试清单只存摘要与路径，不存检查进程的输出与报告正文。
+- 预扣记录 `kind = 'debug'`（向量 `(0,1,1)`）沿用 `worker_reservations` 与 012 的约束，不加表。

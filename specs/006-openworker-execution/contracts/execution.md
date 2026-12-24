@@ -603,3 +603,80 @@ plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `p
 ### 10.13 留给后续任务
 
 T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`suspend` 的解除（`approve_once / deny / answer`）、`restrict`、核对与预算追加的接口、恢复投递；T508：五个强杀窗口；T509：规范任务、必交物交付核对与验收；T511：资料工具。
+
+**T506a 的细则见第 11 节**（2026-12-24 起草，`project.check`、调试双扣、完整失败消解规则与独立取证）；第 11.4 节替换 10.10 里 T506 的简化消解规则。
+
+## 11. 预授权调试检查与失败消解实施细则（2026-12-24 补，T506a 部分；实现以此为准）
+
+本节接通 `project.check`（规格 FR-508、[004 检查边界](../../004-task-acceptance/evidence.md) 的「OpenWorker 调试检查的信任边界」），并把 10.10 的简化消解规则换成规格「交付和失败裁决」表的完整规则。调试检查以 TGW 当前用户权限运行，没有操作系统级隔离；提交前必须展示每一项将运行什么。
+
+### 11.1 预设的调试字段
+
+`CheckPreset`（004 的模型）新增两个字段，只对 OpenWorker 的调试检查有意义，既有 agent 与正式验收的行为不变：
+
+| 字段 | 含义 |
+| --- | --- |
+| `protectedPaths` | 固定文件：本地入口脚本、构建配置、导入的固定脚本、依赖清单和锁文件。调试期间必须与提交时逐字节一致 |
+| `mutablePaths` | 审阅后允许随任务变化的输入文件或目录（项目代码、测试），可以为空 |
+
+- 两者都是工作根内的规范相对路径数组（`/` 分段），按 10.9 的分段规则校验；禁止通配符、根 `.`、空段、父级、盘符；禁止相互重叠或一个包含另一个（`protectedPaths` 与 `mutablePaths` 之间也不许重叠）；每一段都不能是链接或重解析点，不能落在 [004 快照排除项](../../../internal/acceptance/snapshot.go) 里。
+- 程序：`program` 是绝对路径时必须是存在的普通文件、不是链接；是 PATH 中的名字时，在与正式验收相同的基础 PATH（`acceptance.checkEnv` 的 PATH）下解析，解析不到或多于一个都不开放调试。
+- 缺 `protectedPaths`（空数组）的预设不开放调试：无法固定程序、启动链或所需依赖时不开放。
+
+### 11.2 提交：策略、冻结与展示
+
+- 策略的 `debugCheckIds` 在 T506a 开放：每一项必须是当前设置里存在的、未停用的检查预设 id，并且通过 11.1 的调试资格；重复的 id 去重后比较。任一项不满足 → 422 `execution_invalid`。
+- 受理事务（`CreateTask` / `DispatchBatch`，与策略同一个事务）把调试清单冻结进 `worker_bindings.debug_checks`（规范 JSON 文本，`''` 表示没有调试授权）：
+
+  ```json
+  {"v":1,"checks":[{"id":"…","name":"…","definitionDigest":"…","program":"<解析后的绝对路径>","programDigest":"…","args":["…"],"timeoutSec":0,"report":"","protected":[{"path":"…","digest":"…"}],"mutable":["…"]}],
+   "snapshot":[["path","digest"], …]}
+  ```
+
+  `snapshot` 是提交时按 004 的快照范围（同一排除规则、同一上限）列出的全部普通文件与 SHA-256。快照超限（5 万个目录及文件、源码合计 512 MiB）→ 422 `execution_invalid`。冻结失败不留授权。
+- 预览（10.12）的响应增加 `debugChecks`（每项的 id、名称、程序、参数、超时、固定文件与可变路径）和提示：「检查以 TGW 当前用户权限运行；可变路径里的项目代码即使由模型生成也会在检查时执行」。
+
+### 11.3 `project.check`：判定、启动前核对、双扣与结果
+
+- 注册第六个应用工具 `project__check`（模型侧别名；`start.tools` 是六个别名）。参数只有 `{"id": <预设 id>}`，封闭结构。
+- **判定**（决定前）：`id` 不在冻结的 `debugCheckIds` 里 → 硬拒绝（`deny`，没有勾选的不可用，不因此暂停等人）。当前设置里找不到这个预设、预设已停用或定义摘要与冻结的不一致（撤权、替换）→ 同样是硬拒绝。决定的目标记为预设 id。
+- **启动前核对**（执行前，任一不成立都不启动检查、不扣预算、回 `denied`、动作行 `failed`、事件写明原因）：
+  1. 停止原因（非空 → `interrupted`）与工作根身份（10.7）。
+  2. 程序身份：`program` 仍是普通文件、非链接，SHA-256 与冻结的 `programDigest` 一致（程序被替换 → 拒绝）。
+  3. 固定文件：每个 `protected` 路径的 SHA-256 与冻结一致（缺失、变化 → 拒绝）。
+  4. 变更范围：重新列出快照清单并与冻结的 `snapshot` 比较。发生变化的路径（新增、内容变化、删除）必须在某个 `mutablePaths` 之下，并且每一条都能归属到本轮一条已确认的回执（`worker_actions` 里 `status = confirmed`、目标就是该路径、写后摘要等于当前摘要）；删除不允许。其余增删改、外部替换、无法归属的变更一律拒绝启动。
+- **双扣**：预扣向量 `(0,1,1)`，预扣记录 `kind = 'debug'`——同一次调用同时扣一份工具与一份调试，任一不足则两项都不扣，回 `denied`（「调试预算不足，等待追加」），授权作废不消费（`expire_reason = budget`），并置工具预算停表（10.6 的 `budgetStop`，之后的模型请求以预算拒绝）。启动前核对通过之后才预扣。
+- **运行**：对工作根算 `acceptance.Fingerprint`，用 `acceptance.Run(ctx, cwd, fingerprint, [预设])` 在独立副本上执行（副本核对、执行、复核原目录都由它完成）。结果映射：
+
+  | 检查的结论 | `tool.result` | 动作行 |
+  | --- | --- | --- |
+  | 通过（退出码 0） | `ok:true, code:"ok"`，`data` 带 `{id,status:"passed",exitCode,durationMs,presetDigest,debug:true}` | `confirmed`，`result_code = ok` |
+  | 未通过（非零退出） | `ok:false, code:"check_failed"`，`data` 的 `status:"failed"` | `confirmed`（执行完成并得到结论），`result_code = check_failed` |
+  | 异常（未启动、超时、中断、内容漂移使结果无效） | `ok:false, code:"io"`，`summary` 是固定格式的中文说明 | `failed` |
+
+  执行之后再次核对程序身份与工作根；不一致时结果无效（按异常处理）。`diff` 列存脱敏证据 `{"kind":"check","preset":<摘要>,"status":…,"exitCode":…,"durationMs":…}`，不存进程输出与报告正文。
+- 事件：`decision` 写「已授权（策略内）：project__check <id>」；`tool` 写「工具成功/未成功：project__check <id>（<code>：…）」，引用里带 `checkId`。
+
+### 11.4 失败消解（完整规则）
+
+`worker_actions` 加列 `resolved_by`（后续成功回执的动作键；`''` 未消解）。收尾（`finishManaged` 与 `Recover`）在结算事务里按登记顺序逐条判定并写入，原失败保留：
+
+| 失败 | 消解条件 |
+| --- | --- |
+| 读（`list / search / read`，`failed`） | 同一目标上后续 `confirmed` 的同工具回执：规范化参数相同（同一段、同一分页），或从 offset 0 起、覆盖了原请求的范围 |
+| 写（`create / patch`，`failed`） | 同一目标上后续 `confirmed` 的写回执，且它的写后摘要等于原失败动作的预期写后摘要（达成原要求并回读） |
+| 调试断言失败（`confirmed` 且 `result_code = check_failed`） | 同一冻结预设（同一 id 与 `presetDigest`）后续在**最终交付版本**上复测通过：之后没有别的已确认写回执 |
+| 其余可重试错误（`failed`，`io / interrupted / too_large` 等） | 同工具、同规范化参数的后续 `confirmed` 回执 |
+| 保护机制失效（检查因程序替换、固定文件变化、范围变化、撤权而未启动） | 不消解 |
+| 硬拒绝、用户拒绝、预算拒绝（`denied`） | 不消解，也不拦成功（未执行不是失败） |
+| 结果不明（`unknown`） | 不消解 |
+
+裁决（替换 10.10 的后两条）：存在 `unknown` 或 `running` 的写动作 → 不记成功，`paused / reconcile`（写入结果不明）；存在未消解的失败 → 不记成功，`paused / reconcile`（说明「有 N 个未消解的工具失败」）。读失败、写失败与检查失败都算。
+
+### 11.5 独立取证
+
+调试检查的结论只保存在 `worker_actions`（回执、`diff` 里的脱敏证据、`resolved_by`）与 `decision / tool` 事件里，只供模型修复与任务裁决使用。正式验收（004）不读它们：交付后按当前交付与当前设置里的预设定义重新取证，调试通过不代替验收通过，调试失败消解只影响执行能否记成功。同一预设的正式验收同样锁定程序与固定文件（替换或撤销记检查异常）。
+
+### 11.6 留给后续任务
+
+T507：`suspend` 的解除（`approve_once / deny / answer`）、`restrict`（收紧权限后撤销尚未执行的授权）、核对与预算追加的接口、恢复投递；T508：五个强杀窗口；T509：规范任务、必交物交付核对与验收；T511：资料工具。
