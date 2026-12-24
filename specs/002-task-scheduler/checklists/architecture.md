@@ -177,6 +177,10 @@
 
 修复后：阻塞集合为 `quota_blocked = 1` 且状态属于 `{waiting_quota, queued, running}` 且 agent 未停用；标记只在执行终态清零，与升级标记一起由[状态迁移](../../../internal/store/tasks.go)写回。验证分三层：单元（修复前先确认旧断言失败）；演练 `TestV2DrillFR142YieldPersistsDuringRetry` 在修复前的 `78ef15b` 上失败、修复后通过；`TestV2DrillSC111HighPriorityYieldsLowFiveRounds` 复跑通过（121.95 秒）。两份清单的 FR-142 与 SC-111 已同步。
 
+2026-12-24 [T508 混合队列演练](../../../tests/drill/v4_mixed_test.go)补测 `TestV4DrillManagedMixedYield`。高优先级 OpenWorker 收到 429，额度重试进入运行后仍有空闲执行位。两次调整低优先级旧任务的优先级，均保持让路且执行记录为零。高优先级转为等人回答后，旧任务自动完成。`TestV4DrillManagedStopInFlight` 验证暂停、停用、取消和超时后旧适配器均可取得唯一执行位。
+
+[收尾判重](../../../internal/scheduler/managed_replay_test.go)的 `TestManagedLateFinishCannotSettleNextGeneration` 复现过旧代次的完成消息把正在运行的下一代标为完成、重复累计用量并通知。共用收尾与启动恢复现在遇到 `ErrRunFinished` 均回滚整个收尾事务，不再继续后续步骤。
+
 ### v0.3 会话与项目选路补充
 
 网关不依赖调度器。缓存优先模式下由存储层按活动执行和当前 Key 查询项目，查询不到时继续普通选路。`TestCacheProjectPreference` 核对 Key 和项目隔离，`TestSessionSourcesAndIndexOrdering` 核对会话来源和过期。

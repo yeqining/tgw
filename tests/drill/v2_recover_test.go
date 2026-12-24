@@ -92,6 +92,11 @@ func makeSpecWorkdir(t *testing.T) string {
 // createFakeAgent 经真实看板接口登记并启用一个使用 fakeagent 的 claude-code agent，返回 agentID 与其对外 Key 的 id。
 func createFakeAgent(t *testing.T, name string, mainGroup int64, scriptPath string) (agentID int64, keyID int64) {
 	t.Helper()
+	return gw.createFakeAgent(t, name, mainGroup, scriptPath)
+}
+
+func (gw *gateway) createFakeAgent(t *testing.T, name string, mainGroup int64, scriptPath string) (agentID int64, keyID int64) {
+	t.Helper()
 	var created struct {
 		ID int64 `json:"id"`
 	}

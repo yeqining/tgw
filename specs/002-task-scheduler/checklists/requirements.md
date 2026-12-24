@@ -54,7 +54,7 @@
 - [x] **FR-118 紧急停止** — 测试 `scheduler.TestPickPauseAll`；看板 `tasks.test.tsx`「页面顶部的「全部暂停」开关调用 PUT /api/settings 更新 schedule.pauseAll」
 - [x] **FR-140 让路的触发** — 测试 `scheduler.TestYieldLowersYieldRunningUntouched`、`TestYieldMediumBlocksOnlyLow`、`TestBlockingSetMembership`；集成 `V2TaskAPIYieldPauseResume`
 - [x] **FR-141 让路的升级** — 演练 `TestV2DrillSC111HighPriorityYieldsLowFiveRounds`（5 轮，全部自动暂停运行中的低优先级任务）；单元 `TestPausedUntouched`
-- [x] **FR-142 让路的解除** — 2026-12-20 由 [T504a](../../006-openworker-execution/tasks.md) 修复并复测：阻塞任务重试运行期间持续让路。单元 `scheduler.TestBlockingSetMembership`（改写：带标记的 `running` 纳入阻塞集合）、`TestYieldPersistsWhileBlockerRuns`、`TestYieldRunningWithoutFlagNeverBlocks`；存储 `store.TestQuotaBlockedKeptWhileRetrying`、`TestTransitionQuotaAndRetry`（升级标记终态清零）；演练 `TestV2DrillFR142YieldPersistsDuringRetry`（修复前失败、修复后通过）。既有测试 `scheduler.TestYieldNoBlocker`、`TestYieldReprioritizedBlocker`、`TestCrashReassessesYield`；集成 `V2TaskAPIYieldPauseResume`。记录在 [006 tasks.md](../../006-openworker-execution/tasks.md) 的 T504a 一节。
+- [x] **FR-142 让路的解除** — 2026-12-20 由 [T504a](../../006-openworker-execution/tasks.md) 修复并复测：阻塞任务重试运行期间持续让路。单元 `scheduler.TestBlockingSetMembership`（改写：带标记的 `running` 纳入阻塞集合）、`TestYieldPersistsWhileBlockerRuns`、`TestYieldRunningWithoutFlagNeverBlocks`；存储 `store.TestQuotaBlockedKeptWhileRetrying`、`TestTransitionQuotaAndRetry`（升级标记终态清零）；演练 `TestV2DrillFR142YieldPersistsDuringRetry`（修复前失败、修复后通过）。既有测试 `scheduler.TestYieldNoBlocker`、`TestYieldReprioritizedBlocker`、`TestCrashReassessesYield`；集成 `V2TaskAPIYieldPauseResume`。记录在 [006 tasks.md](../../006-openworker-execution/tasks.md) 的 T504a 一节。2026-12-24 补测 `TestV4DrillManagedMixedYield`，受管任务因额度重试时旧任务持续让路，转等人工后释放。
 - [x] **FR-143 让路的恢复与重启** — 测试 `V2RestartYieldingReassessed`、`V2TaskAPIYieldPauseResume`（手动继续后再次让路）；看板 `tasks.test.tsx`「继续（让路中仍被阻塞时提示）」
 - [x] **FR-144 非额度失败自动重试一次** — 测试 `TestAutoRetryOnceAfterCrash`、`TestAutoRetrySecondFailureFails`、`TestAutoRetryExhaustedFailsDirectly`、`TestAutoRetryQuotaDoesNotConsume`、`TestAutoRetryManualRetryResets`、`TestAutoRetrySurvivesRestart`、`TestAutoRetryTwiceTimeoutFails`、`TestAutoRetryStartFailed`、`TestAutoRetryStartFailedWithoutExternalKick`、`TestAutoRetryStartFailedTwice`，共 10 个，`V2TaskAPIRetry`；演练 `TestV2DrillRealClaudeCode`（真实环境：超时两次后转「失败」）
 
@@ -67,7 +67,7 @@
 - [x] **FR-123 续接会话** — 测试 `scheduler.TestSessionRecordedAndResumed`、`TestSessionLostStartsOver`、`TestRetryDueResumesSession`；演练 `TestV2DrillCrashRecover`（暗号验证）、`TestV2DrillRealClaudeCode`（真实环境）
 - [x] **FR-124 等待上限** — 测试 `scheduler.TestRetryWaitLimitFails`；演练 `TestV2DrillSC113YieldTimeNotCountedAsQuotaWait`（让路 13.02 小时后未被判失败）
 - [x] **FR-125 立即重试** — 测试 `scheduler.TestRetryImmediateClearsNextRetry`、`V2TaskAPIRetry`
-- [x] **FR-126 重启后保持** — 测试 `V2RestartWaitingQuota`、`V2RestartRunning`、`scheduler.TestRetrySurvivesRestart`；演练 `TestV2DrillCrashRecover`
+- [x] **FR-126 重启后保持** — 测试 `V2RestartWaitingQuota`、`V2RestartRunning`、`scheduler.TestRetrySurvivesRestart`；演练 `TestV2DrillCrashRecover`。受管任务另见 `TestManagedRecoverCompletedBeforeSettlement` 和 `TestManagedLateFinishCannotSettleNextGeneration`，完成帧缺交付裁决时先核对，迟到的旧收尾不能结算新一代。
 - [x] **FR-145 让路时间不计入** — 演练 `TestV2DrillSC113YieldTimeNotCountedAsQuotaWait`；测试 `V2TaskAPIYieldPauseResume`
 
 ### 规格文档与默认提示词
