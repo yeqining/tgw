@@ -53,6 +53,12 @@ func excluded(name string, dir bool) bool {
 	return strings.HasPrefix(name, ".env.") || strings.HasPrefix(name, "tgw.db")
 }
 
+// Excluded 报告一个名字是否属于交付范围里的排除项（excluded 的导出入口）：受管任务的必交文件
+// 不得落入这些名字（契约第 10.7 节）。
+func Excluded(name string, dir bool) bool {
+	return excluded(name, dir)
+}
+
 // Fingerprint 为交付范围内的相对路径、执行位、长度和内容生成稳定摘要。
 func Fingerprint(ctx context.Context, cwd string) (string, error) {
 	return snapshot(ctx, cwd, nil, "")
