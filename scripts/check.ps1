@@ -1,7 +1,7 @@
 # 提交前的检查：格式、静态检查、全部测试、看板的 lint 与测试。
 #   .\scripts\check.ps1              全部检查（不含端到端演练）
 #   .\scripts\check.ps1 -GoOnly      只检查 Go 代码
-#   .\scripts\check.ps1 -WithDrill   另外运行端到端的演练（约 15 分钟，会构建并启动真实的 TGW 进程；v0.1 时约 4 分钟）
+#   .\scripts\check.ps1 -WithDrill   另外运行端到端的演练（约 20 分钟，会构建并启动真实的 TGW 进程；v0.1 时约 4 分钟）
 [CmdletBinding()]
 param(
     [switch]$GoOnly,
@@ -18,8 +18,8 @@ $pkgs = @('./cmd/...', './internal/...', './tools/...', './tests/integration', '
 $testArgs = @()
 if ($WithDrill) {
     $pkgs = @('./cmd/...', './internal/...', './tools/...', './tests/...', './web')
-    # tests/drill 含 v0.1 与 v0.2 全量演练，实测已达 608 秒，超过 go test 默认的 10 分钟单包上限风险很大。
-    $testArgs = @('-timeout', '20m')
+    # v0.4 加入断点演练前，tests/drill 已实测超过 19 分钟。仅放宽整包上限，保留每个场景自己的超时。
+    $testArgs = @('-timeout', '30m')
 }
 
 function Step([string]$name, [scriptblock]$body) {

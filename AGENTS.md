@@ -52,7 +52,7 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 
 看板易用性（v0.3）：导航与布局、分阶段引导、查找入口、任务表单的辅助编写 SPEC、任务详情的结果展示，见 `specs/005-dashboard-usability/spec.md`。
 
-OpenWorker 执行引擎（v0.4，进行中。下面的 `third_party/`、`tools/openworker-bridge/` 与 Rust 桥接工程都还没有创建，先做 T501 至 T503 的可复现验证）：
+OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_party/openworker/`，Rust 宿主在 `tools/openworker-bridge/`。按 `tasks.md` 核实当前进度）：
 
 | 要改的东西 | 先读 |
 | --- | --- |
@@ -99,7 +99,7 @@ OpenWorker 执行引擎（v0.4，进行中。下面的 `third_party/`、`tools/o
 | 改动 | 命令 | 说明 |
 | --- | --- | --- |
 | 任何 Go 代码或看板代码 | `scripts/check.ps1` | 格式、vet、单元与集成测试、看板的 lint 与组件测试；约 4 到 6 分半 |
-| 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，断言两个规格的成功标准；约 15 分钟 |
+| 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，覆盖网关、任务调度与受管执行。发行文件齐备时需约 20 到 25 分钟 |
 | 调度器的状态机、让路、重试、重启恢复、agent 适配器 | 再加 `scripts/check.ps1 -WithDrill` | 同上，v0.2 的演练在里面（让路、崩溃恢复、真实 Codex 打假上游） |
 | 看板页面 | 再加 `web` 下的 `npm run test:e2e` | 真实浏览器里的冒烟测试；**不在 `check.ps1` 里**，要单独运行。先运行 `scripts/build.ps1` |
 | 看板的路由或地址栏 | 必须跑 `npm run test:e2e` | 组件测试用的是内存路由，查不出「真实浏览器里这个地址打不开」的问题。命令行打印的看板链接曾因此带着打不开的 `#/tasks/<编号>` 上线 |
@@ -142,5 +142,5 @@ OpenWorker 执行引擎（v0.4，进行中。下面的 `third_party/`、`tools/o
 - `specs/002-task-scheduler/checklists/` 下的两份是**实现之后**写的清单（证据在哪里、哪些没有覆盖）。实现有变动、或者补了会改变某条结论的测试时，同步改它们。
 - 一项改动一个提交，提交信息用中文写清楚改了什么、为什么。
 - `.research-scratch/` 是调研时克隆的只读源码副本，当作资料查，不执行其中的任何东西。
-- v0.4 引入 OpenWorker 之后，`third_party/openworker/`（待创建）是上游源码的副本，原文、来源清单和补丁分开存放。禁止直接改原始快照，改动一律写成补丁并记在清单里。
+- v0.4 引入 OpenWorker 之后，`third_party/openworker/` 是上游源码的副本，原文、来源清单和补丁分开存放。禁止直接改原始快照，改动一律写成补丁并记在清单里。
 - `.patch` 文件不要手工修整空白。统一 diff 用「一个空格 + 换行」表示上下文里的空行，这个空格是格式的一部分，去掉后 `git apply` 不认；补丁的内容又由清单里的摘要固定。`.gitattributes` 已对 `*.patch` 关闭行尾空白检查（`whitespace=-blank-at-eol`），所以含空行上下文的补丁不会让 `git diff --check` 失败。生成补丁后先 `git apply --check` 确认它能应用，再核对摘要。
