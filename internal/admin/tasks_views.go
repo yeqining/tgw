@@ -2,14 +2,12 @@ package admin
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"tgw/internal/model"
 	"tgw/internal/store"
-	"tgw/internal/workertools"
 )
 
 // 本文件是任务的查看接口（tasks.md T148；contracts/dashboard-api.md 第 1.2 到 1.4 节与第 4 节）。
@@ -36,55 +34,6 @@ type taskView struct {
 	ProjectName string `json:"projectName"`
 }
 
-// taskExecutionView 是受管任务的执行信息（006 契约 10.12）：当前执行轮次、冻结的策略与摘要、策略版本、
-// 预算总额与已用量、冻结的基线。基线在首次启动之前冻结，尚未冻结时为 null。
-type taskExecutionView struct {
-	Round        int                    `json:"round"`
-	Policy       *model.ExecutionPolicy `json:"policy"`
-	PolicyDigest string                 `json:"policyDigest"`
-	Version      int                    `json:"version"`
-	Budget       taskBudgetView         `json:"budget"`
-	Baseline     json.RawMessage        `json:"baseline"`
-	WaitReason   string                 `json:"waitReason,omitempty"`
-}
-
-type taskBudgetView struct {
-	Limit model.BudgetVec `json:"limit"`
-	Used  model.BudgetVec `json:"used"`
-}
-
-// executionView 读出任务的受管执行信息；任务不是受管任务（没有绑定行）时返回 nil。受理事务在冻结策略时
-// 写了第 1 轮绑定，worker_tasks 行要到首次启动才建：还没有运行态时轮次就是 1。
-func (a *API) executionView(ctx context.Context, id int64) *taskExecutionView {
-	round := 1
-	if wt, err := a.Store.GetWorkerTaskTx(ctx, nil, id); err != nil {
-		return nil
-	} else if wt != nil {
-		round = wt.ExecutionRound
-	}
-	b, err := a.Store.GetWorkerBindingTx(ctx, nil, id, round)
-	if err != nil || b == nil {
-		return nil
-	}
-	v := &taskExecutionView{
-		Round:        round,
-		PolicyDigest: b.PolicyDigest,
-		Version:      b.PolicyVersion,
-		Budget: taskBudgetView{
-			Limit: model.BudgetVec{Model: b.BudgetModel, Tool: b.BudgetTool, Debug: b.BudgetDebug},
-			Used:  model.BudgetVec{Model: b.UsedModel, Tool: b.UsedTool, Debug: b.UsedDebug},
-		},
-		WaitReason: b.WaitReason,
-	}
-	if p, err := workertools.ParsePolicy(b.Policy); err == nil {
-		v.Policy = &p
-	}
-	if b.Baseline != "" && json.Valid([]byte(b.Baseline)) {
-		v.Baseline = json.RawMessage(b.Baseline)
-	}
-	return v
-}
-
 type taskAgentRef struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
@@ -101,7 +50,7 @@ type taskRunRef struct {
 type taskDetailView struct {
 	AcceptanceHistory []*model.Acceptance `json:"acceptanceHistory,omitempty"`
 	// Execution 是受管任务的执行信息（006 契约 10.12）；非受管任务与 T506 之前没有绑定时为 null。
-	Execution *taskExecutionView `json:"execution"`
+	Execution *model.ExecutionSnapshot `json:"execution"`
 	*taskView
 	UserPrompt string            `json:"userPrompt"`
 	FullPrompt string            `json:"fullPrompt"`
@@ -244,8 +193,16 @@ func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	var snap *model.ExecutionSnapshot
+	if a.Scheduler != nil {
+		snap, err = a.Scheduler.ExecutionSnapshot(r.Context(), id)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, &taskDetailView{AcceptanceHistory: history,
-		Execution:  a.executionView(r.Context(), id),
+		Execution:  snap,
 		taskView:   a.taskView(r.Context(), t),
 		UserPrompt: model.MaskKeyInText(t.UserPrompt),
 		FullPrompt: model.MaskKeyInText(t.FullPrompt),

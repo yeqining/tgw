@@ -145,6 +145,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks", a.listTasks)
 	mux.HandleFunc("POST /api/tasks", a.createTask)
 	mux.HandleFunc("POST /api/tasks/preview", a.previewTask)
+	mux.HandleFunc("POST /api/tasks/{id}/execution/interactions/{interactionId}", a.executionDecision)
+	mux.HandleFunc("POST /api/tasks/{id}/execution/restrict", a.executionDecision)
 	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
 	mux.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
 	mux.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)

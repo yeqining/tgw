@@ -290,7 +290,10 @@ func (a *API) dispatch(w http.ResponseWriter, r *http.Request, id int64,
 // 单独留一个函数是为了让「任务接口的错误映射」集中在一处、便于对照合同第 5 节。
 func taskErr(err error) error {
 	var se *scheduler.SubmitError
+	var ee *model.ExecutionError
 	switch {
+	case errors.As(err, &ee):
+		return &codedErr{status: ee.Status, code: ee.Code, msg: ee.Message, extra: ee.Extra}
 	case errors.As(err, &se):
 		status := se.Status
 		if status == 0 {
@@ -318,6 +321,38 @@ func taskErr(err error) error {
 		return coded(http.StatusConflict, "invalid_state", "当前状态不允许这个操作")
 	}
 	return err
+}
+
+// executionDecision 由调度器串行处理决定与收紧权限，共用同一请求号空间。
+func (a *API) executionDecision(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	var snap *model.ExecutionSnapshot
+	var err error
+	if ix := r.PathValue("interactionId"); ix != "" {
+		req, ok := decode[model.ExecutionDecision](w, r)
+		if !ok {
+			return
+		}
+		snap, err = a.Scheduler.DecideExecution(r.Context(), id, ix, req)
+	} else {
+		req, ok := decode[model.ExecutionRestrict](w, r)
+		if !ok {
+			return
+		}
+		snap, err = a.Scheduler.RestrictExecution(r.Context(), id, req)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
 }
 
 // labelOfState 是任务状态的中文名（错误信息里用；看板上的显示名在前端 labels.ts）。

@@ -156,20 +156,13 @@ func TestTaskPreviewSubmitAndExecutionView(t *testing.T) {
 		t.Fatalf("详情应回 200：%d %s", rec.Code, rec.Body.String())
 	}
 	var detail struct {
-		Execution *struct {
-			Round        int                                   `json:"round"`
-			Policy       *model.ExecutionPolicy                `json:"policy"`
-			PolicyDigest string                                `json:"policyDigest"`
-			Version      int                                   `json:"version"`
-			Budget       struct{ Limit, Used model.BudgetVec } `json:"budget"`
-			Baseline     json.RawMessage                       `json:"baseline"`
-		} `json:"execution"`
+		Execution *model.ExecutionSnapshot `json:"execution"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
 		t.Fatalf("详情不是 JSON：%s", rec.Body.String())
 	}
 	ev := detail.Execution
-	if ev == nil || ev.Round != 1 || ev.Version != 1 || ev.PolicyDigest != digest || ev.Policy == nil ||
+	if ev == nil || ev.Round != 1 || ev.Version != 1 || ev.PolicyVersion != 1 || ev.Pending == nil || ev.Artifacts == nil || ev.PolicyDigest != digest || ev.Policy == nil ||
 		len(ev.Policy.CreateRoots) != 1 || ev.Policy.CreateRoots[0] != "out" || len(ev.Policy.WriteRoots) != 1 ||
 		ev.Policy.WriteRoots[0] != "out" {
 		t.Fatalf("详情回显的 execution 不对：%s", rec.Body.String())

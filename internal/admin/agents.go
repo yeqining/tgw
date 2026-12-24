@@ -19,6 +19,10 @@ import (
 // 与任务相关的写接口返回 503，停用 agent 只吊销 Key。
 // 接口层只通过它递交变更与读取任务，不直接改任务表——任务的状态只由调度器迁移。
 type Scheduler interface {
+	// 受管执行的待办与权限（006 契约第 12 节）。
+	ExecutionSnapshot(context.Context, int64) (*model.ExecutionSnapshot, error)
+	DecideExecution(context.Context, int64, string, model.ExecutionDecision) (*model.ExecutionSnapshot, error)
+	RestrictExecution(context.Context, int64, model.ExecutionRestrict) (*model.ExecutionSnapshot, error)
 	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（保留会话标识）。
 	PauseAgentFor(ctx context.Context, agentID int64) error
 	// PrepareSubmit 校验一个待受理的任务并组装完整提示词，不写库。
