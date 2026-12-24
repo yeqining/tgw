@@ -189,7 +189,7 @@ func (s *Store) SaveAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, a *m
 }
 
 // 在执行成功的收尾事务内登记待检查状态，崩溃时不会把未完成的检查当成通过。
-func (s *Store) BeginAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, runID string) (*model.Acceptance, error) {
+func (s *Store) BeginAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, runID string, delivery model.Delivery) (*model.Acceptance, error) {
 	a, err := readAcceptance(tx.QueryRowContext(ctx, "SELECT snapshot FROM task_acceptance WHERE task_id=?", id))
 	if err != nil || a == nil {
 		return a, err
@@ -199,6 +199,7 @@ func (s *Store) BeginAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, run
 	}
 	a.Status = "checking"
 	a.RunID = runID
+	a.Delivery = delivery
 	a.Reason = "正在核对交付版本"
 	return a, s.SaveAcceptanceTx(ctx, tx, id, a, "", "")
 }

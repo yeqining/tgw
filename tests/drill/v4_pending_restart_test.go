@@ -26,7 +26,10 @@ func TestV4DrillManagedPendingRestart(t *testing.T) {
 			w := newManagedWorld(t, steps)
 			w.singleSlot(t)
 			cwd := t.TempDir()
-			id := w.submitIn(t, cwd, "写报告", nil)
+			id := w.submitPlan(t, cwd, 0, "写报告", map[string]any{
+				"readRoots": []string{"reports"}, "writeRoots": []string{"reports"},
+				"requiredFiles": []model.RequiredFile{{Path: "reports/a.txt", Change: model.ChangeCreate}},
+			}, reportReview())
 			if task, ok := w.waitTaskState(t, id, "paused", 40*time.Second); !ok {
 				t.Fatalf("未挂起 %s", task.State)
 			}

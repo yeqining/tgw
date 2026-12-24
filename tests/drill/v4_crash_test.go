@@ -73,16 +73,24 @@ func drillCheckpoint(stage string) {
 	return bin
 }
 
-// 本组任务没有配置正式验收，不能因重启凭空生成验收记录。
+// 提交只写 pending。成功一次才允许登记一次 checking 和一次 reviewing。
 func (w *managedWorld) checkCrashSettlement(t *testing.T, id int64, paused, success int) {
 	t.Helper()
 	db := w.openDB(t)
 	defer db.Close()
+	want := "pending"
+	if success == 1 {
+		want = "reviewing"
+	}
+	a := w.waitAcceptance(t, id, want)
+	if a.Round != 1 || a.Version != int64(1+2*success) || success == 0 && (a.Digest != "" || a.RunID != "") || success == 1 && (a.Digest == "" || a.RunID == "" || a.ExecutionRound != 1 || a.DeliverySource != "engine") {
+		t.Fatalf("重启后的验收状态不符 %+v", a)
+	}
 	var p, s, total, history int
 	err := db.QueryRow(`SELECT count(*),count(CASE WHEN finished_at IS NOT NULL AND end_reason='paused' THEN 1 END),
 		count(CASE WHEN finished_at IS NOT NULL AND end_reason='success' THEN 1 END),
 		(SELECT count(*) FROM acceptance_history WHERE task_id=?) FROM task_runs WHERE task_id=?`, id, id).Scan(&total, &p, &s, &history)
-	if err != nil || p != paused || s != success || total != paused+success || history != 0 {
+	if err != nil || p != paused || s != success || total != paused+success || history != 1+2*success {
 		t.Fatalf("执行 %d 暂停 %d 成功 %d 验收历史 %d，%v", total, p, s, history, err)
 	}
 }
@@ -101,10 +109,10 @@ func TestV4DrillManagedCrashWindows(t *testing.T) {
 				2: {Kind: "text", Text: "执行完成。"},
 			}, bin)
 			cwd := t.TempDir()
-			id := w.submitIn(t, cwd, "写报告", map[string]any{
+			id := w.submitPlan(t, cwd, 0, "写报告", map[string]any{
 				"readRoots": []string{"reports"}, "writeRoots": []string{"reports"}, "createRoots": []string{"reports"},
 				"requiredFiles": []map[string]any{{"path": "reports/a.txt", "change": "create"}},
-			})
+			}, reportReview())
 			for deadline := time.Now().Add(40 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 				if data, err := os.ReadFile(marker); err == nil && string(data) == window {
 					break

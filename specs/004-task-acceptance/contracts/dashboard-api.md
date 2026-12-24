@@ -14,4 +14,4 @@
 
 ## v0.4 的 OpenWorker 验收增量
 
-预设可增加 `debugInputs?:{protectedPaths:string[],mutablePaths:string[]}`，含义见[检查边界](../evidence.md)。未声明时不允许在执行中调用。预设配置与任务的调试勾选分开保存。验收对象和历史项为受管任务增加 `executionRound:number` 与 `deliverySource:"engine"|"external"`，`round` 沿用验收轮次。`rework` 仅接受已展示返工基线的决定，`redeliver` 重新读取外部版本，二者都按原版本和请求号判重。基线不符或必交文件缺失不得沿用旧验收。
+预设可增加 `debugInputs?:{protectedPaths:string[],mutablePaths:string[]}`，含义见[检查边界](../evidence.md)。未声明时不允许在执行中调用。预设配置与任务的调试勾选分开保存。验收对象和历史项为受管任务增加 `executionRound:number` 与 `deliverySource:"engine"|"external"`，`round` 沿用验收轮次。受管交付附 `artifacts`（路径、要求、前后摘要、来源和状态），仅存摘要。外部版本不带 `runId`，保留原执行轮次。仅重跑前已有摘要发生变化返回 409，不改变版本。`rework` 仅接受已展示返工基线的决定，`redeliver` 重新读取外部版本，二者都按原版本和请求号判重。基线不符或必交文件缺失不得沿用旧验收。

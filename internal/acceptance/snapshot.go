@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -64,9 +66,32 @@ func Fingerprint(ctx context.Context, cwd string) (string, error) {
 	return snapshot(ctx, cwd, nil, "")
 }
 
+// FingerprintWithFiles 在计算整体摘要的同一次读取中比对必交文件，防止把收尾后替换的内容登记为引擎交付。
+func FingerprintWithFiles(ctx context.Context, cwd string, files []ListEntry) (string, error) {
+	if len(files) == 0 {
+		return Fingerprint(ctx, cwd)
+	}
+	required := make(map[string]string, len(files))
+	for _, f := range files {
+		required[fileKey(f.Path)] = f.Digest
+	}
+	return checkedSnapshot(ctx, cwd, nil, "", required)
+}
+
+func fileKey(name string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
 // snapshot 顺序读取源文件，可选地将同一份字节流复制到新目录。
 // output 只供检查结束后的副本复核使用，本轮新生成的报告不属于输入。
 func snapshot(ctx context.Context, cwd string, dst *os.Root, output string) (string, error) {
+	return checkedSnapshot(ctx, cwd, dst, output, nil)
+}
+
+func checkedSnapshot(ctx context.Context, cwd string, dst *os.Root, output string, required map[string]string) (string, error) {
 	src, err := os.OpenRoot(cwd)
 	if err != nil {
 		return "", errRead
@@ -140,6 +165,15 @@ func snapshot(ctx context.Context, cwd string, dst *os.Root, output string) (str
 				}
 			}()
 		}
+		var content hash.Hash
+		var key string
+		if len(required) > 0 {
+			key = fileKey(name)
+			if _, ok := required[key]; ok {
+				content = sha256.New()
+				writer = io.MultiWriter(writer, content)
+			}
+		}
 		// 文件增长时最多多读取 1 字节，避免持续追加导致永远读不到尾部。
 		n, err := io.CopyBuffer(writer, io.LimitReader(file, info.Size()+1), buffer)
 		if err != nil {
@@ -152,10 +186,19 @@ func snapshot(ctx context.Context, cwd string, dst *os.Root, output string) (str
 		if n != info.Size() || end.Size() != info.Size() || !end.ModTime().Equal(info.ModTime()) {
 			return errChanged
 		}
+		if content != nil {
+			if hex.EncodeToString(content.Sum(nil)) != required[key] {
+				return errChanged
+			}
+			delete(required, key)
+		}
 		return nil
 	})
 	if err != nil {
 		return "", err
+	}
+	if len(required) != 0 {
+		return "", errChanged
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
 }

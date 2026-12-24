@@ -19,7 +19,7 @@
 | `worker_tasks` | `task_id` 主键引用 tasks | 当前执行轮次、下个 generation、lastSeq、minAfter、快照版本、待处理标志。任务清单按待处理及任务 ID 建索引。事件清理后保留高水位和已消费的 SDK 来源游标。 |
 | `worker_effects` | `(task_id,execution_round,effect_kind,effect_key)` | 需补做的归档、规范回调、验收登记与通知，保存待处理、已确认或失败及错误摘要。可重放的是幂等登记，不重跑结果未知的外部检查。 |
 
-补充 `task_drafts` 的可空执行策略，`agent_profiles.kind` 增加 `openworker`。原有预设配置扩展见 [004 契约](../004-task-acceptance/contracts/dashboard-api.md)。验收当前项、历史项都要能定位来源执行轮次及外部交付来源。旧记录保持空值，不凭任务时间推造绑定。主外键、当前记录条件唯一索引、待办查询和按任务分页索引在迁移测试中逐项断言。
+补充 `task_drafts` 的可空执行策略，`agent_profiles.kind` 增加 `openworker`。原有预设配置扩展见 [004 契约](../004-task-acceptance/contracts/dashboard-api.md)。验收当前项、历史项都要能定位来源执行轮次及外部交付来源。在 `task_acceptance` 和 `acceptance_history` 的 JSON 快照内保存 `executionRound`、`deliverySource` 与核实过的 `artifacts`。成功收尾和首次验收登记在同一事务内完成。正式验收计算整体指纹时用同一份字节流复核每个必交摘要，缺项或不符记异常。外部重交在受理时核对必交文本和整体指纹，缺失、为空或无法核实则拒绝，不生成新轮次。旧记录保持空值，不凭任务时间推造绑定。主外键、当前记录条件唯一索引、待办查询和按任务分页索引在迁移测试中逐项断言。
 
 ## 2. 三种计数分开存放
 

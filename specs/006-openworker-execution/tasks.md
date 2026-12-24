@@ -50,6 +50,17 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
+### T509 · 首次交付、外部重交与仅重跑（2026-12-25，进行中）
+
+对应 FR-507、FR-514、FR-518，覆盖 SC-506、SC-507 的部分场景。基于 `3d9f390`，环境、上游、补丁和两个发行文件摘要同 T507，未改 Rust。按[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)沿用受管工具的工作根与文本检查、004 的收尾事务、验收快照和检查副本，在已有指纹计算的同一份字节流上核实必交文件。
+
+- [TestManagedRequiredDelivery](../../internal/scheduler/managed_delivery_test.go) 修复前 11 个场景有 8 个错误进入 done。修复后，缺交、空交、改后还原或变更类型错误，自动重试一次后失败。外部写入或回执后替换第一次就待核对。新建后修改及两种 `either` 正常完成。同文件的 `TestManagedBrokenReceiptChain` 拦截末次摘要正确但中间版本断链。[TestFingerprintRequiredFiles](../../internal/acceptance/required_test.go) 核实内容替换和缺失均不能生成验收摘要。
+- [TestV4DrillManagedRequiredDelivery](../../tests/drill/v4_delivery_test.go) 用真实宿主与回环假上游验证，连续两次只报告完成时验收仍为 pending、版本 1。首交 `reports/a.txt` 内容 A，外部清空后重交原来返回 200，修复后为 409。改为 B 后旧版确认返回 409，登记新版本和重复确认后验收通过。执行轮次 1、验收轮次 2、写回执 1、模型请求 2，外部版本不带 runId。
+- [TestV4DrillManagedDebugCheckRepairAndRetest](../../tests/drill/v4_managed_run_test.go) 调试失败、修复和复测之后独立执行双重验收。人工退回后替换内容，仅重跑返回 409。恢复原内容后同号重跑两次，验收版本只增加 2（检查中、待确认），宿主仍只启动 1 次，模型请求仍为 5 次。首次演练把预设定义版本与交付摘要混比，核对 004 后分别验证两者稳定，复跑通过。
+- 带人工验收方案重放 [TestV4DrillManagedCrashWindows](../../tests/drill/v4_crash_test.go) 的写前、写后、终帧和回收断点，每处重启两次，验收历史均只有提交时的 1 条。[TestV4DrillManagedPendingRestart](../../tests/drill/v4_pending_restart_test.go) 的审批待决和已决定未投递两处均只登记一次验收，历史 3 条，写入 1 次。
+- `scripts/check.ps1 -WithDrill` 首次并发执行退出 1，`TestSC009Latency`、`TestS2SwitchAndFailover`、`TestUS1SameUpstreamMultipleMembers` 失败。未修改代码或断言，三项串行定向复跑通过。设置 `GOFLAGS="-p=1 -count=1"` 重跑完整命令退出 0，调度器 170.720 秒，集成 174.991 秒，演练 1334.320 秒，看板 22 个文件 158 项。未启用付费上游。开发环境记录不替代发布验收。
+- 下一步用 `go test ./tests/drill -run '^TestV4DrillManagedRequiredDelivery$' -count=1 -v` 扩展重交后的返工用例，核实 2/3 轮次、修改授权、沿用文件与预算。规范生成及修订、锁版与草稿、依赖放行、独立正式检查失败、记忆与规范回调去重等尚未完成。
+
 ### 2026-12-24 · T506、T507 差异统计复核
 
 [开源方案与验证](../001-token-gateway/research/2026-12-24-reuse.md)。`TestManagedToolPatchPreAuthorizedModifiesAndReceipts` 旧断言把三行文件中一处替换记为 +3 / −3，更正为 +1 / −1。`TestDiffSummaryChangedLines` 覆盖多处变更、重复行、空文件、末行和换行差异。修复前两项都失败，改用行级差异块后通过。真实宿主与回环假上游的 `TestV4DrillManagedToolRoundtrip`、`TestV4DrillManagedDecisions`、`TestV4DrillManagedRestrictPending`、`TestV4DrillManagedDebugCheckRepairAndRetest` 均通过。

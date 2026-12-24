@@ -86,23 +86,27 @@ func (w *managedWorld) submit(t *testing.T, prompt string) int64 {
 // execution 非 nil 时带执行策略：先预览拿到策略摘要，再回送摘要提交（契约 10.7、10.12）。返回任务编号。
 func (w *managedWorld) submitWith(t *testing.T, cwd string, project int64, prompt string, execution map[string]any) int64 {
 	t.Helper()
+	return w.submitPlan(t, cwd, project, prompt, execution, nil)
+}
+
+func (w *managedWorld) submitPlan(t *testing.T, cwd string, project int64, prompt string, execution map[string]any, plan *model.AcceptancePlan) int64 {
+	t.Helper()
 	body := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true}
+	if plan != nil {
+		body["acceptance"] = plan
+	}
 	if project != 0 {
 		body["projectId"] = project
 	}
 	if execution != nil {
-		req := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true, "execution": execution}
-		if project != 0 {
-			req["projectId"] = project
-		}
+		body["execution"] = execution
 		var preview struct {
 			Execution    json.RawMessage `json:"execution"`
 			PolicyDigest string          `json:"policyDigest"`
 		}
-		if r := w.g.api(http.MethodPost, "/api/tasks/preview", req, &preview); r.status != http.StatusOK || preview.PolicyDigest == "" {
+		if r := w.g.api(http.MethodPost, "/api/tasks/preview", body, &preview); r.status != http.StatusOK || preview.PolicyDigest == "" {
 			t.Fatalf("预览执行策略失败：status=%d body=%s", r.status, r.body)
 		}
-		body["execution"] = execution
 		body["policyDigest"] = preview.PolicyDigest
 	}
 	var created struct {
@@ -996,6 +1000,7 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 	execution := map[string]any{
 		"readRoots": []string{"inputs", "scripts"}, "writeRoots": []string{"inputs"},
 		"createRoots": []string{"inputs"}, "modifyRoots": []string{"inputs"}, "debugCheckIds": []string{"content"},
+		"requiredFiles": []model.RequiredFile{{Path: "inputs/value.txt", Change: model.ChangeCreate}},
 	}
 	// 预览逐项展示这一项检查（契约 11.2）。
 	var preview struct {
@@ -1027,7 +1032,8 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 		t.Errorf("预览应提示调试检查的信任边界：%v", preview.Warnings)
 	}
 
-	id := w.submitWith(t, cwd, proj.ID, "把输入改成能通过检查", execution)
+	plan := &model.AcceptancePlan{Mode: "both", CheckIDs: []string{"content"}, Criteria: []string{"核对输入内容"}}
+	id := w.submitPlan(t, cwd, proj.ID, "把输入改成能通过检查", execution, plan)
 	task, ok := w.waitTaskState(t, id, "done", 150*time.Second)
 	if !ok {
 		t.Fatalf("带调试检查的任务应在 150 秒内完成，实测 %s（%v）；宿主诊断：\n%s；事件：%q",
@@ -1127,6 +1133,31 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 	}
 	if facts.runs[0].Reserved != 9 || facts.runs[0].Calls != 5 || facts.runs[0].Usage != "ok" {
 		t.Errorf("对账应是预扣 9、调用 5、ok：%+v", facts.runs[0])
+	}
+	// 调试复测不替代正式验收。人工退回后只能对同一交付重跑，不能多启动一代。
+	a := w.waitAcceptance(t, id, "reviewing")
+	if a.ExecutionRound != 1 || a.DeliverySource != "engine" || len(a.Results) != 1 || a.Results[0].Status != "passed" || a.Results[0].Version == "" || a.Digest == "" {
+		t.Fatalf("未独立验收 %+v", a)
+	}
+	w.acceptanceAction(t, id, a, "reject", "reject", 200)
+	rejected := w.waitAcceptance(t, id, "rejected")
+	path := filepath.Join(cwd, "inputs", "value.txt")
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.acceptanceAction(t, id, rejected, "rerun", "stale", 409)
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.acceptanceAction(t, id, rejected, "rerun", "same", 200)
+	w.acceptanceAction(t, id, rejected, "rerun", "same", 200)
+	checked := w.waitAcceptance(t, id, "reviewing")
+	if checked.Version != rejected.Version+2 || checked.Round != a.Round || checked.RunID != a.RunID || checked.Digest != a.Digest || len(checked.Results) != 1 || checked.Results[0].Status != "passed" || checked.Results[0].Version != a.Results[0].Version || len(w.up.calls()) != 5 || len(w.workerFacts(t, id).runs) != 1 {
+		t.Fatalf("仅重跑改变执行或版本 %+v", checked)
 	}
 }
 

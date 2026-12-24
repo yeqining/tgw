@@ -117,6 +117,7 @@ func sameDirectory(a, b string) bool {
 type decision struct {
 	model.AcceptanceAction
 	action, hash, digest string
+	delivery             model.Delivery
 }
 
 // 确认前在调用 goroutine 读取交付摘要，循环只处理证据版本核对和写入。
@@ -127,7 +128,7 @@ func (s *Scheduler) Decide(ctx context.Context, id int64, action string, req mod
 	req.Reason = model.MaskKeyInText(strings.TrimSpace(req.Reason))
 	body, _ := json.Marshal(req)
 	d := decision{AcceptanceAction: req, action: action, hash: fmt.Sprintf("%x", sha256.Sum256(append(body, action...)))}
-	if action == "approve" || action == "review" {
+	if action == "approve" || action == "review" || action == "rerun" || action == "redeliver" {
 		if replay, err := s.store.AcceptanceReplay(ctx, id, req.RequestID, d.hash); err != nil {
 			return nil, err
 		} else if replay {
@@ -140,9 +141,21 @@ func (s *Scheduler) Decide(ctx context.Context, id int64, action string, req mod
 		if t.State != model.TaskDone {
 			return nil, store.ErrAcceptanceConflict
 		}
-		d.digest, err = acceptance.Fingerprint(ctx, t.Cwd)
+		a, err := s.store.Acceptance(ctx, id)
 		if err != nil {
-			return nil, model.Invalid("无法核对交付版本，请检查目录后重新交付")
+			return nil, err
+		}
+		if a == nil || a.Version != req.Version {
+			return nil, store.ErrAcceptanceConflict
+		}
+		if a.ExecutionRound != 0 || action == "approve" || action == "review" {
+			d.digest, d.delivery, err = s.deliveryFingerprint(ctx, t, a.Delivery, action == "redeliver")
+			if err != nil {
+				if a.ExecutionRound != 0 {
+					return nil, fmt.Errorf("%w，%v", store.ErrAcceptanceConflict, err)
+				}
+				return nil, model.Invalid("无法核对交付版本，请检查目录后重新交付")
+			}
 		}
 	}
 	return s.call(ctx, event{kind: evAcceptance, taskID: id, arg: d})
@@ -213,6 +226,9 @@ func (s *Scheduler) decide(id int64, d decision) (*model.Task, error) {
 		if a.Digest == "" {
 			return nil, model.Invalid("缺少可复核的交付版本，请重新交付")
 		}
+		if a.ExecutionRound != 0 && d.digest != a.Digest {
+			return nil, fmt.Errorf("%w，文件已变更，请重新交付", store.ErrAcceptanceConflict)
+		}
 		a.Status = "checking"
 		a.Results = []model.CheckResult{}
 		a.Reason = "正在重跑检查"
@@ -238,6 +254,14 @@ func (s *Scheduler) decide(id int64, d decision) (*model.Task, error) {
 		a.Round++
 		a.Results = []model.CheckResult{}
 		a.Digest = ""
+		if d.action == "redeliver" && a.ExecutionRound != 0 {
+			if d.delivery.ExecutionRound != a.ExecutionRound || d.delivery.DeliverySource != "external" || d.digest == "" {
+				return nil, store.ErrAcceptanceConflict
+			}
+			a.Delivery = d.delivery
+			a.RunID = ""
+			a.Digest = d.digest
+		}
 	default:
 		return nil, model.Invalid("不支持的验收操作")
 	}
@@ -313,7 +337,7 @@ func (s *Scheduler) startChecks(t *model.Task, a *model.Acceptance) {
 
 func (s *Scheduler) collectEvidence(ctx context.Context, t *model.Task, a *model.Acceptance) {
 	a.Status = "error"
-	digest, err := acceptance.Fingerprint(ctx, t.Cwd)
+	digest, _, err := s.deliveryFingerprint(ctx, t, a.Delivery, false)
 	if err != nil {
 		a.Reason = err.Error()
 		return
@@ -372,7 +396,7 @@ func (s *Scheduler) collectEvidence(ctx context.Context, t *model.Task, a *model
 			}
 			return
 		}
-		if after, err := acceptance.Fingerprint(ctx, t.Cwd); err != nil || after != a.Digest {
+		if after, _, err := s.deliveryFingerprint(ctx, t, a.Delivery, false); err != nil || after != a.Digest {
 			a.Reason = "交付内容在验收时发生变化，请重新交付"
 			return
 		}

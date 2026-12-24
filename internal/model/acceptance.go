@@ -51,7 +51,15 @@ type LockedFile struct {
 	Digest string `json:"digest"`
 }
 
+// Delivery 保留受管执行核验过的交付清单，旧任务不补造证据。
+type Delivery struct {
+	ExecutionRound int                 `json:"executionRound,omitempty"`
+	DeliverySource string              `json:"deliverySource,omitempty"`
+	Artifacts      []ExecutionArtifact `json:"artifacts,omitempty"`
+}
+
 type Acceptance struct {
+	Delivery
 	Plan    AcceptancePlan `json:"plan"`
 	Source  string         `json:"source"`
 	Status  string         `json:"status"`

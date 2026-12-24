@@ -730,7 +730,7 @@ T506 的三种决定里，`suspend` 之后任务停在已暂停、进程已退�
 
 - `summary` 是固定格式的脱敏说明。`diff` 是 10.8 的脱敏差异；差异不能安全展示时不带 `diff`，`actions` 里去掉 `approve_once`。
 - 已决但还没投递的待办不在 `pending[]` 里（它们不再等人）：事件里有「已批准（人工）…，待投递」。
-- `artifacts[]` 是必交物的清单：`{path, change, before, after, source, status}`——`before` 是基线（当时不存在记 `absent`），`after` 是此刻的摘要，`source` 取 `engine`（本轮有已确认的写回执）、`external`（与基线不同但没有本轮回执）或 `none`（与基线相同），`status` 取 `delivered / missing / changed`。
+- `artifacts[]` 是必交物的清单：`{path, change, before, after, source, status}`——`before` 是基线（当时不存在记 `absent`），`after` 是此刻的摘要，`source` 取 `engine`（本轮有已确认的写回执）、`external`（与基线不同但没有本轮回执）或 `none`（与基线相同），首轮 `status` 取 `delivered`（满足首次交付的全部证据）、`missing`（始终不存在）、`unfulfilled`（可确定未满足要求，如空文件或没有实质修改）、`changed`（与基线或回执不符，或无法安全核实）。执行快照与成功收尾使用同一套判定，反映引擎写入证据；外部重交的独立清单和指纹见[004 验收快照](../../004-task-acceptance/contracts/dashboard-api.md)。待核对的风险优先于其他路径的普通缺交，已接受的停止和协议裁决仍按第 3 节执行。
 - `worker_tasks.pending = 1` 标记「待我处理」：任务已暂停且有等待连接。
 
 ### 12.2 决定接口与只生效一次

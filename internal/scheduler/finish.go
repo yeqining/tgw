@@ -193,7 +193,11 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		}
 		if next == model.TaskDone {
 			var e error
-			evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID)
+			var delivery model.Delivery
+			if ex.managed != nil {
+				delivery = ex.managed.delivery
+			}
+			evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID, delivery)
 			if e != nil {
 				return e
 			}

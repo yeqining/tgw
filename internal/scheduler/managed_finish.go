@@ -8,7 +8,7 @@ package scheduler
 //	2. 结果不确定（与发行清单不符、协议错误、超时、没有可信的退出记录）→ paused，细因 reconcile；
 //	   例外：指令还没发出时宿主不可能有副作用，那是已确认的安全失败；
 //	3. SDK Interrupted 且待办可核实 → paused，细因 approval / question / safety，不走失败重试；
-//	4. Completed、退出 0、终帧唯一、无未决待办 → done / success；
+//	4. Completed、退出 0、终帧唯一、无未决待办、工具与交付核验通过 → done / success；
 //	5. 非零退出且最后一条模型调用符合原额度规则 → waiting_quota / quota；
 //	6. 其余已确认的安全失败 → queued 或 failed（002 的一次自动重试）。
 //
@@ -248,6 +248,7 @@ func (s *Scheduler) settleToolActions(ctx context.Context, taskID int64, round i
 // managedVerdict 是裁决结果：任务怎么迁、worker_* 怎么收尾。
 type managedVerdict struct {
 	verdict
+	delivery model.Delivery
 	// settle 是这一代进程的收尾状态（concluded / reconcile / aborted）。
 	settle string
 	detail string
@@ -295,20 +296,18 @@ func exitText(code *int) string {
 	return "退出码 " + strconv.Itoa(*code)
 }
 
+// reconcile 让收尾与交付核验对待核对状态的记录保持一致。
+func reconcile(detail string) managedVerdict {
+	return managedVerdict{
+		verdict: verdict{EndReason: model.RunPaused, Reason: "待核对：" + detail},
+		settle:  model.WorkerSettleReconcile, detail: detail, waitReason: model.WaitReconcile, submissionState: model.SubmissionReconcile,
+	}
+}
+
 // judgeManaged 按契约第 3 节裁决一次受管执行。纯函数。
 func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 	hasPending := len(f.kinds) > 0
 	pendingReason := primaryWaitReason(f.kinds)
-
-	reconcile := func(detail string) managedVerdict {
-		return managedVerdict{
-			verdict:         verdict{EndReason: model.RunPaused, Reason: "待核对：" + detail},
-			settle:          model.WorkerSettleReconcile,
-			detail:          detail,
-			waitReason:      model.WaitReconcile,
-			submissionState: model.SubmissionReconcile,
-		}
-	}
 
 	// 1. 调度器已接受的停止原因优先（取消先于其他已受理的停止原因）。
 	if f.stop != "" {
@@ -560,9 +559,13 @@ func (s *Scheduler) finishManaged(rt *runningTask) {
 		usage = s.reconcileUsage(ctx, rt.run.RunID, keyID, wr.StartedAt, to, calls)
 	}
 	v := judgeManaged(m.facts(usage, s.settleToolActions(ctx, rt.task.ID, m.round)), calls)
+	if v.EndReason == model.RunSuccess {
+		v = s.verifyManagedDelivery(ctx, rt.task, m.round, v)
+	}
 	gen := m.generation
 	st := &managedSettle{
-		round: m.round, generation: gen, scopeID: m.scopeID, sessionID: m.sessionID, cursor: m.cursor,
+		delivery: v.delivery,
+		round:    m.round, generation: gen, scopeID: m.scopeID, sessionID: m.sessionID, cursor: m.cursor,
 		submissionID: m.submissionID, settle: v.settle, detail: v.detail, waitReason: v.waitReason,
 		waitGeneration: &gen, endStatus: "", endReceived: m.end != nil, exitCode: m.exitCode,
 		stopIntent: m.stopReason(), peerSeq: m.tracker.Through(), ownSeq: m.lastOwnAck,
@@ -598,6 +601,7 @@ func endSummary(end *workerproto.EndBody) string {
 
 // managedSettle 是一代受管进程收尾时要写进 worker_* 表的事实（与任务迁移在同一个事务里）。
 type managedSettle struct {
+	delivery        model.Delivery
 	round           int
 	generation      int
 	scopeID         string

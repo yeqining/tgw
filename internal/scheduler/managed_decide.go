@@ -1095,7 +1095,18 @@ func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model
 			snap.Budget.MaxRunMs = prof.MaxRunMS
 		}
 	}
-	snap.Artifacts = s.executionArtifacts(ctx, task, binding, round)
+	if binding.BaselineAt != 0 {
+		snap.Artifacts, err = s.executionArtifacts(ctx, task, binding)
+		if err != nil {
+			// 证据损坏仍须能取回待核对的操作入口，不能让快照整体不可读。
+			snap.Artifacts = []model.ExecutionArtifact{}
+			if snap.Policy != nil {
+				for _, rf := range snap.Policy.RequiredFiles {
+					snap.Artifacts = append(snap.Artifacts, model.ExecutionArtifact{Path: rf.Path, Change: rf.Change, Source: "none", Status: "changed"})
+				}
+			}
+		}
+	}
 	if task.State != model.TaskPaused || !binding.Waiting() {
 		return snap, nil
 	}
@@ -1185,57 +1196,4 @@ func pendingOf(ix *model.WorkerInteraction, b *model.WorkerBinding) model.Execut
 		p.Summary = "引擎提问：" + clipBytes(ix.Question, 120)
 	}
 	return p
-}
-
-// executionArtifacts 列出必交物的现状（契约 12.1）。
-func (s *Scheduler) executionArtifacts(ctx context.Context, task *model.Task, binding *model.WorkerBinding, round int) []model.ExecutionArtifact {
-	out := []model.ExecutionArtifact{}
-	policy, err := workertools.ParsePolicy(binding.Policy)
-	if err != nil || len(policy.RequiredFiles) == 0 {
-		return out
-	}
-	base := map[string]baselineFile{}
-	var blob struct {
-		Files []baselineFile `json:"files"`
-	}
-	if json.Unmarshal([]byte(binding.Baseline), &blob) == nil {
-		for _, f := range blob.Files {
-			base[f.Path] = f
-		}
-	}
-	acts, _ := s.store.ListWorkerActionsTx(ctx, nil, task.ID, round, model.ActionConfirmed)
-	receipt := map[string]string{}
-	for _, a := range acts {
-		if a.WriteAction() {
-			receipt[strings.ToLower(a.Target)] = a.AfterDigest
-		}
-	}
-	for _, rf := range policy.RequiredFiles {
-		a := model.ExecutionArtifact{Path: rf.Path, Change: rf.Change, Before: "absent"}
-		if bf, ok := base[rf.Path]; ok && bf.Existed {
-			a.Before = bf.Digest
-		}
-		cur, _ := s.fileDigest(task.Cwd, rf.Path)
-		a.After = cur
-		if got, ok := receipt[strings.ToLower(rf.Path)]; ok {
-			a.Source = "engine"
-			if cur == got {
-				a.Status = "delivered"
-			} else {
-				a.Status = "changed"
-			}
-		} else if cur != a.Before {
-			a.Source = "external"
-			a.Status = "changed"
-		} else {
-			a.Source = "none"
-			if cur == "absent" {
-				a.Status = "missing"
-			} else {
-				a.Status = "delivered"
-			}
-		}
-		out = append(out, a)
-	}
-	return out
 }
