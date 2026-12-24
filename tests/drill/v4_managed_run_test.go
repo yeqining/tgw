@@ -226,16 +226,23 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 	var waitGen, waitReason, sessionID sql.NullString
 	// 预算、计时与用量（T505b）：预算三项、已用三项、预算版本、活动毫秒、尝试编号、轮次用量、未核实的代数。
 	var budM, budT, budD, usedM, usedT, usedD, ver, activeMs, inTok, outTok, unverified int
+	// T506：冻结的策略摘要、策略版本、工作根身份与基线（契约 10.7）。
+	var policyDigest, rootIdentity, baseline sql.NullString
+	var policyVersion int
 	if err := db.QueryRowContext(ctx, `SELECT session_id, COALESCE(waiting_generation,''), COALESCE(wait_reason,''),
 		budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms,
-		input_tokens, output_tokens, usage_unverified
+		input_tokens, output_tokens, usage_unverified, COALESCE(policy_digest,''), policy_version,
+		COALESCE(root_identity,''), COALESCE(baseline,'')
 		FROM worker_bindings WHERE task_id = ?`, taskID).Scan(&sessionID, &waitGen, &waitReason,
-		&budM, &budT, &budD, &usedM, &usedT, &usedD, &ver, &activeMs, &inTok, &outTok, &unverified); err != nil && err != sql.ErrNoRows {
+		&budM, &budT, &budD, &usedM, &usedT, &usedD, &ver, &activeMs, &inTok, &outTok, &unverified,
+		&policyDigest, &policyVersion, &rootIdentity, &baseline); err != nil && err != sql.ErrNoRows {
 		t.Fatalf("读 worker_bindings 失败：%v", err)
 	}
 	f.binding = map[string]any{"waitGeneration": waitGen.String, "waitReason": waitReason.String,
 		"budget": [3]int{budM, budT, budD}, "used": [3]int{usedM, usedT, usedD}, "budgetVersion": ver,
-		"activeMs": int64(activeMs), "inTokens": int64(inTok), "outTokens": int64(outTok), "unverified": unverified}
+		"activeMs": int64(activeMs), "inTokens": int64(inTok), "outTokens": int64(outTok), "unverified": unverified,
+		"policyDigest": policyDigest.String, "policyVersion": policyVersion, "rootIdentity": rootIdentity.String,
+		"baseline": baseline.String}
 	f.sessionID = sessionID.String
 	// 预扣记录：用途取自参数指纹（"用途\x00提交号"）。
 	res, err := db.QueryContext(ctx, `SELECT kind, operation_id, fingerprint, allowed, cost_model
@@ -682,81 +689,121 @@ func TestV4DrillManagedProviderFailure(t *testing.T) {
 	}
 }
 
-// TestV4DrillManagedToolRoundtrip：应用工具的一整圈（契约第 10 节）。真实宿主把五个工具注册给模型；
-// 模型先调 project__read 读 docs/a.md，TGW 按策略授权并执行，结果回到下一次模型请求；模型再调
-// project__create 在预授权目录里新建一个中文路径的文件，TGW 写盘并回执；模型最后报告完成。
+// TestV4DrillManagedToolRoundtrip：应用工具的一整圈（契约第 10 节），按 quickstart 第 3 节场景 1 走：真实宿主把
+// 五个工具注册给模型；模型先读 inputs/a.txt（两行 A、B）与 inputs/b.txt（一行 A），TGW 按策略授权并执行，
+// 结果回到后续的模型请求；拿到两份真实、成功的工具结果之后，模型才在预授权目录里新建必交的 reports/summary.md，
+// 再回读一遍，最后报告完成。
 //
-// 断言（SC-502「两次推理之间有工具往返」；T506 的「列表、搜索、读、写与回执」在正式进程上走通）：
-//   - 假上游的 3 次请求：第 1 次带五个工具；第 2、3 次各自带回上一步的工具结果；
-//   - 工作目录里真的多出 out/报告.md，内容与模型给的一致；
-//   - worker_events 有 baseline、decision、tool；worker_interactions 两条都已消费；worker_actions 两条 confirmed；
-//   - 预扣 5 条（3 次模型请求 + 2 次工具调用），预算已用 3 / 2 / 0；网关的 3 条调用都归到这次执行。
+// 断言（SC-502「两次推理之间有工具往返」；T506 的「冻结策略和基线，接入列表、搜索、读、写与回执」在正式进程上走通）：
+//   - 提交带执行策略（读 inputs 与 reports、写与免批新建只限 reports、必交 reports/summary.md 为新建），预览拿到的摘要
+//     就是冻结在绑定上的摘要；基线在启动之前冻结，必交文件当时不存在；
+//   - 假上游的 5 次请求：第 1 次带五个工具；第 3 次（写）之前带回了恰好两条工具结果；第 4、5 次各自带回上一步的结果；
+//   - reports/summary.md 真的写入、回读到的内容一致；两份输入的 SHA-256 不变；
+//   - worker_events 有 baseline、4 条 decision、4 条 tool；待办 4 条都已消费；动作 4 条 confirmed（3 读 1 建）；
+//   - 预扣 9 条（5 次模型请求 + 4 次工具调用），预算已用 5 / 4 / 0；网关的 5 条调用都归到这次执行。
 func TestV4DrillManagedToolRoundtrip(t *testing.T) {
-	const source, content = "第一行\n第二行\n", "# 报告\n依据 docs/a.md 写成。\n"
+	const aText, bText, report = "A\nB\n", "A\n", "A=2\nB=1\n"
 	w := newManagedWorld(t, map[int]scriptStep{
-		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-read", Name: "project__read",
-			Args: map[string]any{"path": "docs/a.md"}}}},
-		2: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
-			Args: map[string]any{"path": "out/报告.md", "content": content}}}},
-		3: {Kind: "text", Text: "已读完并写好报告，任务完成。"},
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-read-a", Name: "project__read",
+			Args: map[string]any{"path": "inputs/a.txt"}}}},
+		2: {Kind: "tool", Calls: []scriptedCall{{ID: "call-read-b", Name: "project__read",
+			Args: map[string]any{"path": "inputs/b.txt"}}}},
+		3: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
+			Args: map[string]any{"path": "reports/summary.md", "content": report}}}},
+		4: {Kind: "tool", Calls: []scriptedCall{{ID: "call-readback", Name: "project__read",
+			Args: map[string]any{"path": "reports/summary.md"}}}},
+		5: {Kind: "text", Text: "已写入报告并回读，任务完成。"},
 	})
 	cwd := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(cwd, "docs"), 0o755); err != nil {
-		t.Fatal(err)
+	for rel, content := range map[string]string{"inputs/a.txt": aText, "inputs/b.txt": bText} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(cwd, filepath.FromSlash(rel))), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cwd, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(cwd, "docs", "a.md"), []byte(source), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	id := w.submitIn(t, cwd, "读 docs/a.md 并把摘要写到 out/报告.md", map[string]any{
-		"writeRoots": []string{"out"}, "createRoots": []string{"out"},
+	id := w.submitIn(t, cwd, "读 inputs 下的两份记录，把统计写到 reports/summary.md", map[string]any{
+		"readRoots":  []string{"inputs", "reports"},
+		"writeRoots": []string{"reports"}, "createRoots": []string{"reports"},
+		"requiredFiles": []map[string]any{{"path": "reports/summary.md", "change": "create"}},
 	})
 	task, ok := w.waitTaskState(t, id, "done", 90*time.Second)
 	if !ok {
 		t.Fatalf("带工具往返的任务应在 90 秒内完成，实测 %s（%v）；宿主诊断：\n%s；事件：%q",
 			task.State, deref(task.FailureReason), w.g.log.String(), w.workerFacts(t, id).events)
 	}
-	calls := w.up.waitCalls(t, 3, 10*time.Second)
-	if len(calls) != 3 {
-		t.Fatalf("假上游应收到 3 次模型请求（读、写、完成），实测 %d 次：%+v", len(calls), calls)
+	calls := w.up.waitCalls(t, 5, 10*time.Second)
+	if len(calls) != 5 {
+		t.Fatalf("假上游应收到 5 次模型请求（读、读、写、回读、完成），实测 %d 次：%+v", len(calls), calls)
 	}
 	for _, name := range appToolNames {
 		if !containsString(calls[0].Tools, name) {
 			t.Errorf("第 1 次请求的工具列表应含 %s，实测 %v", name, calls[0].Tools)
 		}
 	}
-	if calls[1].ToolCalls != 1 || calls[1].LastToolID != "call-read" {
-		t.Errorf("第 2 次请求应带回 project__read 的结果：%+v", calls[1])
+	// 写请求之前恰好带回两条工具结果；之后每次请求带回上一步的结果。
+	if calls[2].ToolCalls != 2 || calls[2].LastToolID != "call-read-b" {
+		t.Errorf("第 3 次（写）请求应带着前两次读取的结果：%+v", calls[2])
 	}
-	if !strings.Contains(calls[1].LastContent, "第一行") {
-		t.Errorf("读工具的结果应回到模型：第 2 次请求的最后一条消息是 %q", calls[1].LastContent)
+	if !strings.Contains(calls[2].LastContent, "A") || !strings.Contains(calls[1].LastContent, "A\nB") {
+		t.Errorf("两份输入的真实内容应回到模型：第 2 次 %q，第 3 次 %q", calls[1].LastContent, calls[2].LastContent)
 	}
-	if calls[2].ToolCalls != 1 || calls[2].LastToolID != "call-create" {
-		t.Errorf("第 3 次请求应带回 project__create 的结果：%+v", calls[2])
+	if calls[3].ToolCalls != 3 || calls[3].LastToolID != "call-create" {
+		t.Errorf("第 4 次（回读）请求应带回写入的结果：%+v", calls[3])
 	}
-	got, err := os.ReadFile(filepath.Join(cwd, "out", "报告.md"))
-	if err != nil || string(got) != content {
-		t.Fatalf("out/报告.md 应写入模型给的内容：%q（%v）", got, err)
+	if calls[4].ToolCalls != 4 || calls[4].LastToolID != "call-readback" || !strings.Contains(calls[4].LastContent, "A=2") {
+		t.Errorf("第 5 次请求应带回回读到的报告内容：%+v", calls[4])
+	}
+	got, err := os.ReadFile(filepath.Join(cwd, "reports", "summary.md"))
+	if err != nil || string(got) != report {
+		t.Fatalf("reports/summary.md 应写入模型给的内容：%q（%v）", got, err)
+	}
+	for rel, want := range map[string]string{"inputs/a.txt": aText, "inputs/b.txt": bText} {
+		b, err := os.ReadFile(filepath.Join(cwd, filepath.FromSlash(rel)))
+		if err != nil || string(b) != want {
+			t.Errorf("输入 %s 不应被改动：%q（%v）", rel, b, err)
+		}
 	}
 
 	facts := w.workerFacts(t, id)
 	if len(facts.runs) != 1 || facts.runs[0].EndStatus != "completed" || facts.runs[0].Settle != "concluded" {
 		t.Fatalf("运行记录不对：%+v", facts.runs)
 	}
+	if facts.binding["policyDigest"] == "" || facts.binding["policyVersion"] != 1 || facts.binding["rootIdentity"] == "" {
+		t.Errorf("绑定上应有冻结的策略摘要、策略版本与工作根身份：%+v", facts.binding)
+	}
+	var baseline struct {
+		RootIdentity string `json:"rootIdentity"`
+		Files        []struct {
+			Path    string `json:"path"`
+			Change  string `json:"change"`
+			Existed bool   `json:"existed"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(facts.binding["baseline"].(string)), &baseline); err != nil || len(baseline.Files) != 1 ||
+		baseline.Files[0].Path != "reports/summary.md" || baseline.Files[0].Change != "create" || baseline.Files[0].Existed ||
+		baseline.RootIdentity != facts.binding["rootIdentity"] {
+		t.Errorf("基线应在启动之前冻结必交文件（当时不存在）：%s（%v）", facts.binding["baseline"], err)
+	}
 	events := strings.Join(facts.events, "\n")
-	for _, want := range []string{"baseline:", "decision:已授权（策略内）：project__read docs/a.md",
-		"decision:已授权（策略内）：project__create out/报告.md", "tool:工具成功：project__read docs/a.md",
-		"tool:工具成功：project__create out/报告.md"} {
+	for _, want := range []string{"baseline:冻结基线", "必交物 1 项", "decision:已授权（策略内）：project__read inputs/a.txt",
+		"decision:已授权（策略内）：project__read inputs/b.txt", "decision:已授权（策略内）：project__create reports/summary.md",
+		"decision:已授权（策略内）：project__read reports/summary.md", "tool:工具成功：project__read inputs/a.md",
+		"tool:工具成功：project__read inputs/b.txt", "tool:工具成功：project__create reports/summary.md",
+		"tool:工具成功：project__read reports/summary.md"} {
 		if !strings.Contains(events, want) {
 			t.Errorf("事件里应含 %q，实测：\n%s", want, events)
 		}
 	}
-	wantIx := []string{"project__read:approve_once:1", "project__create:approve_once:1"}
+	wantIx := []string{"project__read:approve_once:1", "project__read:approve_once:1",
+		"project__create:approve_once:1", "project__read:approve_once:1"}
 	if strings.Join(facts.interactions, ",") != strings.Join(wantIx, ",") {
-		t.Errorf("待办应是两条已消费的授权：%v", facts.interactions)
+		t.Errorf("待办应是四条已消费的授权：%v", facts.interactions)
 	}
-	wantActs := []string{"project__read:confirmed:", "project__create:confirmed:create"}
+	wantActs := []string{"project__read:confirmed:", "project__read:confirmed:", "project__create:confirmed:create", "project__read:confirmed:"}
 	if strings.Join(facts.actions, ",") != strings.Join(wantActs, ",") {
-		t.Errorf("动作应是读成功与新建成功两条：%v", facts.actions)
+		t.Errorf("动作应是三次读成功与一次新建成功：%v", facts.actions)
 	}
 	kinds := map[string]int{}
 	for _, r := range facts.reservations {
@@ -765,23 +812,23 @@ func TestV4DrillManagedToolRoundtrip(t *testing.T) {
 			t.Errorf("预扣不应被拒：%+v", r)
 		}
 	}
-	if kinds["model"] != 3 || kinds["tool"] != 2 || len(facts.reservations) != 5 {
-		t.Errorf("预扣应是 3 次模型请求与 2 次工具调用：%+v", facts.reservations)
+	if kinds["model"] != 5 || kinds["tool"] != 4 || len(facts.reservations) != 9 {
+		t.Errorf("预扣应是 5 次模型请求与 4 次工具调用：%+v", facts.reservations)
 	}
 	used, _ := facts.binding["used"].([3]int)
-	if used != [3]int{3, 2, 0} {
-		t.Errorf("预算已用应是模型 3、工具 2：%+v", facts.binding)
+	if used != [3]int{5, 4, 0} {
+		t.Errorf("预算已用应是模型 5、工具 4：%+v", facts.binding)
 	}
-	if facts.runs[0].Reserved != 5 || facts.runs[0].Calls != 3 || facts.runs[0].Usage != "ok" {
-		t.Errorf("对账应是预扣 5、调用 3、ok：%+v", facts.runs[0])
+	if facts.runs[0].Reserved != 9 || facts.runs[0].Calls != 5 || facts.runs[0].Usage != "ok" {
+		t.Errorf("对账应是预扣 9、调用 5、ok：%+v", facts.runs[0])
 	}
 	for _, c := range w.g.calls("") {
 		if c.TaskRunID == nil || *c.TaskRunID != facts.runs[0].RunID {
 			t.Errorf("网关的调用记录应归到这次执行：%+v", c)
 		}
 	}
-	if n := w.countCalls(); n != 3 {
-		t.Errorf("网关应记下 3 条调用，实测 %d", n)
+	if n := w.countCalls(); n != 5 {
+		t.Errorf("网关应记下 5 条调用，实测 %d", n)
 	}
 }
 
