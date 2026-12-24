@@ -17,6 +17,28 @@ import (
 
 // 工具引擎的测试（契约第 10.3、10.5、10.8、10.9 节）。真实文件系统上的临时工作根。
 
+func TestDiffSummaryChangedLines(t *testing.T) {
+	for _, tc := range []struct {
+		before, after  string
+		added, removed int
+	}{
+		{"原文\na\nb\nc\n", "原文\nA\nb\nC\n", 2, 2},
+		{"原文\na\n", "原文\na\n", 0, 0},
+		{"原文\na\n", "原文\nb\na\n", 1, 0},
+		{"原文\na\na\n", "原文\na\n", 0, 1},
+		{"原文\n末行", "原文\n末行\n", 1, 1},
+		{"原文\r\n", "原文\n", 1, 1},
+		{"原文\n末行", "", 0, 2},
+		{"", "原文\n末行", 2, 0},
+	} {
+		raw := diffSummary("modify", []byte(tc.before), []byte(tc.after), "before", "after")
+		var got struct{ Added, Removed int }
+		if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Added != tc.added || got.Removed != tc.removed || strings.Contains(raw, "原文") {
+			t.Errorf("差异 %q → %q 得到 %s", tc.before, tc.after, raw)
+		}
+	}
+}
+
 func openEngine(t *testing.T, exclude ...string) (*Engine, string) {
 	t.Helper()
 	dir := t.TempDir()

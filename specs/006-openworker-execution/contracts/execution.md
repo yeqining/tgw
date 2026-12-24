@@ -576,7 +576,7 @@ plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `p
 3. `create`：排他创建（`O_CREAT|O_EXCL`）目标文件，写完、冲洗、回读算摘要；写的中途失败（如磁盘满）→ 只删掉本次创建的这个文件（按句柄身份核对仍是它），回 `io`（`ENOSPC` 等）或 `conflict`（已存在）。`patch`：校验 `baseDigest` 与 `oldText` 唯一匹配 → 在同目录写临时文件（`.tgw-<随机十六进制>.tmp`）并冲洗 → 重新核对目标身份与摘要仍是 `baseDigest`（变了回 `conflict`，删临时文件）→ `os.Rename` 把临时文件改名覆盖目标（同卷原子替换）→ 回读核对摘要等于预期，不等记 `unknown`。改名之后临时文件不复存在；改名之前失败时删掉它。
 4. 回读通过后，在第二个事务里把动作行更新为 `confirmed`（`after_digest`、`diff`）、写 `tool` 事件，再回 `tool.result{ok:true}`。声明失败（`invalid / denied / conflict / missing / unsupported / too_large / io / interrupted`）写 `failed` 与 `result_code` 后再回。
 5. 进程在 3 与 4 之间消失（崩溃或被杀）：动作行停在 `running`。收尾时（`finishManaged` 与 `Recover`）把 `running` 的写动作改成 `unknown`，这一代不记成功、任务转 `paused / reconcile`，**不自动重做**。读工具没有副作用：`running` 的读动作收尾时记 `unknown` 但不因此拦成功（读没有可撤销的写入）。
-6. `diff` 是脱敏差异摘要：`{"kind":"create"/"modify","added":<行数>,"removed":<行数>,"beforeBytes":…,"afterBytes":…,"beforeDigest":…,"afterDigest":…}`；不存原文与完整差异（完整差异要看文件本身）。
+6. `diff` 是脱敏差异摘要：`{"kind":"create"/"modify","added":<行数>,"removed":<行数>,"beforeBytes":…,"afterBytes":…,"beforeDigest":…,"afterDigest":…}`；按保留行尾的文本行比较，仅统计变化块内的增删行，未变化的行不计入。文件从空到有或从有到空按非空侧行数计，末行没有换行也算一行。新预览与回执使用同一算法，不回写历史记录，不存原文与完整差异。
 
 ### 10.9 路径规则（决定前与执行前各做一次）
 

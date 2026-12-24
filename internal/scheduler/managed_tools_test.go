@@ -492,8 +492,8 @@ func TestManagedToolPatchPreAuthorizedModifiesAndReceipts(t *testing.T) {
 	acts := toolActions(t, f, task.ID)
 	if len(acts) != 1 || acts[0].Status != model.ActionConfirmed || acts[0].Change != model.ChangeModify ||
 		acts[0].BeforeDigest != sha256hex(before) || acts[0].AfterDigest != sha256hex(after) ||
-		!strings.Contains(acts[0].Diff, `"kind":"modify"`) || !strings.Contains(acts[0].Diff, `"added":3`) ||
-		!strings.Contains(acts[0].Diff, `"removed":3`) {
+		!strings.Contains(acts[0].Diff, `"kind":"modify"`) || !strings.Contains(acts[0].Diff, `"added":1`) ||
+		!strings.Contains(acts[0].Diff, `"removed":1`) {
 		t.Errorf("动作行不对：status=%s change=%s before=%s after=%s expected=%s diff=%s", acts[0].Status, acts[0].Change,
 			acts[0].BeforeDigest, acts[0].AfterDigest, acts[0].ExpectedDigest, acts[0].Diff)
 	}

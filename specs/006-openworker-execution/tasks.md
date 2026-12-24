@@ -50,6 +50,12 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
+### 2026-12-24 · T506、T507 差异统计复核
+
+[开源方案与验证](../001-token-gateway/research/2026-12-24-reuse.md)。`TestManagedToolPatchPreAuthorizedModifiesAndReceipts` 旧断言把三行文件中一处替换记为 +3 / −3，更正为 +1 / −1。`TestDiffSummaryChangedLines` 覆盖多处变更、重复行、空文件、末行和换行差异。修复前两项都失败，改用行级差异块后通过。真实宿主与回环假上游的 `TestV4DrillManagedToolRoundtrip`、`TestV4DrillManagedDecisions`、`TestV4DrillManagedRestrictPending`、`TestV4DrillManagedDebugCheckRepairAndRetest` 均通过。
+
+后续 T509、T510、T511 按[复用范围](../001-token-gateway/research/2026-12-24-reuse.md)先验证既有规范、验收、看板和检索入口，再补缺失的跨轮状态与授权。
+
 每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T508 的完成记录如下（最新的在前，T505a 的记录在 T504 之后）。
 
 ### T508 · 强杀重启与混合队列（2026-12-24，完成）

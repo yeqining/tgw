@@ -16,6 +16,9 @@ import (
 	"unicode/utf8"
 
 	"tgw/internal/model"
+
+	"znkr.io/diff"
+	"znkr.io/diff/textdiff"
 )
 
 // 工具引擎：工作根句柄、决定之前的事实（Evaluate）、执行前的核对与写意图（Prepare）。
@@ -261,8 +264,18 @@ func applyPatch(original []byte, c *Call) ([]byte, *Failure) {
 
 // diffSummary 是脱敏差异摘要：不含原文，只有变更类型、增删行数、前后字节数与前后摘要（契约 10.8 第 6 步）。
 func diffSummary(kind string, before, after []byte, beforeDigest, afterDigest string) string {
+	var added, removed int
+	if len(before) == 0 || len(after) == 0 {
+		added, removed = countLines(after), countLines(before)
+	} else {
+		// 零上下文的变更块只包含实际增删，不把未变的上下文算进预览。
+		for _, h := range textdiff.Hunks(before, after, diff.Context(0)) {
+			added += h.EndLineNoY - h.LineNoY
+			removed += h.EndLineNoX - h.LineNoX
+		}
+	}
 	b, _ := json.Marshal(map[string]any{
-		"kind": kind, "added": countLines(after), "removed": countLines(before),
+		"kind": kind, "added": added, "removed": removed,
 		"beforeBytes": len(before), "afterBytes": len(after),
 		"beforeDigest": beforeDigest, "afterDigest": afterDigest,
 	})
