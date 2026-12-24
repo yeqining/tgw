@@ -38,8 +38,14 @@ func (m *managedRun) ack() {
 
 // sendDecision 回一条决定。
 func (m *managedRun) sendDecision(replyTo int, ix *workerproto.InteractionBody, action string) error {
+	return m.sendDecisionWith(replyTo, ix, action, "")
+}
+
+// sendDecisionWith 回一条决定；approve_once 可以带一次授权号（契约 10.2）。
+func (m *managedRun) sendDecisionWith(replyTo int, ix *workerproto.InteractionBody, action, authorizationID string) error {
 	return m.send(workerproto.TypeDecision, &workerproto.DecisionBody{
 		ReplyTo: replyTo, RequestID: ix.RequestID, SDKInteractionID: ix.SDKInteractionID, Action: action,
+		AuthorizationID: authorizationID,
 	})
 }
 

@@ -128,9 +128,23 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 			reconcileDetail := ""
 			var runTokens *store.TokenSum
 			if wr != nil && wr.SettleState == model.WorkerSettlePending {
+				// 工具动作（契约 10.8 第 5 步）：停在 running 的改成 unknown；有结果不明的写入就不按重启
+				// 回排队，停在待核对（不能自动重做，也不能把未知的写入记成没有）。
+				tools, toolErr := s.settleToolActionsTx(ctx, tx, run.TaskID, wr.ExecutionRound)
+				if toolErr != nil {
+					return toolErr
+				}
+				unknown := tools.unknownWrites
+				unknownNote := ""
+				if unknown > 0 {
+					unknownNote = fmt.Sprintf("；另有 %d 个写入结果不明（写后没有回执），需要核对", unknown)
+				}
 				if wr.ReapedAt == nil {
 					endReason = model.RunPaused
-					reconcileDetail = fmt.Sprintf("TGW 在受管宿主运行期间重启：这一代的活动时长采用最后一次固化的下界 %d 毫秒，离线区间未计入，需要核对", wr.ActiveMs)
+					reconcileDetail = fmt.Sprintf("TGW 在受管宿主运行期间重启：这一代的活动时长采用最后一次固化的下界 %d 毫秒，离线区间未计入，需要核对", wr.ActiveMs) + unknownNote
+				} else if unknown > 0 {
+					endReason = model.RunPaused
+					reconcileDetail = "TGW 重启时这一代有写入结果不明" + unknownNote
 				} else {
 					// 进程已回收、还没裁决就被杀：回收时刻可信，用它与启动时刻之差补齐尾段（契约 9.6）。
 					if gap := *wr.ReapedAt - wr.StartedAt; gap > wr.ActiveMs {

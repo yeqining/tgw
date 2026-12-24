@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 
 	"tgw/internal/model"
 	"tgw/internal/store"
@@ -45,6 +46,32 @@ func (s *Scheduler) handle(ev event) {
 // submit 受理一个任务：写库（状态 queued、记受理事件），记下规格文档基准修改时间，然后通知看板。
 func (s *Scheduler) submit(in SubmitInput) (*model.Task, error) {
 	ctx := context.Background()
+	if in.Execution != nil {
+		// 受管任务：策略只能落在受管 agent 上（PrepareSubmit 已查过一次；这里再核对，接口之外的调用方也挡住）。
+		if in.AgentID == nil {
+			return nil, submitErr("execution_not_supported", "没有指定 agent，不能指定执行策略")
+		}
+		prof, err := s.store.GetAgent(ctx, *in.AgentID)
+		if err != nil {
+			return nil, mapTaskErr(err)
+		}
+		if prof.Kind != model.KindOpenWorker {
+			return nil, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
+		}
+		// 带预授权目录的策略必须回送预览时的摘要（契约 10.7）：摘要不符说明策略在预览之后被改过。
+		if len(in.Execution.CreateRoots) > 0 || len(in.Execution.ModifyRoots) > 0 {
+			_, digest := in.Execution.CanonicalJSON()
+			if strings.TrimSpace(in.PolicyDigest) == "" {
+				return nil, submitErr("policy_digest_required", "策略带了预授权目录（createRoots / modifyRoots），请先预览并回送 policyDigest")
+			}
+			if in.PolicyDigest != digest {
+				se := submitErr("policy_digest_mismatch", "策略摘要与提交内容不符：预览之后策略被改过，请重新预览")
+				se.Status = 409
+				se.with("policyDigest", digest)
+				return nil, se
+			}
+		}
+	}
 	task, err := s.store.CreateTask(ctx, &in)
 	if err != nil {
 		return nil, err

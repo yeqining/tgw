@@ -14,6 +14,7 @@ import (
 	"tgw/internal/store"
 	"tgw/internal/taskexec"
 	"tgw/internal/workerproto"
+	"tgw/internal/workertools"
 )
 
 // completedScript 是「正常完成」的宿主脚本：ready → session →（等 ack 与 input）→ progress → end。
@@ -46,9 +47,10 @@ func TestManagedCompleted(t *testing.T) {
 	if len(runs) != 1 || runs[0].FinishedAt == nil {
 		t.Fatalf("执行记录应有一条并已结束：%+v", runs)
 	}
-	// start 帧：模式 new，工具列表为空（T505 阶段宿主不注册应用工具），提交号非空。
+	// start 帧：模式 new，工具列表是五个应用工具的别名（契约 10.1），提交号非空。
 	st := startOf(t, h)
-	if st.Mode != workerproto.ModeNew || st.Tools == nil || len(st.Tools) != 0 || st.SubmissionID == "" || st.SessionID != "" {
+	if st.Mode != workerproto.ModeNew || st.SubmissionID == "" || st.SessionID != "" ||
+		strings.Join(st.Tools, ",") != strings.Join(workertools.Aliases, ",") {
 		t.Errorf("start 帧不对：%+v", st)
 	}
 	if st.Model != "ow-model" || !strings.HasSuffix(st.BaseURL, "/v1") {
@@ -133,7 +135,7 @@ func TestManagedCompleted(t *testing.T) {
 	}
 	got := strings.Join(kinds, ",")
 	want := strings.Join([]string{
-		model.WorkerEventRunStart, model.WorkerEventRunStart, model.WorkerEventSession,
+		model.WorkerEventBaseline, model.WorkerEventRunStart, model.WorkerEventRunStart, model.WorkerEventSession,
 		model.WorkerEventProgress, model.WorkerEventProgress, model.WorkerEventRunEnd,
 	}, ",")
 	if got != want {
@@ -815,83 +817,6 @@ func TestManagedPauseKeepsPending(t *testing.T) {
 	}
 	if h.terminated() {
 		t.Error("宿主在宽限期内自己退出了，TGW 不应终止进程树")
-	}
-}
-
-// TestManagedToolRequestStaysClosed：工具执行这条路径仍然关闭（契约第 8.4 节，T506 接通之前）。
-// 宿主发来 tool.request 时 TGW 回 unsupported；拒绝不中断执行，回合照常走到终帧。
-// 预算闸门那条路径自 T505b 起是真的闸门（同一次执行里的 model.reserve 被许可并带回余额，
-// 余额用尽的行为见 TestManagedBudgetGate…）。
-func TestManagedToolRequestStaysClosed(t *testing.T) {
-	var permit *workerproto.PermitBody
-	var result *workerproto.ToolResultBody
-	f := newManaged(t, func(h *fakeHost, fr workerproto.Frame) {
-		switch fr.Type {
-		case workerproto.TypeStart:
-			hostReady(t, h)
-			hostSession(t, h, startOf(t, h), "sess-x")
-		case workerproto.TypeInput:
-			st := startOf(t, h)
-			h.say(t, workerproto.TypeModelReserve, &workerproto.ReserveBody{
-				RequestID: "reserve-1", OperationID: "op-1", SubmissionID: st.SubmissionID, Purpose: workerproto.PurposeInference,
-			})
-		case workerproto.TypeModelPermit:
-			permit = &workerproto.PermitBody{}
-			if err := workerproto.DecodeBody(fr, permit); err != nil {
-				t.Errorf("model.permit 帧不合法：%v", err)
-			}
-			h.say(t, workerproto.TypeToolRequest, &workerproto.ToolRequestBody{
-				RequestID: "tool-1", SessionID: "sess-x", TurnID: "turn-1", CallID: "call-1", SDKInteractionID: "",
-				Tool: "app__read", Args: map[string]any{"path": "inputs/a.txt"},
-			})
-		case workerproto.TypeToolResult:
-			result = &workerproto.ToolResultBody{}
-			if err := workerproto.DecodeBody(fr, result); err != nil {
-				t.Errorf("tool.result 帧不合法：%v", err)
-			}
-			hostEnd(t, h, startOf(t, h), "sess-x", workerproto.EndCompleted, 0)
-		}
-	})
-	task := f.submitManaged("关闭的路径")
-	f.host(0)
-	f.waitState("关闭的路径", model.TaskDone)
-
-	// 预算闸门（T505b）：许可，带回扣减之后的余额（32 / 64 / 3 用掉一份模型请求），回显请求的身份。
-	if permit == nil {
-		t.Fatal("没有收到 model.permit：model.reserve 必须有应答")
-	}
-	if !permit.Allowed || permit.Reason != "" || permit.RequestID != "reserve-1" || permit.OperationID != "op-1" {
-		t.Errorf("model.permit 应为许可并回显请求：%+v", permit)
-	}
-	if permit.Remaining != (workerproto.Budget{Model: 31, Tool: 64, Debug: 3}) {
-		t.Errorf("model.permit.remaining 应是扣减之后的余额 31/64/3：%+v", permit.Remaining)
-	}
-	if permit.ReplyTo == 0 {
-		t.Errorf("model.permit.replyTo 应是被应答的 model.reserve 的序号：%+v", permit)
-	}
-	// start.budget 是这一轮的预算总额。
-	if st := startOf(t, f.host(0)); st.Budget != (workerproto.Budget{Model: 32, Tool: 64, Debug: 3}) {
-		t.Errorf("start.budget 应是这一轮的预算总额 32/64/3：%+v", st.Budget)
-	}
-	// 工具路径未接通：回 unsupported（契约第 4 节第 4 条允许的情形：拒绝发生在 TGW 侧且如实声明）。
-	if result == nil {
-		t.Fatal("没有收到 tool.result：tool.request 必须有应答")
-	}
-	if result.Result.OK || result.Result.Code != workerproto.CodeUnsupported || result.RequestID != "tool-1" || result.CallID != "call-1" {
-		t.Errorf("tool.result 应为 ok:false、code:unsupported：%+v", result)
-	}
-	if result.ReplyTo == 0 {
-		t.Errorf("tool.result.replyTo 应是被应答的 tool.request 的序号：%+v", result)
-	}
-	// 关闭的路径不产生待办与决定：这两条请求是「请求—应答」，不是需要人处理的 interaction。
-	evs, err := f.st.ListWorkerEventsTx(context.Background(), nil, task.ID, 0, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range evs {
-		if e.Kind == model.WorkerEventInteraction || e.Kind == model.WorkerEventDecision {
-			t.Errorf("关闭的路径不应产生 %s 事件：%+v", e.Kind, e)
-		}
 	}
 }
 

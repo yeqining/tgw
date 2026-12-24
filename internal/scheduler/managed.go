@@ -12,8 +12,10 @@ package scheduler
 //   - finishManaged（managed_finish.go）：按第 3 节的优先级裁决——先排除停止、中断与不确定，
 //     再看终帧与退出码；worker_* 的收尾记录与任务迁移在同一个事务里。
 //
-// 仍然关闭的路径（契约第 8.4 节）：宿主不注册应用工具，每条 interaction 都回 suspend，tool.request
-// 一律回 unsupported（T506 接工具）。model.reserve 自 T505b 起是真的预算闸门（契约第 9 节，见 onReserve）。
+// T506 起宿主注册五个应用工具（契约第 10 节，见 managed_tools.go）：应用工具的审批按冻结的策略判定
+// （授权内 approve_once、等人 suspend、硬拒绝 deny），tool.request 经二次核对后执行。非应用工具的
+// interaction（计划审批、提问、引擎自带工具）仍然一律 suspend。model.reserve 自 T505b 起是真的预算闸门
+// （契约第 9 节，见 onReserve）。
 
 import (
 	"context"
@@ -169,6 +171,12 @@ type managedRun struct {
 	lastDenial     denyKind
 	// incompatible 记下 ready 帧与发行清单不符时的说明。
 	incompatible string
+	// 应用工具（契约第 10 节）：冻结的策略与版本、工作根身份（首次启动之前冻结的）。
+	policy        model.ExecutionPolicy
+	policyVersion int
+	rootIdentity  string
+	// budgetStop 为真表示工具预算已用完：之后的一切模型请求都以预算拒绝，引擎随即按预算耗尽收尾（10.6）。
+	budgetStop bool
 
 	// exitCode 是进程退出后 Wait 的结果；nil 表示没能取到；被本端终止时是 -1。waitErr 是 Wait 的错误。
 	exitCode *int
@@ -459,6 +467,31 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		}
 	}
 
+	// 策略、基线与工作根身份（契约 10.7）：首次取得执行位、启动任何进程之前冻结基线。冻结失败不启动进程。
+	bNow, err := s.store.GetWorkerBindingTx(ctx, nil, t.ID, round)
+	if err != nil || bNow == nil {
+		s.abortLaunch(t, run, runIDOf(run), "读取受管任务的绑定失败")
+		if err == nil {
+			err = fmt.Errorf("受管任务的绑定不存在")
+		}
+		return err
+	}
+	if bNow.BaselineAt == 0 {
+		if err := s.freezeBaseline(t, bNow); err != nil {
+			s.abortLaunch(t, run, runIDOf(run), err.Error())
+			return err
+		}
+		if bNow, err = s.store.GetWorkerBindingTx(ctx, nil, t.ID, round); err != nil || bNow == nil {
+			s.abortLaunch(t, run, runIDOf(run), "冻结基线之后读绑定失败")
+			return fmt.Errorf("冻结基线之后读绑定失败：%v", err)
+		}
+	}
+	policy, err := managedPolicy(bNow)
+	if err != nil {
+		s.abortLaunch(t, run, runIDOf(run), "冻结的策略不可用："+err.Error())
+		return err
+	}
+
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		s.abortLaunch(t, run, runIDOf(run), "受管引擎的状态目录建不出来："+err.Error())
 		return err
@@ -479,6 +512,7 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	m := newManagedRun(t.ID, run.RunID, generation, round, mode, scopeID, stateDir)
 	m.baseURL, m.model, m.inputText = in.baseURL, in.model, inputText
 	m.manifest, m.engineDigest = mf, mf.Files[agent.ManagedHostFile]
+	m.policy, m.policyVersion, m.rootIdentity = policy, bNow.PolicyVersion, bNow.RootIdentity
 	// 续接与续作带上上一代的会话引用与游标（启动前已读过绑定）
 	if binding != nil {
 		m.sessionID, m.cursor = binding.SessionID, binding.Cursor

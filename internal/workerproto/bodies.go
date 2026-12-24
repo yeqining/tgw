@@ -265,6 +265,8 @@ type DecisionBody struct {
 	SDKInteractionID string `json:"sdkInteractionId"`
 	Action           string `json:"action"` // approve_once / deny / answer / suspend / cancel
 	Answer           string `json:"answer,omitempty"`
+	// AuthorizationID 是 approve_once 随带的一次授权号（T506 起应用工具的决定带它，契约第 10.2 节）。
+	AuthorizationID string `json:"authorizationId,omitempty"`
 }
 
 // 决定的动作。

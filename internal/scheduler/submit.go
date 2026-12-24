@@ -11,6 +11,7 @@ import (
 
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 	"tgw/internal/workspace"
 )
 
@@ -38,6 +39,9 @@ type SubmitError struct {
 	Code    string
 	Message string
 	Extra   map[string]any
+	// Status 是接口层应回的 HTTP 状态码；0 表示按惯例的 422（输入不合法）。只有「输入合法但与当前状态
+	// 不符」的情形才用别的状态，例如策略摘要过期（409 policy_digest_mismatch）。
+	Status int
 }
 
 func (e *SubmitError) Error() string { return e.Message }
@@ -202,6 +206,20 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 
 	if strings.TrimSpace(out.UserPrompt) == "" {
 		return out, submitErr("prompt_empty", "任务描述不能为空")
+	}
+
+	// 受管任务（OpenWorker）的执行策略（契约 10.7）：只有受管 agent 能带 execution，非受管带了一律拒绝；
+	// 受管任务不带 execution 时用默认策略（工作根内可读、可写，每次写入都等人批准）。规范化后的策略
+	// 放进 out.Execution，受理事务按它冻结策略与摘要。
+	if prof.Kind == model.KindOpenWorker || out.Execution != nil {
+		if prof.Kind != model.KindOpenWorker {
+			return out, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
+		}
+		policy, err := workertools.NormalizePolicy(out.Execution)
+		if err != nil {
+			return out, submitErr("execution_invalid", "%s", err.Error())
+		}
+		out.Execution = &policy
 	}
 
 	// 规范生成/修订任务由 TGW 专用提示词驱动，不要求已有 spec.md，也不套普通开发任务的提示词模板。

@@ -27,6 +27,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/workerproto"
+	"tgw/internal/workertools"
 )
 
 // serve 跑完一代受管进程，返回时进程已回收、裁决所需的事实都已写进 m。
@@ -52,7 +53,7 @@ func (m *managedRun) serve(s *Scheduler, rt *runningTask) {
 	if err := m.send(workerproto.TypeStart, &workerproto.StartBody{
 		TaskID: strconv.FormatInt(m.taskID, 10), Round: m.round, SubmissionID: m.submissionID,
 		Mode: m.mode, SessionID: m.resumeSession(), Cursor: int(m.resumeCursor(s)), Model: m.model, BaseURL: m.baseURL,
-		Tools: []string{}, Budget: budget,
+		Tools: workertools.Aliases, Budget: budget,
 	}); err != nil {
 		return
 	}
@@ -254,7 +255,7 @@ func (m *managedRun) dispatch(s *Scheduler, rt *runningTask, f workerproto.Frame
 		case workerproto.TypeInteraction:
 			return m.onInteraction(s, rt, f)
 		case workerproto.TypeToolRequest:
-			return m.onToolRequest(f)
+			return m.onToolRequest(s, rt, f)
 		case workerproto.TypeAck:
 			return m.onAck(f)
 		default:
@@ -428,6 +429,12 @@ func (m *managedRun) onReserve(s *Scheduler, f workerproto.Frame) bool {
 			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":"stopping"}`, b.Purpose, b.OperationID))
 		return false
 	}
+	if m.budgetStop {
+		// 工具预算已用完（契约 10.6）：之后的模型请求一律以预算不足拒绝，引擎随即按预算耗尽收尾。
+		note("预扣不许可：工具预算已用完，等待追加",
+			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":"tool_budget"}`, b.Purpose, b.OperationID))
+		return deny(denyBudget, "tool budget exhausted")
+	}
 	if b.SubmissionID != m.submissionID {
 		note("预扣不许可：提交号不是本次启动的",
 			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":"submission","given":%q,"expected":%q}`,
@@ -462,7 +469,9 @@ func (m *managedRun) onReserve(s *Scheduler, f workerproto.Frame) bool {
 	return false
 }
 
-// onInteraction 处理中断帧。T505 阶段每一条都挂起：回 suspend，宿主 ack 后发 interrupted 终帧并退出。
+// onInteraction 处理中断帧。待办先落库、写事件，再按类型决定：应用工具的审批按冻结的策略判定
+// （decideTool，契约 10.4）；其余（计划审批、提问、引擎自带工具）一律挂起——回 suspend，宿主 ack 后
+// 发 interrupted 终帧并退出。只有挂起的待办进 m.interactions：已决的（批准或拒绝）不是未处理的待办。
 func (m *managedRun) onInteraction(s *Scheduler, rt *runningTask, f workerproto.Frame) bool {
 	var b workerproto.InteractionBody
 	if err := workerproto.DecodeBody(f, &b); err != nil {
@@ -472,7 +481,6 @@ func (m *managedRun) onInteraction(s *Scheduler, rt *runningTask, f workerproto.
 	if !m.newRequest(f.Seq, b.RequestID) {
 		return false
 	}
-	m.interactions = append(m.interactions, b)
 	m.seenPending[b.SDKInteractionID] = true
 	summary, refs := m.describeInteraction(&b)
 	if err := s.recordEventTx(m, model.WorkerEventInteraction, summary, refs); err != nil {
@@ -483,25 +491,21 @@ func (m *managedRun) onInteraction(s *Scheduler, rt *runningTask, f workerproto.
 		// 调度器已经要求停止：不再回决定，由 serve 的停止路径发 cancel
 		return false
 	}
+	if b.Kind == workerproto.InteractionApproval && isAppTool(b.Tool) {
+		return m.decideTool(s, rt, f, &b)
+	}
+	ix, err := s.persistInteraction(m, &b, nil, workerproto.ActionSuspend)
+	if err != nil {
+		m.fail(fmt.Errorf("持久化待办与决定失败：%v", err))
+		return false
+	}
+	if err := s.recordEventTx(m, model.WorkerEventDecision, decisionSummary(b.Tool, "", workerproto.ActionSuspend, ""), decisionRefs(ix, workerproto.ActionSuspend)); err != nil {
+		m.fail(fmt.Errorf("记录决定失败：%v", err))
+		return false
+	}
+	m.interactions = append(m.interactions, b)
 	// 写失败时 send 已经记下协议错误并终止进程；serve 的循环据此结束。
 	_ = m.sendDecision(f.Seq, &b, workerproto.ActionSuspend)
-	return false
-}
-
-// onToolRequest 处理工具请求。T505 阶段工具路径未接通，一律关闭：回 unsupported（契约第 8.4 节）。
-func (m *managedRun) onToolRequest(f workerproto.Frame) bool {
-	var b workerproto.ToolRequestBody
-	if err := workerproto.DecodeBody(f, &b); err != nil {
-		m.fail(err)
-		return false
-	}
-	if !m.newRequest(f.Seq, b.RequestID) {
-		return false
-	}
-	_ = m.send(workerproto.TypeToolResult, &workerproto.ToolResultBody{
-		ReplyTo: f.Seq, RequestID: b.RequestID, CallID: b.CallID, TurnID: b.TurnID,
-		Result: workerproto.ToolResult{OK: false, Code: workerproto.CodeUnsupported, Summary: "受管工具尚未开放"},
-	})
 	return false
 }
 

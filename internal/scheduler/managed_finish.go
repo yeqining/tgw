@@ -30,6 +30,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/workerproto"
+	"tgw/internal/workertools"
 )
 
 // managedFacts 是裁决需要的全部事实。纯函数 judgeManaged 的输入。
@@ -63,6 +64,79 @@ type managedFacts struct {
 	// usage 是收尾时对账得到的事实（契约 9.7）。网关有记录没有预扣、或有关联不明的调用时是缺陷：
 	// 没有调度器停止原因的执行进核对（不能悄悄算成功）。
 	usage usageReconcile
+	// tools 是收尾时关于工具动作的事实（契约 10.10）：结果不明的写动作、未消解的写失败。
+	tools toolFacts
+}
+
+// toolFacts 是收尾裁决要的工具动作事实（契约第 10.10 节）。
+type toolFacts struct {
+	// unknownWrites：没有回执的写动作（进程在写与回执之间消失）。不能自动重做。
+	unknownWrites int
+	// unresolvedFailedWrites：失败后没有「同目标、同类」的写动作成功回执的写失败。
+	unresolvedFailedWrites int
+}
+
+// settleToolActionsTx 把这一轮里停在 running 的动作改成 unknown，并算出收尾裁决要的事实。
+// 用调用方的事务（tx 为 nil 时 store 自己开一个）：重启恢复时它已经在事务里，不能再开第二个。
+func (s *Scheduler) settleToolActionsTx(ctx context.Context, tx *sql.Tx, taskID int64, round int) (toolFacts, error) {
+	running, err := s.store.ListWorkerActionsTx(ctx, tx, taskID, round, model.ActionRunning)
+	if err != nil {
+		return toolFacts{}, err
+	}
+	for _, a := range running {
+		a.Status = model.ActionUnknown
+		a.ResultCode, a.ResultSummary = workertools.CodeIO, "进程结束前没有写回回执"
+		if err := s.store.SaveWorkerActionTx(ctx, tx, a); err != nil {
+			return toolFacts{}, err
+		}
+	}
+	all, err := s.store.ListWorkerActionsTx(ctx, tx, taskID, round, model.ActionConfirmed, model.ActionFailed, model.ActionUnknown)
+	if err != nil {
+		return toolFacts{}, err
+	}
+	return classifyActions(all), nil
+}
+
+// settleToolActions 是收尾（finishManaged）用的版本：查不到时按最保守的情况算（有结果不明的写入），
+// 不能因为查询失败就把它记成没有。
+func (s *Scheduler) settleToolActions(ctx context.Context, taskID int64, round int) toolFacts {
+	var out toolFacts
+	if err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = s.settleToolActionsTx(ctx, tx, taskID, round)
+		return err
+	}); err != nil {
+		slogErr("收尾时核对工具动作失败", "task", taskID, "err", err)
+		return toolFacts{unknownWrites: 1}
+	}
+	return out
+}
+
+// classifyActions 按登记顺序数出结果不明的写动作与未消解的写失败。T506 的消解规则只有一条：
+// 同一个目标、同一类变更（新建或修改）之后有成功的回执；完整的消解规则在 T506a。
+func classifyActions(all []*model.WorkerAction) toolFacts {
+	var out toolFacts
+	for i, a := range all {
+		if !a.WriteAction() {
+			continue
+		}
+		switch a.Status {
+		case model.ActionUnknown:
+			out.unknownWrites++
+		case model.ActionFailed:
+			resolved := false
+			for _, later := range all[i+1:] {
+				if later.Status == model.ActionConfirmed && later.Change == a.Change && strings.EqualFold(later.Target, a.Target) {
+					resolved = true
+					break
+				}
+			}
+			if !resolved {
+				out.unresolvedFailedWrites++
+			}
+		}
+	}
+	return out
 }
 
 // managedVerdict 是裁决结果：任务怎么迁、worker_* 怎么收尾。
@@ -158,6 +232,9 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 			// 停止原因决定任务怎么迁移；对账异常写进这一代的说明里，事件与运行记录如实记下。
 			v.detail += "；对账异常：" + f.usage.defectText()
 		}
+		if f.tools.unknownWrites > 0 {
+			v.detail += fmt.Sprintf("；有 %d 个写入结果不明", f.tools.unknownWrites)
+		}
 		return v
 	}
 
@@ -166,6 +243,10 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 	// 先核对，不能算成功（契约 9.7）；额度判定等其余分支也不越过它。
 	if f.usage.defect() {
 		return reconcile(f.usage.defectText())
+	}
+	if f.tools.unknownWrites > 0 {
+		// 写后没有回执：不记成功、不自动重做，先核对（契约第 4 节第 4 条、10.10）。
+		return reconcile(fmt.Sprintf("有 %d 个写入结果不明：写动作没有回执，不能自动重做", f.tools.unknownWrites))
 	}
 	if f.incompat != "" {
 		return reconcile("宿主与发行清单不符：" + f.incompat)
@@ -204,6 +285,10 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 		if f.exitCode == nil || *f.exitCode != 0 {
 			// 收不到可信的正常退出记录不补成功（契约第 2 节）
 			return reconcile("终帧报告完成，但没有可信的正常退出记录（" + exitText(f.exitCode) + "）")
+		}
+		if f.tools.unresolvedFailedWrites > 0 {
+			// 引擎报告完成，但有写动作失败后没有同一目标的成功回执：不记成功（FR-514；契约 10.10）。
+			return reconcile(fmt.Sprintf("有 %d 个未消解的写入失败：失败后没有同一目标的成功回执", f.tools.unresolvedFailedWrites))
 		}
 		return managedVerdict{
 			verdict:         verdict{EndReason: model.RunSuccess, Outcome: agent.Completed},
@@ -317,7 +402,7 @@ func failedDetail(end *workerproto.EndBody) string {
 }
 
 // facts 收齐这一代进程的事实。
-func (m *managedRun) facts(usage usageReconcile) managedFacts {
+func (m *managedRun) facts(usage usageReconcile, tools toolFacts) managedFacts {
 	kinds := make(map[string]int, len(m.interactions))
 	for _, ix := range m.interactions {
 		kinds[ix.Kind]++
@@ -327,6 +412,7 @@ func (m *managedRun) facts(usage usageReconcile) managedFacts {
 		end: m.end, exitCode: m.exitCode, protoErr: m.protoErr, timedOut: m.timedOut, incompat: m.incompatible,
 		kinds: kinds, pendingKnown: m.pendingKnown, graceExpired: m.graceExpired,
 		budgetDenied: m.lastDenial == denyBudget, reservesDenied: m.reservesDenied, usage: usage,
+		tools: tools,
 	}
 }
 
@@ -363,7 +449,7 @@ func (s *Scheduler) finishManaged(rt *runningTask) {
 		}
 		usage = s.reconcileUsage(ctx, rt.run.RunID, keyID, wr.StartedAt, to, calls)
 	}
-	v := judgeManaged(m.facts(usage), calls)
+	v := judgeManaged(m.facts(usage, s.settleToolActions(ctx, rt.task.ID, m.round)), calls)
 	gen := m.generation
 	st := &managedSettle{
 		round: m.round, generation: gen, scopeID: m.scopeID, sessionID: m.sessionID, cursor: m.cursor,
