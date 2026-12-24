@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -35,6 +36,9 @@ type submitReq struct {
 	Title             string                `json:"title"`
 	ProjectID         *int64                `json:"projectId"`
 	AttachmentIDs     []int64               `json:"attachmentIds"`
+	// Execution 与 PolicyDigest 是受管任务（OpenWorker）的执行策略与预览拿到的摘要（006 契约 10.7、10.12）。
+	Execution    *model.ExecutionPolicy `json:"execution"`
+	PolicyDigest string                 `json:"policyDigest"`
 }
 
 // createTask 处理 POST /api/tasks：校验 → 组装完整提示词 → 递交调度器 → 202。
@@ -73,6 +77,7 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	task, err := a.SubmitTask(ctx, store.TaskInput{
 		Acceptance: req.Acceptance, RequireAcceptance: req.RequireAcceptance, Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
 		UserPrompt: prompt, NoSpec: req.NoSpec, ProjectID: projID,
+		Execution: req.Execution, PolicyDigest: req.PolicyDigest,
 	}, req.SpecPath)
 	if err != nil {
 		fail(w, err)
@@ -85,6 +90,64 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 		a.NotifyProjects()
 	}
 	writeJSON(w, http.StatusAccepted, a.taskView(ctx, task))
+}
+
+// previewTask 处理 POST /api/tasks/preview（006 契约 10.12）：只读解析与 POST /api/tasks 相同的请求体，
+// 回显解析后的 agent、执行策略、默认预算、策略摘要与提示。不写任何东西——这里调用的 PrepareSubmit 只读库。
+func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
+	req, ok := decode[submitReq](w, r)
+	if !ok {
+		return
+	}
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	ctx := r.Context()
+	var projID *int64
+	if req.ProjectID != nil && *req.ProjectID > 0 {
+		projID = req.ProjectID
+	}
+	in := store.TaskInput{
+		Acceptance: req.Acceptance, RequireAcceptance: req.RequireAcceptance, Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
+		UserPrompt: req.Prompt, NoSpec: req.NoSpec, ProjectID: projID, Execution: req.Execution,
+	}
+	if strings.TrimSpace(req.SpecPath) != "" {
+		p := req.SpecPath
+		in.SpecPath = &p
+	}
+	prepared, err := a.Scheduler.PrepareSubmit(ctx, in)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	agentID := int64(0)
+	if prepared.AgentID != nil {
+		agentID = *prepared.AgentID
+	}
+	out := map[string]any{
+		"agentId": agentID, "source": "api",
+		"execution": nil, "budget": map[string]any{"model": 32, "tool": 64, "debug": 3},
+		"policyDigest": "", "warnings": []string{},
+	}
+	if prepared.Execution != nil {
+		p := *prepared.Execution
+		text, digest := p.CanonicalJSON()
+		out["execution"] = json.RawMessage(text)
+		out["policyDigest"] = digest
+		warnings := []string{}
+		if len(p.CreateRoots) == 0 {
+			warnings = append(warnings, "未预授权新建：每次写入都要等人批准")
+		}
+		if len(p.ModifyRoots) == 0 {
+			warnings = append(warnings, "未预授权修改：每次写入都要等人批准")
+		}
+		if len(p.WriteRoots) == 0 {
+			warnings = append(warnings, "可写范围为空：任何写入都会被拒绝")
+		}
+		out["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // SubmitTask 走「校验 → 递交」两步。specPath 非空时交给校验去解析（相对路径按工作目录）。
@@ -181,7 +244,11 @@ func taskErr(err error) error {
 	var se *scheduler.SubmitError
 	switch {
 	case errors.As(err, &se):
-		return &codedErr{status: http.StatusUnprocessableEntity, code: se.Code, msg: se.Message, extra: se.Extra}
+		status := se.Status
+		if status == 0 {
+			status = http.StatusUnprocessableEntity
+		}
+		return &codedErr{status: status, code: se.Code, msg: se.Message, extra: se.Extra}
 	case errors.Is(err, scheduler.ErrNotFound):
 		return coded(http.StatusNotFound, "not_found", "任务不存在")
 	case errors.Is(err, scheduler.ErrInvalidState):
