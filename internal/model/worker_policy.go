@@ -122,8 +122,14 @@ type WorkerInteraction struct {
 	Delivered        bool
 	Consumed         bool
 	ExpireReason     string
-	CreatedAt        int64
-	UpdatedAt        int64
+	// Question 与 Options 是提问待办的脱敏问题与选项（JSON 数组文本，迁移 016）；Answer 是答复正文的明文，
+	// 只在落库前与投递时短暂存在，库里只有加密的 AnswerEnc（契约 12.4）。
+	Question  string
+	Options   string
+	Answer    string
+	AnswerEnc string
+	CreatedAt int64
+	UpdatedAt int64
 }
 
 // WorkerAction 是一个工具调用键的意图与回执（worker_actions）。
@@ -153,6 +159,8 @@ type WorkerAction struct {
 	Diff            string
 	// ResolvedBy 是消解这条失败回执的后续成功动作（`session/turn/call`）；空串未消解（契约 11.4）。
 	ResolvedBy string
+	// Reconciled 是使用者核对（reconcile）的结论：`keep` 或 `replan`，空串未核对（契约 12.7）。
+	Reconciled string
 	CreatedAt  int64
 	UpdatedAt  int64
 }

@@ -48,7 +48,10 @@ func TestMigration014WorkerTools(t *testing.T) {
 		"ALTER TABLE worker_bindings DROP COLUMN policy_digest",
 		"ALTER TABLE worker_bindings DROP COLUMN policy",
 		"ALTER TABLE worker_bindings DROP COLUMN debug_checks",
+		"ALTER TABLE worker_bindings DROP COLUMN replan_goal",
+		"ALTER TABLE worker_tasks DROP COLUMN version",
 		"ALTER TABLE task_acceptance DROP COLUMN locks",
+		"DELETE FROM schema_migrations WHERE version = '016_worker_decisions'",
 		"DELETE FROM schema_migrations WHERE version = '015_worker_debug_checks'",
 		"DELETE FROM schema_migrations WHERE version = '014_worker_tools'",
 	} {
@@ -326,8 +329,15 @@ func TestMigration015WorkerDebugChecks(t *testing.T) {
 	// ---- 还原成 014 的结构 ----
 	for _, stmt := range []string{
 		"ALTER TABLE worker_bindings DROP COLUMN debug_checks",
+		"ALTER TABLE worker_bindings DROP COLUMN replan_goal",
+		"ALTER TABLE worker_tasks DROP COLUMN version",
+		"ALTER TABLE worker_interactions DROP COLUMN question",
+		"ALTER TABLE worker_interactions DROP COLUMN options",
+		"ALTER TABLE worker_interactions DROP COLUMN answer_enc",
+		"ALTER TABLE worker_actions DROP COLUMN reconciled",
 		"ALTER TABLE worker_actions DROP COLUMN resolved_by",
 		"ALTER TABLE task_acceptance DROP COLUMN locks",
+		"DELETE FROM schema_migrations WHERE version = '016_worker_decisions'",
 		"DELETE FROM schema_migrations WHERE version = '015_worker_debug_checks'",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

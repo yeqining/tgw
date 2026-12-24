@@ -123,7 +123,10 @@ func TestMigration012WorkerBudget(t *testing.T) {
 		"ALTER TABLE worker_bindings DROP COLUMN policy_digest",
 		"ALTER TABLE worker_bindings DROP COLUMN policy",
 		"ALTER TABLE worker_bindings DROP COLUMN debug_checks",
+		"ALTER TABLE worker_bindings DROP COLUMN replan_goal",
+		"ALTER TABLE worker_tasks DROP COLUMN version",
 		"ALTER TABLE task_acceptance DROP COLUMN locks",
+		"DELETE FROM schema_migrations WHERE version = '016_worker_decisions'",
 		"DELETE FROM schema_migrations WHERE version = '015_worker_debug_checks'",
 		"DELETE FROM schema_migrations WHERE version = '014_worker_tools'",
 		"DELETE FROM schema_migrations WHERE version = '013_worker_usage'",
@@ -204,7 +207,12 @@ func TestMigration012WorkerBudget(t *testing.T) {
 			SubmissionID: "sub-" + strconv.FormatInt(task.ID, 10), TaskID: task.ID, ExecutionRound: 1, State: model.SubmissionSubmitted}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.AppendWorkerEventTx(ctx, nil, &model.WorkerEvent{TaskID: task.ID, Kind: model.WorkerEventSession, Summary: "新会话已建立"}); err != nil {
+		// 016 给 worker_tasks 加了 version 列：追加事件的 Go 函数要读 worker_tasks，在这里也用不了，事件用 SQL 写。
+		if _, err := db.ExecContext(ctx, `INSERT INTO worker_events (task_id, seq, execution_round, run_id, at, kind, summary, refs, source_cursor)
+			VALUES (?, 1, 1, NULL, ?, ?, '新会话已建立', '', NULL)`, task.ID, now, model.WorkerEventSession); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE worker_tasks SET last_seq = 1 WHERE task_id = ?`, task.ID); err != nil {
 			t.Fatal(err)
 		}
 		old = append(old, legacy{taskID: task.ID, runID: run.RunID})

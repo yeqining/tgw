@@ -41,17 +41,17 @@ var workerEventKindOK = map[string]bool{
 func ensureWorkerTaskTx(ctx context.Context, tx *sql.Tx, taskID, now int64) (*model.WorkerTask, error) {
 	wt := &model.WorkerTask{}
 	err := tx.QueryRowContext(ctx,
-		`SELECT task_id, execution_round, next_generation, last_seq, min_after, pending, created_at, updated_at
+		`SELECT task_id, execution_round, next_generation, last_seq, min_after, pending, version, created_at, updated_at
 		   FROM worker_tasks WHERE task_id = ?`, taskID).
-		Scan(&wt.TaskID, &wt.ExecutionRound, &wt.NextGeneration, &wt.LastSeq, &wt.MinAfter, &wt.Pending, &wt.CreatedAt, &wt.UpdatedAt)
+		Scan(&wt.TaskID, &wt.ExecutionRound, &wt.NextGeneration, &wt.LastSeq, &wt.MinAfter, &wt.Pending, &wt.Version, &wt.CreatedAt, &wt.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		_, err = tx.ExecContext(ctx,
-			`INSERT INTO worker_tasks (task_id, execution_round, next_generation, last_seq, min_after, pending, created_at, updated_at)
-			 VALUES (?, 1, 1, 0, 0, 0, ?, ?)`, taskID, now, now)
+			`INSERT INTO worker_tasks (task_id, execution_round, next_generation, last_seq, min_after, pending, version, created_at, updated_at)
+			 VALUES (?, 1, 1, 0, 0, 0, 1, ?, ?)`, taskID, now, now)
 		if err != nil {
 			return nil, err
 		}
-		wt = &model.WorkerTask{TaskID: taskID, ExecutionRound: 1, NextGeneration: 1, CreatedAt: now, UpdatedAt: now}
+		wt = &model.WorkerTask{TaskID: taskID, ExecutionRound: 1, NextGeneration: 1, Version: 1, CreatedAt: now, UpdatedAt: now}
 		return wt, nil
 	}
 	if err != nil {
@@ -64,9 +64,9 @@ func ensureWorkerTaskTx(ctx context.Context, tx *sql.Tx, taskID, now int64) (*mo
 func (s *Store) GetWorkerTaskTx(ctx context.Context, tx *sql.Tx, taskID int64) (*model.WorkerTask, error) {
 	wt := &model.WorkerTask{}
 	err := s.queryer(tx).QueryRowContext(ctx,
-		`SELECT task_id, execution_round, next_generation, last_seq, min_after, pending, created_at, updated_at
+		`SELECT task_id, execution_round, next_generation, last_seq, min_after, pending, version, created_at, updated_at
 		   FROM worker_tasks WHERE task_id = ?`, taskID).
-		Scan(&wt.TaskID, &wt.ExecutionRound, &wt.NextGeneration, &wt.LastSeq, &wt.MinAfter, &wt.Pending, &wt.CreatedAt, &wt.UpdatedAt)
+		Scan(&wt.TaskID, &wt.ExecutionRound, &wt.NextGeneration, &wt.LastSeq, &wt.MinAfter, &wt.Pending, &wt.Version, &wt.CreatedAt, &wt.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -110,7 +110,7 @@ const workerBindingColumns = `task_id, execution_round, agent_id, project_id, sc
 	waiting_generation, COALESCE(wait_reason, ''), has_session, base_url,
 	budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms, attempt,
 	input_tokens, output_tokens, usage_unverified,
-	policy, policy_digest, policy_version, work_root, root_identity, baseline, baseline_at, debug_checks,
+	policy, policy_digest, policy_version, work_root, root_identity, baseline, baseline_at, debug_checks, replan_goal,
 	created_at, updated_at`
 
 func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
@@ -122,7 +122,7 @@ func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
 		&b.BudgetVersion, &b.ActiveMs, &b.Attempt,
 		&b.InputTokens, &b.OutputTokens, &b.UsageUnverified,
 		&b.Policy, &b.PolicyDigest, &b.PolicyVersion, &b.WorkRoot, &b.RootIdentity, &b.Baseline, &b.BaselineAt,
-		&b.DebugChecks, &b.CreatedAt, &b.UpdatedAt); err != nil {
+		&b.DebugChecks, &b.ReplanGoal, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return err
 	}
 	if waitGen.Valid {

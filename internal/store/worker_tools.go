@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
 
+	"tgw/internal/crypto"
 	"tgw/internal/model"
 )
 
@@ -82,14 +84,14 @@ func (s *Store) SetWorkerBaselineTx(ctx context.Context, tx *sql.Tx, taskID int6
 
 const workerInteractionColumns = `task_id, execution_round, interaction_id, sdk_interaction_id, session_id, turn_id, run_id,
 	kind, tool, args_digest, policy_version, root_identity, target, before_digest, after_digest, preview,
-	decision, authorization_id, decision_at, delivered, consumed, expire_reason, created_at, updated_at`
+	decision, authorization_id, decision_at, delivered, consumed, expire_reason, question, options, answer_enc, created_at, updated_at`
 
 func scanWorkerInteraction(r rowScanner, in *model.WorkerInteraction) error {
 	var delivered, consumed int
 	if err := r.Scan(&in.TaskID, &in.ExecutionRound, &in.InteractionID, &in.SDKInteractionID, &in.SessionID, &in.TurnID,
 		&in.RunID, &in.Kind, &in.Tool, &in.ArgsDigest, &in.PolicyVersion, &in.RootIdentity, &in.Target,
 		&in.BeforeDigest, &in.AfterDigest, &in.Preview, &in.Decision, &in.AuthorizationID, &in.DecisionAt,
-		&delivered, &consumed, &in.ExpireReason, &in.CreatedAt, &in.UpdatedAt); err != nil {
+		&delivered, &consumed, &in.ExpireReason, &in.Question, &in.Options, &in.AnswerEnc, &in.CreatedAt, &in.UpdatedAt); err != nil {
 		return err
 	}
 	in.Delivered, in.Consumed = delivered == 1, consumed == 1
@@ -107,17 +109,22 @@ func (s *Store) NextWorkerInteractionIDTx(ctx context.Context, tx *sql.Tx, taskI
 }
 
 // InsertWorkerInteractionTx 写入一条待办。同一个待办号或同一个 SDK 交互号（同一轮）已有记录时
-// 返回 ErrConflict——重复的 interaction 帧由调用方按重放处理，不走这里。
+// 返回 ErrConflict——重复的 interaction 帧由调用方按重放处理，不走这里。答复正文（in.Answer）加密后落库。
 func (s *Store) InsertWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *model.WorkerInteraction) error {
 	now := s.Now()
 	in.CreatedAt, in.UpdatedAt = now, now
-	_, err := s.queryer(tx).ExecContext(ctx,
+	enc, err := s.sealAnswer(in.TaskID, in.Answer)
+	if err != nil {
+		return err
+	}
+	in.AnswerEnc = enc
+	_, err = s.queryer(tx).ExecContext(ctx,
 		`INSERT INTO worker_interactions (`+workerInteractionColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.TaskID, in.ExecutionRound, in.InteractionID, in.SDKInteractionID, in.SessionID, in.TurnID, in.RunID,
 		in.Kind, in.Tool, in.ArgsDigest, in.PolicyVersion, in.RootIdentity, in.Target, in.BeforeDigest,
 		in.AfterDigest, in.Preview, in.Decision, in.AuthorizationID, in.DecisionAt, in.Delivered, in.Consumed,
-		in.ExpireReason, in.CreatedAt, in.UpdatedAt)
+		in.ExpireReason, in.Question, in.Options, in.AnswerEnc, in.CreatedAt, in.UpdatedAt)
 	return mapErr(err)
 }
 
@@ -145,14 +152,25 @@ func (s *Store) GetWorkerInteractionBySDKTx(ctx context.Context, tx *sql.Tx, tas
 	return in, err
 }
 
-// SaveWorkerInteractionTx 写回一条待办的决定与投递状态（行必须已存在）。只更新决定相关的列；
-// 待办的对象（工具、参数摘要、目标）写入之后不改。
+// SaveWorkerInteractionTx 写回一条待办的决定、投递状态与刷新后的预览（行必须已存在）。工具、参数摘要、
+// 目标与 SDK 交互号写入之后不改；写前/写后摘要、预览、问题与选项在引擎重发同一条中断时按重新核权的结果刷新
+// （契约 12.3）。答复正文：in.Answer 非空时加密写入，Answer 与 AnswerEnc 都为空串时清除。
 func (s *Store) SaveWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *model.WorkerInteraction) error {
+	enc := in.AnswerEnc
+	if in.Answer != "" {
+		var err error
+		if enc, err = s.sealAnswer(in.TaskID, in.Answer); err != nil {
+			return err
+		}
+	}
+	in.AnswerEnc = enc
 	res, err := s.queryer(tx).ExecContext(ctx,
 		`UPDATE worker_interactions SET decision = ?, authorization_id = ?, decision_at = ?, delivered = ?, consumed = ?,
-		        expire_reason = ?, updated_at = ?
+		        expire_reason = ?, before_digest = ?, after_digest = ?, preview = ?, question = ?, options = ?, answer_enc = ?,
+		        updated_at = ?
 		  WHERE task_id = ? AND execution_round = ? AND interaction_id = ?`,
-		in.Decision, in.AuthorizationID, in.DecisionAt, in.Delivered, in.Consumed, in.ExpireReason, s.Now(),
+		in.Decision, in.AuthorizationID, in.DecisionAt, in.Delivered, in.Consumed, in.ExpireReason,
+		in.BeforeDigest, in.AfterDigest, in.Preview, in.Question, in.Options, in.AnswerEnc, s.Now(),
 		in.TaskID, in.ExecutionRound, in.InteractionID)
 	if err != nil {
 		return err
@@ -163,18 +181,86 @@ func (s *Store) SaveWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *mod
 	return nil
 }
 
+// ListWorkerInteractionsTx 按登记顺序列出任务本轮的待办；不给决定状态时全列。
+func (s *Store) ListWorkerInteractionsTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, decisions ...string) ([]*model.WorkerInteraction, error) {
+	q := `SELECT ` + workerInteractionColumns + ` FROM worker_interactions WHERE task_id = ? AND execution_round = ?`
+	args := []any{taskID, round}
+	if len(decisions) > 0 {
+		q += ` AND decision IN (` + strings.TrimSuffix(strings.Repeat("?,", len(decisions)), ",") + `)`
+		for _, d := range decisions {
+			args = append(args, d)
+		}
+	}
+	q += ` ORDER BY created_at, rowid`
+	rows, err := s.queryer(tx).QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*model.WorkerInteraction{}
+	for rows.Next() {
+		in := &model.WorkerInteraction{}
+		if err := scanWorkerInteraction(rows, in); err != nil {
+			return nil, err
+		}
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
+// sealAnswer 加密答复正文（契约 12.4）：随机数与密文各自 base64，用点连接；空串原样返回。
+func (s *Store) sealAnswer(taskID int64, answer string) (string, error) {
+	if answer == "" {
+		return "", nil
+	}
+	ct, nonce, err := crypto.Seal(s.key, answerAAD(taskID), []byte(answer))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(nonce) + "." + base64.StdEncoding.EncodeToString(ct), nil
+}
+
+// OpenWorkerAnswer 解密一条待办的答复正文（库里存的是 sealAnswer 的输出）。
+func (s *Store) OpenWorkerAnswer(taskID int64, enc string) (string, error) {
+	if enc == "" {
+		return "", nil
+	}
+	nonceText, ctText, ok := strings.Cut(enc, ".")
+	if !ok {
+		return "", errors.New("答复正文不是预期的格式")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(nonceText)
+	if err != nil {
+		return "", err
+	}
+	ct, err := base64.StdEncoding.DecodeString(ctText)
+	if err != nil {
+		return "", err
+	}
+	plain, err := crypto.Open(s.key, answerAAD(taskID), ct, nonce)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+func answerAAD(taskID int64) []byte {
+	return []byte(fmt.Sprintf("worker-interaction-answer:%d", taskID))
+}
+
 // ---- 动作 ----
 
-// resolved_by 由迁移 015 加入（T506a）：消解这条失败回执的后续成功动作，空串未消解。
+// resolved_by 由迁移 015 加入（T506a）：消解这条失败回执的后续成功动作，空串未消解；
+// reconciled 由迁移 016 加入（T507）：使用者核对的结论（” / keep / replan）。
 const workerActionColumns = `task_id, execution_round, scope_id, session_id, turn_id, call_id, interaction_id, authorization_id,
 	run_id, generation, tool, args_digest, policy_version, target, change, status,
-	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, resolved_by, created_at, updated_at`
+	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, resolved_by, reconciled, created_at, updated_at`
 
 func scanWorkerAction(r rowScanner, a *model.WorkerAction) error {
 	return r.Scan(&a.TaskID, &a.ExecutionRound, &a.ScopeID, &a.SessionID, &a.TurnID, &a.CallID, &a.InteractionID,
 		&a.AuthorizationID, &a.RunID, &a.Generation, &a.Tool, &a.ArgsDigest, &a.PolicyVersion, &a.Target,
 		&a.Change, &a.Status, &a.BeforeIdentity, &a.BeforeDigest, &a.ExpectedDigest, &a.AfterDigest,
-		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.ResolvedBy, &a.CreatedAt, &a.UpdatedAt)
+		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.ResolvedBy, &a.Reconciled, &a.CreatedAt, &a.UpdatedAt)
 }
 
 // ActionKey 是工具调用的业务键（契约 10.5）：scope、会话、回合与调用号。
@@ -189,11 +275,11 @@ func (s *Store) InsertWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.W
 	a.CreatedAt, a.UpdatedAt = now, now
 	_, err := s.queryer(tx).ExecContext(ctx,
 		`INSERT INTO worker_actions (`+workerActionColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID, a.InteractionID, a.AuthorizationID,
 		a.RunID, a.Generation, a.Tool, a.ArgsDigest, a.PolicyVersion, a.Target, a.Change, a.Status,
 		a.BeforeIdentity, a.BeforeDigest, a.ExpectedDigest, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff,
-		a.ResolvedBy, a.CreatedAt, a.UpdatedAt)
+		a.ResolvedBy, a.Reconciled, a.CreatedAt, a.UpdatedAt)
 	return mapErr(err)
 }
 
@@ -213,9 +299,10 @@ func (s *Store) GetWorkerActionTx(ctx context.Context, tx *sql.Tx, taskID int64,
 // SaveWorkerActionTx 写回动作的状态与结果（行必须已存在）：状态、实际写后摘要、结果码与说明、脱敏差异。
 func (s *Store) SaveWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.WorkerAction) error {
 	res, err := s.queryer(tx).ExecContext(ctx,
-		`UPDATE worker_actions SET status = ?, after_digest = ?, result_code = ?, result_summary = ?, diff = ?, resolved_by = ?, updated_at = ?
+		`UPDATE worker_actions SET status = ?, after_digest = ?, result_code = ?, result_summary = ?, diff = ?, resolved_by = ?,
+		        reconciled = ?, updated_at = ?
 		  WHERE task_id = ? AND execution_round = ? AND scope_id = ? AND session_id = ? AND turn_id = ? AND call_id = ?`,
-		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, a.ResolvedBy, s.Now(),
+		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, a.ResolvedBy, a.Reconciled, s.Now(),
 		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID)
 	if err != nil {
 		return err

@@ -40,6 +40,7 @@ func TestMigration004UpgradesFromV01(t *testing.T) {
 		"DROP TABLE worker_bindings",
 		"DROP TABLE worker_tasks",
 		"ALTER TABLE task_acceptance DROP COLUMN locks",
+		"DELETE FROM schema_migrations WHERE version = '016_worker_decisions'",
 		"DELETE FROM schema_migrations WHERE version = '015_worker_debug_checks'",
 		"DELETE FROM schema_migrations WHERE version = '014_worker_tools'",
 		"DELETE FROM schema_migrations WHERE version = '013_worker_usage'",

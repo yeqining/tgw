@@ -90,8 +90,10 @@ type WorkerTask struct {
 	LastSeq        int64
 	MinAfter       int64
 	Pending        bool
-	CreatedAt      int64
-	UpdatedAt      int64
+	// Version 是任务级决定版本（迁移 016，契约 12.1）：只在策略、待办或可用动作变化时加 1。
+	Version   int
+	CreatedAt int64
+	UpdatedAt int64
 }
 
 // WorkerBinding 是每次执行轮次一行的绑定（worker_bindings）。
@@ -137,8 +139,10 @@ type WorkerBinding struct {
 	BaselineAt    int64
 	// DebugChecks 是受理时冻结的调试清单（规范 JSON 文本，契约 11.2）；空串表示没有调试授权。
 	DebugChecks string
-	CreatedAt   int64
-	UpdatedAt   int64
+	// ReplanGoal 是核对时使用者写的剩余目标（契约 12.7）；下一次启动取走后清空。
+	ReplanGoal string
+	CreatedAt  int64
+	UpdatedAt  int64
 }
 
 // BudgetVec 是预算的三元组（模型、工具、调试）。
