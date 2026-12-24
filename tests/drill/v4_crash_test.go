@@ -83,6 +83,7 @@ func (w *managedWorld) checkCrashSettlement(t *testing.T, id int64, paused, succ
 		want = "reviewing"
 	}
 	a := w.waitAcceptance(t, id, want)
+	w.checkReviewMemory(t, id, false)
 	if a.Round != 1 || a.Version != int64(1+2*success) || success == 0 && (a.Digest != "" || a.RunID != "") || success == 1 && (a.Digest == "" || a.RunID == "" || a.ExecutionRound != 1 || a.DeliverySource != "engine") {
 		t.Fatalf("重启后的验收状态不符 %+v", a)
 	}

@@ -56,10 +56,17 @@ func (m *managedRun) openToolRoot(s *Scheduler, rt *runningTask) (*workertools.E
 
 // baselineFile 是冻结基线里的一项必交文件。
 type baselineFile struct {
-	Path    string `json:"path"`
-	Change  string `json:"change"`
-	Existed bool   `json:"existed"`
-	Digest  string `json:"digest"`
+	FromAcceptanceRound int    `json:"fromAcceptanceRound,omitempty"`
+	FromSource          string `json:"fromSource,omitempty"`
+	Path                string `json:"path"`
+	Change              string `json:"change"`
+	Existed             bool   `json:"existed"`
+	Digest              string `json:"digest"`
+}
+
+type managedBaseline struct {
+	RootIdentity string         `json:"rootIdentity"`
+	Files        []baselineFile `json:"files"`
 }
 
 // freezeBaseline 在首次取得执行位、启动任何进程之前冻结必交物基线与工作根身份（契约 10.7）。
@@ -83,7 +90,7 @@ func (s *Scheduler) freezeBaseline(t *model.Task, b *model.WorkerBinding) error 
 		files = append(files, baselineFile{Path: rf.Path, Change: rf.Change, Existed: existed, Digest: digest})
 	}
 	identity := eng.Identity()
-	payload, _ := json.Marshal(map[string]any{"rootIdentity": identity, "files": files})
+	payload, _ := json.Marshal(managedBaseline{RootIdentity: identity, Files: files})
 	ctx := s.ctx()
 	if err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if err := s.store.SetWorkerBaselineTx(ctx, tx, t.ID, b.ExecutionRound, identity, string(payload), s.clock.Now()); err != nil {

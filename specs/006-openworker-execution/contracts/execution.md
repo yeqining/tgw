@@ -105,7 +105,7 @@
 
 - `POST /api/tasks` 和草稿新增可选 `execution`，含 `readRoots`、`writeRoots`、`createRoots`、`modifyRoots`、`requiredFiles`、`debugCheckIds`。目录项均为相对工作根的路径数组。读写边界缺省为工作根内的合规文件，显式空数组关闭对应能力。`createRoots` 和 `modifyRoots` 只表示写边界内免逐次批准的子目录，缺省均为空。边界之外硬拒绝。`requiredFiles` 为 `{path,change}` 数组，`change` 取 `create / modify / either`，CLI 默认 `either`。`debugCheckIds` 是提交时逐项勾选的可信检查预设，缺省为空数组，表示执行中不开放任何调试检查；列表里的预设是这项任务在执行期可被模型调用的完整白名单，执行中不为此暂停，未列入的预设一律不可用。规范任务由后端进一步收窄。引用越界、非法预设、未授权附件返回 422。项目默认值解析后回显实际策略，批量调度失败不得留下部分授权。
 - 调试预设及其可变输入见 [004](../../004-task-acceptance/contracts/dashboard-api.md)。`writeRoots` 必须覆盖所有免批子目录，免批列表禁止根目录。必交路径唯一且可读可写。规范生成及修订后端固定写根和三份交付物，关闭调试。P2 资料工具以 `attachmentIds` 逐项授权，知识库开关 `execution.allowKnowledge` 缺省 false。自由任务或能力未启用时明确请求这些资料返回 422。
-- `POST /api/tasks/{id}/execution/restrict` 接收 `{round,version,requestId,execution}`。只能收紧当前策略，缺省字段保持，禁止修改必交物。已有访问按原策略、当前配置和收紧结果取交集。立即使不再匹配的许可失效，停止越权的在途动作，旧会话含已撤权内容时禁止再发送该上下文，转待核对。`DELETE /api/tasks/{id}/execution/session` 接收 `{round,version,requestId,confirm:true}`，按[留存规则](../data-model.md)检查终态和共享引用。两者成功均返回 202 与最新快照，冲突 409，越权扩大或缺确认 422。
+- `POST /api/tasks/{id}/execution/restrict` 接收 `{round,version,requestId,execution}`。只能收紧当前策略，缺省字段保持，禁止修改必交物。已有访问按原策略、当前配置和收紧结果取交集。立即使不再匹配的许可失效，停止越权的在途动作，旧会话含已撤权内容时禁止再发送该上下文，转待核对。返工续用原会话时，收紧权限和核对能否保持会话均须回查同一作用域、会话的跨轮读取记录；写入归属与费用仍按本轮计算。`DELETE /api/tasks/{id}/execution/session` 接收 `{round,version,requestId,confirm:true}`，按[留存规则](../data-model.md)检查终态和共享引用。两者成功均返回 202 与最新快照，冲突 409，越权扩大或缺确认 422。
 
 ### 详情与待办
 
@@ -541,7 +541,7 @@ plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `p
 - `policyDigest = "sha256:" + hex(sha256(规范 JSON 的 UTF-8 字节))`，规范 JSON 是上列键按固定顺序、无多余空白、数组已排序去重。
 - 提交校验（422）：目录项必须过 10.9 的分段规则且不是排除项；`createRoots / modifyRoots` 的每一项必须是工作根的真子目录（不能是 `.`）且被 `writeRoots` 覆盖；`requiredFiles` 的 `path` 唯一、是可写路径（在 `writeRoots ∩ readRoots` 内）、不在 [004 排除项](../../../internal/acceptance/snapshot.go) 里，`change` 取三个值之一；`debugCheckIds` 在 T506 只接受空数组。非受管 agent 带 `execution` 返回 422 `execution_not_supported`。
 - 提交事务（`CreateTask`）里写 `worker_bindings` 的第 1 轮行并冻结策略；批量草稿同一事务，失败不留授权。`POST /api/tasks` 带非空 `createRoots / modifyRoots` 时必须回送 `policyDigest`（省略或过期 → 422 `policy_digest_required` / 409 `policy_digest_mismatch`）；只读与默认写入不需要摘要。
-- **基线**在首次取得执行位、启动任何进程之前冻结（`launchManaged`，第 1 代）：读工作根身份（卷序列号 + 文件索引，形如 `<vol>:<id>`，小写十六进制），对每个必交文件记 `{path, change, existed, digest}`（存在且是普通文本文件时记它的 SHA-256；存在但不是普通文件或不可读 → 冻结失败，不启动）。冻结失败的任务不启动进程，按失败记录「基线无法冻结：…」。`baseline_at` 写下后不再改写（返工的新轮是新绑定，重新冻结）。
+- **基线**在首次取得执行位、启动任何进程之前冻结（`launchManaged`，第 1 代）：读工作根身份（卷序列号 + 文件索引，形如 `<vol>:<id>`，小写十六进制），对每个必交文件记 `{path, change, existed, digest}`（存在且是普通文本文件时记它的 SHA-256；存在但不是普通文件或不可读 → 冻结失败，不启动）。冻结失败的任务不启动进程，按失败记录「基线无法冻结：…」。`baseline_at` 写下后不再改写。返工确认前核对最近一次验收摘要，冲突返回 409。新绑定用已登记的交付清单冻结基线，保留最初的 `change` 要求，另记 `fromAcceptanceRound` 和 `fromSource`。原先新建的文件按已有文件核对，只有修改权限或逐次审批可以授权修改。新轮首次启动前复核必交文件，漂移转待核对。
 - **工作根身份**：每次工具执行前重新打开工作根并比较身份；不同说明工作根被替换（或换成链接）→ 不回 `tool.result`，终止进程，转 `paused / reconcile`，事件写「工作根身份已变化」。身份读取失败同理。
 
 **`worker_interactions`**（主键 `(task_id, execution_round, interaction_id)`，`interaction_id` 是 TGW 的待办号 `in-<任务号>-<序号>`，与 SDK 号分开）：
@@ -730,7 +730,7 @@ T506 的三种决定里，`suspend` 之后任务停在已暂停、进程已退�
 
 - `summary` 是固定格式的脱敏说明。`diff` 是 10.8 的脱敏差异；差异不能安全展示时不带 `diff`，`actions` 里去掉 `approve_once`。
 - 已决但还没投递的待办不在 `pending[]` 里（它们不再等人）：事件里有「已批准（人工）…，待投递」。
-- `artifacts[]` 是必交物的清单：`{path, change, before, after, source, status}`——`before` 是基线（当时不存在记 `absent`），`after` 是此刻的摘要，`source` 取 `engine`（本轮有已确认的写回执）、`external`（与基线不同但没有本轮回执）或 `none`（与基线相同），首轮 `status` 取 `delivered`（满足首次交付的全部证据）、`missing`（始终不存在）、`unfulfilled`（可确定未满足要求，如空文件或没有实质修改）、`changed`（与基线或回执不符，或无法安全核实）。执行快照与成功收尾使用同一套判定，反映引擎写入证据；外部重交的独立清单和指纹见[004 验收快照](../../004-task-acceptance/contracts/dashboard-api.md)。待核对的风险优先于其他路径的普通缺交，已接受的停止和协议裁决仍按第 3 节执行。
+- `artifacts[]` 是必交物的清单：`{path, change, before, after, source, status}`——`before` 是基线（当时不存在记 `absent`），`after` 是此刻的摘要，`source` 取 `engine`（本轮有已确认的写回执）、`external`（与基线不同但没有本轮回执）或 `none`（与基线相同），首轮 `status` 取 `delivered`（满足首次交付的全部证据）、`missing`（始终不存在）、`unfulfilled`（可确定未满足要求，如空文件或没有实质修改）、`changed`（与基线或回执不符，或无法安全核实）。执行快照与成功收尾使用同一套判定，反映引擎写入证据；外部重交的独立清单和指纹见[004 验收快照](../../004-task-acceptance/contracts/dashboard-api.md)。返工时未改动的非空文件标 `source=carried`，`fromAcceptanceRound` 和 `fromSource` 指向紧邻的上一次已登记交付。至少一项实质修改后才能把沿用项视为交付。待核对的风险优先于其他路径的普通缺交，已接受的停止和协议裁决仍按第 3 节执行。
 - `worker_tasks.pending = 1` 标记「待我处理」：任务已暂停且有等待连接。
 
 ### 12.2 决定接口与只生效一次

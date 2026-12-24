@@ -313,6 +313,28 @@ func (s *Store) SaveWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.Wor
 	return nil
 }
 
+type WorkerSessionTarget struct{ Tool, Target string }
+
+// WorkerSessionTargets 仅投影同一会话内已确认的工具与目标，供跨轮撤权判定使用。
+func (s *Store) WorkerSessionTargets(ctx context.Context, b *model.WorkerBinding) ([]WorkerSessionTarget, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT tool,target FROM worker_actions
+ WHERE task_id=? AND scope_id=? AND session_id=? AND status=? ORDER BY target,tool`,
+		b.TaskID, b.ScopeID, b.SessionID, model.ActionConfirmed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkerSessionTarget
+	for rows.Next() {
+		var a WorkerSessionTarget
+		if err := rows.Scan(&a.Tool, &a.Target); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // ListWorkerActionsTx 列出这一轮里的动作（按登记顺序）。给出 statuses 时只要状态在其中的；不给时全列。
 func (s *Store) ListWorkerActionsTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, statuses ...string) ([]*model.WorkerAction, error) {
 	args := []any{taskID, round}

@@ -236,12 +236,45 @@ func (s *Store) GetWorkerRunTx(ctx context.Context, tx *sql.Tx, runID string) (*
 	return wr, err
 }
 
+// StartWorkerReworkTx 与验收历史、返工排队同事务。仅继承会话和权限，旧轮的尝试、用量、待办和提交号不带入新轮。
+func (s *Store) StartWorkerReworkTx(ctx context.Context, tx *sql.Tx, taskID int64, previous int, baseline string) error {
+	own, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	now := s.Now()
+	r, err := own.ExecContext(ctx, `UPDATE worker_tasks SET execution_round=execution_round+1,version=version+1,updated_at=?
+ WHERE task_id=? AND execution_round=? AND pending=0`, now, taskID, previous)
+	if err != nil {
+		return finish(err)
+	}
+	if n, _ := r.RowsAffected(); n != 1 {
+		return finish(ErrAcceptanceConflict)
+	}
+	r, err = own.ExecContext(ctx, `INSERT INTO worker_bindings
+ (task_id,execution_round,agent_id,project_id,scope_id,state_dir,session_id,cursor,has_session,base_url,
+ policy,policy_digest,policy_version,work_root,root_identity,debug_checks,baseline,baseline_at,created_at,updated_at)
+ SELECT task_id,execution_round+1,agent_id,project_id,scope_id,state_dir,session_id,cursor,has_session,base_url,
+ policy,policy_digest,policy_version,work_root,root_identity,debug_checks,?,?,?,?
+ FROM worker_bindings WHERE task_id=? AND execution_round=? AND baseline_at<>0 AND root_identity<>''`, baseline, now, now, now, taskID, previous)
+	if err != nil {
+		return finish(err)
+	}
+	if n, _ := r.RowsAffected(); n != 1 {
+		return finish(ErrAcceptanceConflict)
+	}
+	_, err = s.AppendWorkerEventTx(ctx, own, &model.WorkerEvent{TaskID: taskID, ExecutionRound: previous + 1, Kind: model.WorkerEventBaseline,
+		Summary: fmt.Sprintf("确认返工：执行轮次 %d，沿用上次登记的交付基线", previous+1)})
+	return finish(err)
+}
+
 // LatestWorkerRunTx 取任务当前轮次里最近的一代进程（没有返回 nil, nil）。
 func (s *Store) LatestWorkerRunTx(ctx context.Context, tx *sql.Tx, taskID int64) (*model.WorkerRun, error) {
 	q := s.queryer(tx)
 	wr := &model.WorkerRun{}
 	err := scanWorkerRun(q.QueryRowContext(ctx,
-		`SELECT `+workerRunColumns+` FROM worker_runs WHERE task_id = ? ORDER BY generation DESC LIMIT 1`, taskID), wr)
+		`SELECT `+workerRunColumns+` FROM worker_runs WHERE task_id = ? AND execution_round =
+ (SELECT execution_round FROM worker_tasks WHERE task_id=?) ORDER BY generation DESC LIMIT 1`, taskID, taskID), wr)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

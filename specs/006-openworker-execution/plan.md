@@ -86,6 +86,8 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 
 ## 4. 工具、文件和授权
 
+返工沿用 004 的决定判重、历史与排队事务，以及 [OpenWorker](../../third_party/openworker/manifest.json) 的会话续作。按[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)限定适配范围。原验收退回仅推进验收轮次，执行绑定、旧回执和预算仍在首轮。由调度器在同一事务内另建绑定、记录上次交付的文件基线并切换当前执行轮次，继续沿用原有启动、授权和预扣流程。
+
 首次交付沿用 `workertools.Engine.Baseline` 对受管文本、链接与排除路径的核验，按本轮已确认的写回执比对版本。核验通过后沿用 004 的 `BeginAcceptanceTx` 和检查副本，选型见[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)。
 
 审批预览和写入回执共用 `znkr.io/diff/textdiff` v1.1.4 的零上下文变更块，统计新增、删除的行数。纯创建和清空直接计行，避免展开整份差异。算法只接触内存里的文本，差异正文不写日志或数据库。见[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)。

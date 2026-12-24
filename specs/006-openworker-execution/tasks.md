@@ -50,6 +50,17 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
+### T509 · 返工与跨轮权限（2026-12-25，进行中）
+
+对应 FR-507、FR-514、FR-518，覆盖 SC-506、SC-507、SC-508、SC-511 的部分场景。基于 `2b6929a`，沿用 T507 的 Windows amd64 环境、Go 1.26.11、上游与补丁，已核对两个发行文件摘要一致。按[复用范围](../001-token-gateway/research/2026-12-24-reuse.md)沿用 004 的验收版本与排队事务、003 的记忆归档和受管宿主的会话续作。
+
+- [TestV4DrillManagedRework](../../tests/drill/v4_delivery_test.go) 修复前文件漂移仍返回 200，修复后返回 409。首交 A、K，外部改成 B、K，返工批准后改成 C、K。只授权新建时，修改必须等审批，批准前内容保持 B。执行轮次与验收轮次按 1/1、1/2、2/3 变化。K 沿用外部第 2 次交付，前两份验收摘要仍可查。返工请求重放没有多开轮次，三代为新建、续作和审批恢复，首轮模型与工具用量 3/2、第二轮 2/1。通过前没有任务记忆，重复确认后索引仅一条，归档用量与任务累计一致。
+- 同文件的 `TestV4DrillManagedReworkGuard` 验证返工没有实质变更时只自动重试一次，缺少新证据不启动验收。排队期间被替换的文件在启动前进入待核对，新轮宿主启动 0 次。`TestV4DrillManagedReworkRestrict` 暴露旧会话在第二轮收紧读取范围时漏查首轮读取记录。修复后只能重新规划，强行保留旧会话返回 422。
+- [TestWorkerReworkAtomicRound](../../internal/store/worker_rework_test.go) 注入后续保存失败，核对轮次、任务版本、绑定和事件序号一并回滚。成功后旧轮的尝试 3 和活动时间 4200 毫秒保留，新轮从尝试 1 和 0 毫秒开始，沿用会话和游标，旧提交号不再使用。
+- [TestV4DrillManagedDebugCheckRepairAndRetest](../../tests/drill/v4_managed_run_test.go) 调试修复复测通过，独立正式检查因模拟依赖未就绪以 5 退出。补齐工作目录外的依赖后仅重跑成功，人工退回再重跑仍只有一代宿主、5 次模型调用。[TestV4DrillManagedCrashWindows](../../tests/drill/v4_crash_test.go) 和 [TestV4DrillManagedPendingRestart](../../tests/drill/v4_pending_restart_test.go) 同步验证验收通过前没有归档。
+- 设置 `GOFLAGS="-p=1 -count=1"` 运行 `scripts/check.ps1 -WithDrill` 退出 0。调度器 134.098 秒、存储 29.194 秒、集成 187.791 秒、演练 1463.919 秒，看板 22 个文件 158 项。使用真实宿主和回环假上游，未启用付费上游，未作发布验收。
+- 续作先核对 003 的规范生成、修订、锁版与草稿分派，补三文件授权、依赖放行和规范回调证据。可用 `go test ./tests/drill -run '^TestV4DrillManagedRework$' -count=1 -v` 回归本轮。事件跨轮补读和清理仍待 T510 核实。
+
 ### T509 · 首次交付、外部重交与仅重跑（2026-12-25，进行中）
 
 对应 FR-507、FR-514、FR-518，覆盖 SC-506、SC-507 的部分场景。基于 `3d9f390`，环境、上游、补丁和两个发行文件摘要同 T507，未改 Rust。按[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)沿用受管工具的工作根与文本检查、004 的收尾事务、验收快照和检查副本，在已有指纹计算的同一份字节流上核实必交文件。
@@ -59,7 +70,7 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 - [TestV4DrillManagedDebugCheckRepairAndRetest](../../tests/drill/v4_managed_run_test.go) 调试失败、修复和复测之后独立执行双重验收。人工退回后替换内容，仅重跑返回 409。恢复原内容后同号重跑两次，验收版本只增加 2（检查中、待确认），宿主仍只启动 1 次，模型请求仍为 5 次。首次演练把预设定义版本与交付摘要混比，核对 004 后分别验证两者稳定，复跑通过。
 - 带人工验收方案重放 [TestV4DrillManagedCrashWindows](../../tests/drill/v4_crash_test.go) 的写前、写后、终帧和回收断点，每处重启两次，验收历史均只有提交时的 1 条。[TestV4DrillManagedPendingRestart](../../tests/drill/v4_pending_restart_test.go) 的审批待决和已决定未投递两处均只登记一次验收，历史 3 条，写入 1 次。
 - `scripts/check.ps1 -WithDrill` 首次并发执行退出 1，`TestSC009Latency`、`TestS2SwitchAndFailover`、`TestUS1SameUpstreamMultipleMembers` 失败。未修改代码或断言，三项串行定向复跑通过。设置 `GOFLAGS="-p=1 -count=1"` 重跑完整命令退出 0，调度器 170.720 秒，集成 174.991 秒，演练 1334.320 秒，看板 22 个文件 158 项。未启用付费上游。开发环境记录不替代发布验收。
-- 下一步用 `go test ./tests/drill -run '^TestV4DrillManagedRequiredDelivery$' -count=1 -v` 扩展重交后的返工用例，核实 2/3 轮次、修改授权、沿用文件与预算。规范生成及修订、锁版与草稿、依赖放行、独立正式检查失败、记忆与规范回调去重等尚未完成。
+- 后续返工、记忆和独立正式检查失败的验证见上方「返工与跨轮权限」。
 
 ### 2026-12-24 · T506、T507 差异统计复核
 

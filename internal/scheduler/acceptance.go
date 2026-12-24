@@ -128,7 +128,7 @@ func (s *Scheduler) Decide(ctx context.Context, id int64, action string, req mod
 	req.Reason = model.MaskKeyInText(strings.TrimSpace(req.Reason))
 	body, _ := json.Marshal(req)
 	d := decision{AcceptanceAction: req, action: action, hash: fmt.Sprintf("%x", sha256.Sum256(append(body, action...)))}
-	if action == "approve" || action == "review" || action == "rerun" || action == "redeliver" {
+	if action == "approve" || action == "review" || action == "rerun" || action == "redeliver" || action == "rework" {
 		if replay, err := s.store.AcceptanceReplay(ctx, id, req.RequestID, d.hash); err != nil {
 			return nil, err
 		} else if replay {
@@ -237,6 +237,9 @@ func (s *Scheduler) decide(id int64, d decision) (*model.Task, error) {
 			return nil, store.ErrAcceptanceConflict
 		}
 		if d.action == "rework" {
+			if a.ExecutionRound != 0 && (a.Digest == "" || a.Digest != d.digest) {
+				return nil, fmt.Errorf("%w，返工基线已变化，请核对并重新交付", store.ErrAcceptanceConflict)
+			}
 			a.Status = "pending"
 			for _, r := range a.Results {
 				if r.Status != "passed" {
@@ -287,7 +290,14 @@ func allPassed(a *model.Acceptance) bool {
 }
 func (s *Scheduler) persistDecision(t *model.Task, a *model.Acceptance, key, hash string) error {
 	ctx := context.Background()
-	err := s.store.InTx(ctx, func(tx *sql.Tx) error { return s.store.SaveAcceptanceTx(ctx, tx, t.ID, a, key, hash) })
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		if a.Status == "pending" && a.ExecutionRound != 0 {
+			if err := s.beginManagedReworkTx(ctx, tx, t.ID, a); err != nil {
+				return err
+			}
+		}
+		return s.store.SaveAcceptanceTx(ctx, tx, t.ID, a, key, hash)
+	})
 	if err != nil {
 		return err
 	}

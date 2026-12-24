@@ -258,7 +258,7 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 		budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms,
 		input_tokens, output_tokens, usage_unverified, COALESCE(policy_digest,''), policy_version,
 		COALESCE(root_identity,''), COALESCE(baseline,'')
-		FROM worker_bindings WHERE task_id = ?`, taskID).Scan(&sessionID, &waitGen, &waitReason,
+		FROM worker_bindings WHERE task_id = ? ORDER BY execution_round DESC LIMIT 1`, taskID).Scan(&sessionID, &waitGen, &waitReason,
 		&budM, &budT, &budD, &usedM, &usedT, &usedD, &ver, &activeMs, &inTok, &outTok, &unverified,
 		&policyDigest, &policyVersion, &rootIdentity, &baseline); err != nil && err != sql.ErrNoRows {
 		t.Fatalf("读 worker_bindings 失败：%v", err)
@@ -942,7 +942,7 @@ func TestV4DrillManagedToolHardDenied(t *testing.T) {
 }
 
 // managedDebugScript 是调试检查演练的检查入口：工作目录里的 inputs/value.txt 含 value=ok 才以 0 退出。
-const managedDebugScript = "@echo off\r\nfindstr /C:\"value=ok\" inputs\\value.txt >nul 2>&1\r\nif errorlevel 1 exit /b 1\r\nexit /b 0\r\n"
+const managedDebugScript = "@echo off\r\nif not \"%~1\"==\"\" if not exist \"%~1\" exit /b 5\r\nfindstr /C:\"value=ok\" inputs\\value.txt >nul 2>&1\r\nif errorlevel 1 exit /b 1\r\nexit /b 0\r\n"
 
 // TestV4DrillManagedDebugCheckRepairAndRetest：预授权调试检查在正式进程上的一整圈（契约第 11 节，T506a）。
 // 真实宿主把第六个工具 project__check 注册给模型；模型先建 inputs/value.txt（value=bad），调用预先勾选的检查
@@ -993,8 +993,11 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 	}
 	preset := map[string]any{"id": "content", "name": "内容检查", "program": cmd, "args": []string{"/c", `scripts\check.cmd`},
 		"timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
+	// 只有正式检查要求外部依赖就绪。它的状态不改变交付目录或预设定义。
+	ready := filepath.Join(t.TempDir(), "ready")
+	formal := map[string]any{"id": "formal", "name": "独立验收", "program": cmd, "args": []string{"/c", `scripts\check.cmd`, ready}, "timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
 	if r := w.g.api(http.MethodPut, fmt.Sprintf("/api/projects/%d/acceptance", proj.ID),
-		map[string]any{"presets": []map[string]any{preset}}, nil); r.status != http.StatusOK {
+		map[string]any{"presets": []map[string]any{preset, formal}}, nil); r.status != http.StatusOK {
 		t.Fatalf("PUT 验收配置失败：status=%d body=%s", r.status, r.body)
 	}
 	execution := map[string]any{
@@ -1032,7 +1035,7 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 		t.Errorf("预览应提示调试检查的信任边界：%v", preview.Warnings)
 	}
 
-	plan := &model.AcceptancePlan{Mode: "both", CheckIDs: []string{"content"}, Criteria: []string{"核对输入内容"}}
+	plan := &model.AcceptancePlan{Mode: "both", CheckIDs: []string{"formal"}, Criteria: []string{"核对输入内容"}}
 	id := w.submitPlan(t, cwd, proj.ID, "把输入改成能通过检查", execution, plan)
 	task, ok := w.waitTaskState(t, id, "done", 150*time.Second)
 	if !ok {
@@ -1134,9 +1137,18 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 	if facts.runs[0].Reserved != 9 || facts.runs[0].Calls != 5 || facts.runs[0].Usage != "ok" {
 		t.Errorf("对账应是预扣 9、调用 5、ok：%+v", facts.runs[0])
 	}
-	// 调试复测不替代正式验收。人工退回后只能对同一交付重跑，不能多启动一代。
+	// 调试复测已通过，正式检查仍须独立执行并如实记录缺少的依赖。
+	failed := w.waitAcceptance(t, id, "failed")
+	if len(failed.Results) != 1 || failed.Results[0].ID != "formal" || failed.Results[0].ExitCode == nil || *failed.Results[0].ExitCode != 5 {
+		t.Fatalf("未记录正式检查失败 %+v", failed)
+	}
+	if err := os.WriteFile(ready, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.acceptanceAction(t, id, failed, "rerun", "ready", 200)
+	// 人工退回后只能对同一交付重跑，不能多启动一代。
 	a := w.waitAcceptance(t, id, "reviewing")
-	if a.ExecutionRound != 1 || a.DeliverySource != "engine" || len(a.Results) != 1 || a.Results[0].Status != "passed" || a.Results[0].Version == "" || a.Digest == "" {
+	if a.Round != failed.Round || a.Digest != failed.Digest || a.RunID != failed.RunID || a.Version != failed.Version+2 || a.ExecutionRound != 1 || a.DeliverySource != "engine" || len(a.Results) != 1 || a.Results[0].Status != "passed" || a.Results[0].Version == "" || a.Digest == "" {
 		t.Fatalf("未独立验收 %+v", a)
 	}
 	w.acceptanceAction(t, id, a, "reject", "reject", 200)

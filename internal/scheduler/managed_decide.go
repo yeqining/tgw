@@ -840,21 +840,31 @@ func (s *Scheduler) restrictPrecheck(ctx context.Context, task *model.Task, req 
 		return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: err.Error()}
 	}
 	f := &restrictFacts{binding: binding, policy: final}
-	// 这一轮已经成功读过、此刻落在新可读范围之外的路径：旧会话含已撤权的内容。
-	acts, err := s.store.ListWorkerActionsTx(ctx, nil, task.ID, wt.ExecutionRound, model.ActionConfirmed)
+	f.revokedRead, err = s.revokedSessionRead(ctx, binding, final.ReadRoots)
 	if err != nil {
 		return nil, err
 	}
-	for _, a := range acts {
-		if a.SessionID != binding.SessionID || (a.Tool != workertools.ToolRead && a.Tool != workertools.ToolList && a.Tool != workertools.ToolSearch) {
-			continue
-		}
-		if !workertools.InRoots(final.ReadRoots, a.Target) {
-			f.revokedRead = a.Target
-			break
+	return f, nil
+}
+
+// 会话能跨返工轮次，撤权检查必须覆盖该会话看到的全部内容。重新规划后的新会话不继承旧记录。
+func (s *Scheduler) revokedSessionRead(ctx context.Context, b *model.WorkerBinding, roots []string) (string, error) {
+	if b.SessionID == "" {
+		return "", nil
+	}
+	targets, err := s.store.WorkerSessionTargets(ctx, b)
+	if err != nil {
+		return "", err
+	}
+	for _, a := range targets {
+		switch a.Tool {
+		case workertools.ToolRead, workertools.ToolList, workertools.ToolSearch:
+			if !workertools.InRoots(roots, a.Target) {
+				return a.Target, nil
+			}
 		}
 	}
-	return f, nil
+	return "", nil
 }
 
 // voidDecisionsOnCancel 在任务被取消时作废未消费的许可与未投递的决定（契约 12.9）：expire_reason = cancelled。
@@ -1017,11 +1027,13 @@ func (s *Scheduler) reconcileState(ctx context.Context, task *model.Task, prof *
 		scene.keepWhy = "冻结策略不可用"
 		return scene, nil
 	}
-	for _, a := range all {
-		if a.SessionID == binding.SessionID && a.Status == model.ActionConfirmed && (a.Tool == workertools.ToolRead || a.Tool == workertools.ToolSearch || a.Tool == workertools.ToolList) && !workertools.InRoots(policy.ReadRoots, a.Target) {
-			scene.keepWhy = "旧会话读过已撤权的内容"
-			return scene, nil
-		}
+	revoked, err := s.revokedSessionRead(ctx, binding, policy.ReadRoots)
+	if err != nil {
+		return nil, err
+	}
+	if revoked != "" {
+		scene.keepWhy = "旧会话读过已撤权的内容"
+		return scene, nil
 	}
 	// keep：会话还在、端点没变、保护机制可用（契约 12.7）。
 	switch {

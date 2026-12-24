@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"runtime"
@@ -11,8 +12,33 @@ import (
 	"tgw/internal/acceptance"
 	"tgw/internal/agent"
 	"tgw/internal/model"
+	"tgw/internal/store"
 	"tgw/internal/workertools"
 )
+
+// beginManagedReworkTx 只从已核实的版本生成基线，不在事务里读取工作目录。
+func (s *Scheduler) beginManagedReworkTx(ctx context.Context, tx *sql.Tx, id int64, a *model.Acceptance) error {
+	b, err := s.store.GetWorkerBindingTx(ctx, tx, id, a.ExecutionRound)
+	if err != nil {
+		return err
+	}
+	if b == nil || a.Round < 2 || (a.DeliverySource != "engine" && a.DeliverySource != "external") {
+		return store.ErrAcceptanceConflict
+	}
+	base := managedBaseline{RootIdentity: b.RootIdentity, Files: make([]baselineFile, 0, len(a.Artifacts))}
+	for _, item := range a.Artifacts {
+		base.Files = append(base.Files, baselineFile{Path: item.Path, Change: item.Change, Existed: true, Digest: item.After, FromAcceptanceRound: a.Round - 1, FromSource: a.DeliverySource})
+	}
+	raw, err := json.Marshal(base)
+	if err != nil {
+		return err
+	}
+	if err := s.store.StartWorkerReworkTx(ctx, tx, id, a.ExecutionRound, string(raw)); err != nil {
+		return err
+	}
+	a.Delivery = model.Delivery{ExecutionRound: a.ExecutionRound + 1}
+	return nil
+}
 
 // deliveryFingerprint 在调用方或验收协程里执行。外部重交须显式登记，不能复用上次执行号。
 func (s *Scheduler) deliveryFingerprint(ctx context.Context, t *model.Task, d model.Delivery, external bool) (string, model.Delivery, error) {
@@ -52,6 +78,7 @@ func (s *Scheduler) deliveryFingerprint(ctx context.Context, t *model.Task, d mo
 				return "", d, fmt.Errorf("外部交付缺少非空可读文件：%s", rf.Path)
 			}
 			a.Before, a.After, a.Source = a.After, after, "external"
+			a.FromAcceptanceRound, a.FromSource = 0, ""
 		}
 		files = append(files, acceptance.ListEntry{Path: rf.Path, Digest: a.After})
 	}
@@ -104,10 +131,7 @@ func (s *Scheduler) executionArtifacts(ctx context.Context, task *model.Task, b 
 	if len(p.RequiredFiles) == 0 {
 		return out, nil
 	}
-	var base struct {
-		RootIdentity string         `json:"rootIdentity"`
-		Files        []baselineFile `json:"files"`
-	}
+	var base managedBaseline
 	if b.RootIdentity == "" || json.Unmarshal([]byte(b.Baseline), &base) != nil || base.RootIdentity != b.RootIdentity || len(base.Files) != len(p.RequiredFiles) {
 		return nil, fmt.Errorf("必交文件基线不完整")
 	}
@@ -125,7 +149,8 @@ func (s *Scheduler) executionArtifacts(ctx context.Context, task *model.Task, b 
 	}
 	for i, rf := range p.RequiredFiles {
 		f := base.Files[i]
-		if f.Path != rf.Path || f.Change != rf.Change || f.Existed != (f.Digest != "") {
+		if f.Path != rf.Path || f.Change != rf.Change || f.Existed != (f.Digest != "") ||
+			(b.ExecutionRound > 1 && (!f.Existed || f.FromAcceptanceRound < 1 || f.FromSource == "")) {
 			return nil, fmt.Errorf("必交文件与冻结基线不符：%s", rf.Path)
 		}
 		exists, after, err := eng.Baseline(f.Path)
@@ -134,7 +159,24 @@ func (s *Scheduler) executionArtifacts(ctx context.Context, task *model.Task, b 
 		}
 		out = append(out, inspectArtifact(f, actions, after))
 	}
+	if b.ExecutionRound > 1 {
+		finishCarriedArtifacts(out)
+	}
 	return out, eng.CheckIdentity(b.RootIdentity)
+}
+
+// 未改文件可以沿用，前提是本轮至少有一项通过核实的实质变更。
+func finishCarriedArtifacts(items []model.ExecutionArtifact) {
+	for _, a := range items {
+		if a.Source == "engine" && a.Status == "delivered" && a.Before != a.After {
+			return
+		}
+	}
+	for i := range items {
+		if items[i].Source == "carried" {
+			items[i].Status = "unfulfilled"
+		}
+	}
 }
 
 var emptyTextDigest = fmt.Sprintf("%x", sha256.Sum256(nil))
@@ -166,7 +208,16 @@ func inspectArtifact(f baselineFile, actions []*model.WorkerAction, after string
 	switch {
 	case after == "absent":
 		a.Status = "missing"
-	case after == emptyTextDigest || after == a.Before || f.Change == model.ChangeCreate && f.Existed || f.Change == model.ChangeModify && !f.Existed:
+	case after == emptyTextDigest:
+		a.Status = "unfulfilled"
+	case f.FromAcceptanceRound > 0:
+		a.Status = "delivered"
+		if after == a.Before {
+			a.Source = "carried"
+			a.FromSource = f.FromSource
+			a.FromAcceptanceRound = f.FromAcceptanceRound
+		}
+	case after == a.Before || f.Change == model.ChangeCreate && f.Existed || f.Change == model.ChangeModify && !f.Existed:
 		a.Status = "unfulfilled"
 	default:
 		a.Status = "delivered"

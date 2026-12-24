@@ -371,6 +371,10 @@ func (s *Scheduler) managedInputText(mode string, t *model.Task, b *model.Worker
 	if last != nil && last.EndStatus != "" {
 		why += "（" + last.EndStatus + "）"
 	}
+	if b.ExecutionRound > 1 && len(policy.RequiredFiles) > 0 {
+		why = fmt.Sprintf("第 %d 轮返工", b.ExecutionRound)
+		goal = "按退回意见修改已有必交文件，至少实质修改一项，未改文件须与上次交付一致。修改前重新读取当前内容和版本"
+	}
 	if b.ReplanGoal != "" {
 		why, goal = "重新规划", b.ReplanGoal
 	}
@@ -414,6 +418,20 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		s.parkReconcile(t, nil,
 			fmt.Sprintf("网关接入地址已从 %s 变为 %s：续接必须使用创建会话时的同一地址，旧会话不可续接", binding.BaseURL, in.baseURL))
 		return nil
+	}
+	// 返工确认到取得执行位之间可能排队很久。只在本轮尚无运行时核对原基线，续接时保留本轮写入。
+	if binding != nil && binding.ExecutionRound > 1 && last == nil {
+		items, err := s.executionArtifacts(ctx, t, binding)
+		if err != nil {
+			s.parkReconcile(t, nil, "返工基线无法核对："+err.Error())
+			return nil
+		}
+		for _, item := range items {
+			if item.Source != "carried" || item.Before != item.After {
+				s.parkReconcile(t, nil, "返工前必交文件已变化："+item.Path)
+				return nil
+			}
+		}
 	}
 	mode := managedMode(binding, last)
 	inputText, err := s.managedInputText(mode, t, binding, last)

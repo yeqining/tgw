@@ -100,12 +100,14 @@ type ExecutionBudget struct {
 
 // ExecutionArtifact 是一项必交物的现状（契约 12.1）。
 type ExecutionArtifact struct {
-	Path   string `json:"path"`
-	Change string `json:"change"`
-	Before string `json:"before"`
-	After  string `json:"after"`
-	Source string `json:"source"`
-	Status string `json:"status"`
+	FromAcceptanceRound int    `json:"fromAcceptanceRound,omitempty"`
+	FromSource          string `json:"fromSource,omitempty"`
+	Path                string `json:"path"`
+	Change              string `json:"change"`
+	Before              string `json:"before"`
+	After               string `json:"after"`
+	Source              string `json:"source"`
+	Status              string `json:"status"`
 }
 
 // ExecutionSnapshot 是任务详情里的 execution（契约 12.1）；决定接口返回的最新快照也是它。
