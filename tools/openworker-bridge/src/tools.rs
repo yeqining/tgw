@@ -1,4 +1,4 @@
-//! 应用工具（契约第 10 节）：五个 `project.*` 工具的描述符与名字、规范化参数摘要，
+//! 应用工具（契约第 10、11 节）：六个 `project.*` 工具的描述符与名字、规范化参数摘要，
 //! 以及回调里的关联门（`host`）。
 //!
 //! 引擎在 `Approvals::Always` 下把每个应用工具调用先挂起等审批；TGW 的决定由协议循环（`drive`）
@@ -29,9 +29,10 @@ mod tests;
 
 pub use host::ToolHost;
 
-/// 逻辑命名空间与五个工具名（顺序即 `start.tools` 的顺序，契约第 10.1 节）。
+/// 逻辑命名空间与六个工具名（顺序即 `start.tools` 的顺序，契约第 10.1、11.3 节）。
+/// `check` 是 T506a 接通的调试检查：只有提交时勾选的预设可用。
 pub const NAMESPACE: &str = "project";
-pub const NAMES: [&str; 5] = ["list", "search", "read", "create", "patch"];
+pub const NAMES: [&str; 6] = ["list", "search", "read", "create", "patch", "check"];
 
 /// `ready.capabilities` 里报告应用工具的项。
 pub const CAPABILITY: &str = "application_tools";
@@ -46,12 +47,12 @@ pub fn qualified(name: &str) -> String {
     format!("{NAMESPACE}.{name}")
 }
 
-/// `start.tools` 应该是什么：五个别名。
+/// `start.tools` 应该是什么：六个别名。
 pub fn aliases() -> Vec<String> {
     NAMES.iter().map(|n| alias(n)).collect()
 }
 
-/// `start.tools` 是否就是这五个别名（顺序无关）。
+/// `start.tools` 是否就是这六个别名（顺序无关）。
 pub fn tools_match(given: &[String]) -> bool {
     let mut want = aliases();
     let mut got: Vec<String> = given.to_vec();
@@ -88,6 +89,7 @@ fn description(name: &str) -> &'static str {
         "read" => "分段读取一个 UTF-8 文本文件。每段最多 64 KiB，返回整文件的摘要 version 与下一个字节位置 nextOffset；从非 0 的位置续读必须带上上一段返回的 version。",
         "create" => "新建一个 UTF-8 文本文件（已存在则失败）。路径相对工作目录。",
         "patch" => "修改一个文本文件：oldText 必须在 baseDigest 那一版里逐字只出现一次，用它换成 newText。先用 read 取得 version，把它作为 baseDigest。",
+        "check" => "运行一项已预授权的检查预设（只供调试）。id 是提交任务时勾选的检查预设编号；没有勾选的不可用。结果只供修复参考，不代替交付后的验收。",
         _ => "",
     }
 }
@@ -145,11 +147,19 @@ fn schema(name: &str) -> Value {
             "required": ["path", "baseDigest", "oldText", "newText"],
             "additionalProperties": false
         }),
+        "check" => json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "检查预设的编号（提交任务时勾选的那一项）"}
+            },
+            "required": ["id"],
+            "additionalProperties": false
+        }),
         _ => json!({"type": "object", "properties": {}, "additionalProperties": false}),
     }
 }
 
-/// 组五个工具：回调都走同一个 `ToolHost::call`（关联门 + `tool.request`）。
+/// 组六个工具：回调都走同一个 `ToolHost::call`（关联门 + `tool.request`）。
 pub fn registry(host: std::sync::Arc<ToolHost>) -> Vec<openworker_sdk::Tool> {
     NAMES
         .iter()

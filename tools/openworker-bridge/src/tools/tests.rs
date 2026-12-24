@@ -96,19 +96,20 @@ fn declared(err: &anyhow::Error) -> bool {
 fn names_follow_the_contract_and_match_compares_the_alias_set() {
     assert_eq!(alias("read"), "project__read");
     assert_eq!(super::qualified("read"), "project.read");
-    assert_eq!(aliases(), ["project__list", "project__search", "project__read", "project__create", "project__patch"]);
+    assert_eq!(aliases(), ["project__list", "project__search", "project__read", "project__create", "project__patch", "project__check"]);
     assert!(tools_match(&aliases()));
-    assert!(tools_match(&["project__read".to_owned(), "project__list".to_owned(), "project__patch".to_owned(), "project__search".to_owned(), "project__create".to_owned()]), "顺序无关");
-    assert!(!tools_match(&[]), "空列表不是这五个工具");
+    assert!(tools_match(&["project__check".to_owned(), "project__read".to_owned(), "project__list".to_owned(), "project__patch".to_owned(), "project__search".to_owned(), "project__create".to_owned()]), "顺序无关");
+    assert!(!tools_match(&[]), "空列表不是这六个工具");
+    assert!(!tools_match(&["project__list".to_owned(), "project__search".to_owned(), "project__read".to_owned(), "project__create".to_owned(), "project__patch".to_owned()]), "少一个（T506 的五个）也不行");
     assert!(!tools_match(&["app__read".to_owned()]), "别的名字不行");
     let more = aliases().iter().cloned().chain(["project__read".to_owned()]).collect::<Vec<_>>();
     assert!(!tools_match(&more), "重复多出来的也不行");
 }
 
 #[test]
-fn registry_builds_exactly_five_handlers() {
+fn registry_builds_exactly_six_handlers() {
     let (host, _) = new_host();
-    assert_eq!(registry(host).len(), 5);
+    assert_eq!(registry(host).len(), 6);
 }
 
 #[test]

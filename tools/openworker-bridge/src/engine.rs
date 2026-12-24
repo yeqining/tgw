@@ -51,8 +51,9 @@ const RUN_HEADER: &str = "X-TGW-Task-Run";
 /// agent 的标识。会话引用里带它，续接时必须一致。
 ///
 /// T506 改了标识（`worker` → `worker-tools`）：给已有的 agent 加应用工具与旧会话的 scope 冲突
-/// （契约第 10.1 节）。旧状态目录里的会话属于旧 agent，无法续接。
-pub const AGENT_ID: &str = "worker-tools";
+/// （契约第 10.1 节）。T506a 再改一次（`worker-tools` → `worker-check`）：工具集合多了一个 `project.check`，
+/// 描述符集合变了。旧状态目录里的会话属于旧 agent，无法续接（v0.4 尚未发布，没有需要保留的旧会话）。
+pub const AGENT_ID: &str = "worker-check";
 /// provider 的名字。会话保存 provider 的 `(api, base_url)`，续接时地址不同即被引擎拒绝（FR-512）。
 const PROVIDER: &str = "tgw";
 
