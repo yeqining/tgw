@@ -199,7 +199,7 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 
 | type | body 字段（发起方 → 响应方） |
 | --- | --- |
-| `start` | `taskId:string, round:int, submissionId:string, mode:"new"/"resume"/"continue", sessionId:string(空串=新建), cursor:int(新建为 0), model:string, baseUrl:string, tools:[string](模型侧别名，如 `app__read`；T505 阶段恒为 `[]`), budget:{model:int, tool:int, debug:int}(剩余额度；T505 阶段宿主不使用它，仅记录) |
+| `start` | `taskId:string, round:int, submissionId:string, mode:"new"/"resume"/"continue", sessionId:string(空串=新建), cursor:int(新建为 0), model:string, baseUrl:string, tools:[string](模型侧别名，如 `app__read`；T505 阶段恒为 `[]`，T506 起恒为五个 `project__*`，见第 10.1 节), budget:{model:int, tool:int, debug:int}(剩余额度；T505 阶段宿主不使用它，仅记录) |
 | `ready` | `protocol:int, engineVersion:string, bridgeVersion:string, capabilities:[string]`。protocol/engineVersion/capabilities 必须与发行清单一致，不一致按 `incompatible` 进入待核对 |
 | `session` | `sessionId:string, submissionId:string, cursor:int`。`submissionId` 回显 `start` 的值；`cursor` 是会话日志当前游标（`Session::snapshot` 的 `cursor`） |
 | `input` | `submissionId:string, text:string`。`text` 是服务端过滤后的最终提示词，至多 1 MiB − 256 字节（封套开销留量）；超长由 TGW 拒绝提交而不是拆帧 |
@@ -207,9 +207,9 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 | `model.reserve` | `requestId:string, operationId:string, submissionId:string, purpose:string`。受管执行里出现的是 `inference / compaction / summary`；其它用途如实上报引擎里的小写名称，非空的 `[a-z0-9_-]` 即可（9.2） |
 | `model.permit` | `replyTo:int, requestId:string, operationId:string, allowed:bool, remaining:{model:int, tool:int, debug:int}, reason:string(拒绝原因；允许时为空串)` |
 | `interaction` | `requestId:string, sessionId:string, turnId:string, sdkInteractionId:string, kind:"approval"/"question"/"safety"`；approval 另带 `tool:string, args:object`；question 另带 `question:string, options:[string]`；safety 另带 `code:string`。SDK 一次给出多条中断时，每条一个 `interaction` 帧（seq 递增），TGW 逐条决定 |
-| `decision` | `replyTo:int, requestId:string, sdkInteractionId:string, action:"approve_once"/"deny"/"answer"/"suspend"/"cancel"`；answer 另带 `answer:string`（必须逐字命中 `options` 之一） |
-| `tool.request` | `requestId:string, sessionId:string, turnId:string, callId:string, sdkInteractionId:string, authorizationId:string(T505 阶段为空串), tool:string(模型侧别名), args:object` |
-| `tool.result` | `replyTo:int, requestId:string, callId:string, turnId:string, result:{ok:bool, code:string, summary:string, version?:string, data?:object, nextOffset?:int}`。code 取 `invalid / denied / conflict / missing / unsupported / too_large / io / interrupted / check_failed`（plan 第 4 节）；T505 阶段 TGW 对一切 `tool.request` 回 `ok:false, code:"unsupported"`（工具路径未接通，一律关闭），宿主把它按「声明的工具失败」回给模型——这是第 4 节第 4 条的允许情形：拒绝发生在 TGW 侧且如实声明，不是关联门的暗拒 |
+| `decision` | `replyTo:int, requestId:string, sdkInteractionId:string, action:"approve_once"/"deny"/"answer"/"suspend"/"cancel"`；answer 另带 `answer:string`（必须逐字命中 `options` 之一）；approve_once 另带 `authorizationId:string`（一次授权的引用，T506 起，第 10.2 节） |
+| `tool.request` | `requestId:string, sessionId:string, turnId:string, callId:string, sdkInteractionId:string, authorizationId:string（T505 阶段为空串；T506 起是待办行记下的一次授权号，第 10.5 节逐项核对）, tool:string(模型侧别名), args:object` |
+| `tool.result` | `replyTo:int, requestId:string, callId:string, turnId:string, result:{ok:bool, code:string, summary:string, version?:string, data?:object, nextOffset?:int}`。code 取 `invalid / denied / conflict / missing / unsupported / too_large / io / interrupted / check_failed`（plan 第 4 节）；T505 阶段 TGW 对一切 `tool.request` 回 `ok:false, code:"unsupported"`（工具路径未接通，一律关闭），宿主把它按「声明的工具失败」回给模型——这是第 4 节第 4 条的允许情形：拒绝发生在 TGW 侧且如实声明，不是关联门的暗拒。T506 起五个 `project__*` 工具按第 10 节真实执行，其余别名仍是 `unsupported` |
 | `ack` | `through:int`（已持久化的对端连续序号；两个方向都可以发，不对 ack 回 ack） |
 | `cancel` | `reason:"cancelled"/"paused"/"yielded"/"restart"/"timeout"`（对齐 002 的 end_reason 词表；宿主收到后取消当前回合、排空事件、发 `end`） |
 | `end` | `status:"completed"/"interrupted"/"failed"/"cancelled"/"limited", submissionId:string, sessionId:string, cursor:int, pending:[string](SDK 交互号), turnId?:string, providerError?:{category:string, retryable:bool, http_status?:int, code?:string}, detail?:string(≤2048 字节的脱敏说明，如 limit_reached 的 reason)` |
@@ -221,11 +221,12 @@ TGW 侧（按收到的帧分类）：`await-ready → ready → await-session �
 Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 - 宿主不注册任何应用工具（`tools` 恒为空数组），所以不存在应用工具回调，`tool.request` 在 T505 不会由回调产生。TGW 侧已实现 `tool.request / tool.result` 的编解码、校验与应答（`tool.result{ok:false, code:"unsupported"}`），并有测试覆盖；宿主侧按设计不发送，也还没有这两种帧的编解码。接通在 T506。
+  - **T506 起以第 10 节为准（2026-12-24）**：宿主注册五个应用工具并发送 `tool.request`，TGW 核对授权后执行、回 `tool.result`。本条其余内容是 T505 阶段的行为。
   - **实测（2026-12-22）**：假上游让模型输出一个不在工具列表里的调用名（`app__write`）时，引擎把它当作一次普通的内置工具调用——在下一次模型请求里带回一条 `role=tool` 的结果（`tool_call_id` 就是那个调用号），不产生 `tool.request`，回合照常结束。证据：[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedUnknownToolName`。T505 没有应用工具，所以这条路径碰不到 TGW 的工具执行，也没有写入。
 - `interaction` 仍然会发生（提问、计划的审批）。TGW 对 T505 阶段的每一条 `interaction` 都回 `decision{action:"suspend"}`：宿主收到后按第 4 节第 2 条挂起——先持久化（SDK 自己的会话存储已持久化待办），向 TGW 发 `ack{through:当前序号}`，然后发 `end{status:"interrupted", pending:[...], ...}` 并退出（退出码 0）。TGW 把任务转 `paused`（细因 `approval` 或 `question`），终帧核对通过后释放执行位。`decision` 的其余 action（`approve_once / deny / answer / cancel`）已实现并有测试，接通在 T507。
   - **等待连接存在与否看 `wait_reason`，不看代次**（2026-12-22 补）。待批准、待回答带 `waiting_generation`（要连到提出请求的那一代进程）；待核对（第 3 节的 reconcile，含 FR-512 的地址变化）不绑定代次。两种都是未解除的等待：`worker_tasks.pending` 置位、调度器不启动、普通的「继续」被拒。只看代次会把待核对漏掉。证据：[internal/store/migrate011_test.go](../../../internal/store/migrate011_test.go) 的 `TestWorkerWaitFollowsReason`。
   - **普通的「继续」不能跳过待办**（FR-510，2026-12-22 实现）：`POST /api/tasks/{id}/resume` 对有等待连接的受管任务返回 `409`、错误码 `pending_decision_required`，任务保持 `paused`，不启动宿主。在那之前它被放回排队，而调度器每轮都因为等待连接不启动它，任务无声地停在排队中。解除等待的命令在 T507 接通。证据：[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedPlainResumeRejected`。
-  - **实测（2026-12-22）**：模型调用 `ask_user` 提问后，真实宿主发 `end{status:"interrupted"}` 并以 0 退出，运行记录 `concluded`，任务转 `paused`、细因 `question`。这一阶段的决定不单独落 `decision` 事件，记在 `run_end` 的摘要里（「待办 1 项」）；`decision` 事件留给 T507。证据：同上文件的 `TestV4DrillManagedSuspendOnQuestion`。
+  - **实测（2026-12-22）**：模型调用 `ask_user` 提问后，真实宿主发 `end{status:"interrupted"}` 并以 0 退出，运行记录 `concluded`，任务转 `paused`、细因 `question`。这一阶段的决定不单独落 `decision` 事件，记在 `run_end` 的摘要里（「待办 1 项」）；T506 起应用工具的每条决定（`approve_once / deny / suspend`）都落 `worker_interactions` 与 `decision` 事件（第 10 节）；提问的回答与人工决定的接口留给 T507。证据：同上文件的 `TestV4DrillManagedSuspendOnQuestion`。
 - `model.reserve` **在 T505 阶段**宿主侧不发送（引擎的请求边界在 runtime 内部）；TGW 侧实现了解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`。`requestId` 在一次运行内重复出现按协议错误处理（静默丢弃的只是「同序号同字节」的重复帧）。宿主侧当时没有这两种帧的编解码。
   - **T505b 起以第 9 节为准（2026-12-23 实现，发行包已重建）**：宿主经引擎里的发送前闸门对每一次模型请求发送 `model.reserve`，TGW 按轮次预算真实裁决（预扣、许可与预算耗尽的裁决在 9.5，真实进程的实测在 9.2 的实测边界表）。本条描述的「一律不许可」是 T505 阶段的行为；带 `tgw-request-gate` 特性的发行包重建之后不再出现。
   - **证据（2026-12-22 核对后订正）**：本条原写「两端都有测试」，核对后不成立——宿主侧没有实现，TGW 侧当时只有协议库的 body 校验（[internal/workerproto/proto_test.go](../../../internal/workerproto/proto_test.go) 的 `TestBodyValidators`），调度器的应答路径没有用例发过这两种帧。T505 当时补的是 `TestManagedClosedPathsStayClosed`（两种请求各得到如实拒绝）；T505b 接通预扣之后它改名并收窄为 [internal/scheduler/managed_test.go](../../../internal/scheduler/managed_test.go) 的 `TestManagedToolRequestStaysClosed`（只剩 `tool.request`：回 `ok:false, reason:"unsupported"`，应答的关联字段与 `replyTo` 正确，拒绝不中断执行、不产生待办；同一个用例断言 `model.reserve` 得到真实许可）。`TestManagedRepeatedRequestIsProtocolError` 不变。逐个改坏实现——把 `allowed` 改成 true、去掉拒绝原因、不回 `tool.result`、把 `ok` 改成 true 时 `TestManagedClosedPathsStayClosed` 失败；不查请求号时 `TestManagedRepeatedRequestIsProtocolError` 失败。
@@ -444,3 +445,160 @@ FR-519 与数据模型第 3 节第 5 条的要求，落到现有的代码上：
   - 结论：`unreserved = 0` 且 `unassociated = 0` → `ok`；否则 `defect`。
 - **落库**：`worker_runs` 记 `reserved_count`、`call_count`、`usage_reconcile`（`ok` / `defect`）；`run_end` 事件的 Refs 带 `reserved / calls / unsent / unreserved / unassociated / usage`，摘要带一句对账结论。任务级的 `tasks.input_tokens / output_tokens` 照旧按 `task_run_id` 汇总累加（002 的口径），不受对账结论影响；轮次用量只计已核实的代。
 - **裁决**（契约第 3 节的优先级不变）：没有调度器停止原因时，`defect` → `paused`，细因 `reconcile`（先核对，不能悄悄算成功；额度判定等其余分支也不越过它）。有停止原因（暂停、取消、超时、关闭、让路）时按停止原因迁移，`detail` 里带上对账异常。
+
+## 10. 应用工具实施细则（2026-12-24 补，T506 部分；实现以此为准）
+
+plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `project.list / search / read / create / patch` 在两端的顺序、判定、持久化与时限定死。`project.check`（T506a）、`context.*`（T511）、人工决定与恢复投递（T507）不在本节。
+
+### 10.1 注册的名字与描述符
+
+- 宿主在 `create_agent` 之前用 `Harness::register_tools("project", …)` 注册恰好五个工具：逻辑名 `project.list / project.search / project.read / project.create / project.patch`，模型侧别名 `project__list / project__search / project__read / project__create / project__patch`（引擎把 `.` 换成 `__`，`tools-sdk/src/lib.rs:295-302`）。`start.tools` 恒为这五个别名（按此顺序）；宿主核对 `start.tools` 与自己注册的别名集合完全一致，不一致按协议错误停止。`ready.capabilities` 增加 `application_tools`。
+- 每个工具的 description、inputSchema（封闭结构，`additionalProperties: false`）、version（`1`）写死在宿主源码里。引擎按状态目录记住描述符指纹，描述符变了再注册会被拒绝（`host_development_tools.rs:82-85`）。**T506 把 agent 标识从 `worker` 改为 `worker-tools`**：给已有的 `worker` 加 `.tools([...])` 与旧会话的 scope 冲突（`SessionExecutionMismatch`）。旧状态目录里的会话属于旧 agent，无法续接——按 FR-512 进待核对。v0.4 尚未发布，没有需要保留的旧会话；T505 的演练在临时数据目录里，不受影响。
+- 引擎的 `Approvals::Always` 保持不变（`engine.rs:155`）：每次应用工具调用先在引擎里产生一次 `kind=approval` 的中断，TGW 的 `decision` 交给宿主后，引擎才发 `tool_started` 并调用回调（`runtime.rs:4781` 之后才 `:4889`）。被 `deny` 的调用不产生 `tool_started`，回调不执行，引擎只记 `tool_finished{executed:false}` 并把拒绝告诉模型。
+
+### 10.2 一次调用的顺序
+
+1. 宿主收到 `interaction{kind:"approval", tool:<模型侧别名>, args}`，照常发 `decision` 请求等 TGW 的决定（T505 的实现不变）。
+2. TGW 核对本框架（10.3），算规范化参数摘要，按策略判定（10.4），把待办与决定**先落库**（`worker_interactions`，见 10.7），写一条 `decision` 事件，再发 `decision`：
+   - `approve_once` 带新的 `authorizationId`（形如 `auth-<任务号>-<序号>`，一次运行内唯一），待办行记下动作、策略版本、工作根身份、规范化目标、写前版本与拟写摘要；
+   - `deny` 表示硬拒绝，待办行记 `decision = deny` 并在 `worker_actions` 记一条 `denied`（未执行）；
+   - `suspend` 表示等人决定（T507 接通解除；T506 里任务停在 `paused`，细因 `approval`，与 T505 相同）。
+3. 宿主把决定交给引擎**之前**，在本进程里记下「已决定的交互号 →（工具别名、规范化参数摘要、authorizationId、requestId）」。引擎随即发 `tool_started`（带 `interaction_id, call_id, name, arguments`），再调用回调。
+4. 回调里过**关联门**：由事件泵从 `tool_started` 建立 `(sessionId, turnId, callId) → (sdkInteractionId, 工具名, 参数摘要)`。回调先于映射到达时等待（每 50 ms 重查，至多 10 秒）。通过的条件全部成立：该 `(session, turn, call)` 恰好一条 `tool_started`；它的 `sdkInteractionId` 在已决定表里；已决定的工具名与 `tool_started` 的 `name`、回调的 `model_alias` 三者相同；三处参数摘要相同（规范化 JSON 的 SHA-256）；这个调用键没有被放行过。否则不发 `tool.request`，以一个**未声明的失败**结束回调（`anyhow::bail!`）——引擎结束本轮、不再发模型请求，终帧 `failed`，TGW 转待核对（第 4 节第 4 条）。
+5. 门通过：宿主先发 `progress{kind:"wait"}`，再发 `tool.request{requestId:"tool-<序号>", sessionId, turnId, callId, sdkInteractionId, authorizationId, tool:<别名>, args}`，在 60 秒内等这个 `requestId` 的 `tool.result`（SDK 的回调超时是 70 秒，`application_tools.rs:287`；宿主自己的时限更短，才能先回一个声明失败）。
+6. TGW 再核对一遍（10.5），预扣工具预算（10.6），执行（10.8），回 `tool.result{replyTo, requestId, callId, turnId, result}`。
+7. 宿主按结果答复引擎：`result.ok = true` → 回调返回 `data`（`Value`）；`result.ok = false` → 以 `ToolFailure::new("<code>: <summary>")` 声明失败（模型看到错误，本轮继续）。等的期间收到取消（`ctx.cancellation()` 或帧循环的 `cancel`）→ 回调直接结束，不再回任何东西。
+8. `tool.result` 迟到（回调已经超时或已结束）由宿主的读帧分派丢弃，不算协议错误。
+
+### 10.3 参数与结果（两端同一份结构）
+
+`path` 一律是工作根的相对路径、以 `/` 分段（Windows 的反斜杠在参数校验时拒绝，不做静默替换）。`list / search` 的 `path` 可以是 `.`（根）；`read / create / patch` 必须是文件路径。字段以外的键、类型不符、越界都回 `invalid`（在决定阶段就是硬拒绝）。
+
+| 工具（别名） | 参数 | `data`（成功时） |
+| --- | --- | --- |
+| `list`（`project__list`） | `{path, offset?, limit?}`；`offset ≥ 0`，`limit` 取 1 至 100，缺省 50 | `{entries:[{path, kind:"file"/"dir", size:int}], nextOffset?}` |
+| `search`（`project__search`） | `{path, query, offset?, limit?}`；`query` 去空白后非空、至多 256 字节，字面匹配（区分大小写） | `{matches:[{path, line:int, text:string}], nextOffset?}` |
+| `read`（`project__read`） | `{path, offset?, length?, version?}`；`length` 取 1 至 65536，缺省 65536；`offset > 0` 必须带 `version` | `{content:string}`；结果顶层 `version` 是整文件 SHA-256（64 位小写十六进制），`nextOffset` 是下一次的字节位置 |
+| `create`（`project__create`） | `{path, content}`；`content` 是合法 UTF-8 文本、至多 4 MiB | `{path, change:"create", digest}`；结果顶层 `version = digest` |
+| `patch`（`project__patch`） | `{path, baseDigest, oldText, newText}`；`baseDigest` 是 64 位小写十六进制；`oldText` 非空且在 `baseDigest` 那一版里按字节逐字只匹配一次；`newText` 可以与 `oldText` 不同但结果必须非空且与原文不同 | `{path, change:"modify", before, after}`；结果顶层 `version = after` |
+
+- 成功：`{ok:true, code:"ok", summary, version?, data?, nextOffset?}`。失败：`{ok:false, code, summary}`，`code` 取 plan 第 4 节那九个，`summary` 是一句可读的脱敏说明（至多 500 字节）。`data` 编码后至多 64 KiB，超了回 `too_large`（`list / search` 是分页的一方要自己收在 64 KiB 内，放不下就少放几条并给 `nextOffset`）。
+- 参数整体编码（UTF-8 JSON）至多 256 KiB（`create / patch` 实际受此限制；超了回 `too_large`）。
+- `read`：文件不是合法 UTF-8 文本（含 NUL 或解码失败）回 `unsupported`；`offset` 越过文件末尾回 `invalid`；`offset > 0` 时带的 `version` 与当前文件不符回 `conflict`（跨段版本变化）。每段按完整 UTF-8 字符截断，`nextOffset` 是截断处的字节位置；到文件末尾不给 `nextOffset`。文件大于 4 MiB 回 `too_large`（与 `create / patch` 同限）。
+- `list`：递归列目录，深度至多 16（根算第 0 层），单次扫描至多 5 万项，按规范相对路径的字节序排序（目录与文件一起排）；被排除的路径（10.9）在分页前剔除。`nextOffset` 是下一页在完整结果里的条目序号。
+- `search`：在 `list` 的扫描范围内逐文件、逐行找 `query`；只看文本文件（同 `read` 的判定；不是文本的跳过）、单文件至多 4 MiB；结果按相对路径与行号（从 1 起）排序，`text` 是该行去掉行尾、按完整字符截到至多 240 字节；匹配的行数受 `limit` 与 64 KiB 约束。`nextOffset` 同上。
+- `create`：目标不存在（排他创建），父目录在授权内按需新建（每一级都过路径规则）；`content` 必须是合法 UTF-8 文本且不含 NUL，可以是空串。已存在回 `conflict`。
+- `patch`：`oldText` 匹配 0 次回 `conflict`（"没有找到"），多于 1 次回 `conflict`（"不唯一"）；结果与原文相同或为空回 `invalid`；目标不存在回 `missing`；当前文件摘要不是 `baseDigest` 回 `conflict`。
+
+### 10.4 决定（T506 的三种）
+
+| 工具 | `approve_once`（授权内直接执行） | `suspend`（等人决定） | `deny`（硬拒绝） |
+| --- | --- | --- | --- |
+| `list / search / read` | 目标在 `readRoots` 内（按路径分段匹配） | — | 目标在 `readRoots` 外；参数或路径不合规 |
+| `create` | 目标在 `writeRoots` 内且在 `createRoots` 内 | 目标在 `writeRoots` 内、不在 `createRoots` 内 | 目标在 `writeRoots` 外；参数或路径不合规 |
+| `patch` | 目标在 `writeRoots` 内、可读（在 `readRoots` 内）且在 `modifyRoots` 内 | 目标在 `writeRoots` 内且可读、不在 `modifyRoots` 内 | 其余（含不可读：读权限为空时只能排他新建，不能修改） |
+
+- 非这五个别名的中断（引擎自带的工具、计划审批、提问）照 T505：一律 `suspend`（提问的 `answer` 属 T507）。
+- `deny` 的决定也写进 `worker_interactions`（`decision = deny`）和 `worker_actions`（`status = denied`，`result_code = denied`），写 `decision` 事件（"硬拒绝：…"}）。T506 的硬拒绝全由策略或路径规则确定，同一动作再提交会再次被同一条规则拒绝、执行 0 次；用户拒绝的等价判定（换调用号或路径别名不能重提）随 T507 的人工决定一起实现。
+- 决定用的是**冻结在绑定上的策略**（10.7），不看当前配置或客户端。
+
+### 10.5 TGW 对 `tool.request` 的二次核对
+
+收到 `tool.request` 后按下表逐项核对；任何一项不成立都是关联失败：**不回 `tool.result`**，按协议错误终止进程（第 3 节：停止执行并核对），任务转 `paused / reconcile`，已记下的决定与动作保持原样。
+
+| 核对 | 不成立时 |
+| --- | --- |
+| `sessionId` 是本次会话、`turnId` 非空、本框架的 `generation` 是当前代次 | 关联失败 |
+| `(task, round, sdkInteractionId)` 有待办，`decision = approve_once`，决定帧已发送（`delivered = 1`），未消费（`consumed = 0`） | 关联失败（重复消费见下） |
+| `authorizationId` 与待办行相同；`tool` 与待办行的别名相同；`args` 编码后的摘要与待办行的规范化参数摘要相同；`turnId` 与待办行相同 | 关联失败 |
+| 动作键 `(scope_id, session_id, turn_id, call_id)` 在 `worker_actions` 里：不存在 → 新执行；已存在且同工具同摘要且状态 `confirmed` → 重放，直接回已存结果（不再预扣）；已存在且同工具同摘要且状态 `denied` → 回已存的拒绝；其余（异参、进行中、失败） | 前三种照做的分支；其余一律关联失败 |
+| 待办行所属的 `run_id` 是当前代次 | 关联失败（代次失效：旧代的授权不能在新代用） |
+
+关联失败是「来自模型的伪造控制字段」与「串号」的同一类事实（第 2 节）。
+
+### 10.6 工具预算
+
+- 新执行的 `tool.request` 在执行前预扣 `(0,1,0)`（`kind = tool`），操作号是动作键（`<scope>\x00<session>\x00<turn>\x00<call>` 的十六进制小写），指纹是 `tool + "\x00" + 参数摘要`。重放不重新预扣（10.5 的重放分支在读预算之前返回）。
+- 余额不足：回 `tool.result{ok:false, code:"denied", summary:"工具预算不足，等待追加"}`，待办行的授权作废（`expire_reason = budget`，`consumed` 仍为 0），`worker_actions` 记 `denied`（`result_code = denied`），不占成功预扣的唯一键；`managedRun` 记下 `budgetStop`，**之后的一切 `model.reserve` 都以 `denyBudget` 拒绝**（引擎随即以 `tgw_budget` 收尾，裁决进 `paused / budget`）。追加后重新核权、用新的交互与授权重试（T507）。
+- 预扣事务本身失败（写库错误）→ 关联失败同一处置（终止、核对）。
+
+### 10.7 策略、基线、待办与动作的持久化（迁移 014）
+
+**策略**。`worker_bindings` 加列：`policy`（规范 JSON 文本，`''` 表示 T506 之前提交的任务——按默认策略执行，不补造）、`policy_digest`、`policy_version`（整数，T506 恒为 1）、`work_root`（冻结时的工作根绝对路径）、`root_identity`（首次启动时的工作根身份）、`baseline`（JSON 文本，`''` 表示尚未冻结）、`baseline_at`（Unix 毫秒，0 未冻结）。
+
+- 规范策略的形状：`{"v":1,"readRoots":[…],"writeRoots":[…],"createRoots":[…],"modifyRoots":[…],"requiredFiles":[{"path":…,"change":"create"/"modify"/"either"}],"debugCheckIds":[…]}`。目录数组是规范路径（`/` 分段、已排序、去重、小写比较用原样保存），`.` 表示工作根；缺省 `readRoots` 与 `writeRoots` 为 `["."]`，缺省 `createRoots`、`modifyRoots`、`requiredFiles`、`debugCheckIds` 为空数组；显式 `[]` 关闭对应能力。
+- `policyDigest = "sha256:" + hex(sha256(规范 JSON 的 UTF-8 字节))`，规范 JSON 是上列键按固定顺序、无多余空白、数组已排序去重。
+- 提交校验（422）：目录项必须过 10.9 的分段规则且不是排除项；`createRoots / modifyRoots` 的每一项必须是工作根的真子目录（不能是 `.`）且被 `writeRoots` 覆盖；`requiredFiles` 的 `path` 唯一、是可写路径（在 `writeRoots ∩ readRoots` 内）、不在 [004 排除项](../../../internal/acceptance/snapshot.go) 里，`change` 取三个值之一；`debugCheckIds` 在 T506 只接受空数组。非受管 agent 带 `execution` 返回 422 `execution_not_supported`。
+- 提交事务（`CreateTask`）里写 `worker_bindings` 的第 1 轮行并冻结策略；批量草稿同一事务，失败不留授权。`POST /api/tasks` 带非空 `createRoots / modifyRoots` 时必须回送 `policyDigest`（省略或过期 → 422 `policy_digest_required` / 409 `policy_digest_mismatch`）；只读与默认写入不需要摘要。
+- **基线**在首次取得执行位、启动任何进程之前冻结（`launchManaged`，第 1 代）：读工作根身份（卷序列号 + 文件索引，形如 `<vol>:<id>`，小写十六进制），对每个必交文件记 `{path, change, existed, digest}`（存在且是普通文本文件时记它的 SHA-256；存在但不是普通文件或不可读 → 冻结失败，不启动）。冻结失败的任务不启动进程，按失败记录「基线无法冻结：…」。`baseline_at` 写下后不再改写（返工的新轮是新绑定，重新冻结）。
+- **工作根身份**：每次工具执行前重新打开工作根并比较身份；不同说明工作根被替换（或换成链接）→ 不回 `tool.result`，终止进程，转 `paused / reconcile`，事件写「工作根身份已变化」。身份读取失败同理。
+
+**`worker_interactions`**（主键 `(task_id, execution_round, interaction_id)`，`interaction_id` 是 TGW 的待办号 `in-<任务号>-<序号>`，与 SDK 号分开）：
+
+| 列 | 含义 |
+| --- | --- |
+| `sdk_interaction_id`、`session_id`、`turn_id`、`run_id` | 来源；`run_id` 是提出待办的那一代 |
+| `kind` | `approval / question / safety` |
+| `tool` | 模型侧别名（非应用工具为引擎给的名字或空） |
+| `args_digest`、`policy_version`、`root_identity`、`target` | 规范化参数摘要、决定时的策略版本与工作根身份、规范目标路径（非应用工具为空） |
+| `before_digest`、`after_digest`、`preview` | 写前版本（新建记 `absent`）、拟写后摘要（`create` 是内容摘要，`patch` 是替换后的整文件摘要）、脱敏预览（差异摘要与本轮写入的计数字段，不含原文） |
+| `decision`、`authorization_id`、`decision_at`、`delivered` | `''` 待决 / `approve_once` / `deny` / `suspend` / `answer`；授权号；决定时刻；决定帧是否已发出（0/1） |
+| `consumed`、`expire_reason` | 授权是否已被一次动作消费（0/1）；失效原因（`budget` 等） |
+
+唯一 `(task_id, execution_round, sdk_interaction_id)`，索引 `(task_id, decision)`。
+
+**`worker_actions`**（主键 `(task_id, execution_round, scope_id, session_id, turn_id, call_id)`；另有唯一 `(task_id, authorization_id)` 让「一份授权至多一条意图」由库保证）：
+
+| 列 | 含义 |
+| --- | --- |
+| `interaction_id`、`run_id`、`generation` | 对应的待办与执行它的那一代 |
+| `tool`、`args_digest`、`policy_version`、`target`、`change` | 工具别名、规范化参数摘要、策略版本、规范目标、变更类型（`create / modify`，读工具为空） |
+| `status` | `denied` / `running` / `confirmed` / `failed` / `unknown` |
+| `before_identity`、`before_digest`、`after_digest` | 写前文件身份与摘要（新建记 `absent`）、预期与实际写后摘要 |
+| `result_code`、`result_summary`、`diff` | 回给宿主的结果码与说明、脱敏差异摘要 |
+| `created_at`、`updated_at` | 毫秒 |
+
+### 10.8 写入与回执
+
+1. 二次核对通过、预算预扣成功后，在**同一个事务**里插入 `worker_actions`（`status = running`，写前身份与摘要、预期写后摘要）并把待办行的授权标记 `consumed = 1`。意图不单独发事件（`decision` 事件已经记了决定）；`tool` 事件在结果出来后写。读工具同样有这一行（回执是「实际执行了什么」的唯一依据）。
+2. 文件操作不持有数据库事务（数据模型开头：「文件 IO、SDK 调用…不得持有数据库写事务」）。写工具在动手前再核对一次：停止原因（有则回 `interrupted`，不写）、工作根身份、目标身份与摘要、策略仍在（读不删改绑定的库内副本）。
+3. `create`：排他创建（`O_CREAT|O_EXCL`）目标文件，写完、冲洗、回读算摘要；写的中途失败（如磁盘满）→ 只删掉本次创建的这个文件（按句柄身份核对仍是它），回 `io`（`ENOSPC` 等）或 `conflict`（已存在）。`patch`：校验 `baseDigest` 与 `oldText` 唯一匹配 → 在同目录写临时文件（`.tgw-<随机十六进制>.tmp`）并冲洗 → 重新核对目标身份与摘要仍是 `baseDigest`（变了回 `conflict`，删临时文件）→ `os.Rename` 把临时文件改名覆盖目标（同卷原子替换）→ 回读核对摘要等于预期，不等记 `unknown`。改名之后临时文件不复存在；改名之前失败时删掉它。
+4. 回读通过后，在第二个事务里把动作行更新为 `confirmed`（`after_digest`、`diff`）、写 `tool` 事件，再回 `tool.result{ok:true}`。声明失败（`invalid / denied / conflict / missing / unsupported / too_large / io / interrupted`）写 `failed` 与 `result_code` 后再回。
+5. 进程在 3 与 4 之间消失（崩溃或被杀）：动作行停在 `running`。收尾时（`finishManaged` 与 `Recover`）把 `running` 的写动作改成 `unknown`，这一代不记成功、任务转 `paused / reconcile`，**不自动重做**。读工具没有副作用：`running` 的读动作收尾时记 `unknown` 但不因此拦成功（读没有可撤销的写入）。
+6. `diff` 是脱敏差异摘要：`{"kind":"create"/"modify","added":<行数>,"removed":<行数>,"beforeBytes":…,"afterBytes":…,"beforeDigest":…,"afterDigest":…}`；不存原文与完整差异（完整差异要看文件本身）。
+
+### 10.9 路径规则（决定前与执行前各做一次）
+
+- 工作根用 `os.OpenRoot` 打开（Go 1.25 的根句柄相对操作；已用于 `acceptance/snapshot.go`）。所有路径以 `/` 分段；拒绝空段、`.`（根以外）、`..`、反斜杠、盘符与 `:`（含备用数据流）、UNC（`//` 开头）、绝对路径、段尾的点或空格、Windows 设备名（`CON / PRN / AUX / NUL / COM1-9 / LPT1-9`，带扩展名也算）。
+- 排除项（列目录前剔除、读写一律拒绝）：`.git / .hg / .svn / .tgw / .tmp / node_modules`；敏感文件（`.env`、`.env.*`、`.npmrc`、`.netrc`、`credentials*`、`*.pem`、`*.key`、`id_rsa*`）。TGW 自己的运行数据目录落在工作根之内时按绝对路径排除（调度器把它传给工具引擎；默认布局下的 `.tgw` 已在名字排除项里）。必交文件另有 [004 排除项](../../../internal/acceptance/snapshot.go)的检查，在提交时做（10.7）。
+- 范围内按段匹配（大小写不敏感，Windows 文件系统不区分大小写；`A/b` 在根 `a` 内）。根 `.` 匹配一切非排除路径。
+- 逐段 `Lstat`（经根句柄）：任何一段是符号链接或 Windows 重解析点（`FILE_ATTRIBUTE_REPARSE_POINT`）→ 拒绝该类操作（`denied`）；父目录与目标不是普通文件/目录（设备、管道）→ 拒绝；目标文件链接数大于 1（硬链接）→ 拒绝（`create` 的目标本就不存在）。读类与写类都做。
+- T506 不引入新的并发控制：首版每个会话串行执行有副作用的工具（第 2 节），同一任务里工具天然串行。两个任务共用同一个工作根时各有各的授权键，互不共享许可；`patch` 靠写前摘要与改名后的回读发现外部变更，`create` 靠排他创建。
+- 列目录与搜索有扫描时限（15 秒）；到时回 `too_large`，不把半截结果当成全部。
+
+### 10.10 事件与裁决
+
+- `decision` 事件（`kind = decision`，refs 带 `interactionId, sdkInteractionId, tool, action`）：`已授权（策略内）：project.read docs/a.md`、`硬拒绝：project.create ../x 越界`、`挂起等人决定：project.create out/r.md` 这样的脱敏一句（路径是规范目标，不含正文）。
+- `tool` 事件（`kind = tool`，refs 带 `interactionId, callId, tool, ok, code`）：`工具成功：project.create out/r.md（create，版本 <前 12 位>）`、`工具失败：project.patch docs/a.md（conflict：…）`。
+- 收尾裁决在 T505b 的对账与停止分支之后增加两条：存在 `unknown` 或 `running` 的**写**动作 → 不记成功，`paused / reconcile`（说明「有写入结果不明」）；存在未消解的**写**失败（`failed` 且没有同目标后续成功回执）→ 不记成功，`paused / reconcile`（说明「有未消解的写入失败」）。完整消解规则（可纠正失败按目标与要求消解）在 T506a，那之后才允许把可纠正失败的完成记成功。
+- 测试钩子：`workertools` 的写入临时文件与改名经包级变量（`renameFile`、`writeTempFile`）调用，测试可以注入「改名前的并发修改」与「写时磁盘满」；不改变生产路径。
+
+### 10.11 时间与大小
+
+| 项 | 值 |
+| --- | --- |
+| 宿主等 `tool_started` 映射 | 至多 10 秒（每 50 ms 重查）；超时按关联失败（未声明失败） |
+| 宿主等 `tool.result` | 至多 60 秒；超时按未声明失败 |
+| TGW 一侧 | 工具执行不暂停 30 秒计时之外的任何计时：宿主的 `progress{wait}` 照 8.2 暂停握手计时，工具执行与活动时长照计（FR-519） |
+| `data` | ≤ 64 KiB（编码后） |
+| 参数 | ≤ 256 KiB（编码后） |
+
+### 10.12 提交接口（T506 的最小接通）
+
+- `POST /api/tasks/preview`：只读解析与 `POST /api/tasks` 相同的请求体，返回 200 `{agentId, source, execution, budget, policyDigest, warnings}`。`execution` 是解析后的规范策略（非受管 agent 为 `null`），`budget` 是默认的 `{model:32, tool:64, debug:3}`，`policyDigest` 是它的摘要，`warnings` 是字符串数组（如「未预授权新建：每次写入都要等人批准」）。不写任何东西。
+- `POST /api/tasks`：受管 agent 接受 `execution` 与 `policyDigest`（见 10.7），提交后回显在 `GET /api/tasks/{id}` 的 `execution:{round, policy, policyDigest, version, budget:{limit, used}, baseline}`。非受管 agent 与 T506 之前的客户端字段不变。
+- 看板页面与 CLI 的交互属于 T510；T506 用接口与演练验证。
+
+### 10.13 留给后续任务
+
+T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`suspend` 的解除（`approve_once / deny / answer`）、`restrict`、核对与预算追加的接口、恢复投递；T508：五个强杀窗口；T509：规范任务、必交物交付核对与验收；T511：资料工具。

@@ -93,6 +93,14 @@
 | `worker_bindings`（加列） | 当前轮的用量 `input_tokens / output_tokens`（只累计已核实的代）与 `usage_unverified`（这一轮里有几代的用量未核实；大于 0 表示轮次用量不完整，要核对）。三列默认 0、`CHECK (>= 0)` |
 | `worker_runs`（加列） | 这一代的对账事实：`reserved_count`（这一代的允许预扣数）、`call_count`（这一代的网关调用数）、`usage_reconcile`（`''` 未对账 / `ok` / `defect`） |
 
+`014_worker_tools.sql`（T506，2026-12-24 定稿）增加应用工具要的策略、基线、待办与动作（第 1 节的 `worker_interactions` 与 `worker_actions`）。实施细则在契约[第 10 节](contracts/execution.md)，列的语义在那里逐项说明。
+
+| 对象 | 内容 |
+| --- | --- |
+| `worker_bindings`（加列） | 冻结的策略 `policy`（规范 JSON 文本，`''` 表示 T506 之前提交、按默认策略执行）、`policy_digest`、`policy_version`（≥1，T506 恒为 1）、`work_root`、首次启动时的工作根身份 `root_identity`、必交物基线 `baseline`（JSON 文本，`''` 未冻结）与 `baseline_at`（0 未冻结） |
+| `worker_interactions`（新表） | 主键 `(task_id, execution_round, interaction_id)`；唯一 `(task_id, execution_round, sdk_interaction_id)`。待办号、SDK 交互号、会话、回合、提出待办的那一代 `run_id`；`kind` 取 `approval / question / safety`；工具、规范化参数摘要、策略版本、工作根身份、规范目标 `target`、写前与拟写摘要、脱敏预览；`decision` 取 `'' / approve_once / deny / suspend / answer`；`authorization_id`、`decision_at`、`delivered`、`consumed` 只能是 0/1；`expire_reason` |
+| `worker_actions`（新表） | 主键 `(task_id, execution_round, scope_id, session_id, turn_id, call_id)`；唯一 `(task_id, authorization_id)`（一份授权至多一条意图；`authorization_id` 为空时由 SQLite 视作互不相同，非应用工具的动作不写这张表）。引用待办（`interaction_id`）、执行它的运行与代次；工具、规范化参数摘要、策略版本、规范目标 `target`、变更类型 `change`（`'' / create / modify`）；`status` 取 `denied / running / confirmed / failed / unknown`；写前身份与摘要、预期与实际写后摘要、`result_code`、`result_summary`、脱敏差异 `diff` |
+
 下面是迁移测试逐项断言的内容与结果（2026-12-23），由 [store.TestMigration012WorkerBudget](../../internal/store/worker_budget_test.go) 承担。升级路径的做法与 010 的测试相同：先让全部迁移跑完，再把库还原成 011 的结构（删 012 与 013 的新表与新列、删登记），用 011 的列灌入两个任务的数据，关闭后重新打开触发 012 与 013。
 
 | 断言 | 结果 |
