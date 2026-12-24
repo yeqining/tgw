@@ -27,7 +27,7 @@
 - [x] T505b 依赖 T505。按数据模型第 3 节实现请求前预扣、断点计时与用量对账。含辅助请求、并发抢最后一份、断线重放及 SC-511。
 - [x] T506 依赖 T505b。冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。
 - [x] T506a 依赖 T506。按 004 检查边界实现预授权调试和失败消解，覆盖程序替换、撤销、变更范围、检查双扣、修复后复测及独立取证。
-- [ ] T507 依赖 T506a。落地审批、拒绝、回答、预算追加、收紧权限与核对。并发决定只生效一次，过期待办与普通继续无法绕过，等待不占位。
+- [x] T507 依赖 T506a。落地审批、拒绝、回答、预算追加、收紧权限与核对。并发决定只生效一次，过期待办与普通继续无法绕过，等待不占位。
 
 T504a 先修改 [TestBlockingSetMembership](../../internal/scheduler/yield_test.go) 的旧断言，使带标记的 running 纳入阻塞集合，再验证不带标记的普通 running、让路中的任务、手动暂停和已停用 agent 不阻塞。新增故障演练在高优先级重试后刻意延迟完成，此间触发至少一次重新调度，低优先级启动增量必须为 0。
 
@@ -50,7 +50,16 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
-每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T506a 的完成记录如下（最新的在前；T505a 的记录在 T504 之后）；T507 起尚未实施。
+每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T507 的完成记录如下（最新的在前，T505a 的记录在 T504 之后）。
+
+### T507 · 人工决定、核对与追加预算（2026-12-24，完成）
+
+对应 FR-509 至 FR-512、FR-518 和契约第 12 节。基于 `8c9d61e`，提交 `0974d4d`、`b5b999b`、`8799aa5`。本轮使用 Windows Server 2022 amd64、Go 1.26.11、OpenWorker 0.1.0-beta.7 和桥接 0.4.0。沿用[上游清单](../../third_party/openworker/manifest.json)的 `5cc16c23c8dd9f196f26d341b825fac956fc9e7a` 与补丁 0001 至 0003，未改 Rust。核对发行文件 SHA-256，宿主 `8f39c80963dc430bd1536ad0c3971dbdb2dab9ab733242b637263cb8be86d2f9`，runner `5a104f3854026049f2147bc32be900407e05e2d05f5724622996251b0fd36bb5`。
+
+- [调度器决定](../../internal/scheduler/managed_decide_test.go)的 `TestManagedDecisionTargetChangedCommits` 验证批准和拒绝时目标变更均先提交作废与重排，再报告冲突。`TestManagedRestrictStopsRunningGenerationAsPause` 验证收紧权限按暂停终止在途执行。
+- [待办与回执](../../internal/scheduler/managed_pending_test.go)的 `TestManagedDecisionOppositeRequests`、`TestManagedDecisionAnswerExpires`、`TestManagedDecisionRejectEquivalent` 覆盖并发相反决定、过期回答与等价拒绝。`TestManagedDecisionReplayKeptWrite`、`TestManagedDecisionReconcileModes` 验证按现场摘要复用回执、接管原意图或报告冲突，核对后可保留进度或重新规划。[工具层](../../internal/workertools/tools_test.go)的 `TestPrepareWithApprovalBindsReviewedWrite` 复核一次性批准的目标、内容与消费状态。临时 Go overlay 逐项改坏 10 处判断，对应用例均能检出，原实现复测通过。
+- [真实宿主演练](../../tests/drill/v4_decision_test.go)的 `TestV4DrillManagedDecisions` 通过看板接口批准一次、拒绝和回答。`TestV4DrillManagedRestrictPending` 在唯一执行位上验证等人时另一任务可完成。`TestV4DrillManagedPlainResumeRejected` 验证普通继续被拒。`TestV4DrillManagedExtendBudget` 实测追加前只有 32 次模型请求，同一追加请求提交两次后上限为 64 / 128 / 6，第 33 次请求在第二代执行并完成。修复了工具回包误启动退出倒计时的问题。
+- 首轮全量检查在 `TestV4DrillManagedProviderFailure` 的 503、断流场景发现失败续接缺少原状态。恢复状态说明后，两项与 429 一同通过。再次执行 `scripts/check.ps1 -WithDrill` 退出 0，调度器 128.546 秒，集成 156.528 秒，演练 1123.037 秒，看板 22 个文件 158 项通过。另跑 `go test ./internal/scheduler -run '^TestManagedDecisionAnswerExpires$' -count=1` 通过。006 静态核对和 7 项探针回归通过。使用真实 TGW、正式宿主和回环假上游，未启用付费上游演练。SC-503、SC-508、SC-511 的开发证据不代替发布验收。下一步按 T508 的五个窗口重启。
 
 ### T506a · 预授权调试检查与失败消解（2026-12-24，完成）
 
