@@ -1,10 +1,10 @@
 package model
 
 import (
-	"crypto/rand"
-	"fmt"
 	"os"
 	"strings"
+
+	"github.com/google/uuid"
 )
 
 // 本文件是 v0.3 项目工作区的领域模型，实体与字段逐个来自
@@ -220,11 +220,5 @@ func ValidateSpecRequirement(title, requirement string) error {
 
 // NewProjectUUID 生成项目的目录标识：RFC 4122 UUIDv4。
 func NewProjectUUID() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return uuid.NewString()
 }
