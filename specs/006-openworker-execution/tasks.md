@@ -26,7 +26,7 @@
 - [x] T505 依赖 T505a、T504a。按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消。
 - [x] T505b 依赖 T505。按数据模型第 3 节实现请求前预扣、断点计时与用量对账。含辅助请求、并发抢最后一份、断线重放及 SC-511。
 - [x] T506 依赖 T505b。冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。
-- [ ] T506a 依赖 T506。按 004 检查边界实现预授权调试和失败消解，覆盖程序替换、撤销、变更范围、检查双扣、修复后复测及独立取证。
+- [x] T506a 依赖 T506。按 004 检查边界实现预授权调试和失败消解，覆盖程序替换、撤销、变更范围、检查双扣、修复后复测及独立取证。
 - [ ] T507 依赖 T506a。落地审批、拒绝、回答、预算追加、收紧权限与核对。并发决定只生效一次，过期待办与普通继续无法绕过，等待不占位。
 
 T504a 先修改 [TestBlockingSetMembership](../../internal/scheduler/yield_test.go) 的旧断言，使带标记的 running 纳入阻塞集合，再验证不带标记的普通 running、让路中的任务、手动暂停和已停用 agent 不阻塞。新增故障演练在高优先级重试后刻意延迟完成，此间触发至少一次重新调度，低优先级启动增量必须为 0。
@@ -50,7 +50,29 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
-每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T506 的完成记录如下（最新的在前；T505a 的记录在 T504 之后）；T506a 起尚未实施。
+每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T506a 的完成记录如下（最新的在前；T505a 的记录在 T504 之后）；T507 起尚未实施。
+
+### T506a · 预授权调试检查与失败消解（2026-12-24，完成）
+
+**对应**：契约第 11 节（11.1 到 11.6）与 8.4、10 节的 T506a 注记；数据模型 015（`worker_bindings.debug_checks`、`worker_actions.resolved_by`、`task_acceptance.locks`）；[004 检查边界](../004-task-acceptance/evidence.md)的「OpenWorker 调试检查的信任边界」；FR-508、FR-514、FR-515、FR-518。
+
+**与成功标准的关系**：SC-506 的「调试失败后修复并复测通过可进入一次独立验收」里，修复、复测、消解与正式验收的独立锁定已在真实进程和调度器上走通；执行成功后自动接入正式验收在 T509。SC-508 的「撤权」补上了调试检查这一项。审批、核对与预算追加的接口在 T507。
+
+**完成条件与证据**：「按 004 检查边界实现预授权调试和失败消解，覆盖程序替换、撤销、变更范围、检查双扣、修复后复测及独立取证。」
+
+- **预授权与冻结**：策略的 `debugCheckIds` 逐项校验（存在、未停用、调试资格、固定文件与可变路径在可读范围内），受理事务冻结调试清单（程序与摘要、固定文件、可变路径、全量快照）；绕过提交校验的受理被拒。预览逐项回显并提示以 TGW 当前用户权限运行（`TestSubmitDebugChecksAreValidatedAndFrozen`、`TestBuildDebugManifestFreezesProgramProtectedAndSnapshot`、`TestTaskPreviewShowsDebugChecks`）。
+- **程序替换**：启动前核对程序仍是普通文件、非链接且摘要与冻结一致；不一致则不启动、不扣预算，任务不记成功（`TestCheckPrepareVerifiesProgramProtectedAndScope`、`TestManagedCheckProtectionFailuresBlockSuccess`）。
+- **撤销**：没勾选的预设硬拒绝、不因此暂停（`TestManagedCheckWithoutPreAuthIsHardDenied`）；提交之后预设被停用、修改或删除，同样在决定前硬拒绝（`TestManagedCheckPresetDriftIsHardDenied`）。
+- **变更范围**：可变路径之外的变化、无法归属到本轮写回执的变化、输入被删除都拒绝启动；能归属的变化通过（`TestCheckPrepareVerifiesProgramProtectedAndScope`、`TestManagedCheckProtectionFailuresBlockSuccess`）。
+- **检查双扣**：预扣向量 (0,1,1)、记录种类 `debug`；任一不足两项都不扣、授权作废而不消费、之后的模型请求以用完的那一项拒绝（`TestManagedCheckRunsOnIsolatedCopyAndChargesBothBudgets`、`TestManagedCheckBudgetIsChargedAtomically`）。
+- **修复后复测**：未通过是 `check_failed`（动作行仍是 confirmed）；同一预设在最终版本上复测通过才消解，之后又有写入则不消解；保护机制失效永不消解；读、写与同参数重试按各自规则消解；结果不明的检查（收尾与重启恢复）不记成功（`TestManagedCheckFailureIsResolvedByPassingRetestOnFinalVersion`、`TestManagedCheckRetestNotOnFinalVersionStaysUnresolved`、`TestManagedCheckProtectionFailureIsNeverResolved`、`TestManagedToolFailedWriteBlocksSuccessUntilResolved`、`TestManagedToolUnknownCheckLeadsToReconcile`、`TestManagedRecoverWithUnknownCheckParksAtReconcile`）。
+- **独立取证**：正式验收不读调试回执；受管任务的正式验收在提交时锁定每一项自动检查的程序与固定文件，验收前核对，程序被替换、固定文件变化、预设停用都记检查异常且不运行；预览对验收计划里带可变路径的预设给出同样的提示（`TestLockCheckAndVerify`、`TestManagedFormalAcceptanceVerifiesLocksBeforeRunning`、`TestMigration015WorkerDebugChecks`）。
+- **宿主**：注册第六个应用工具 `project.check`、agent 标识改为 `worker-check`（`849b245`），单元测试 79 项通过；发行包重建后宿主 33,320,960 字节。
+- **真实进程**：`TestV4DrillManagedDebugCheckRepairAndRetest`（新建 `value=bad` → 检查未通过 → 修改 → 复测通过 → 完成）：5 次模型请求、预扣 9 条（model 5、tool 2、debug 2）、已用 5 / 4 / 2、对账 ok，实测表在契约 11.3。检查程序是 `cmd.exe` 与批处理脚本，所以这个演练只在 Windows 上运行，别的系统上跳过。
+- **反向验证**：`t506a-negative.py`（不入库）逐条改坏 23 处实现（没勾选的检查两层都放行、决定前不核对预设是否被撤、不核对程序身份、不核对固定文件、范围之外与无法归属的变化也启动、冻结与锁定时不记程序或固定文件摘要、不扣调试预算、预算不足不置停表、未通过不记成声明的失败、复测不在最终版本上也消解、保护失效可被复测消解、结果不明的检查与未消解的失败不拦成功、工具事件不带预设编号、提交不校验调试编号、调试清单没冻结也受理、提交时不锁定正式验收、验收前不核对锁定与预设停用），对应测试全部失败；按原字节恢复后 14 组测试全部通过、工作树干净。
+- **整轮检查**：`scripts/check.ps1 -WithDrill` 退出码 0，记录见本条末尾的「检查记录」。
+
+**检查记录**（2026-12-24，Windows Server 2022，8 个逻辑处理器）：两轮 `scripts/check.ps1 -WithDrill` 都是退出码 0。第一轮 13:08 到 13:28（提交 `72d4344` 之前的树，之后只多了三个调度器用例与恢复说明里的一句话）：`tests/drill` 1107.751 秒、`tests/integration` 143.688 秒、调度器 130.285 秒、存储 26.315 秒、工具引擎 14.882 秒、接口 7.813 秒、看板 22 个文件 157 项。第二轮在提交 `7d99346` 上（13:50 结束）：调度器整包重跑 127.699 秒（含 T506a 新增的 12 个用例）、集成 146.266 秒、看板 22 个文件 157 项；`tests/drill` 的输入与第一轮相同，取的是 Go 的缓存结果。反向验证在两轮之间进行。宿主单元测试 79 项通过。
 
 ### T506 · 冻结策略和基线，接入列表、搜索、读、写与回执（2026-12-24，完成）
 
