@@ -367,3 +367,22 @@ func TestScanLimitsAndAbsoluteExclusion(t *testing.T) {
 		t.Errorf("列举应止于第 16 层（到 d17 为止）：%s", got)
 	}
 }
+
+// TestCreateRacedByExternalWriteIsAConflict：新建必须是排他创建（契约 10.8 第 3 条）。执行前的核对通过之后、
+// 真正动手之前，外部在同一个位置建了文件：写入要报 conflict，别人的文件原样保留。
+func TestCreateRacedByExternalWriteIsAConflict(t *testing.T) {
+	e, dir := openEngine(t)
+	p := policyOf(t, func(p *model.ExecutionPolicy) { p.CreateRoots = []string{"out"} })
+	plan, f := e.Prepare(p, ToolCreate, []byte(`{"path":"out/race.txt","content":"我的内容"}`))
+	if f != nil {
+		t.Fatal(f)
+	}
+	put(t, dir, "out/race.txt", "别人的内容")
+	out := e.Apply(context.Background(), plan, nil)
+	if out.Status != model.ActionFailed || out.Result.Code != CodeConflict {
+		t.Errorf("目标在动手前被别人建好应是 conflict：%+v", out)
+	}
+	if disk(t, dir, "out/race.txt") != "别人的内容" {
+		t.Errorf("别人的文件不应被覆盖：%q", disk(t, dir, "out/race.txt"))
+	}
+}
