@@ -545,16 +545,16 @@ plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `p
 | `decision`、`authorization_id`、`decision_at`、`delivered` | `''` 待决 / `approve_once` / `deny` / `suspend` / `answer`；授权号；决定时刻；决定帧是否已发出（0/1） |
 | `consumed`、`expire_reason` | 授权是否已被一次动作消费（0/1）；失效原因（`budget` 等） |
 
-唯一 `(task_id, execution_round, sdk_interaction_id)`，索引 `(task_id, decision)`。
+部分唯一索引 `(task_id, execution_round, sdk_interaction_id) WHERE sdk_interaction_id <> ''`（没有 SDK 号的待办存空串，不参与），另有索引 `(task_id, decision)`。
 
-**`worker_actions`**（主键 `(task_id, execution_round, scope_id, session_id, turn_id, call_id)`；另有唯一 `(task_id, authorization_id)` 让「一份授权至多一条意图」由库保证）：
+**`worker_actions`**（主键 `(task_id, execution_round, scope_id, session_id, turn_id, call_id)`；另有部分唯一索引 `(task_id, authorization_id) WHERE authorization_id <> ''` 让「一份授权至多一条意图」由库保证（硬拒绝与预算拒绝的动作没有授权号，不参与；非应用工具的动作不写这张表））：
 
 | 列 | 含义 |
 | --- | --- |
 | `interaction_id`、`run_id`、`generation` | 对应的待办与执行它的那一代 |
 | `tool`、`args_digest`、`policy_version`、`target`、`change` | 工具别名、规范化参数摘要、策略版本、规范目标、变更类型（`create / modify`，读工具为空） |
 | `status` | `denied` / `running` / `confirmed` / `failed` / `unknown` |
-| `before_identity`、`before_digest`、`after_digest` | 写前文件身份与摘要（新建记 `absent`）、预期与实际写后摘要 |
+| `before_identity`、`before_digest`、`expected_digest`、`after_digest` | 写前文件身份与摘要（新建记 `absent`）、预期写后摘要（`create` 是内容摘要，`patch` 是替换后的整文件摘要）、实际写后摘要（写后回读到的；没读到就是空串） |
 | `result_code`、`result_summary`、`diff` | 回给宿主的结果码与说明、脱敏差异摘要 |
 | `created_at`、`updated_at` | 毫秒 |
 
