@@ -16,6 +16,9 @@ import { useResource } from '../hooks/useResource';
 import { fmtNumber, fmtPercent } from '../lib/format';
 import { FORM_MODAL_PROPS } from '../lib/formModal';
 
+import { strategyLabels, strategyHints } from '../lib/routing';
+import type { RoutingStrategy } from '../api/types';
+
 interface MemberForm {
   upstreamId?: number;
   upstreamModel?: string;
@@ -23,6 +26,7 @@ interface MemberForm {
 }
 
 interface FormValues {
+  routingStrategy: RoutingStrategy;
   modelName: string;
   note?: string;
   members: MemberForm[];
@@ -41,9 +45,11 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
   const [form] = Form.useForm<FormValues>();
   const watchedMembers = Form.useWatch('members', form);
   const editing = group !== null;
+  const strategy = Form.useWatch('routingStrategy', form) ?? group?.routingStrategy ?? (editing ? 'legacy' : 'session');
 
   const initialValues: Partial<FormValues> = group
     ? {
+        routingStrategy: group.routingStrategy ?? 'legacy',
         modelName: group.modelName,
         note: group.note,
         members: group.members.map((m) => ({
@@ -52,7 +58,7 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
           weight: m.weight,
         })),
       }
-    : { members: [{ weight: 1 }] };
+    : { routingStrategy: 'session', members: [{ weight: 1 }] };
 
   const currentMembers = watchedMembers ?? initialValues.members ?? [];
   const modelsOf = (upstreamId?: number): string[] => upstreams.find((u) => u.id === upstreamId)?.models ?? [];
@@ -85,6 +91,7 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
         }}
         onFinish={async (values) => {
           const input = {
+            routingStrategy: values.routingStrategy,
             modelName: values.modelName.trim(),
             note: values.note ?? '',
             members: (values.members ?? []).map<GroupMemberInput>((m) => ({
@@ -116,6 +123,9 @@ function GroupFormModal({ group, upstreams, onClose, onSaved }: FormModalProps) 
           ]}
         >
           <Input maxLength={128} />
+        </Form.Item>
+        <Form.Item name="routingStrategy" label="调度策略" extra={strategyHints[strategy]}>
+          <Select options={Object.entries(strategyLabels).map(([value, label]) => ({ value, label }))} />
         </Form.Item>
         <Form.Item name="note" label="备注">
           <Input.TextArea rows={2} maxLength={500} />
@@ -253,6 +263,7 @@ export default function Groups() {
           </Space>
         ),
     },
+    { title: '调度策略', key: 'strategy', render: (_, g) => strategyLabels[g.routingStrategy ?? 'legacy'] },
     { title: '绑定的 Key', dataIndex: 'keyCount', key: 'keyCount', align: 'right' },
     {
       title: '请求数',

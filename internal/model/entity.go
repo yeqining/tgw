@@ -190,12 +190,13 @@ type GroupMember struct {
 
 // TokenGroup 是属性相近、可以互相替代的多个上游的集合。
 type TokenGroup struct {
-	ID        int64         `json:"id"`
-	ModelName string        `json:"modelName"`
-	Note      string        `json:"note"`
-	Members   []GroupMember `json:"members"`
-	CreatedAt int64         `json:"createdAt"`
-	UpdatedAt int64         `json:"updatedAt"`
+	RoutingStrategy string        `json:"routingStrategy"`
+	ID              int64         `json:"id"`
+	ModelName       string        `json:"modelName"`
+	Note            string        `json:"note"`
+	Members         []GroupMember `json:"members"`
+	CreatedAt       int64         `json:"createdAt"`
+	UpdatedAt       int64         `json:"updatedAt"`
 }
 
 // IssuedKey 是签发给调用方的访问凭据。明文不落库，只保存指纹与掩码。
@@ -285,6 +286,8 @@ type MemberRuntime struct {
 
 // Attempt 是一次调用里对某个上游的一次尝试。
 type Attempt struct {
+	CacheUsage
+	RoutingReason string         `json:"routingReason"`
 	Seq           int64          `json:"seq"`
 	UpstreamID    int64          `json:"upstreamId"`
 	UpstreamName  string         `json:"upstreamName"`
@@ -309,6 +312,14 @@ type Charge struct {
 
 // Call 是一次调用的记录。请求与响应的正文不记录。
 type Call struct {
+	CacheUsage
+	RoutingStrategy string      `json:"routingStrategy"`
+	SessionSource   string      `json:"sessionSource"`
+	SessionHash     string      `json:"sessionHash"`
+	RoutingReason   string      `json:"routingReason"`
+	SwitchReason    string      `json:"switchReason"`
+	AffinityHit     bool        `json:"affinityHit"`
+	AffinityChanged bool        `json:"affinityChanged"`
 	RequestID       string      `json:"requestId"`
 	StartedAt       int64       `json:"startedAt"`
 	FinishedAt      int64       `json:"finishedAt"`
@@ -346,3 +357,17 @@ type Event struct {
 	Source     string    `json:"source"`
 	Detail     string    `json:"detail"`
 }
+
+// CacheUsage 的空指针表示上游未报告，区别于明确的零。
+type CacheUsage struct {
+	CacheReadTokens  *int64 `json:"cacheReadTokens"`
+	CacheWriteTokens *int64 `json:"cacheWriteTokens"`
+}
+
+const (
+	RouteSession = "session"
+	RouteLegacy  = "legacy"
+	RouteRandom  = "random"
+	RouteCache   = "cache"
+	RoutePrimary = "primary"
+)

@@ -349,3 +349,7 @@ tokens 阈值（FR-061）把「检查」与「记账」拆成两步：调用前�
 - **token 用量**：`calls` 上的 `input_tokens` 与 `output_tokens` 之和；取不到用量的记录不计入。
 - **按模型（token group）统计**：按 `token_group_id` 与模型展示名聚合；历史已落库或坏请求中 `model_name` 为空的记录归一化为 `(模型列表)`（`outcome = success` 且未发起上游尝试）或 `(未指定模型)`，不显示空白。
 - **按上游统计**：从所选时间范围内 `calls` 关联的 `call_attempts` 按 `upstream_id` 聚合（含探测尝试，不含未发往上游即被拒绝的调用）。**请求数**为发往该上游的尝试总数；**成功数**为 `outcome = success`；**失败数**为上游侧失败（`failure`、`rate_limited`、`quota_exhausted`、`credential_invalid`、`model_not_found`、`midstream_failure`）；调用方错误（`caller_error`）与调用方取消（`cancelled`）不计入上游失败与成功率分母；**平均耗时**为成功尝试的 `finished_at - started_at` 均值；**token 用量**为 `call_attempts` 上 `input_tokens` 与 `output_tokens` 之和。上游名称优先取当前配置快照（改名后合并为一行），已删除上游回退至历史快照名。
+
+## 迁移 011 缓存与会话
+
+token_groups.routing_strategy 保留旧组 legacy。calls 与 call_attempts 各增可空 cache_read_tokens、cache_write_tokens 与 routing_reason；calls 另存 session_source、session_hash、routing_strategy、switch_reason、affinity_hit、affinity_changed。旧数据为空或未知。OpenAI 输入已含读取，Anthropic 总输入是普通输入、读、写之和，流事件按累计值合并。会话只存随机进程密钥的 HMAC 摘要。前缀和项目索引仅存内存，受 Key、组、协议限制。

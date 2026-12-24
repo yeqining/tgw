@@ -360,7 +360,9 @@ export interface GroupStats {
   outputTokens: number;
 }
 
+export type RoutingStrategy = 'session' | 'cache' | 'random' | 'primary' | 'legacy';
 export interface TokenGroup {
+  routingStrategy?: RoutingStrategy;
   id: number;
   modelName: string;
   note: string;
@@ -379,6 +381,7 @@ export interface GroupMemberInput {
 }
 
 export interface GroupInput {
+  routingStrategy?: RoutingStrategy;
   modelName: string;
   note?: string;
   members: GroupMemberInput[];
@@ -527,7 +530,12 @@ export interface ThresholdInput {
 // 调用记录与事件
 // ---------------------------------------------------------------------------
 
-export interface Attempt {
+interface CacheUsage {
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  routingReason?: string;
+}
+export interface Attempt extends CacheUsage {
   seq: number;
   upstreamId: number;
   upstreamName: string;
@@ -549,7 +557,13 @@ export interface Charge {
   refundedAt: number | null;
 }
 
-export interface Call {
+export interface Call extends CacheUsage {
+  routingStrategy?: RoutingStrategy;
+  sessionSource?: string;
+  sessionHash?: string;
+  switchReason?: string;
+  affinityHit?: boolean;
+  affinityChanged?: boolean;
   requestId: string;
   startedAt: number;
   finishedAt: number;
@@ -1264,4 +1278,20 @@ export interface CleanCacheResult {
   freedBytes: number;
   deletedFiles: number;
   skippedActive: number;
+}
+
+export interface CacheRow {
+  upstreamId: number;
+  upstreamName: string;
+  upstreamModel: string;
+  requests: number;
+  covered: number;
+  hits: number;
+  coveredInput: number;
+  read: number;
+  written: number;
+  writesReported: number;
+  bound: number;
+  reused: number;
+  changed: number;
 }

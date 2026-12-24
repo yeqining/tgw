@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
 
 	"tgw/internal/model"
@@ -342,4 +343,62 @@ func timeRange(r *http.Request, now int64) (from, to int64) {
 		}
 	}
 	return from, to
+}
+
+// cacheStats 只取成功推理的最后一次尝试。没有报告读取量的样本不进入命中率分母。
+func (a *API) cacheStats(w http.ResponseWriter, r *http.Request) {
+	from, to := timeRange(r, a.Clock.Now())
+	args := []any{from, to}
+	filter := ""
+	if g := r.URL.Query().Get("groupId"); g != "" {
+		id, err := strconv.ParseInt(g, 10, 64)
+		if err != nil || id < 1 {
+			writeError(w, 400, "bad_group", "groupId 无效")
+			return
+		}
+		filter = " AND c.token_group_id=?"
+		args = append(args, id)
+	}
+	rows, err := a.Store.DB().QueryContext(r.Context(), `SELECT a.upstream_id,MAX(a.upstream_name),a.upstream_model,
+ COUNT(*),COUNT(c.cache_read_tokens),SUM(CASE WHEN c.cache_read_tokens>0 THEN 1 ELSE 0 END),
+ SUM(CASE WHEN c.cache_read_tokens IS NOT NULL THEN COALESCE(c.input_tokens,0) ELSE 0 END),
+ COALESCE(SUM(c.cache_read_tokens),0),COALESCE(SUM(c.cache_write_tokens),0),COUNT(c.cache_write_tokens),
+ SUM(c.affinity_hit OR c.affinity_changed),SUM(c.affinity_hit),SUM(c.affinity_changed)
+ FROM calls c JOIN call_attempts a ON a.request_id=c.request_id AND a.seq=c.attempt_count
+ WHERE c.is_probe=0 AND c.token_group_id IS NOT NULL AND c.outcome='success' AND c.started_at BETWEEN ? AND ?`+filter+`
+ GROUP BY a.upstream_id,a.upstream_model ORDER BY 4 DESC,1,3`, args...)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer rows.Close()
+	type result struct {
+		UpstreamID     int64  `json:"upstreamId"`
+		UpstreamName   string `json:"upstreamName"`
+		UpstreamModel  string `json:"upstreamModel"`
+		Requests       int64  `json:"requests"`
+		Covered        int64  `json:"covered"`
+		Hits           int64  `json:"hits"`
+		CoveredInput   int64  `json:"coveredInput"`
+		Read           int64  `json:"read"`
+		Written        int64  `json:"written"`
+		WritesReported int64  `json:"writesReported"`
+		Bound          int64  `json:"bound"`
+		Reused         int64  `json:"reused"`
+		Changed        int64  `json:"changed"`
+	}
+	out := []result{}
+	for rows.Next() {
+		var b result
+		if err := rows.Scan(&b.UpstreamID, &b.UpstreamName, &b.UpstreamModel, &b.Requests, &b.Covered, &b.Hits, &b.CoveredInput, &b.Read, &b.Written, &b.WritesReported, &b.Bound, &b.Reused, &b.Changed); err != nil {
+			fail(w, err)
+			return
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
 }

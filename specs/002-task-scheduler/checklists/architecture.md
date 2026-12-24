@@ -176,3 +176,7 @@
 2026-12-20 由 [T504a](../../006-openworker-execution/tasks.md) 修复。调度器与存储层有四处与 `data-model.md` 3.1、3.3 及第 5 节不符：`queued → running` 时清零 `quota_blocked`；[阻塞集合](../../../internal/scheduler/yield.go)不收 `running`；`yield_pause_done` 从不清零；已停用 agent 的任务没有退出有效集合。后果是阻塞任务一启动，低优先级任务就被解除让路并启动，等它再次受阻时又回到让路中，最终状态看起来正常。
 
 修复后：阻塞集合为 `quota_blocked = 1` 且状态属于 `{waiting_quota, queued, running}` 且 agent 未停用；标记只在执行终态清零，与升级标记一起由[状态迁移](../../../internal/store/tasks.go)写回。验证分三层：单元（修复前先确认旧断言失败）；演练 `TestV2DrillFR142YieldPersistsDuringRetry` 在修复前的 `78ef15b` 上失败、修复后通过；`TestV2DrillSC111HighPriorityYieldsLowFiveRounds` 复跑通过（121.95 秒）。两份清单的 FR-142 与 SC-111 已同步。
+
+### v0.3 会话与项目选路补充
+
+网关不依赖调度器。缓存优先模式下由存储层按活动执行和当前 Key 查询项目，查询不到时继续普通选路。`TestCacheProjectPreference` 核对 Key 和项目隔离，`TestSessionSourcesAndIndexOrdering` 核对会话来源和过期。

@@ -227,6 +227,13 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     const firstRow = rows.first();
     await expect(firstRow.locator('td', { hasText: /Fake [AB]/ })).toBeVisible();
     await expect(firstRow.getByText('成功').first()).toBeVisible();
+    await firstRow.click();
+    await expect(page.getByText('会话来源与摘要')).toBeVisible();
+    await expect(page.getByText('缓存 Token', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.goto('/');
+    await expect(page.getByText('缓存分析', { exact: true })).toBeVisible();
+    await expect(page.getByText('读取统计覆盖率')).toBeVisible();
   });
 
   await test.step('一个上游故障时调用方无感知：改投另一个成员，故障的上游被下架并说明原因', async () => {
@@ -345,6 +352,8 @@ test('同一个上游可以用它的两个模型加入同一个 Token组（规�
     const row = page.locator('tr.ant-table-row', { hasText: group });
     await row.getByRole('button', { name: named('编辑') }).click();
     const drawer = page.getByRole('dialog');
+    await expect(row).toContainText('会话优先');
+    await pickOption(page, '调度策略', 0, '缓存优先');
     // 再添加一行（第三行），然后点开它的上游下拉。
     await drawer.getByRole('button', { name: '添加成员' }).click();
     await expect(drawer.getByLabel('上游', { exact: true })).toHaveCount(3);
@@ -367,6 +376,7 @@ test('同一个上游可以用它的两个模型加入同一个 Token组（规�
   };
 
   await test.step('接口返回的三条成员里，同一个上游出现两次、各用一个模型', async () => {
+    await expect(page.locator('tr.ant-table-row', { hasText: group })).toContainText('缓存优先');
     const members = await membersOf();
     expect(members).toHaveLength(3);
     expect(

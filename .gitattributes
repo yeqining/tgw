@@ -6,3 +6,5 @@
 # 这个空格是格式的一部分：去掉它 git apply 就不认。补丁的内容由摘要固定，不能为了过检查去改它。
 # 只关掉 blank-at-eol 一项，补丁里的其他空白问题（行首制表符后有空格等）照常检查。
 *.patch whitespace=-blank-at-eol
+
+*.syso binary

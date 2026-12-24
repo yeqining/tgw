@@ -5,7 +5,9 @@
 package convert
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 
 	sdk "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin" // 注册全部内置转换器
@@ -42,6 +44,37 @@ func Request(from, to model.Protocol, upstreamModel string, body []byte, stream 
 	if from == model.ProtocolAnthropic && to == model.ProtocolOpenAI {
 		// 转换库会丢掉 assistant 消息里的 thinking 块；思考模式的上游要求回传 reasoning_content（见 reasoning.go）。
 		out = restoreReasoningContent(body, out)
+	}
+	if from != to {
+		return stableTools(out)
+	}
+	return out
+}
+
+// stableTools 固定跨协议工具定义的对象键顺序，不改变工具数组、消息、数字精度和参数值。
+// 同协议请求不经过这里，原生缓存断点照常透传。
+func stableTools(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`"tools"`)) {
+		return body
+	}
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || len(root["tools"]) == 0 {
+		return body
+	}
+	var defs []any
+	dec := json.NewDecoder(bytes.NewReader(root["tools"]))
+	dec.UseNumber()
+	if dec.Decode(&defs) != nil || defs == nil {
+		return body
+	}
+	tools, err := json.Marshal(defs)
+	if err != nil || bytes.Equal(tools, root["tools"]) {
+		return body
+	}
+	root["tools"] = tools
+	out, err := json.Marshal(root)
+	if err != nil {
+		return body
 	}
 	return out
 }

@@ -510,3 +510,10 @@ Task: "T018 假上游 in tools/fakeupstream/"
 | --- | --- |
 | T079 | 风险提示与监听范围已验证（演练的 `TestListenAddressScope`：监听 `127.0.0.1` 时经本机的其他地址连不上，改成 `0.0.0.0` 后可以访问）。WSL 与容器里的实际可达性没有验证：实施所用的机器上没有这两种环境。README 里写了做法与防火墙提示。**2026-12-12 用户决定：先不继续**（保持未勾选，不结案） |
 | T082 | S1 至 S8、S10、S12 已由自动化测试覆盖，结果记在 `checklists/requirements.md` 的 Notes。S9 与 S11 的 WSL / 容器部分依赖 T052、T079，所以整条任务还不算完成。**2026-12-12 用户决定：先不继续**（随 T079 挂起） |
+
+### v0.3 缓存感知路由（FR-063 至 FR-066）
+
+- 迁移 011 为旧组保留上游级粘滞，历史调用的缓存读写未知。验证见 `TestMigration011LegacyGroups`。
+- 组级策略和会话识别见 `TestSessionSourcesAndIndexOrdering`、`TestCacheRoutingRebindAndStats`、`TestUS9SessionAffinity`。进程级演练 `TestSC013CacheRouting` 通过看板接口读取每次成功的成员。
+- `TestCacheCounters` 验证流式累计量、零值、OpenAI、DeepSeek 和 Anthropic 口径。`TestStableToolPrefix` 核对工具定义顺序和数值精度。`TestCacheProjectPreference` 验证同项目偏好、项目隔离和任务执行与 Key 的归属关系。
+- `web/src/pages/__tests__/overview.test.tsx` 中「缓存分析仅按报告量汇总并区分未报告的写入量」核对加权比率。`web/e2e/dashboard.spec.ts` 在浏览器里检查调度策略保存、调用明细和总览入口。

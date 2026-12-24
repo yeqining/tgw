@@ -316,7 +316,11 @@ func TestUS9SessionAffinity(t *testing.T) {
 	// 粘滞的成员被人工下架后，同一会话照常切换到其他成员。
 	e.wants(e.API(http.MethodPost, idPath("/api/upstreams/", chosen, "/pin"), nil), http.StatusOK, "人工下架粘滞的成员")
 	for i := 0; i < 3; i++ {
-		if got := callWith(hdr).Attempts[0].UpstreamID; got != other {
+		after := callWith(hdr)
+		if i == 0 && (after.SwitchReason != "pinned_off" || !after.AffinityChanged) {
+			t.Fatalf("人工下架切换记录错误 %+v", after)
+		}
+		if got := after.Attempts[0].UpstreamID; got != other {
 			t.Errorf("粘滞的成员下架后应切换到另一个成员：得到 %d", got)
 		}
 	}

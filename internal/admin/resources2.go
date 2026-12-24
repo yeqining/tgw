@@ -17,9 +17,10 @@ import (
 // ---------------------------------------------------------------------------
 
 type groupReq struct {
-	ModelName *string              `json:"modelName"`
-	Note      *string              `json:"note"`
-	Members   *[]model.GroupMember `json:"members"`
+	RoutingStrategy string               `json:"routingStrategy"`
+	ModelName       *string              `json:"modelName"`
+	Note            *string              `json:"note"`
+	Members         *[]model.GroupMember `json:"members"`
 }
 
 type memberView struct {
@@ -32,18 +33,19 @@ type memberView struct {
 }
 
 type groupView struct {
-	ID        int64        `json:"id"`
-	ModelName string       `json:"modelName"`
-	Note      string       `json:"note"`
-	Members   []memberView `json:"members"`
-	KeyCount  int          `json:"keyCount"`
-	CreatedAt int64        `json:"createdAt"`
-	UpdatedAt int64        `json:"updatedAt"`
-	Stats     *groupStats  `json:"stats,omitempty"`
+	RoutingStrategy string       `json:"routingStrategy"`
+	ID              int64        `json:"id"`
+	ModelName       string       `json:"modelName"`
+	Note            string       `json:"note"`
+	Members         []memberView `json:"members"`
+	KeyCount        int          `json:"keyCount"`
+	CreatedAt       int64        `json:"createdAt"`
+	UpdatedAt       int64        `json:"updatedAt"`
+	Stats           *groupStats  `json:"stats,omitempty"`
 }
 
 func (a *API) groupView(ctx context.Context, snap *model.Snapshot, g *model.TokenGroup, withStats bool) groupView {
-	v := groupView{ID: g.ID, ModelName: g.ModelName, Note: g.Note, Members: []memberView{},
+	v := groupView{RoutingStrategy: g.RoutingStrategy, ID: g.ID, ModelName: g.ModelName, Note: g.Note, Members: []memberView{},
 		CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt}
 	for _, m := range g.Members {
 		mv := memberView{UpstreamID: m.UpstreamID, UpstreamModel: m.UpstreamModel, Weight: m.Weight,
@@ -115,7 +117,7 @@ func (a *API) createGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	var created *model.TokenGroup
 	if !a.mutate(w, func(ctx context.Context) error {
-		g, err := a.Store.CreateGroup(ctx, store.GroupInput{ModelName: *req.ModelName, Note: deref(req.Note), Members: *req.Members})
+		g, err := a.Store.CreateGroup(ctx, store.GroupInput{RoutingStrategy: req.RoutingStrategy, ModelName: *req.ModelName, Note: deref(req.Note), Members: *req.Members})
 		if err != nil {
 			return err
 		}
@@ -143,7 +145,7 @@ func (a *API) patchGroup(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		in := store.GroupInput{ModelName: cur.ModelName, Note: cur.Note, Members: cur.Members}
+		in := store.GroupInput{RoutingStrategy: req.RoutingStrategy, ModelName: cur.ModelName, Note: cur.Note, Members: cur.Members}
 		if req.ModelName != nil {
 			in.ModelName = *req.ModelName
 		}
