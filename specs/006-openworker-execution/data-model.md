@@ -128,6 +128,7 @@
 | 受管超时看单调截止；超时的自动重试是新尝试（`attempt` 加一、活动毫秒归零、预算继承）；第二次超时转失败 | `TestManagedTimeoutUsesMonoDeadlineAndNewAttemptResetsActive` | 通过 |
 | 暂停再继续沿用同一尝试与剩余时限（已用 4000、剩余 6000）；超时后的自动重试才归零 | `TestManagedResumeKeepsActiveMsAndRemainingTime` | 通过 |
 | 启动时剩余时限非正（上限被调到低于已用）：不启动进程、直接按超时裁决；重试是新尝试 | `TestManagedRemainingTimeExhaustedDoesNotLaunch` | 通过 |
+| SC-511 的计时断言——假时钟设置 60 秒，运行 20 秒、等待 10 分钟、再运行 40 秒后超时：等待不计时，继续后沿用剩余时限，超时后的自动重试是新尝试 | `TestManagedTimingMatchesSC511Timeline` | 通过 |
 | 重启恢复：`reaped_at` 为空 → 保留下界、停在待核对（等待连接 reconcile、事件写下界与未计入的离线区间、不重启宿主） | `TestManagedRecoverWithoutReapedParksAtReconcile` | 通过 |
 | 重启恢复：`reaped_at` 非空 → 用回收时刻与启动时刻之差补齐尾段、收尾 aborted、按重启回排队（同一尝试） | `TestManagedRecoverReapedRunRefillsTailAndRequeues` | 通过 |
 | 对账计数：两次预扣没有网关记录 → ok（unsent 2，预扣保留）；结论写进运行记录与 run_end 事件 | `TestManagedUsageReconcileCountsReservationsAndCalls` | 通过 |

@@ -428,3 +428,64 @@ func TestManagedRecoverReapedRunRefillsTailAndRequeues(t *testing.T) {
 		t.Errorf("当前尝试累计 3500、尝试 1：%+v", b)
 	}
 }
+
+// TestManagedTimingMatchesSC511Timeline：按 SC-511 的那组数字走一遍——假时钟设置 60 秒，运行 20 秒、
+// 等待 10 分钟、再运行 40 秒后超时。等待（这里是手动暂停）不计入活动时长；继续后沿用同一尝试，
+// 剩余 40 秒用完才超时（契约 9.6）。
+func TestManagedTimingMatchesSC511Timeline(t *testing.T) {
+	const limit = 60 * time.Second
+	f := newManaged(t, waitingScript(t))
+	setManagedMaxRun(t, f, limit.Milliseconds())
+	task := f.submitManaged("SC-511 计时")
+	id := task.ID
+	ctx := context.Background()
+	waitHost(t, func() bool { return hostSeen(f.host(0), workerproto.TypeInput) }, "宿主收到指令")
+
+	// 运行 20 秒。
+	f.clock.Advance(20 * time.Second)
+	f.sched.Tick()
+	if got := f.task(id).State; got != model.TaskRunning {
+		t.Fatalf("运行 20 秒不应停：%s", got)
+	}
+	// 等待 10 分钟：手动暂停，暂停期间假时钟走过 10 分钟。
+	if _, err := f.sched.Pause(ctx, id); err != nil {
+		t.Fatalf("暂停失败：%v", err)
+	}
+	f.waitTask("SC-511 计时", func(*model.Task) bool { return f.task(id).State == model.TaskPaused }, "任务暂停")
+	f.clock.Advance(10 * time.Minute)
+	f.sched.Tick()
+	if got := f.task(id).State; got != model.TaskPaused {
+		t.Fatalf("暂停 10 分钟后应仍是 paused：%s", got)
+	}
+	if b := bindingAt(t, f, id); b.ActiveMs != 20000 {
+		t.Errorf("等待不计时：当前尝试的累计应仍是 20000 毫秒：%+v", b)
+	}
+	// 再运行 40 秒后超时：继续后沿用同一尝试，剩余 60 − 20 = 40 秒。
+	if _, err := f.sched.Resume(ctx, id); err != nil {
+		t.Fatalf("继续失败：%v", err)
+	}
+	waitHost(t, func() bool { return f.hostCount() >= 2 && hostSeen(f.host(1), workerproto.TypeInput) }, "继续后的第二代")
+	f.clock.Advance(40*time.Second - time.Millisecond)
+	f.sched.Tick()
+	if got := f.task(id).State; got != model.TaskRunning {
+		t.Fatalf("再运行 39.999 秒不应停：%s", got)
+	}
+	f.clock.Advance(time.Millisecond)
+	f.sched.Tick()
+	// 超时按 002 自动重试一次（新尝试）；等第三代起来再看前两代的记录。
+	waitHost(t, func() bool { return f.hostCount() >= 3 }, "超时后的自动重试")
+	runs, _ := f.st.ListRuns(ctx, id)
+	if len(runs) != 3 || runs[0].EndReason != model.RunPaused || runs[1].EndReason != model.RunTimeout {
+		t.Fatalf("应记为 暂停 → 超时 → 自动重试：%+v", runs)
+	}
+	if wr := workerRunById(t, f, runs[0].RunID); wr.ActiveMs != 20000 || wr.Attempt != 1 {
+		t.Errorf("第一代运行 20 秒、尝试 1：%+v", wr)
+	}
+	if wr := workerRunById(t, f, runs[1].RunID); wr.ActiveMs != 40000 || wr.Attempt != 1 || wr.StopIntent != workerproto.CancelTimeout {
+		t.Errorf("第二代再运行 40 秒后超时、仍是尝试 1：%+v", wr)
+	}
+	// 超时后的自动重试是新尝试：尝试编号 2、活动毫秒从零计（剩余时限重新给满）。
+	if b := bindingAt(t, f, id); b.Attempt != 2 || b.ActiveMs != 0 {
+		t.Errorf("超时后的自动重试是新尝试（尝试 2、活动毫秒归零）：%+v", b)
+	}
+}
