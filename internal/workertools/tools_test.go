@@ -76,6 +76,41 @@ func run(t *testing.T, e *Engine, p model.ExecutionPolicy, alias, args string) O
 	return e.Apply(context.Background(), plan, nil)
 }
 
+func TestPrepareWithApprovalBindsReviewedWrite(t *testing.T) {
+	e, wd := openEngine(t)
+	p := DefaultPolicy()
+	raw := []byte(`{"path":"out/x","content":"x"}`)
+	v := e.Evaluate(p, ToolCreate, raw)
+	ix := model.WorkerInteraction{Tool: ToolCreate, Target: v.Target, ArgsDigest: v.ArgsDigest, BeforeDigest: v.BeforeDigest, AfterDigest: v.AfterDigest,
+		Decision: model.InteractApproveOnce, AuthorizationID: "once", Delivered: true}
+	if _, f := e.Prepare(p, ToolCreate, raw); f == nil {
+		t.Fatal("无许可不能写")
+	}
+	if _, f := e.PrepareWithApproval(p, ToolCreate, raw, &ix); f != nil {
+		t.Fatalf("合法许可被拒绝 %+v", f)
+	}
+	for _, mutate := range []func(*model.WorkerInteraction){
+		func(x *model.WorkerInteraction) { x.Consumed = true }, func(x *model.WorkerInteraction) { x.ExpireReason = model.ExpireRestricted },
+		func(x *model.WorkerInteraction) { x.ArgsDigest = "changed" }, func(x *model.WorkerInteraction) { x.AfterDigest = "changed" },
+		func(x *model.WorkerInteraction) { x.BeforeDigest = "changed" }, func(x *model.WorkerInteraction) { x.Delivered = false },
+	} {
+		bad := ix
+		mutate(&bad)
+		if _, f := e.PrepareWithApproval(p, ToolCreate, raw, &bad); f == nil {
+			t.Fatalf("接受了无效授权 %+v", bad)
+		}
+	}
+	limited := p
+	limited.WriteRoots = []string{}
+	if _, f := e.PrepareWithApproval(limited, ToolCreate, raw, &ix); f == nil || f.Code != CodeDenied {
+		t.Fatal("批准越过了撤权")
+	}
+	put(t, wd, "out/x", "external")
+	if _, f := e.PrepareWithApproval(p, ToolCreate, raw, &ix); f == nil || f.Code != CodeConflict || disk(t, wd, "out/x") != "external" {
+		t.Fatal("目标变化未冲突")
+	}
+}
+
 func TestReadSegmentsVersionAndConflicts(t *testing.T) {
 	e, dir := openEngine(t)
 	p := policyOf(t, nil)

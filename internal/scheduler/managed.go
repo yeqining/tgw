@@ -14,7 +14,7 @@ package scheduler
 //
 // T506 起宿主注册应用工具（契约第 10、11 节，见 managed_tools.go）：应用工具的审批按冻结的策略判定
 // （授权内 approve_once、等人 suspend、硬拒绝 deny），tool.request 经二次核对后执行。非应用工具的
-// interaction（计划审批、提问、引擎自带工具）仍然一律 suspend。model.reserve 自 T505b 起是真的预算闸门
+// interaction（计划审批、提问、引擎自带工具）首次挂起，恢复时核对已存决定。model.reserve 自 T505b 起是真的预算闸门
 // （契约第 9 节，见 onReserve）。
 
 import (
@@ -323,37 +323,61 @@ func (s *Scheduler) buildManagedInput(prof *model.AgentProfile) (managedInput, e
 // managedMode 按上一代进程留下的事实决定这一代的启动模式（契约第 2 节 start.mode）：
 //
 //	没有会话引用            → new      新建会话
-//	上一代没有收到终帧      → resume   恢复原回合（被调度器终止或 TGW 崩溃）
+//	上一代没有收到终帧或回合中断 → resume   恢复原回合（被调度器终止或 TGW 崩溃）
 //	上一代的回合已经结束    → continue 续作：新提交号，只传已核实进度和剩余目标
 func managedMode(b *model.WorkerBinding, last *model.WorkerRun) string {
 	if b == nil || b.SessionID == "" {
 		return workerproto.ModeNew
 	}
-	if last != nil && !last.EndReceived {
+	if last != nil && (!last.EndReceived || last.EndStatus == string(workerproto.EndInterrupted)) {
 		return workerproto.ModeResume
 	}
 	return workerproto.ModeContinue
 }
 
-// managedInputText 是发给宿主的指令文本。
-//
-//   - new：任务说明本身。
-//   - resume：恢复原回合，没有新指令（已决事项由 decision 帧投递，T507）。
-//   - continue：上一回合已结束。T505 没有应用工具，宿主没有可核实的进度，所以如实写「没有已核实的
-//     进度」，剩余目标是原任务说明——不是把原指令原样重发给已结束的回合，而是新提交号的新回合。
-//     T506 接通工具后，这里换成已核实的进度。
-func managedInputText(mode string, t *model.Task, last *model.WorkerRun) string {
-	switch mode {
-	case workerproto.ModeResume:
-		return ""
-	case workerproto.ModeContinue:
-		why := "已结束"
-		if last != nil && last.EndStatus != "" {
-			why = "已结束（" + last.EndStatus + "）"
-		}
-		return "续作：上一回合" + why + "，没有已核实的进度。剩余目标：\n" + t.FullPrompt
+// managedInputText 恢复原回合时不重发原任务。续作仅列出本轮已确认的写回执。
+func (s *Scheduler) managedInputText(mode string, t *model.Task, b *model.WorkerBinding, last *model.WorkerRun) (string, error) {
+	if mode == workerproto.ModeResume {
+		return "", nil
 	}
-	return t.FullPrompt
+	if b == nil || (mode == workerproto.ModeNew && b.ReplanGoal == "") {
+		return t.FullPrompt, nil
+	}
+	actions, err := s.store.ListWorkerActionsTx(s.ctx(), nil, t.ID, b.ExecutionRound, model.ActionConfirmed)
+	if err != nil {
+		return "", err
+	}
+	var progress, remaining []string
+	done := map[string]bool{}
+	for _, a := range actions {
+		if a.WriteAction() {
+			progress = append(progress, a.Target+" ("+a.Change+")")
+			done[strings.ToLower(a.Target)] = true
+		}
+	}
+	if len(progress) == 0 {
+		progress = append(progress, "没有已核实的进度")
+	}
+	policy, err := managedPolicy(b)
+	if err != nil {
+		return "", err
+	}
+	for _, file := range policy.RequiredFiles {
+		if !done[strings.ToLower(file.Path)] {
+			remaining = append(remaining, file.Path)
+		}
+	}
+	why, goal := "上一回合已结束", strings.Join(remaining, "、")
+	if last != nil && last.EndStatus != "" {
+		why += "（" + last.EndStatus + "）"
+	}
+	if b.ReplanGoal != "" {
+		why, goal = "重新规划", b.ReplanGoal
+	}
+	if goal == "" {
+		goal = "按原任务说明完成剩余步骤"
+	}
+	return model.MaskKeyInText(fmt.Sprintf("续作：%s。已核实的进度：%s。剩余目标：%s。\n原任务说明：\n%s", why, strings.Join(progress, "、"), goal, t.FullPrompt)), nil
 }
 
 // launchManaged 启动一次受管执行：备好输入 → 一个事务里写库（queued → running、task_runs、代次、
@@ -392,13 +416,18 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		return nil
 	}
 	mode := managedMode(binding, last)
-	inputText := managedInputText(mode, t, last)
-	// 指令必须能放进一帧（契约第 8.3 节：超长由 TGW 拒绝，而不是拆帧）。
-	if _, err := workerproto.Encode("x", 1, 1, workerproto.TypeInput,
-		&workerproto.InputBody{SubmissionID: "x", Text: inputText}); err != nil {
-		return fmt.Errorf("发给受管引擎的指令超过一帧的上限：%w", err)
+	inputText, err := s.managedInputText(mode, t, binding, last)
+	if err != nil {
+		return err
 	}
+	// 指令必须能放进一帧（契约第 8.3 节：超长由 TGW 拒绝，而不是拆帧）。
+	if mode != workerproto.ModeResume {
+		if _, err := workerproto.Encode("x", 1, 1, workerproto.TypeInput,
+			&workerproto.InputBody{SubmissionID: "x", Text: inputText}); err != nil {
+			return fmt.Errorf("发给受管引擎的指令超过一帧的上限：%w", err)
+		}
 
+	}
 	s.checkSpecModified(ctx, t)
 	wasBlocked := t.QuotaBlocked
 	scopeID := scopeIDForTask(t.ID)
@@ -454,6 +483,11 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 			return err
 		}
 		activeAfter = bAfter.ActiveMs
+		if bAfter.ReplanGoal != "" {
+			if err := s.store.SetWorkerReplanGoalTx(ctx, tx, t.ID, round, ""); err != nil {
+				return err
+			}
+		}
 		// 这一轮的第一份预算在这里分配（data-model 第 3 节第 2 条：启动事务持久化预算）。只对还没有预算的
 		// 轮次生效：审批、回答、重启、续作、额度恢复、重试都沿用同一份余额，用户追加过的也保持追加后的值。
 		if _, err := s.store.AllocateWorkerBudgetTx(ctx, tx, t.ID, round, store.DefaultBudgetShare); err != nil {
@@ -654,6 +688,9 @@ func (s *Scheduler) parkReconcile(t *model.Task, generation *int, detail string)
 	ctx := context.Background()
 	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
 		if _, err := s.store.TransitionTx(ctx, tx, t.ID, model.TaskPaused, "待核对："+detail, model.SourceAuto); err != nil {
+			return err
+		}
+		if _, err := s.store.BumpWorkerVersionTx(ctx, tx, t.ID); err != nil {
 			return err
 		}
 		if err := s.store.SetWorkerWaitTx(ctx, tx, t.ID, generation, model.WaitReconcile); err != nil {

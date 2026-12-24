@@ -44,7 +44,7 @@ func (s *Scheduler) RestrictExecution(ctx context.Context, taskID int64, req mod
 	return r.snapshot, nil
 }
 
-func validRequestID(id string) bool { return id != "" && len(id) <= 128 }
+func validRequestID(id string) bool { return id != "" && len([]rune(id)) <= 128 }
 
 func execInvalid(format string, args ...any) error {
 	return &model.ExecutionError{Status: 422, Code: "decision_invalid", Message: fmt.Sprintf(format, args...)}
@@ -131,12 +131,12 @@ type decisionFacts struct {
 
 // reconcileScene 是核对现场：待核对的动作、现场摘要、活动时长下界与 keep 是否可用。
 type reconcileScene struct {
-	items    []model.ReconcileItem
-	digest   string
-	lower    *int64
-	keepOK   bool
-	keepWhy  string
-	replanOK bool
+	items   []model.ReconcileItem
+	digest  string
+	lower   *int64
+	keepOK  bool
+	keepWhy string
+	current map[store.ActionKey]string
 }
 
 // decisionPrecheck 在事务之外读出现状并核对不需要写库的条件（动作是否适合待办、摘要、目标）。
@@ -174,14 +174,17 @@ func (s *Scheduler) decisionPrecheck(ctx context.Context, task *model.Task, prof
 			return nil, err
 		}
 	}
-	if task.State != model.TaskPaused {
+	if task.State != model.TaskPaused || !f.binding.Waiting() {
 		return nil, execConflict("pending_gone", "任务此刻不在等待（%s），没有可以处理的待办", task.State)
 	}
 	switch req.Action {
 	case model.DecisionApproveOnce, model.DecisionDeny:
 		ix := f.ix
-		if ix == nil || ix.ExpireReason != "" || ix.Kind != workerproto.InteractionApproval || ix.Decision != model.InteractSuspend {
+		if (f.binding.WaitReason != model.WaitApproval && f.binding.WaitReason != model.WaitQuestion) || ix == nil || ix.ExpireReason != "" || ix.Kind != workerproto.InteractionApproval || ix.Decision != model.InteractSuspend {
 			return nil, execConflict("pending_gone", "待办 %s 不是待批准的请求", in.interactionID)
+		}
+		if req.Action == model.DecisionApproveOnce && !canApprove(ix, f.binding) {
+			return nil, execInvalid("无法安全预览该操作，只能拒绝")
 		}
 		if req.ExpectedDigest != model.PendingDigest(ix) {
 			return nil, execConflict("digest_mismatch", "待办的审阅摘要与当前不符，请刷新后重试")
@@ -200,7 +203,7 @@ func (s *Scheduler) decisionPrecheck(ctx context.Context, task *model.Task, prof
 		}
 	case model.DecisionAnswer:
 		ix := f.ix
-		if ix == nil || ix.ExpireReason != "" || ix.Kind != workerproto.InteractionQuestion || ix.Decision != model.InteractSuspend {
+		if (f.binding.WaitReason != model.WaitApproval && f.binding.WaitReason != model.WaitQuestion) || ix == nil || ix.ExpireReason != "" || ix.Kind != workerproto.InteractionQuestion || ix.Decision != model.InteractSuspend {
 			return nil, execConflict("pending_gone", "待办 %s 不是待回答的提问", in.interactionID)
 		}
 		var options []string
@@ -234,6 +237,9 @@ func (s *Scheduler) decisionPrecheck(ctx context.Context, task *model.Task, prof
 			}
 			if req.Resolution != "" || req.RemainingGoal != "" || req.AcceptedActiveMs != nil {
 				return nil, execInvalid("安全待办的核对不带 resolution、remainingGoal 或 acceptedActiveMs")
+			}
+			if why := s.safetyProblem(task, f.binding); why != "" {
+				return nil, execConflict("safety_unresolved", "保护机制仍不安全：%s", why)
 			}
 			if req.ExpectedDigest != model.SafetyDigest(s.safetyCode(ctx, task.ID, f.round)) {
 				return nil, execConflict("digest_mismatch", "安全待办的摘要与当前不符，请刷新后重试")
@@ -372,6 +378,7 @@ func (s *Scheduler) applyApprovalTx(ctx context.Context, tx *sql.Tx, task *model
 		ix.AuthorizationID = "auth-" + strings.TrimPrefix(ix.InteractionID, "in-")
 	}
 	ix.Decision, ix.DecisionAt, ix.Delivered, ix.ExpireReason = action, now, false, ""
+	ix.PolicyVersion = pre.binding.PolicyVersion
 	if err := s.store.SaveWorkerInteractionTx(ctx, tx, ix); err != nil {
 		return err
 	}
@@ -383,9 +390,16 @@ func (s *Scheduler) applyApprovalTx(ctx context.Context, tx *sql.Tx, task *model
 		if turn == "" {
 			turn = "unknown"
 		}
+		wr, err := s.store.GetWorkerRunTx(ctx, tx, ix.RunID)
+		if err != nil {
+			return err
+		}
+		if wr == nil {
+			return execConflict("pending_gone", "原执行记录不存在")
+		}
 		if err := s.store.InsertWorkerActionTx(ctx, tx, &model.WorkerAction{
 			TaskID: task.ID, ExecutionRound: round, ScopeID: scopeIDForTask(task.ID), SessionID: ix.SessionID, TurnID: turn,
-			CallID: "denied:" + ix.SDKInteractionID, InteractionID: ix.InteractionID, RunID: ix.RunID, Generation: 1,
+			CallID: "denied:" + ix.SDKInteractionID, InteractionID: ix.InteractionID, RunID: ix.RunID, Generation: wr.Generation,
 			Tool: ix.Tool, ArgsDigest: ix.ArgsDigest, PolicyVersion: ix.PolicyVersion, Target: ix.Target, Change: changeOfTool(ix.Tool),
 			Status: model.ActionDenied, ExpectedDigest: ix.AfterDigest, ResultCode: model.ActionUserDenied, ResultSummary: "使用者拒绝",
 		}); err != nil {
@@ -475,7 +489,6 @@ func (s *Scheduler) applyBudgetTx(ctx context.Context, tx *sql.Tx, task *model.T
 		pendingRefs(model.PendingIDBudget, model.PendingIDBudget, model.DecisionExtendBudget, "", "")); err != nil {
 		return err
 	}
-	_ = hash
 	return nil
 }
 
@@ -484,10 +497,6 @@ func (s *Scheduler) applyReconcileTx(ctx context.Context, tx *sql.Tx, task *mode
 	req := in.req
 	round := wt.ExecutionRound
 	if pre.binding.WaitReason == model.WaitSafety {
-		// 安全待办：重验 TGW 自己的保护（发行清单、工作根身份、策略），仍不安全返回 409。
-		if why := s.safetyProblem(task, pre.binding); why != "" {
-			return execConflict("safety_unresolved", "保护机制仍不安全：%s", why)
-		}
 		version := wt.Version + 1
 		if _, err := s.store.BumpWorkerVersionTx(ctx, tx, task.ID); err != nil {
 			return err
@@ -511,7 +520,6 @@ func (s *Scheduler) applyReconcileTx(ctx context.Context, tx *sql.Tx, task *mode
 		return err
 	}
 	items := reconcileActions(all)
-	now := s.clock.Now()
 	version := wt.Version + 1
 	summary := "已确认现场，继续执行"
 	if req.Resolution == model.ResolutionReplan {
@@ -521,7 +529,7 @@ func (s *Scheduler) applyReconcileTx(ctx context.Context, tx *sql.Tx, task *mode
 		a.Reconciled = req.Resolution
 		if a.Status == model.ActionUnknown && a.WriteAction() && req.Resolution == model.ResolutionKeep {
 			// 确认现场：写入结果按此刻的文件核对（契约 12.7）。等于预期写后摘要才算补上了回执。
-			if it := pre.scene.itemOf(a); it != nil && it.Current == a.ExpectedDigest && a.ExpectedDigest != "" {
+			if pre.scene.current[reconcileKey(a)] == a.ExpectedDigest && a.ExpectedDigest != "" {
 				a.Status, a.AfterDigest = model.ActionConfirmed, a.ExpectedDigest
 				a.ResultCode, a.ResultSummary = workertools.CodeOK, "核对后确认写入已生效"
 			}
@@ -532,25 +540,14 @@ func (s *Scheduler) applyReconcileTx(ctx context.Context, tx *sql.Tx, task *mode
 	}
 	if req.Resolution == model.ResolutionReplan {
 		// 作废所有还没消费的授权与还没投递的决定；旧会话不再引用，剩余目标存进绑定。
-		ixs, err := s.store.ListWorkerInteractionsTx(ctx, tx, task.ID, round, model.InteractApproveOnce, model.InteractAnswer)
-		if err != nil {
+		if err := s.expireUndeliveredTx(ctx, tx, task.ID, round, model.ExpireReplan); err != nil {
 			return err
-		}
-		for _, ix := range ixs {
-			if ix.Consumed {
-				continue
-			}
-			ix.ExpireReason, ix.AuthorizationID, ix.Answer, ix.AnswerEnc = model.ExpireReplan, "", "", ""
-			if err := s.store.SaveWorkerInteractionTx(ctx, tx, ix); err != nil {
-				return err
-			}
 		}
 		if err := s.store.SetWorkerReplanGoalTx(ctx, tx, task.ID, round, strings.TrimSpace(model.MaskKeyInText(req.RemainingGoal))); err != nil {
 			return err
 		}
-		empty, zero := "", int64(0)
-		_ = zero
-		if _, err := s.store.UpdateWorkerBindingTx(ctx, tx, task.ID, round, store.WorkerBindingPatch{SessionID: &empty}); err != nil {
+		empty, zero, noSession := "", int64(0), false
+		if _, err := s.store.UpdateWorkerBindingTx(ctx, tx, task.ID, round, store.WorkerBindingPatch{SessionID: &empty, Cursor: &zero, HasSession: &noSession}); err != nil {
 			return err
 		}
 	} else if pre.scene != nil && pre.scene.lower != nil && req.AcceptedActiveMs != nil {
@@ -574,22 +571,13 @@ func (s *Scheduler) applyReconcileTx(ctx context.Context, tx *sql.Tx, task *mode
 		fmt.Sprintf(`{"version":%d,"resolution":%q}`, version, req.Resolution), version); err != nil {
 		return err
 	}
-	_ = now
 	return s.decisionEventTx(ctx, tx, task.ID, round, summary,
 		pendingRefs(model.PendingIDReconcile, model.PendingIDReconcile, model.DecisionReconcile, "", ""))
 }
 
-// itemOf 在核对的现场里找一条动作（按调用号）。
-func (sc *reconcileScene) itemOf(a *model.WorkerAction) *model.ReconcileItem {
-	if sc == nil {
-		return nil
-	}
-	for i := range sc.items {
-		if sc.items[i].CallID == a.CallID {
-			return &sc.items[i]
-		}
-	}
-	return nil
+// 调用号可跨回合复用，不能拿另一回合的现场确认本次写入。
+func reconcileKey(a *model.WorkerAction) store.ActionKey {
+	return store.ActionKey{ScopeID: a.ScopeID, SessionID: a.SessionID, TurnID: a.TurnID, CallID: a.CallID}
 }
 
 // settlePendingsTx 在一条待办处理后核对还剩下的待办：都处理完了才解除等待连接并放回排队；
@@ -643,6 +631,14 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 		return nil, execInvalid("请给出要收紧的执行策略")
 	}
 	hash := model.RestrictHash(req)
+	if prev, err := s.store.GetWorkerDecisionTx(ctx, nil, taskID, req.RequestID); err != nil {
+		return nil, err
+	} else if prev != nil {
+		if prev.Action != model.DecisionRestrict || prev.RequestHash != hash {
+			return nil, execConflict("decision_conflict", "请求编号已用于其他决定")
+		}
+		return s.executionSnapshot(ctx, taskID)
+	}
 	pre, err := s.restrictPrecheck(ctx, task, req)
 	if err != nil {
 		return nil, err
@@ -650,7 +646,7 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 	stopRunning := false
 	parkDetail := ""
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
-		wt, err := s.store.GetWorkerTaskTx(ctx, tx, task.ID)
+		wt, err := s.store.WorkerTaskTx(ctx, tx, task.ID)
 		if err != nil {
 			return err
 		}
@@ -733,7 +729,7 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 	}
 	if stopRunning {
 		if rt := s.running[taskID]; rt != nil && rt.managed != nil {
-			// 旧会话含已撤权的内容：收尾时停在待核对（afterStop 的处理在 managed_finish.go，还没接上）。
+			// 旧会话含已撤权的内容：收尾时停在待核对。
 			if parkDetail != "" {
 				rt.managed.afterStop = model.WaitReconcile
 				rt.managed.afterStopDetail = parkDetail
@@ -759,7 +755,10 @@ func (s *Scheduler) restrictPrecheck(ctx context.Context, task *model.Task, req 
 		return nil, err
 	}
 	if wt == nil {
-		return nil, execNotFound("任务（编号 %d）没有受管执行的记录", task.ID)
+		wt = &model.WorkerTask{ExecutionRound: 1, Version: 1}
+	}
+	if req.Round != wt.ExecutionRound || req.Version != wt.Version {
+		return nil, execConflict("version_conflict", "快照已过期，请刷新后重试")
 	}
 	binding, err := s.store.GetWorkerBindingTx(ctx, nil, task.ID, wt.ExecutionRound)
 	if err != nil {
@@ -770,7 +769,7 @@ func (s *Scheduler) restrictPrecheck(ctx context.Context, task *model.Task, req 
 	}
 	old, err := workertools.ParsePolicy(binding.Policy)
 	if err != nil {
-		old = workertools.DefaultPolicy()
+		return nil, execInvalid("冻结的策略无法解析")
 	}
 	given := *req.Execution
 	// 先规范化给出的部分：它自己是合法的策略（会带回缺省的目录）。
@@ -847,7 +846,7 @@ func (s *Scheduler) restrictPrecheck(ctx context.Context, task *model.Task, req 
 		return nil, err
 	}
 	for _, a := range acts {
-		if a.Tool != workertools.ToolRead && a.Tool != workertools.ToolList && a.Tool != workertools.ToolSearch {
+		if a.SessionID != binding.SessionID || (a.Tool != workertools.ToolRead && a.Tool != workertools.ToolList && a.Tool != workertools.ToolSearch) {
 			continue
 		}
 		if !workertools.InRoots(final.ReadRoots, a.Target) {
@@ -993,9 +992,13 @@ func (s *Scheduler) reconcileState(ctx context.Context, task *model.Task, prof *
 		return nil, err
 	}
 	pending := reconcileActions(all)
-	scene := &reconcileScene{items: make([]model.ReconcileItem, 0, len(pending))}
+	scene := &reconcileScene{items: make([]model.ReconcileItem, 0, len(pending)), current: make(map[store.ActionKey]string, len(pending))}
 	for _, a := range pending {
-		cur, _ := s.fileDigest(task.Cwd, a.Target)
+		cur := ""
+		if a.WriteAction() {
+			cur, _ = s.fileDigest(task.Cwd, a.Target)
+		}
+		scene.current[reconcileKey(a)] = cur
 		scene.items = append(scene.items, model.ReconcileItem{
 			CallID: a.CallID, Tool: a.Tool, Target: a.Target, Status: a.Status, Before: a.BeforeDigest,
 			Expected: a.ExpectedDigest, Current: cur, ResultCode: a.ResultCode,
@@ -1009,6 +1012,17 @@ func (s *Scheduler) reconcileState(ctx context.Context, task *model.Task, prof *
 		gen = *binding.WaitingGeneration
 	}
 	scene.digest = model.SceneDigest(round, gen, scene.items, scene.lower)
+	policy, err := managedPolicy(binding)
+	if err != nil {
+		scene.keepWhy = "冻结策略不可用"
+		return scene, nil
+	}
+	for _, a := range all {
+		if a.SessionID == binding.SessionID && a.Status == model.ActionConfirmed && (a.Tool == workertools.ToolRead || a.Tool == workertools.ToolSearch || a.Tool == workertools.ToolList) && !workertools.InRoots(policy.ReadRoots, a.Target) {
+			scene.keepWhy = "旧会话读过已撤权的内容"
+			return scene, nil
+		}
+	}
 	// keep：会话还在、端点没变、保护机制可用（契约 12.7）。
 	switch {
 	case binding.SessionID == "":
@@ -1045,14 +1059,14 @@ func (s *Scheduler) ExecutionSnapshot(ctx context.Context, taskID int64) (*model
 func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model.ExecutionSnapshot, error) {
 	task, err := s.store.GetTask(ctx, taskID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, err
-		}
 		return nil, err
 	}
 	wt, err := s.store.GetWorkerTaskTx(ctx, nil, taskID)
-	if err != nil || wt == nil {
+	if err != nil {
 		return nil, err
+	}
+	if wt == nil {
+		wt = &model.WorkerTask{ExecutionRound: 1, Version: 1}
 	}
 	round := wt.ExecutionRound
 	binding, err := s.store.GetWorkerBindingTx(ctx, nil, taskID, round)
@@ -1067,6 +1081,9 @@ func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model
 			Used:      model.BudgetVec{Model: binding.UsedModel, Tool: binding.UsedTool, Debug: binding.UsedDebug},
 			Remaining: binding.BudgetLeft(), Attempt: binding.Attempt, ActiveMs: binding.ActiveMs,
 		},
+	}
+	if json.Valid([]byte(binding.Baseline)) {
+		snap.Baseline = json.RawMessage(binding.Baseline)
 	}
 	if p, err := workertools.ParsePolicy(binding.Policy); err == nil {
 		snap.Policy = &p
@@ -1090,7 +1107,7 @@ func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model
 	case model.WaitApproval, model.WaitQuestion:
 		for _, ix := range ixs {
 			if ix.ExpireReason == "" && (ix.Kind == workerproto.InteractionApproval || ix.Kind == workerproto.InteractionQuestion) {
-				snap.Pending = append(snap.Pending, pendingOf(ix))
+				snap.Pending = append(snap.Pending, pendingOf(ix, binding))
 			}
 		}
 	case model.WaitBudget:
@@ -1102,19 +1119,21 @@ func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model
 		})
 	case model.WaitReconcile:
 		if prof != nil {
-			if scene, err := s.reconcileState(ctx, task, prof, binding, round); err == nil {
-				p := model.ExecutionPending{
-					InteractionID: model.PendingIDReconcile, Kind: model.PendingIDReconcile, Actions: []string{model.DecisionReconcile},
-					ExpectedDigest: scene.digest, Items: scene.items, ActiveLowerBound: scene.lower,
-					Resolutions: []string{model.ResolutionReplan}, Summary: fmt.Sprintf("有 %d 项动作需要核对", len(scene.items)),
-				}
-				if scene.keepOK {
-					p.Resolutions = []string{model.ResolutionKeep, model.ResolutionReplan}
-				} else {
-					p.Summary += "（" + scene.keepWhy + "）"
-				}
-				snap.Pending = append(snap.Pending, p)
+			scene, err := s.reconcileState(ctx, task, prof, binding, round)
+			if err != nil {
+				return nil, err
 			}
+			p := model.ExecutionPending{
+				InteractionID: model.PendingIDReconcile, Kind: model.PendingIDReconcile, Actions: []string{model.DecisionReconcile},
+				ExpectedDigest: scene.digest, Items: scene.items, ActiveLowerBound: scene.lower,
+				Resolutions: []string{model.ResolutionReplan}, Summary: fmt.Sprintf("有 %d 项动作需要核对", len(scene.items)),
+			}
+			if scene.keepOK {
+				p.Resolutions = []string{model.ResolutionKeep, model.ResolutionReplan}
+			} else {
+				p.Summary += "（" + scene.keepWhy + "）"
+			}
+			snap.Pending = append(snap.Pending, p)
 		}
 	case model.WaitSafety:
 		code := ""
@@ -1131,17 +1150,30 @@ func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model
 	return snap, nil
 }
 
+func canApprove(ix *model.WorkerInteraction, b *model.WorkerBinding) bool {
+	p, err := managedPolicy(b)
+	if err != nil || changeOfTool(ix.Tool) == "" || ix.RootIdentity != b.RootIdentity {
+		return false
+	}
+	d, _ := workertools.Classify(p, "", ix.Target, changeOfTool(ix.Tool))
+	return d == workertools.Human && ix.Preview != "" && ix.AfterDigest != ""
+}
+
 // pendingOf 把一条待决的待办投影成快照里的一条（契约 12.1）。
-func pendingOf(ix *model.WorkerInteraction) model.ExecutionPending {
+func pendingOf(ix *model.WorkerInteraction, b *model.WorkerBinding) model.ExecutionPending {
 	p := model.ExecutionPending{
-		InteractionID: ix.InteractionID, Kind: ix.Kind, ExpectedDigest: model.PendingDigest(ix),
+		InteractionID: ix.InteractionID, Kind: ix.Kind,
 		Source: &model.ExecutionSource{RunID: ix.RunID, TurnID: ix.TurnID},
 	}
 	switch ix.Kind {
 	case workerproto.InteractionApproval:
-		p.Actions = []string{model.DecisionApproveOnce, model.DecisionDeny}
+		p.ExpectedDigest = model.PendingDigest(ix)
+		p.Actions = []string{model.DecisionDeny}
+		if canApprove(ix, b) {
+			p.Actions = []string{model.DecisionApproveOnce, model.DecisionDeny}
+			p.Diff = ix.Preview
+		}
 		p.Tool, p.Path, p.Before, p.After = ix.Tool, ix.Target, ix.BeforeDigest, ix.AfterDigest
-		p.Diff = ix.Preview
 		p.Summary = strings.TrimSpace("请求执行 " + ix.Tool + " " + ix.Target)
 	case workerproto.InteractionQuestion:
 		p.Actions = []string{model.DecisionAnswer}

@@ -110,6 +110,7 @@ type ExecutionArtifact struct {
 
 // ExecutionSnapshot 是任务详情里的 execution（契约 12.1）；决定接口返回的最新快照也是它。
 type ExecutionSnapshot struct {
+	Baseline      json.RawMessage     `json:"baseline"`
 	Round         int                 `json:"round"`
 	Version       int                 `json:"version"`
 	Policy        *ExecutionPolicy    `json:"policy,omitempty"`

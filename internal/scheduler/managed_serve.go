@@ -255,7 +255,9 @@ func (m *managedRun) dispatch(s *Scheduler, rt *runningTask, f workerproto.Frame
 		case workerproto.TypeInteraction:
 			return m.onInteraction(s, rt, f)
 		case workerproto.TypeToolRequest:
-			return m.onToolRequest(s, rt, f)
+			// 工具回包成功不等于收到终帧，仍要处理后续预扣、停止请求和工具调用。
+			m.onToolRequest(s, rt, f)
+			return false
 		case workerproto.TypeAck:
 			return m.onAck(f)
 		default:
@@ -489,6 +491,10 @@ func (m *managedRun) onInteraction(s *Scheduler, rt *runningTask, f workerproto.
 	if !m.newRequest(f.Seq, b.RequestID) {
 		return false
 	}
+	if b.SessionID != m.sessionID {
+		m.fail(fmt.Errorf("%w：中断不属于当前会话", workerproto.ErrProtocol))
+		return false
+	}
 	m.seenPending[b.SDKInteractionID] = true
 	summary, refs := m.describeInteraction(&b)
 	if err := s.recordEventTx(m, model.WorkerEventInteraction, summary, refs); err != nil {
@@ -497,6 +503,12 @@ func (m *managedRun) onInteraction(s *Scheduler, rt *runningTask, f workerproto.
 	}
 	if m.stopReason() != "" {
 		// 调度器已经要求停止：不再回决定，由 serve 的停止路径发 cancel
+		return false
+	}
+	if sent, err := m.deliverDecision(s, rt, f.Seq, &b); err != nil {
+		m.fail(fmt.Errorf("投递决定失败：%w", err))
+		return false
+	} else if sent {
 		return false
 	}
 	if b.Kind == workerproto.InteractionApproval && isAppTool(b.Tool) {

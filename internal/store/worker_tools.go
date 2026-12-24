@@ -152,9 +152,8 @@ func (s *Store) GetWorkerInteractionBySDKTx(ctx context.Context, tx *sql.Tx, tas
 	return in, err
 }
 
-// SaveWorkerInteractionTx 写回一条待办的决定、投递状态与刷新后的预览（行必须已存在）。工具、参数摘要、
-// 目标与 SDK 交互号写入之后不改；写前/写后摘要、预览、问题与选项在引擎重发同一条中断时按重新核权的结果刷新
-// （契约 12.3）。答复正文：in.Answer 非空时加密写入，Answer 与 AnswerEnc 都为空串时清除。
+// SaveWorkerInteractionTx 重发时更新同一 SDK 交互号的归属、核权事实与答复（契约 12.3）。
+// 答复正文：in.Answer 非空时加密写入，Answer 与 AnswerEnc 都为空串时清除。
 func (s *Store) SaveWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *model.WorkerInteraction) error {
 	enc := in.AnswerEnc
 	if in.Answer != "" {
@@ -165,10 +164,11 @@ func (s *Store) SaveWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *mod
 	}
 	in.AnswerEnc = enc
 	res, err := s.queryer(tx).ExecContext(ctx,
-		`UPDATE worker_interactions SET decision = ?, authorization_id = ?, decision_at = ?, delivered = ?, consumed = ?,
+		`UPDATE worker_interactions SET session_id=?, turn_id=?, run_id=?, kind=?, tool=?, args_digest=?, policy_version=?, root_identity=?, target=?, decision = ?, authorization_id = ?, decision_at = ?, delivered = ?, consumed = ?,
 		        expire_reason = ?, before_digest = ?, after_digest = ?, preview = ?, question = ?, options = ?, answer_enc = ?,
 		        updated_at = ?
 		  WHERE task_id = ? AND execution_round = ? AND interaction_id = ?`,
+		in.SessionID, in.TurnID, in.RunID, in.Kind, in.Tool, in.ArgsDigest, in.PolicyVersion, in.RootIdentity, in.Target,
 		in.Decision, in.AuthorizationID, in.DecisionAt, in.Delivered, in.Consumed, in.ExpireReason,
 		in.BeforeDigest, in.AfterDigest, in.Preview, in.Question, in.Options, in.AnswerEnc, s.Now(),
 		in.TaskID, in.ExecutionRound, in.InteractionID)

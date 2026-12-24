@@ -221,37 +221,42 @@ func toolSummary(tool, target string, out workertools.Outcome) string {
 }
 
 // onToolRequest 处理工具请求：二次核对（10.5）→ 预扣（10.6）→ 登记意图、执行、写回执（10.8）→ 回 tool.result。
-func (m *managedRun) onToolRequest(s *Scheduler, rt *runningTask, f workerproto.Frame) bool {
+func (m *managedRun) onToolRequest(s *Scheduler, rt *runningTask, f workerproto.Frame) {
 	var b workerproto.ToolRequestBody
 	if err := workerproto.DecodeBody(f, &b); err != nil {
 		m.fail(err)
-		return false
+		return
 	}
 	if !m.newRequest(f.Seq, b.RequestID) {
-		return false
+		return
 	}
 	if reason := m.stopReason(); reason != "" {
 		// 调度器已要求停止：不再执行、不回结果（回合随 cancel 被引擎丢弃）。
 		_ = s.recordEventTx(m, model.WorkerEventTool, "工具请求没有处理：调度器已要求停止（"+reason+"）",
 			toolRefs(&b, "", false, "", "", "stopping"))
-		return false
+		return
 	}
 	args, err := toolArgs(b.Args)
 	if err != nil {
 		m.fail(fmt.Errorf("%w：tool.request 的%s", workerproto.ErrProtocol, err))
-		return false
+		return
 	}
 	ix, prior, c, err := s.correlateTool(m, &b, args)
 	if err != nil {
 		// 关联失败：不回 tool.result，按协议错误终止进程，任务转待核对（契约 10.5）。
 		_ = s.recordEventTx(m, model.WorkerEventTool, "关联失败，停止执行："+err.Error(), toolRefs(&b, "", false, "", "", "correlation"))
 		m.fail(fmt.Errorf("%w：tool.request 与已登记的授权不符：%v", workerproto.ErrProtocol, err))
-		return false
+		return
+	}
+	if prior != nil && prior.Status == model.ActionUnknown && prior.Reconciled == model.ResolutionKeep {
+		m.resumeIntent(s, rt, f, &b, ix, c, prior, args)
+		return
 	}
 	if prior != nil {
-		return m.replayTool(s, rt, f, &b, prior, args)
+		m.replayTool(s, rt, f, &b, prior, args)
+		return
 	}
-	return m.executeTool(s, rt, f, &b, ix, c, args)
+	m.executeTool(s, rt, f, &b, ix, c, args)
 }
 
 // correlateTool 是 TGW 对 tool.request 的二次核对（契约 10.5 的表）。任何一项不成立都是关联失败：
@@ -272,11 +277,8 @@ func (s *Scheduler) correlateTool(m *managedRun, b *workerproto.ToolRequestBody,
 	if ix == nil {
 		return nil, nil, nil, fmt.Errorf("没有交互号 %q 的授权", b.SDKInteractionID)
 	}
-	if ix.Decision != model.InteractApproveOnce || !ix.Delivered {
+	if ix.Decision != model.InteractApproveOnce || !ix.Delivered || ix.ExpireReason != "" || ix.PolicyVersion != m.policyVersion || ix.RootIdentity != m.rootIdentity {
 		return nil, nil, nil, fmt.Errorf("交互 %s 的决定是 %q，没有一次授权", ix.InteractionID, ix.Decision)
-	}
-	if ix.RunID != m.runID {
-		return nil, nil, nil, fmt.Errorf("授权来自另一代进程（%s），当前是 %s", ix.RunID, m.runID)
 	}
 	if ix.SessionID != b.SessionID || ix.TurnID != b.TurnID || ix.Tool != b.Tool || ix.AuthorizationID != b.AuthorizationID || ix.ArgsDigest != c.Digest {
 		return nil, nil, nil, errors.New("会话、回合、工具、授权号或参数与授权记录不一致")
@@ -285,6 +287,14 @@ func (s *Scheduler) correlateTool(m *managedRun, b *workerproto.ToolRequestBody,
 	prior, err := s.store.GetWorkerActionTx(ctx, nil, m.taskID, m.round, key)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	// 只有人工核对过的原调用可跨代次重放；更换调用键不能复用旧授权。
+	kept := prior != nil && prior.Reconciled == model.ResolutionKeep && prior.InteractionID == ix.InteractionID && prior.AuthorizationID == ix.AuthorizationID && prior.PolicyVersion == m.policyVersion && prior.ArgsDigest == c.Digest && prior.Tool == b.Tool && ix.Consumed
+	if ix.RunID != m.runID && !kept {
+		return nil, nil, nil, fmt.Errorf("授权来自另一代进程（%s），当前是 %s", ix.RunID, m.runID)
+	}
+	if kept && prior.Status == model.ActionUnknown && (prior.WriteAction() || b.Tool == workertools.ToolCheck) {
+		return ix, prior, c, nil
 	}
 	if prior != nil {
 		if prior.Tool != b.Tool || prior.ArgsDigest != c.Digest {
@@ -299,6 +309,87 @@ func (s *Scheduler) correlateTool(m *managedRun, b *workerproto.ToolRequestBody,
 		return nil, nil, nil, errors.New("授权已被消费")
 	}
 	return ix, nil, c, nil
+}
+
+// resumeIntent 只处理人工核对过且已预扣的原调用（契约 12.7）。
+// 同一个键保留首次预扣，不放宽新调用的授权；重新执行前撤销旧核对标记，二次中断仍须核对。
+func (m *managedRun) resumeIntent(s *Scheduler, rt *runningTask, f workerproto.Frame, b *workerproto.ToolRequestBody, ix *model.WorkerInteraction, c *workertools.Call, a *model.WorkerAction, args []byte) {
+	ctx := s.ctx()
+	key := store.ActionKey{ScopeID: m.scopeID, SessionID: b.SessionID, TurnID: b.TurnID, CallID: b.CallID}
+	kind := model.ReserveTool
+	if b.Tool == workertools.ToolCheck {
+		kind = model.ReserveDebug
+	}
+	res, err := s.store.GetWorkerReservationTx(ctx, nil, m.taskID, m.round, kind, actionOperation(key))
+	if err != nil || res == nil || !res.Allowed || res.RunID != a.RunID || res.Fingerprint != b.Tool+"\x00"+c.Digest {
+		m.fail(fmt.Errorf("%w：原意图缺少对应预扣", workerproto.ErrProtocol))
+		return
+	}
+	eng, err := m.openToolRoot(s, rt)
+	if err != nil {
+		m.fail(err)
+		return
+	}
+	defer eng.Close()
+	fail := func(code, msg string) {
+		a.Reconciled = ""
+		m.finishTool(s, f, b, ix, c, a, workertools.Outcome{Status: model.ActionFailed, Result: workertools.Result{Code: code, Summary: msg}})
+	}
+	if a.WriteAction() {
+		exists, cur, err := eng.Baseline(a.Target)
+		if err != nil {
+			fail(workertools.CodeConflict, "无法核对写入现场")
+			return
+		}
+		if !exists {
+			cur = "absent"
+		}
+		if cur == a.ExpectedDigest && exists {
+			a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary = model.ActionConfirmed, cur, workertools.CodeOK, "核对后确认写入已生效"
+			if err := s.store.SaveWorkerActionTx(ctx, nil, a); err != nil {
+				m.fail(err)
+				return
+			}
+			m.replayTool(s, rt, f, b, a, args)
+			return
+		}
+		if cur != a.BeforeDigest {
+			fail(workertools.CodeConflict, "核对后目标已变化")
+			return
+		}
+	} else {
+		if why := s.checkPresetDrift(ctx, rt, m, a.Target); why != "" {
+			fail(workertools.CodeDenied, why)
+			return
+		}
+		receipts, err := s.confirmedReceipts(ctx, m)
+		if err != nil {
+			m.fail(err)
+			return
+		}
+		eng.SetDebugContext(workertools.DebugContext{Manifest: m.debugManifest, Receipts: receipts})
+	}
+	approval := *ix
+	approval.Consumed = false // 仅限这份已核对过调用键的内存副本，库内的授权始终保持已消费。
+	plan, pre := eng.PrepareWithApproval(m.policy, b.Tool, args, &approval)
+	if pre != nil {
+		fail(pre.Code, pre.Summary)
+		return
+	}
+	if a.WriteAction() && (plan.BeforeDigest != a.BeforeDigest || plan.AfterDigest != a.ExpectedDigest) {
+		fail(workertools.CodeConflict, "写入意图已变化")
+		return
+	}
+	if m.stopReason() != "" {
+		return
+	}
+	a.Status, a.Reconciled = model.ActionRunning, ""
+	if err := s.store.SaveWorkerActionTx(ctx, nil, a); err != nil {
+		m.fail(err)
+		return
+	}
+	out := eng.Apply(ctx, plan, func() bool { return m.stopReason() != "" })
+	m.finishTool(s, f, b, ix, c, a, out)
 }
 
 // executeTool 是第一次出现的调用键：执行前再核一遍路径与策略、预扣工具预算、登记意图、执行、写回执。
@@ -319,7 +410,7 @@ func (m *managedRun) executeTool(s *Scheduler, rt *runningTask, f workerproto.Fr
 		}
 		eng.SetDebugContext(workertools.DebugContext{Manifest: m.debugManifest, Receipts: receipts})
 	}
-	plan, pre := eng.Prepare(m.policy, b.Tool, args)
+	plan, pre := eng.PrepareWithApproval(m.policy, b.Tool, args, ix)
 	if pre != nil {
 		// 执行前的核对没有通过（路径变了、策略不允许）：声明的失败，没有任何写入。
 		return m.finishTool(s, f, b, ix, c, nil, workertools.Outcome{
@@ -491,6 +582,15 @@ func (s *Scheduler) persistInteraction(m *managedRun, b *workerproto.Interaction
 			PolicyVersion: m.policyVersion, RootIdentity: m.rootIdentity,
 			Decision: action, DecisionAt: s.clock.Now(), Delivered: true,
 		}
+		if b.Kind == workerproto.InteractionQuestion {
+			options, err := json.Marshal(b.Options)
+			if err != nil {
+				return err
+			}
+			ix.Question, ix.Options = model.MaskKeyInText(b.Question), string(options)
+		} else if b.Kind == workerproto.InteractionSafety {
+			ix.Preview = b.Code
+		}
 		if v != nil {
 			ix.ArgsDigest, ix.Target = v.ArgsDigest, v.Target
 			ix.BeforeDigest, ix.AfterDigest, ix.Preview = v.BeforeDigest, v.AfterDigest, v.Preview
@@ -510,10 +610,17 @@ func (s *Scheduler) persistInteraction(m *managedRun, b *workerproto.Interaction
 			if old == nil {
 				return err
 			}
+			if old.Consumed {
+				return fmt.Errorf("%w：交互号已消费，不能重新授权", workerproto.ErrProtocol)
+			}
 			again, ix.InteractionID = true, old.InteractionID
 			if err := s.store.SaveWorkerInteractionTx(ctx, tx, ix); err != nil {
 				return err
 			}
+		}
+		if action == workerproto.ActionSuspend {
+			_, err := s.store.BumpWorkerVersionTx(ctx, tx, m.taskID)
+			return err
 		}
 		if action == workerproto.ActionDeny && v != nil && !again {
 			return s.deniedActionTx(ctx, tx, m, ix, v.Change, "denied:"+b.SDKInteractionID, workertools.CodeDenied, v.Reason)
@@ -567,6 +674,19 @@ func (m *managedRun) decideTool(s *Scheduler, rt *runningTask, f workerproto.Fra
 		// 调试检查（契约 11.3）：决定前再核对项目当前设置里的预设——撤权、停用、替换都是硬拒绝。
 		if reason := s.checkPresetDrift(s.ctx(), rt, m, v.Target); reason != "" {
 			v.Decision, v.Code, v.Reason = workertools.Hard, workertools.CodeDenied, reason
+		}
+	}
+	if v.Change != "" && v.Decision != workertools.Hard {
+		acts, err := s.store.ListWorkerActionsTx(s.ctx(), nil, m.taskID, m.round, model.ActionDenied)
+		if err != nil {
+			m.fail(err)
+			return false
+		}
+		for _, a := range acts {
+			if a.ResultCode == model.ActionUserDenied && a.Tool == b.Tool && strings.EqualFold(a.Target, v.Target) && a.ExpectedDigest == v.AfterDigest {
+				v.Decision, v.Code, v.Reason = workertools.Hard, workertools.CodeDenied, "使用者已拒绝过等价的操作"
+				break
+			}
 		}
 	}
 	action := workerproto.ActionDeny

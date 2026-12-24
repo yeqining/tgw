@@ -36,6 +36,7 @@ import (
 
 // managedFacts 是裁决需要的全部事实。纯函数 judgeManaged 的输入。
 type managedFacts struct {
+	afterStop, afterStopDetail string
 	// stop 是调度器已接受的停止原因（stopPause 等）；空串表示宿主是自己结束的。
 	stop string
 	// mode 是这一代的启动模式（new / resume / continue）。
@@ -121,6 +122,9 @@ func classifyActions(all []*model.WorkerAction) (toolFacts, map[string]string) {
 	var out toolFacts
 	resolved := map[string]string{}
 	for i, a := range all {
+		if a.Reconciled != "" {
+			continue
+		}
 		isCheck := a.Tool == workertools.ToolCheck
 		switch a.Status {
 		case model.ActionUnknown:
@@ -320,6 +324,9 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 			v.settle = model.WorkerSettleConcluded
 			v.detail = "宿主按 cancel 收尾：" + endSummary(f.end)
 		}
+		if f.stop == stopRestrict && f.afterStop == model.WaitReconcile {
+			return reconcile(f.afterStopDetail)
+		}
 		if f.stop == stopTimeout {
 			v.verdict.EndReason, v.verdict.Failed = model.RunTimeout, true
 		}
@@ -511,7 +518,7 @@ func (m *managedRun) facts(usage usageReconcile, tools toolFacts) managedFacts {
 		kinds[ix.Kind]++
 	}
 	return managedFacts{
-		stop: m.stopReason(), mode: m.mode, workStarted: m.workStarted || m.mode == workerproto.ModeResume,
+		afterStop: m.afterStop, afterStopDetail: m.afterStopDetail, stop: m.stopReason(), mode: m.mode, workStarted: m.workStarted || m.mode == workerproto.ModeResume,
 		end: m.end, exitCode: m.exitCode, protoErr: m.protoErr, timedOut: m.timedOut, incompat: m.incompatible,
 		kinds: kinds, pendingKnown: m.pendingKnown, graceExpired: m.graceExpired,
 		budgetDenied: m.lastDenial == denyBudget, reservesDenied: m.reservesDenied, usage: usage,
@@ -645,6 +652,20 @@ func (s *Scheduler) settleWorkerTx(ctx context.Context, tx *sql.Tx, taskID int64
 		if _, err := s.store.UpdateWorkerBindingTx(ctx, tx, taskID, st.round, store.WorkerBindingPatch{
 			SessionID: &st.sessionID, Cursor: &st.cursor, HasSession: &hasSession,
 		}); err != nil {
+			return err
+		}
+	}
+	if st.stopIntent == stopCancel || st.endReceived {
+		reason := model.ExpireGone
+		if st.stopIntent == stopCancel {
+			reason = model.ExpireCancelled
+		}
+		if err := s.expireUndeliveredTx(ctx, tx, taskID, st.round, reason); err != nil {
+			return err
+		}
+	}
+	if st.waitReason != "" {
+		if _, err := s.store.BumpWorkerVersionTx(ctx, tx, taskID); err != nil {
 			return err
 		}
 	}

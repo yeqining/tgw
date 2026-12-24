@@ -58,6 +58,12 @@ type Plan struct {
 // Prepare 在执行之前重新核对一遍（契约 10.5、10.8 第 1、2 步）：参数、排除项、链接、策略、写前事实。
 // 失败时是声明的失败（模型看到原因、本轮继续），不是关联失败。
 func (e *Engine) Prepare(p model.ExecutionPolicy, alias string, args []byte) (*Plan, *Failure) {
+	return e.PrepareWithApproval(p, alias, args, nil)
+}
+
+// PrepareWithApproval 由调度器先核对会话、代次、策略版本与一次性授权号。
+// 逐次批准只允许执行审阅过的那次写入，不能越过硬拒绝、链接与文件版本核对。
+func (e *Engine) PrepareWithApproval(p model.ExecutionPolicy, alias string, args []byte, ix *model.WorkerInteraction) (*Plan, *Failure) {
 	c, f := ParseArgs(alias, args)
 	if f != nil {
 		return nil, f
@@ -80,7 +86,13 @@ func (e *Engine) Prepare(p model.ExecutionPolicy, alias string, args []byte) (*P
 	if reason := e.linksOnPath(c.Target); reason != "" {
 		return nil, fail(CodeDenied, reason)
 	}
-	if d, reason := Classify(p, c.Kind, c.Target, c.Change); d != Auto {
+	d, reason := Classify(p, c.Kind, c.Target, c.Change)
+	if d == Human {
+		if ix == nil || ix.Decision != model.InteractApproveOnce || !ix.Delivered || ix.AuthorizationID == "" || ix.ExpireReason != "" ||
+			ix.Consumed || ix.Tool != alias || ix.Target != c.Target || ix.ArgsDigest != c.Digest || c.Change == "" || ix.AfterDigest == "" {
+			return nil, fail(CodeDenied, "未取得与该写入匹配的一次性授权")
+		}
+	} else if d != Auto {
 		return nil, fail(CodeDenied, "授权不成立："+reason)
 	}
 	switch c.Kind {
@@ -102,6 +114,9 @@ func (e *Engine) Prepare(p model.ExecutionPolicy, alias string, args []byte) (*P
 		if f := e.preparePatch(c, plan); f != nil {
 			return nil, f
 		}
+	}
+	if d == Human && (plan.BeforeDigest != ix.BeforeDigest || plan.AfterDigest != ix.AfterDigest) {
+		return nil, fail(CodeConflict, "写入版本与审批时不一致")
 	}
 	return plan, nil
 }
