@@ -36,6 +36,10 @@
 
 **Scale/Scope**: [domain-specific, e.g., 10k users, 1M LOC, 50 screens or NEEDS CLARIFICATION]
 
+## GitHub 开源方案与复用决策
+
+[按能力列出仓库已有实现、标准库、GitHub 上游链接、版本、许可和维护情况。写明选择依据、平台和离线约束、兼容验证、依赖与分发成本。若需自研，给出候选无法满足的可复现条件和自研边界。离线未核实的结论明确标注。]
+
 ## Constitution Check
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
