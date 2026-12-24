@@ -76,6 +76,8 @@ OpenWorker 执行引擎（v0.4，进行中。下面的 `third_party/`、`tools/o
 | `internal/agent/` | agent 种类的登记表、本机扫描、每种 agent 的适配器（Claude Code、Codex、测试用的假 agent）。适配器把一次执行翻译成命令行参数、环境变量（含 `ExtraEnv` 透传）与提示词 | `model` |
 | `internal/taskexec/` | 启动与终止 agent 进程（整棵进程树）、读它的输出、等它结束。不知道任务状态机 | 无 |
 | `internal/acceptance/` | v0.3 的交付验收执行器：计算工作目录的交付摘要、在独立副本上运行冻结的检查预设。只返回证据，不写任务状态，也没有操作系统级的隔离 | `model`、`taskexec` |
+| `internal/workerproto/` | v0.4 受管宿主协议的帧编解码、序号与身份核对、各帧 body 的校验 | 无 |
+| `internal/workertools/` | v0.4 应用工具引擎：执行策略的规范化与判定、路径规则、工作根身份、列表/搜索/读/新建/修改的执行与回执。只返回结果与证据，不写任务状态，文件操作不持有数据库事务 | `model`、`acceptance`（004 的排除项） |
 | `internal/store/` | 存储层。v0.1/v0.2 的表加上 v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引——**全部共用同一个 SQLite 文件与事务**。任务的写操作都要求传入事务 | `crypto`、`model` |
 | `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录，v0.2 的任务、agent、调度设置，以及 v0.3 的项目、Spec 三步闭环、草稿、附件、记忆、RAG、系统目录与清理 | 经 `scheduler` 递交任务变更，不直接改状态；依赖 `workspace` 做文件操作 |
 | `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读出执行标识写进调用记录 | 不依赖 `scheduler` |

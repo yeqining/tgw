@@ -230,6 +230,7 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 - `model.reserve` **在 T505 阶段**宿主侧不发送（引擎的请求边界在 runtime 内部）；TGW 侧实现了解析、查重与 `model.permit` 应答，收到就回 `allowed:false, reason:"budget gate not open"`。`requestId` 在一次运行内重复出现按协议错误处理（静默丢弃的只是「同序号同字节」的重复帧）。宿主侧当时没有这两种帧的编解码。
   - **T505b 起以第 9 节为准（2026-12-23 实现，发行包已重建）**：宿主经引擎里的发送前闸门对每一次模型请求发送 `model.reserve`，TGW 按轮次预算真实裁决（预扣、许可与预算耗尽的裁决在 9.5，真实进程的实测在 9.2 的实测边界表）。本条描述的「一律不许可」是 T505 阶段的行为；带 `tgw-request-gate` 特性的发行包重建之后不再出现。
   - **证据（2026-12-22 核对后订正）**：本条原写「两端都有测试」，核对后不成立——宿主侧没有实现，TGW 侧当时只有协议库的 body 校验（[internal/workerproto/proto_test.go](../../../internal/workerproto/proto_test.go) 的 `TestBodyValidators`），调度器的应答路径没有用例发过这两种帧。T505 当时补的是 `TestManagedClosedPathsStayClosed`（两种请求各得到如实拒绝）；T505b 接通预扣之后它改名并收窄为 [internal/scheduler/managed_test.go](../../../internal/scheduler/managed_test.go) 的 `TestManagedToolRequestStaysClosed`（只剩 `tool.request`：回 `ok:false, reason:"unsupported"`，应答的关联字段与 `replyTo` 正确，拒绝不中断执行、不产生待办；同一个用例断言 `model.reserve` 得到真实许可）。`TestManagedRepeatedRequestIsProtocolError` 不变。逐个改坏实现——把 `allowed` 改成 true、去掉拒绝原因、不回 `tool.result`、把 `ok` 改成 true 时 `TestManagedClosedPathsStayClosed` 失败；不查请求号时 `TestManagedRepeatedRequestIsProtocolError` 失败。
+  - **T506 起（2026-12-24）**：工具路径按第 10 节接通，`TestManagedToolRequestStaysClosed` 换成 [internal/scheduler/managed_tools_settle_test.go](../../../internal/scheduler/managed_tools_settle_test.go) 的 `TestManagedToolRequestWithoutAuthorizationStopsRun`：没有经过审批的 `tool.request` 不再得到 `unsupported`，而是不回 `tool.result`、终止进程、转待核对；同一个用例仍断言 `model.reserve` 得到真实许可、余额扣减一份。
 - **`progress` 只映射 `TextDelta`**（2026-12-22 实测修正）。引擎的事件流里 `Message` 是合并后的助手消息，与逐段的 `TextDelta` 内容重复；两种都映射会让同一段文本在事件里出现两次。宿主只映射 `TextDelta`；`PlanUpdated / ToolStarted / ToolFinished / ProviderError` 映射为 `plan / tool` 步骤；其余事件在转发之前先发一条 `wait`（第 8.2 节的计时暂停）。
 - **运行编号不出网关**。`X-TGW-Task-Run` 由宿主带上，网关用它把调用记录归到这次执行（`calls.task_run_id`），不透传给上游——与 001 的既有设计一致（凭据与内部标识都在网关止步）。证据：`TestV4DrillManagedRunCompleted` 断言假上游没有看到这个请求头，而调用记录带 `task_run_id`。
 - **单次尝试下的失败与重试**（2026-12-22 实测）。上游报 503 或流中断时，引擎对同一次请求不再重发，宿主发 `end{status:"failed"}` 并以 3 退出；之后按 002 的一次自动重试起第 2 代（`continue` 模式，发续作提示而不是原指令）。所以**每次执行尝试恰好打上游 1 次**，全程的次数等于执行的代数。上游报 429 时网关下架该上游，引擎拿到「暂无可用上游」，按原额度规则转 `waiting_quota`，不起第 2 代、不计自动重试。证据：`TestV4DrillManagedProviderFailure`（三个子用例）。
@@ -458,7 +459,7 @@ plan 第 4 节给出五个工具的语义与界限；这里把 T506 接通的 `p
 
 ### 10.2 一次调用的顺序
 
-1. 宿主收到 `interaction{kind:"approval", tool:<模型侧别名>, args}`，照常发 `decision` 请求等 TGW 的决定（T505 的实现不变）。
+1. 宿主收到 `interaction{kind:"approval", tool:<模型侧别名>, args}`，照常发 `decision` 请求等 TGW 的决定（T505 的实现不变）。一次工具调用是一次引擎中断（一批待办），`requestId` 按**整次运行**累计（`ix-1`、`ix-2`……），不在每一批里从头数——第 8.1 节要求 `requestId` 在一次运行内唯一，重复的请求号会被 TGW 当成协议错误（2026-12-24 真实演练实测后补）。
 2. TGW 核对本框架（10.3），算规范化参数摘要，按策略判定（10.4），把待办与决定**先落库**（`worker_interactions`，见 10.7），写一条 `decision` 事件，再发 `decision`：
    - `approve_once` 带新的 `authorizationId`（形如 `auth-<任务号>-<序号>`，一次运行内唯一），待办行记下动作、策略版本、工作根身份、规范化目标、写前版本与拟写摘要；
    - `deny` 表示硬拒绝，待办行记 `decision = deny` 并在 `worker_actions` 记一条 `denied`（未执行）；

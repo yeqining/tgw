@@ -2,15 +2,18 @@ package drill
 
 // T505 的真实演练：真实 TGW 进程 + 发行包里的真实宿主（tgw-openworker.exe --run）+ 真实 runner，
 // 经 TGW 的网关打到脚本化假上游。这是 Phase 2 注记要求的「用正式进程重放 Phase 1」的第一段：
-// 调度器的受管路径真的把一个任务从 start 帧跑到终帧。
+// 调度器的受管路径真的把一个任务从 start 帧跑到终帧。T506 起应用工具接通（契约第 10 节），
+// 演练里多了「模型调工具 → 宿主发 tool.request → TGW 执行 → 结果回到下一次模型请求」的一整圈。
 //
 // 每个演练用独立的数据目录、端口与状态目录，不碰使用者正在运行的实例，也不改 dist/ 本身。
 // 发行包不在时跳过（没有 Rust 工具链的开发环境照常跑其余演练）。
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -67,12 +70,30 @@ func newManagedWorld(t *testing.T, steps map[int]scriptStep) *managedWorld {
 // submit 提交一个交给受管 agent 的任务。演练的工作目录是空的，所以跳过规格文档（noSpec）。
 func (w *managedWorld) submit(t *testing.T, prompt string) int64 {
 	t.Helper()
-	cwd := t.TempDir()
+	return w.submitIn(t, t.TempDir(), prompt, nil)
+}
+
+// submitIn 在指定的工作目录里提交任务。execution 非 nil 时带执行策略：先预览拿到策略摘要，再回送摘要提交
+// （契约 10.7、10.12）。返回任务编号。
+func (w *managedWorld) submitIn(t *testing.T, cwd, prompt string, execution map[string]any) int64 {
+	t.Helper()
+	body := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true}
+	if execution != nil {
+		req := map[string]any{"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true, "execution": execution}
+		var preview struct {
+			Execution    json.RawMessage `json:"execution"`
+			PolicyDigest string          `json:"policyDigest"`
+		}
+		if r := w.g.api(http.MethodPost, "/api/tasks/preview", req, &preview); r.status != http.StatusOK || preview.PolicyDigest == "" {
+			t.Fatalf("预览执行策略失败：status=%d body=%s", r.status, r.body)
+		}
+		body["execution"] = execution
+		body["policyDigest"] = preview.PolicyDigest
+	}
 	var created struct {
 		ID int64 `json:"id"`
 	}
-	r := w.g.api(http.MethodPost, "/api/tasks", map[string]any{
-		"agentId": w.agent, "cwd": cwd, "prompt": prompt, "noSpec": true}, &created)
+	r := w.g.api(http.MethodPost, "/api/tasks", body, &created)
 	if r.status >= 300 || created.ID == 0 {
 		t.Fatalf("提交任务失败：status=%d body=%s", r.status, r.body)
 	}
@@ -150,6 +171,9 @@ type workerFacts struct {
 	binding      map[string]any
 	events       []string
 	sessionID    string
+	// T506（契约 10.7）：待办与动作各记一行「工具：决定：是否消费」与「工具：状态：变更」。
+	interactions []string
+	actions      []string
 }
 
 type workerRunRow struct {
@@ -234,6 +258,38 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 	if err := res.Err(); err != nil {
 		t.Fatal(err)
 	}
+	ixs, err := db.QueryContext(ctx, `SELECT tool || ':' || decision || ':' || consumed FROM worker_interactions
+		WHERE task_id = ? ORDER BY rowid`, taskID)
+	if err != nil {
+		t.Fatalf("读 worker_interactions 失败：%v", err)
+	}
+	defer ixs.Close()
+	for ixs.Next() {
+		var s string
+		if err := ixs.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		f.interactions = append(f.interactions, s)
+	}
+	if err := ixs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	acts, err := db.QueryContext(ctx, `SELECT tool || ':' || status || ':' || change FROM worker_actions
+		WHERE task_id = ? ORDER BY rowid`, taskID)
+	if err != nil {
+		t.Fatalf("读 worker_actions 失败：%v", err)
+	}
+	defer acts.Close()
+	for acts.Next() {
+		var s string
+		if err := acts.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		f.actions = append(f.actions, s)
+	}
+	if err := acts.Err(); err != nil {
+		t.Fatal(err)
+	}
 	evs, err := db.QueryContext(ctx, `SELECT kind || ':' || summary FROM worker_events WHERE task_id = ? ORDER BY seq`, taskID)
 	if err != nil {
 		t.Fatalf("读 worker_events 失败：%v", err)
@@ -255,7 +311,7 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 // 断言（tasks.md T505「用正式进程重放 Phase 1」的第一段；SC-502 的前置）：
 //   - 握手、会话建立、指令投递、终帧、收尾全部走通；
 //   - 引擎的每次模型请求都带运行编号，网关把它归到这次执行（调用记录的 task_run_id）；
-//   - 假上游收到的请求里没有应用工具（T505 阶段一律关闭，契约第 8.4 节）；
+//   - 假上游收到的请求里带着五个应用工具（T506 起注册，契约 10.1）；
 //   - worker_* 表记下代次、模式、终帧、退出码与收尾状态；会话标识落到任务上。
 func TestV4DrillManagedRunCompleted(t *testing.T) {
 	w := newManagedWorld(t, map[int]scriptStep{
@@ -279,9 +335,9 @@ func TestV4DrillManagedRunCompleted(t *testing.T) {
 		if c.HasRunHeader {
 			t.Error("网关不应把运行编号头透传给上游")
 		}
-		for _, tool := range c.Tools {
-			if tool == "app__read" || tool == "app__create" || tool == "app__patch" || tool == "app__list" {
-				t.Errorf("T505 阶段不应把应用工具发给模型，实测有 %s", tool)
+		for _, name := range appToolNames {
+			if !containsString(c.Tools, name) {
+				t.Errorf("发给模型的工具列表应含 %s，实测 %v", name, c.Tools)
 			}
 		}
 	}
@@ -309,7 +365,8 @@ func TestV4DrillManagedRunCompleted(t *testing.T) {
 	if facts.binding["waitReason"] != "" || facts.binding["waitGeneration"] != "" {
 		t.Errorf("完成的任务不应有等待连接：%+v", facts.binding)
 	}
-	want := []string{"run_start", "run_start", "session", "reserve", "progress", "run_end"}
+	// T506：启动之前先冻结基线（契约 10.7），所以第一条事件是 baseline。
+	want := []string{"baseline", "run_start", "run_start", "session", "reserve", "progress", "run_end"}
 	if len(facts.events) != len(want) {
 		t.Errorf("事件应为 %d 条（%v），实测 %d 条：%q", len(want), want, len(facts.events), facts.events)
 	} else {
@@ -390,7 +447,7 @@ func TestV4DrillManagedSuspendOnQuestion(t *testing.T) {
 	}
 	// 提问之前的那一次模型请求经过预算闸门，所以 session 之后有一条 reserve 事件（T505b）。
 	// T505 阶段的决定（一律 suspend）不单独落事件，记在 run_end 的摘要里；decision 事件留给 T507 接通决定之后。
-	want := []string{"run_start", "run_start", "session", "reserve", "interaction", "run_end"}
+	want := []string{"baseline", "run_start", "run_start", "session", "reserve", "interaction", "decision", "run_end"}
 	if len(facts.events) != len(want) {
 		t.Errorf("事件应为 %d 条（%v），实测 %d 条：%q", len(want), want, len(facts.events), facts.events)
 	} else {
@@ -426,12 +483,9 @@ func TestV4DrillManagedUnknownToolName(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("假上游应收到 2 次模型请求，实测 %d 次：%+v", len(calls), calls)
 	}
-	if calls[0].Tools == nil || len(calls[0].Tools) == 0 {
-		t.Logf("第 1 次请求的工具列表为空")
-	}
-	for _, tool := range calls[0].Tools {
-		if strings.HasPrefix(tool, "app__") {
-			t.Errorf("T505 阶段不应把应用工具发给模型，实测有 %s", tool)
+	for _, name := range appToolNames {
+		if !containsString(calls[0].Tools, name) {
+			t.Errorf("发给模型的工具列表应含 %s，实测 %v", name, calls[0].Tools)
 		}
 	}
 	// 引擎没有替模型「发明」工具：第 2 次请求应带回一条 role=tool 的结果。
@@ -626,6 +680,199 @@ func TestV4DrillManagedProviderFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestV4DrillManagedToolRoundtrip：应用工具的一整圈（契约第 10 节）。真实宿主把五个工具注册给模型；
+// 模型先调 project__read 读 docs/a.md，TGW 按策略授权并执行，结果回到下一次模型请求；模型再调
+// project__create 在预授权目录里新建一个中文路径的文件，TGW 写盘并回执；模型最后报告完成。
+//
+// 断言（SC-502「两次推理之间有工具往返」；T506 的「列表、搜索、读、写与回执」在正式进程上走通）：
+//   - 假上游的 3 次请求：第 1 次带五个工具；第 2、3 次各自带回上一步的工具结果；
+//   - 工作目录里真的多出 out/报告.md，内容与模型给的一致；
+//   - worker_events 有 baseline、decision、tool；worker_interactions 两条都已消费；worker_actions 两条 confirmed；
+//   - 预扣 5 条（3 次模型请求 + 2 次工具调用），预算已用 3 / 2 / 0；网关的 3 条调用都归到这次执行。
+func TestV4DrillManagedToolRoundtrip(t *testing.T) {
+	const source, content = "第一行\n第二行\n", "# 报告\n依据 docs/a.md 写成。\n"
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-read", Name: "project__read",
+			Args: map[string]any{"path": "docs/a.md"}}}},
+		2: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
+			Args: map[string]any{"path": "out/报告.md", "content": content}}}},
+		3: {Kind: "text", Text: "已读完并写好报告，任务完成。"},
+	})
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "docs", "a.md"), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := w.submitIn(t, cwd, "读 docs/a.md 并把摘要写到 out/报告.md", map[string]any{
+		"writeRoots": []string{"out"}, "createRoots": []string{"out"},
+	})
+	task, ok := w.waitTaskState(t, id, "done", 90*time.Second)
+	if !ok {
+		t.Fatalf("带工具往返的任务应在 90 秒内完成，实测 %s（%v）；宿主诊断：\n%s；事件：%q",
+			task.State, deref(task.FailureReason), w.g.log.String(), w.workerFacts(t, id).events)
+	}
+	calls := w.up.waitCalls(t, 3, 10*time.Second)
+	if len(calls) != 3 {
+		t.Fatalf("假上游应收到 3 次模型请求（读、写、完成），实测 %d 次：%+v", len(calls), calls)
+	}
+	for _, name := range appToolNames {
+		if !containsString(calls[0].Tools, name) {
+			t.Errorf("第 1 次请求的工具列表应含 %s，实测 %v", name, calls[0].Tools)
+		}
+	}
+	if calls[1].ToolCalls != 1 || calls[1].LastToolID != "call-read" {
+		t.Errorf("第 2 次请求应带回 project__read 的结果：%+v", calls[1])
+	}
+	if !strings.Contains(calls[1].LastContent, "第一行") {
+		t.Errorf("读工具的结果应回到模型：第 2 次请求的最后一条消息是 %q", calls[1].LastContent)
+	}
+	if calls[2].ToolCalls != 1 || calls[2].LastToolID != "call-create" {
+		t.Errorf("第 3 次请求应带回 project__create 的结果：%+v", calls[2])
+	}
+	got, err := os.ReadFile(filepath.Join(cwd, "out", "报告.md"))
+	if err != nil || string(got) != content {
+		t.Fatalf("out/报告.md 应写入模型给的内容：%q（%v）", got, err)
+	}
+
+	facts := w.workerFacts(t, id)
+	if len(facts.runs) != 1 || facts.runs[0].EndStatus != "completed" || facts.runs[0].Settle != "concluded" {
+		t.Fatalf("运行记录不对：%+v", facts.runs)
+	}
+	events := strings.Join(facts.events, "\n")
+	for _, want := range []string{"baseline:", "decision:已授权（策略内）：project__read docs/a.md",
+		"decision:已授权（策略内）：project__create out/报告.md", "tool:工具成功：project__read docs/a.md",
+		"tool:工具成功：project__create out/报告.md"} {
+		if !strings.Contains(events, want) {
+			t.Errorf("事件里应含 %q，实测：\n%s", want, events)
+		}
+	}
+	wantIx := []string{"project__read:approve_once:1", "project__create:approve_once:1"}
+	if strings.Join(facts.interactions, ",") != strings.Join(wantIx, ",") {
+		t.Errorf("待办应是两条已消费的授权：%v", facts.interactions)
+	}
+	wantActs := []string{"project__read:confirmed:", "project__create:confirmed:create"}
+	if strings.Join(facts.actions, ",") != strings.Join(wantActs, ",") {
+		t.Errorf("动作应是读成功与新建成功两条：%v", facts.actions)
+	}
+	kinds := map[string]int{}
+	for _, r := range facts.reservations {
+		kinds[r.Kind]++
+		if !r.Allowed {
+			t.Errorf("预扣不应被拒：%+v", r)
+		}
+	}
+	if kinds["model"] != 3 || kinds["tool"] != 2 || len(facts.reservations) != 5 {
+		t.Errorf("预扣应是 3 次模型请求与 2 次工具调用：%+v", facts.reservations)
+	}
+	used, _ := facts.binding["used"].([3]int)
+	if used != [3]int{3, 2, 0} {
+		t.Errorf("预算已用应是模型 3、工具 2：%+v", facts.binding)
+	}
+	if facts.runs[0].Reserved != 5 || facts.runs[0].Calls != 3 || facts.runs[0].Usage != "ok" {
+		t.Errorf("对账应是预扣 5、调用 3、ok：%+v", facts.runs[0])
+	}
+	for _, c := range w.g.calls("") {
+		if c.TaskRunID == nil || *c.TaskRunID != facts.runs[0].RunID {
+			t.Errorf("网关的调用记录应归到这次执行：%+v", c)
+		}
+	}
+	if n := w.countCalls(); n != 3 {
+		t.Errorf("网关应记下 3 条调用，实测 %d", n)
+	}
+}
+
+// TestV4DrillManagedWriteSuspendsWithoutPreAuth：没有预授权的写入挂起等人决定（契约 10.4、10.7）。
+// 真实宿主收到 suspend 后持久化待办、发终帧 interrupted 并以 0 退出；任务转 paused、细因 approval，
+// 文件没有落盘，也没有动作行。解除在 T507。
+func TestV4DrillManagedWriteSuspendsWithoutPreAuth(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
+			Args: map[string]any{"path": "out/x.txt", "content": "x"}}}},
+	})
+	cwd := t.TempDir()
+	id := w.submitIn(t, cwd, "写一个文件", nil) // 默认策略：不预授权写入
+	task, ok := w.waitTaskState(t, id, "paused", 60*time.Second)
+	if !ok {
+		t.Fatalf("没有预授权的写入应在 60 秒内转 paused，实测 %s（%v）；宿主诊断：\n%s；事件：%q",
+			task.State, deref(task.FailureReason), w.g.log.String(), w.workerFacts(t, id).events)
+	}
+	facts := w.workerFacts(t, id)
+	if len(facts.runs) != 1 || facts.runs[0].EndStatus != "interrupted" || facts.runs[0].Settle != "concluded" ||
+		facts.runs[0].ExitCode == nil || *facts.runs[0].ExitCode != 0 {
+		t.Fatalf("挂起的一代应收到终帧 interrupted、退出码 0：%+v", facts.runs)
+	}
+	if facts.binding["waitReason"] != "approval" {
+		t.Errorf("应停在待批准：%+v", facts.binding)
+	}
+	if strings.Join(facts.interactions, ",") != "project__create:suspend:0" {
+		t.Errorf("待办应是未消费的挂起：%v", facts.interactions)
+	}
+	if len(facts.actions) != 0 {
+		t.Errorf("挂起的调用不应有动作行：%v", facts.actions)
+	}
+	if !strings.Contains(strings.Join(facts.events, "\n"), "decision:挂起等人决定：project__create out/x.txt") {
+		t.Errorf("事件应写明挂起等人决定：%q", facts.events)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "out", "x.txt")); !os.IsNotExist(err) {
+		t.Errorf("挂起的写入不应落盘：%v", err)
+	}
+	if calls := w.up.calls(); len(calls) != 1 {
+		t.Errorf("挂起前只应有 1 次模型请求，实测 %d 次", len(calls))
+	}
+}
+
+// TestV4DrillManagedToolHardDenied：可写范围之外的写入是硬拒绝（契约 10.4）。真实宿主把 deny 交还给引擎，
+// 模型在下一轮如实说明后结束；文件没有落盘，动作行记 denied，工具预算不扣。
+func TestV4DrillManagedToolHardDenied(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
+			Args: map[string]any{"path": "other/x.txt", "content": "x"}}}},
+		2: {Kind: "text", Text: "写入被拒绝，如实说明后结束。"},
+	})
+	cwd := t.TempDir()
+	id := w.submitIn(t, cwd, "写到范围之外", map[string]any{"writeRoots": []string{"out"}})
+	task, ok := w.waitTaskState(t, id, "done", 90*time.Second)
+	if !ok {
+		t.Fatalf("被拒绝的写入之后任务应完成，实测 %s（%v）；宿主诊断：\n%s；事件：%q",
+			task.State, deref(task.FailureReason), w.g.log.String(), w.workerFacts(t, id).events)
+	}
+	calls := w.up.waitCalls(t, 2, 10*time.Second)
+	if len(calls) != 2 || calls[1].ToolCalls != 1 || calls[1].LastToolID != "call-create" {
+		t.Fatalf("第 2 次请求应带回被拒绝的工具结果：%+v", calls)
+	}
+	facts := w.workerFacts(t, id)
+	if !strings.Contains(strings.Join(facts.events, "\n"), "decision:硬拒绝：project__create other/x.txt") {
+		t.Errorf("事件应写明硬拒绝：%q", facts.events)
+	}
+	if strings.Join(facts.interactions, ",") != "project__create:deny:0" {
+		t.Errorf("待办应是未消费的拒绝：%v", facts.interactions)
+	}
+	if strings.Join(facts.actions, ",") != "project__create:denied:create" {
+		t.Errorf("动作应是未执行的拒绝：%v", facts.actions)
+	}
+	used, _ := facts.binding["used"].([3]int)
+	if used != [3]int{2, 0, 0} {
+		t.Errorf("硬拒绝不占工具预算：%+v", facts.binding)
+	}
+	if _, err := os.Stat(filepath.Join(cwd, "other", "x.txt")); !os.IsNotExist(err) {
+		t.Errorf("硬拒绝的写入不应落盘：%v", err)
+	}
+}
+
+// appToolNames 是 T506 注册的五个应用工具的模型侧名字（契约 10.1）。
+var appToolNames = []string{"project__list", "project__search", "project__read", "project__create", "project__patch"}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *managedWorld) countCalls() int { return len(w.g.calls("")) }
