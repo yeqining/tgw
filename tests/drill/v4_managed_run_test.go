@@ -746,7 +746,8 @@ func TestV4DrillManagedToolRoundtrip(t *testing.T) {
 	if calls[2].ToolCalls != 2 || calls[2].LastToolID != "call-read-b" {
 		t.Errorf("第 3 次（写）请求应带着前两次读取的结果：%+v", calls[2])
 	}
-	if !strings.Contains(calls[2].LastContent, "A") || !strings.Contains(calls[1].LastContent, "A\nB") {
+	// 工具结果以 JSON 文本回到模型（换行在 JSON 里写成 \n）。
+	if !strings.Contains(calls[1].LastContent, `A\\nB`) || !strings.Contains(calls[2].LastContent, `A\\n\"`) {
 		t.Errorf("两份输入的真实内容应回到模型：第 2 次 %q，第 3 次 %q", calls[1].LastContent, calls[2].LastContent)
 	}
 	if calls[3].ToolCalls != 3 || calls[3].LastToolID != "call-create" {
@@ -789,7 +790,7 @@ func TestV4DrillManagedToolRoundtrip(t *testing.T) {
 	events := strings.Join(facts.events, "\n")
 	for _, want := range []string{"baseline:冻结基线", "必交物 1 项", "decision:已授权（策略内）：project__read inputs/a.txt",
 		"decision:已授权（策略内）：project__read inputs/b.txt", "decision:已授权（策略内）：project__create reports/summary.md",
-		"decision:已授权（策略内）：project__read reports/summary.md", "tool:工具成功：project__read inputs/a.md",
+		"decision:已授权（策略内）：project__read reports/summary.md", "tool:工具成功：project__read inputs/a.txt",
 		"tool:工具成功：project__read inputs/b.txt", "tool:工具成功：project__create reports/summary.md",
 		"tool:工具成功：project__read reports/summary.md"} {
 		if !strings.Contains(events, want) {
