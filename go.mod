@@ -4,10 +4,14 @@ go 1.26.11
 
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
+	github.com/blevesearch/mmap-go v1.2.0
+	github.com/google/uuid v1.6.0
 	github.com/openai/openai-go v1.12.0
 	github.com/router-for-me/CLIProxyAPI/v8 v8.1.15
+	github.com/yuin/goldmark/v2 v2.2.1
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.64.0
+	znkr.io/diff v1.1.4
 )
 
 require (
@@ -29,7 +33,6 @@ require (
 	github.com/go-playground/universal-translator v0.18.1 // indirect
 	github.com/go-playground/validator/v10 v10.20.0 // indirect
 	github.com/goccy/go-json v0.10.2 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect

@@ -17,6 +17,7 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | 组件 | 版本 | 许可与版权声明 |
 | --- | --- | --- |
 | Go | 1.26.11 | [BSD-3-Clause](licenses/go/Go-1.26.11.txt) |
+| github.com/blevesearch/mmap-go | v1.2.0 | [BSD-3-Clause](licenses/go/github.com_blevesearch_mmap-go-v1.2.0.txt) |
 | github.com/cespare/xxhash/v2 | v2.3.0 | [MIT](licenses/go/github.com_cespare_xxhash_v2-v2.3.0.txt) |
 | github.com/dustin/go-humanize | v1.1.0 | [MIT](licenses/go/github.com_dustin_go-humanize-v1.1.0.txt) |
 | github.com/gabriel-vasile/mimetype | v1.4.3 | [MIT](licenses/go/github.com_gabriel-vasile_mimetype-v1.4.3.txt) |
@@ -36,6 +37,7 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | github.com/router-for-me/CLIProxyAPI/v8 | v8.1.15 | [MIT](licenses/go/github.com_router-for-me_CLIProxyAPI_v8-v8.1.15.txt) |
 | github.com/sirupsen/logrus | v1.9.3 | [MIT](licenses/go/github.com_sirupsen_logrus-v1.9.3.txt) |
 | github.com/ugorji/go/codec | v1.2.12 | [MIT](licenses/go/github.com_ugorji_go_codec-v1.2.12.txt) |
+| github.com/yuin/goldmark/v2 | v2.2.1 | [MIT](licenses/go/github.com_yuin_goldmark_v2-v2.2.1.txt) |
 | go.etcd.io/bbolt | v1.5.0 | [MIT](licenses/go/go.etcd.io_bbolt-v1.5.0.txt) |
 | go.uber.org/atomic | v1.11.0 | [MIT](licenses/go/go.uber.org_atomic-v1.11.0.txt) |
 | golang.org/x/crypto | v0.58.0 | [BSD-3-Clause](licenses/go/golang.org_x_crypto-v0.58.0.txt) |
@@ -48,6 +50,7 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | modernc.org/mathutil | v1.7.1 | [BSD-3-Clause](licenses/go/modernc.org_mathutil-v1.7.1.txt) |
 | modernc.org/memory | v1.12.1 | [BSD-3-Clause](licenses/go/modernc.org_memory-v1.12.1.txt) |
 | modernc.org/sqlite | v1.64.0 | [BSD-3-Clause](licenses/go/modernc.org_sqlite-v1.64.0.txt) |
+| znkr.io/diff | v1.1.4 | [Apache-2.0](licenses/go/znkr.io_diff-v1.1.4.txt) |
 
 ### 其他 Go 模块
 
