@@ -162,6 +162,9 @@ async fn run_loop<E: Engine>(
     tools: &ToolHost,
 ) -> i32 {
     let mut cancelled_by: Option<String> = None;
+    // interaction 的 requestId 在一次运行内唯一（契约第 8.1 节）。引擎每中断一次是一批待办（一次工具调用
+    // 就是一批），编号跨批累计：第二次调用不能再叫 ix-1，TGW 会按请求号重复处理成协议错误。
+    let mut ix_serial: u32 = 0;
     loop {
         // 等引擎的时候暂停 TGW 的握手计时（契约第 8.2 节）：先发一条 wait；之后每来一条非 wait 的进度
         // TGW 就恢复计时，所以每条进度之后再补一条 wait。事件密集时 wait 与进度交替，
@@ -218,7 +221,9 @@ async fn run_loop<E: Engine>(
                 return cancel_exit(&reason);
             }
             Outcome::Interrupted(inters) => {
-                if let Some(code) = handle_interrupted(inbox, wire, engine, &inters, &mut cancelled_by, tools).await {
+                if let Some(code) =
+                    handle_interrupted(inbox, wire, engine, &inters, &mut cancelled_by, tools, &mut ix_serial).await
+                {
                     return code;
                 }
                 // 全部待办都有决定，引擎已续跑：回到循环开头再等
@@ -319,6 +324,7 @@ async fn handle_interrupted<E: Engine>(
     inters: &[crate::run::Interrupt],
     cancelled_by: &mut Option<String>,
     tools: &ToolHost,
+    serial: &mut u32,
 ) -> Option<i32> {
     if inters.is_empty() {
         let cp = engine.checkpoint();
@@ -326,13 +332,13 @@ async fn handle_interrupted<E: Engine>(
         let _ = wire.send(END, end_frame(ST_FAILED, &cp, Vec::new(), None, "中断列表为空"));
         return Some(EXIT_FAILED);
     }
-    let mut req_n = 0u32;
     // 每条 interaction 的 (requestId, sdkInteractionId, 实际发出的序号)。decision 用 requestId 与
     // sdkInteractionId 关联，replyTo 必须是这条 interaction 的序号（契约第 8.1 节）。
+    // requestId 的编号由调用方按整次运行累计（serial），一批里的每一条各加 1。
     let mut ids: Vec<(String, String, u32)> = Vec::new();
     for ix in inters {
-        req_n += 1;
-        let request_id = format!("ix-{req_n}");
+        *serial += 1;
+        let request_id = format!("ix-{serial}");
         let turn_id = engine.checkpoint().turn_id;
         let body = ix.frame(&request_id, &turn_id);
         let seq = match wire.send("interaction", body) {

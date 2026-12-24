@@ -92,6 +92,8 @@ struct FakeEngine {
     events: VecDeque<Event>,
     outcome: Option<Outcome>,
     outcome_after_respond: Option<Outcome>,
+    /// 答复之后还有几批中断（一批一次工具调用）：respond 时按顺序取出，盖过 outcome_after_respond。
+    outcomes_after_respond: std::collections::VecDeque<Outcome>,
     wait_cancel: bool,
     begin_text: Option<String>,
     started: bool,
@@ -194,7 +196,9 @@ impl Engine for FakeEngine {
         self.authorizations.push((id.clone(), authorization_id));
         self.responded.push((id, action, answer));
         // 全部待办答复后引擎续跑，直到新的结论
-        if let Some(next) = self.outcome_after_respond.take() {
+        if let Some(next) = self.outcomes_after_respond.pop_front() {
+            self.outcome = Some(next);
+        } else if let Some(next) = self.outcome_after_respond.take() {
             self.outcome = Some(next);
         }
         Ok(())
@@ -536,6 +540,54 @@ fn approve_then_continue_resumes_until_completed() {
     assert_eq!(code, EXIT_OK);
     assert_eq!(engine.responded, vec![("i-1".into(), "approve_once".into(), String::new())]);
     assert_eq!(rec.body("end")["status"], "completed", "答复后引擎续跑并完成");
+}
+
+#[test]
+fn a_second_interrupt_batch_uses_a_new_interaction_request_id() {
+    // 契约第 8.1 节：requestId 在一次运行内唯一。一次工具调用走一次引擎中断（一批待办）；同一回合里的
+    // 第二次工具调用是第二批，requestId 必须是 ix-2——TGW 按请求号查重，重复的 ix-1 会被当成协议错误。
+    let start = start_of(Mode::New, "", 0);
+    let ix = |id: &str| Interrupt {
+        id: id.into(),
+        session_id: "sess-1".into(),
+        kind: "approval",
+        tool: "project__read".into(),
+        args: json!({"path": "docs/a.txt"}),
+        question: String::new(),
+        options: vec![],
+        code: String::new(),
+    };
+    let mut engine = FakeEngine::with_outcome(Outcome::Interrupted(vec![ix("i-1")]));
+    engine.outcomes_after_respond.push_back(Outcome::Interrupted(vec![ix("i-2")]));
+    engine.outcome_after_respond = Some(Outcome::Completed);
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let (code, _rec, engine) = block(run_reactive(&start, engine, move |kind, body, seq, feed, tgw| {
+        match kind {
+            crate::proto::SESSION => {
+                feed.push(tgw, ACK, json!({"through": seq}));
+                feed.push(tgw, INPUT, json!({"submissionId": "sub-1", "text": "做"}));
+            }
+            "interaction" => {
+                let rid = body["requestId"].as_str().unwrap_or("").to_owned();
+                seen2.lock().unwrap().push(rid.clone());
+                feed.push(tgw, DECISION, json!({
+                    "replyTo": seq, "requestId": rid, "sdkInteractionId": body["sdkInteractionId"],
+                    "action": "approve_once", "authorizationId": "auth-7-1"
+                }));
+            }
+            _ => {}
+        }
+    }));
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(*seen.lock().unwrap(), vec!["ix-1".to_owned(), "ix-2".to_owned()], "两批待办的请求号应跨批累计");
+    assert_eq!(
+        engine.responded,
+        vec![
+            ("i-1".into(), "approve_once".into(), String::new()),
+            ("i-2".into(), "approve_once".into(), String::new())
+        ]
+    );
 }
 
 #[test]
