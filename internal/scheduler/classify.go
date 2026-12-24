@@ -143,7 +143,7 @@ func hasAttempt(c *model.Call, o model.AttemptOutcome) bool {
 
 func stopToEndReason(stop string) model.RunEndReason {
 	switch stop {
-	case stopPause:
+	case stopPause, stopRestrict:
 		return model.RunPaused
 	case stopShutdown:
 		return model.RunRestart
@@ -161,6 +161,8 @@ func stopToReason(stop string) string {
 	switch stop {
 	case stopPause:
 		return "使用者暂停"
+	case stopRestrict:
+		return "策略已收紧"
 	case stopShutdown:
 		return "进程重启"
 	case stopCancel:

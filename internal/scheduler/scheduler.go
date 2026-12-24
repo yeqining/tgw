@@ -196,6 +196,8 @@ const (
 	stopYield    = "yielded"
 	stopTimeout  = "timeout"
 	stopShutdown = "restart"
+	// stopRestrict 是策略收紧时对在途一代的停止：按暂停处理（契约 12.6）。
+	stopRestrict = "restricted"
 )
 
 // event 是事件队列里的一项。
@@ -210,6 +212,8 @@ type event struct {
 type reply struct {
 	task *model.Task
 	err  error
+	// snapshot 是执行快照（决定与收紧权限的递交方法返回它）。
+	snapshot *model.ExecutionSnapshot
 }
 
 type eventKind int
@@ -235,6 +239,9 @@ const (
 	// evTick 请求跑一轮调度（Tick 递交）：它排在队列里一定被处理，处理完才算空闲
 	evTick
 	evShutdown
+	// evExecutionDecision / evExecutionRestrict 是对受管任务待办的决定与收紧权限（T507，契约第 12 节）。
+	evExecutionDecision
+	evExecutionRestrict
 )
 
 // New 创建调度器（不启动）。调用 Start 启动事件循环。
@@ -374,15 +381,21 @@ func (s *Scheduler) Reconfigure() { s.kickNow() }
 
 // call 递交一个事件并等结果。
 func (s *Scheduler) call(ctx context.Context, ev event) (*model.Task, error) {
+	r, err := s.callRaw(ctx, ev)
+	return r.task, err
+}
+
+// callRaw 递交一个事件并等完整的回执（任务、执行快照、错误）。
+func (s *Scheduler) callRaw(ctx context.Context, ev event) (reply, error) {
 	ev.reply = make(chan reply, 1)
 	if err := s.enqueue(ev); err != nil {
-		return nil, err
+		return reply{}, err
 	}
 	select {
 	case r := <-ev.reply:
-		return r.task, r.err
+		return r, r.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return reply{}, ctx.Err()
 	}
 }
 

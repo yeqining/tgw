@@ -15,26 +15,33 @@ func (s *Scheduler) handle(ev event) {
 	switch ev.kind {
 	case evAcceptance:
 		task, err := s.decide(ev.taskID, ev.arg.(decision))
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evEvidence:
 		s.finishChecks(ev.arg.(checkReport))
 	case evSubmit:
 		task, err := s.submit(ev.arg.(SubmitInput))
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evCancel, evPause, evResume, evRetry:
 		task, err := s.userAction(ev.kind, ev.taskID)
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evSetPriority:
 		task, err := s.setPriority(ev.taskID, ev.arg.(model.TaskPriority))
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evPauseAgent:
-		ev.reply <- reply{nil, s.pauseAgent(ev.arg.(int64))}
+		ev.reply <- reply{err: s.pauseAgent(ev.arg.(int64))}
 	case evSession:
 		s.recordSession(ev.taskID, ev.arg.(string))
 	case evExited:
 		s.finish(ev.taskID)
 	case evManagedDone:
 		s.finish(ev.taskID)
+	case evExecutionDecision:
+		in := ev.arg.(executionDecision)
+		snap, err := s.decideExecution(ev.taskID, in)
+		ev.reply <- reply{snapshot: snap, err: err}
+	case evExecutionRestrict:
+		snap, err := s.restrictExecution(ev.taskID, ev.arg.(model.ExecutionRestrict))
+		ev.reply <- reply{snapshot: snap, err: err}
 	case evShutdown:
 		// 正常关闭：终止全部执行，running 清空后循环退出（见 beginShutdown / maybeFinishShutdown）
 		s.beginShutdown()
@@ -104,7 +111,10 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 			s.requestStop(rt, stopCancel)
 			return s.store.GetTask(ctx, id)
 		}
-		return s.transition(id, model.TaskCancelled, "使用者取消")
+		task, err := s.transition(id, model.TaskCancelled, "使用者取消")
+		// 受管任务取消后，未消费的许可与未投递的决定失效，等待连接解除（契约 12.9）。
+		s.voidDecisionsOnCancel(ctx, id)
+		return task, err
 
 	case evPause:
 		// 合同 1.5 节：排队中、等待额度、让路中的任务也可以暂停（没有进程可终止）。

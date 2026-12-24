@@ -723,7 +723,7 @@ T506 的三种决定里，`suspend` 之后任务停在已暂停、进程已退�
 | `approval` | `in-<任务号>-<序号>`（`worker_interactions.interaction_id`） | `approve_once`、`deny` | 待办审阅摘要（12.3） | `tool`、`path`、`diff`、`before`、`after`、`source{runId, turnId}`、`summary` |
 | `question` | 同上 | `answer` | 空 | `question`、`options[]`、`source`、`summary` |
 | `budget` | `budget` | `extend_budget` | 空 | `budget{limit, used, remaining}`、`summary` |
-| `reconcile` | `reconcile` | `reconcile` | 现场摘要（12.7） | `resolutions[]`（`keep`、`replan` 中实际可用的）、`actions[]`（待核对的动作：调用号、工具、目标、状态、写前与预期摘要、当前摘要）、`activeLowerBoundMs?`、`summary` |
+| `reconcile` | `reconcile` | `reconcile` | 现场摘要（12.7） | `resolutions[]`（`keep`、`replan` 中实际可用的）、`items[]`（待核对的动作：调用号、工具、目标、状态、写前与预期摘要、当前摘要）、`activeLowerBoundMs?`、`summary` |
 | `safety` | `safety` | `reconcile` | 安全摘要（12.7） | `code`、`summary` |
 
 - `summary` 是固定格式的脱敏说明。`diff` 是 10.8 的脱敏差异；差异不能安全展示时不带 `diff`，`actions` 里去掉 `approve_once`。

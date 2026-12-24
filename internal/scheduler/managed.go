@@ -182,6 +182,12 @@ type managedRun struct {
 	budgetStopReason string
 	// debugManifest 是受理时冻结的调试清单（契约 11.2）；nil 表示没有调试授权。
 	debugManifest *workertools.DebugManifest
+	// afterStop / afterStopDetail：调度器在这一代收到停止请求之后要把等待细因改成核对（策略收紧后旧会话含
+	// 已撤权的内容，契约 12.6）。
+	afterStop       string
+	afterStopDetail string
+	// delivered 是这一代已经投递过人工决定的 SDK 交互号（重发时不再回答第二次）。
+	delivered map[string]bool
 
 	// exitCode 是进程退出后 Wait 的结果；nil 表示没能取到；被本端终止时是 -1。waitErr 是 Wait 的错误。
 	exitCode *int
@@ -213,7 +219,8 @@ type managedLine struct {
 func newManagedRun(taskID int64, runID string, generation, round int, mode, scopeID, stateDir string) *managedRun {
 	return &managedRun{taskID: taskID, runID: runID, generation: generation, round: round, mode: mode,
 		submissionID: "sub-" + runID, scopeID: scopeID, stateDir: stateDir,
-		state: mstAwaitReady, stopCh: make(chan struct{}), seenRequests: map[string]int{}, seenPending: map[string]bool{}}
+		state: mstAwaitReady, stopCh: make(chan struct{}), seenRequests: map[string]int{}, seenPending: map[string]bool{},
+		delivered: map[string]bool{}}
 }
 
 // requestStop 记下调度器要求停止的原因：同一代次以第一个已接受者为准（契约第 3 节）。

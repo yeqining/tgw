@@ -56,8 +56,12 @@ func (m *managedRun) cancel() {
 	}
 	m.cancelSent = true
 	reason := m.stopReason()
-	if reason == "" {
+	switch reason {
+	case "":
 		reason = workerproto.CancelCancelled
+	case stopRestrict:
+		// 策略收紧按暂停处理（契约 12.6）：宿主的 cancel 帧只认第 5 节的词表，没有 restricted。
+		reason = workerproto.CancelPaused
 	}
 	_ = m.send(workerproto.TypeCancel, &workerproto.CancelBody{Reason: reason})
 }
