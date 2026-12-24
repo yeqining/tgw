@@ -34,6 +34,7 @@ var workerEventKindOK = map[string]bool{
 	model.WorkerEventInteraction: true, model.WorkerEventDecision: true, model.WorkerEventSubmission: true,
 	model.WorkerEventSession: true, model.WorkerEventStop: true,
 	model.WorkerEventReserve: true, model.WorkerEventBudget: true,
+	model.WorkerEventTool: true, model.WorkerEventBaseline: true,
 }
 
 // ensureWorkerTaskTx 取任务的 worker_tasks 行，没有就建一行（execution_round=1, next_generation=1）。
@@ -57,6 +58,19 @@ func ensureWorkerTaskTx(ctx context.Context, tx *sql.Tx, taskID, now int64) (*mo
 		return nil, err
 	}
 	return wt, nil
+}
+
+// GetWorkerTaskTx 取任务的运行态（没有返回 nil, nil；不建行——读接口用）。
+func (s *Store) GetWorkerTaskTx(ctx context.Context, tx *sql.Tx, taskID int64) (*model.WorkerTask, error) {
+	wt := &model.WorkerTask{}
+	err := s.queryer(tx).QueryRowContext(ctx,
+		`SELECT task_id, execution_round, next_generation, last_seq, min_after, pending, created_at, updated_at
+		   FROM worker_tasks WHERE task_id = ?`, taskID).
+		Scan(&wt.TaskID, &wt.ExecutionRound, &wt.NextGeneration, &wt.LastSeq, &wt.MinAfter, &wt.Pending, &wt.CreatedAt, &wt.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return wt, err
 }
 
 // WorkerTaskTx 取任务的运行态（没有则建）。tx 不可为 nil（它要在调用方的事务里建行）。

@@ -41,6 +41,11 @@ type TaskInput struct {
 	TaskKind      model.TaskKind
 	// SessionID 可选的初始会话标识（规范修订 spec_revise 续接原会话时使用，FR-212）。
 	SessionID *string
+	// Execution 是受管任务（OpenWorker）的执行策略（契约第 5、10.7 节）。由调度器规范化后传入；
+	// CreateTask 在受理事务里把它与摘要冻结到 worker_bindings 的第 1 轮行（批量失败不留部分授权）。
+	Execution *model.ExecutionPolicy
+	// PolicyDigest 是提交方回送预览时拿到的策略摘要（有预授权目录时必须与重算结果一致）。
+	PolicyDigest string
 }
 
 // CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
@@ -116,6 +121,13 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_events (task_id, at, from_state, to_state, reason, source)
 		VALUES (?, ?, '', ?, ?, ?)`, task.ID, now, model.TaskQueued, "受理", model.SourceUser); err != nil {
 			return err
+		}
+		// 受管任务的策略与摘要冻结在受理事务里（契约 10.7）：与任务、事件、验收同一个事务。
+		if in.Execution != nil {
+			text, digest := in.Execution.CanonicalJSON()
+			if err := s.FreezeWorkerPolicyTx(ctx, tx, task.ID, text, digest, cwd); err != nil {
+				return err
+			}
 		}
 		return insertAcceptance(ctx, tx, task.ID, now, in)
 	})

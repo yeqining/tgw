@@ -1,8 +1,6 @@
 package workertools
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -167,34 +165,9 @@ func excludedInDelivery(rel string) bool {
 	return false
 }
 
-// canonicalPolicy 是规范 JSON 的形状：字段顺序固定，数组不为 nil（空数组写成 []）。
-type canonicalPolicy struct {
-	V             int                  `json:"v"`
-	ReadRoots     []string             `json:"readRoots"`
-	WriteRoots    []string             `json:"writeRoots"`
-	CreateRoots   []string             `json:"createRoots"`
-	ModifyRoots   []string             `json:"modifyRoots"`
-	RequiredFiles []model.RequiredFile `json:"requiredFiles"`
-	DebugCheckIDs []int64              `json:"debugCheckIds"`
-}
-
-// CanonicalJSON 返回规范 JSON 文本与摘要（`sha256:` 加 64 位小写十六进制）。
-func CanonicalJSON(p model.ExecutionPolicy) (string, string) {
-	c := canonicalPolicy{
-		V: 1, ReadRoots: nonNil(p.ReadRoots), WriteRoots: nonNil(p.WriteRoots), CreateRoots: nonNil(p.CreateRoots),
-		ModifyRoots: nonNil(p.ModifyRoots), RequiredFiles: nonNil(p.RequiredFiles), DebugCheckIDs: nonNil(p.DebugCheckIDs),
-	}
-	b, _ := json.Marshal(c)
-	sum := sha256.Sum256(b)
-	return string(b), "sha256:" + hex.EncodeToString(sum[:])
-}
-
-func nonNil[T any](v []T) []T {
-	if v == nil {
-		return []T{}
-	}
-	return v
-}
+// CanonicalJSON 返回规范 JSON 文本与摘要（`sha256:` 加 64 位小写十六进制）。实现在 model：受理事务
+// 与预览、判定用的必须是同一份编码。
+func CanonicalJSON(p model.ExecutionPolicy) (string, string) { return p.CanonicalJSON() }
 
 // ParsePolicy 解析冻结在绑定里的策略文本（空串按默认策略），并重新规范化——库里的文本写坏了会被发现。
 func ParsePolicy(text string) (model.ExecutionPolicy, error) {

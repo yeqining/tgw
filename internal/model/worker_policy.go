@@ -1,5 +1,11 @@
 package model
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+)
+
 // 受管任务的执行策略与应用工具的持久状态（specs/006-openworker-execution/contracts/execution.md
 // 第 5 节、第 10 节；data-model.md 第 1 节）。规范化、校验与判定在 internal/workertools，
 // 这里只有数据的形状。
@@ -15,6 +21,51 @@ type ExecutionPolicy struct {
 	ModifyRoots   []string       `json:"modifyRoots"`
 	RequiredFiles []RequiredFile `json:"requiredFiles"`
 	DebugCheckIDs []int64        `json:"debugCheckIds"`
+}
+
+// canonicalPolicy 是规范 JSON 的形状：字段顺序固定（契约 10.7），数组不为 nil（空数组写成 []）。
+type canonicalPolicy struct {
+	V             int            `json:"v"`
+	ReadRoots     []string       `json:"readRoots"`
+	WriteRoots    []string       `json:"writeRoots"`
+	CreateRoots   []string       `json:"createRoots"`
+	ModifyRoots   []string       `json:"modifyRoots"`
+	RequiredFiles []RequiredFile `json:"requiredFiles"`
+	DebugCheckIDs []int64        `json:"debugCheckIds"`
+}
+
+// CanonicalJSON 返回策略的规范 JSON 文本与摘要（`sha256:` 加 64 位小写十六进制，契约 10.7）。
+// 传入的应是已规范化的策略（目录已排序去重）。
+func (p ExecutionPolicy) CanonicalJSON() (string, string) {
+	c := canonicalPolicy{
+		V: 1, ReadRoots: nonNilStrings(p.ReadRoots), WriteRoots: nonNilStrings(p.WriteRoots),
+		CreateRoots: nonNilStrings(p.CreateRoots), ModifyRoots: nonNilStrings(p.ModifyRoots),
+		RequiredFiles: nonNilFiles(p.RequiredFiles), DebugCheckIDs: nonNilInts(p.DebugCheckIDs),
+	}
+	b, _ := json.Marshal(c)
+	sum := sha256.Sum256(b)
+	return string(b), "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func nonNilInts(v []int64) []int64 {
+	if v == nil {
+		return []int64{}
+	}
+	return v
+}
+
+func nonNilFiles(v []RequiredFile) []RequiredFile {
+	if v == nil {
+		return []RequiredFile{}
+	}
+	return v
 }
 
 // RequiredFile 是一项必交的相对路径与「新建或修改」要求（FR-507）。

@@ -140,7 +140,11 @@ type WorkerBinding struct {
 }
 
 // BudgetVec 是预算的三元组（模型、工具、调试）。
-type BudgetVec struct{ Model, Tool, Debug int }
+type BudgetVec struct {
+	Model int `json:"model"`
+	Tool  int `json:"tool"`
+	Debug int `json:"debug"`
+}
 
 // BudgetLeft 报告三项余额：总额减已用量，下限为 0。
 func (b *WorkerBinding) BudgetLeft() BudgetVec {

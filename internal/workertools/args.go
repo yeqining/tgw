@@ -62,8 +62,8 @@ func (f *Failure) Error() string { return f.Code + "：" + f.Summary }
 
 func fail(code, summary string) *Failure { return &Failure{Code: code, Summary: summary} }
 
-// call 是一次调用的规范化参数。
-type call struct {
+// Call 是一次调用的规范化参数。
+type Call struct {
 	Kind    string // list / search / read / create / patch
 	Target  string // 已校验的相对路径（`.` 是根）
 	Change  string // "" / create / modify
@@ -125,14 +125,14 @@ type patchArgs struct {
 }
 
 // ParseArgs 按工具的封闭结构解析并校验参数（不碰文件系统）。失败时返回 *Failure。
-func ParseArgs(alias string, raw []byte) (*call, *Failure) {
+func ParseArgs(alias string, raw []byte) (*Call, *Failure) {
 	if len(raw) > MaxArgsBytes {
 		return nil, fail(CodeTooLarge, "参数超过 256 KiB")
 	}
 	if !utf8.Valid(raw) {
 		return nil, fail(CodeInvalid, "参数不是合法 UTF-8")
 	}
-	c := &call{}
+	c := &Call{}
 	switch alias {
 	case ToolList:
 		var a listArgs
@@ -228,7 +228,7 @@ func ParseArgs(alias string, raw []byte) (*call, *Failure) {
 }
 
 // setPage 校验并补齐分页参数（offset 缺省 0；limit 缺省 50，取 1 到 100）。
-func (c *call) setPage(offset, limit *int) *Failure {
+func (c *Call) setPage(offset, limit *int) *Failure {
 	if offset != nil {
 		if *offset < 0 {
 			return fail(CodeInvalid, "offset 不能为负")
@@ -246,7 +246,7 @@ func (c *call) setPage(offset, limit *int) *Failure {
 }
 
 // checkText 校验写入内容是普通文本（合法 UTF-8、不含 NUL、不超过单文件上限）。
-func (c *call) checkText() *Failure {
+func (c *Call) checkText() *Failure {
 	for _, s := range []string{c.Content, c.Old, c.New} {
 		if s == "" {
 			continue
@@ -262,7 +262,7 @@ func (c *call) checkText() *Failure {
 }
 
 // canonical 重新编码成键序固定、缺省已补齐的 JSON（同一组参数总是得到同一串字节）。
-func (c *call) canonical() []byte {
+func (c *Call) canonical() []byte {
 	var v any
 	switch c.Kind {
 	case "list":

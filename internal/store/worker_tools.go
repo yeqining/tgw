@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"tgw/internal/model"
 )
@@ -205,22 +206,20 @@ func (s *Store) SaveWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.Wor
 	return nil
 }
 
-// ListWorkerActionsTx 列出这一轮里状态在 statuses 中的动作（按登记顺序）。
+// ListWorkerActionsTx 列出这一轮里的动作（按登记顺序）。给出 statuses 时只要状态在其中的；不给时全列。
 func (s *Store) ListWorkerActionsTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, statuses ...string) ([]*model.WorkerAction, error) {
-	if len(statuses) == 0 {
-		return nil, nil
-	}
 	args := []any{taskID, round}
 	where := ""
-	for i, st := range statuses {
-		if i > 0 {
-			where += " OR "
+	if len(statuses) > 0 {
+		parts := make([]string, 0, len(statuses))
+		for _, st := range statuses {
+			parts = append(parts, "status = ?")
+			args = append(args, st)
 		}
-		where += "status = ?"
-		args = append(args, st)
+		where = " AND (" + strings.Join(parts, " OR ") + ")"
 	}
 	rows, err := s.queryer(tx).QueryContext(ctx,
-		`SELECT `+workerActionColumns+` FROM worker_actions WHERE task_id = ? AND execution_round = ? AND (`+where+`) ORDER BY rowid`, args...)
+		`SELECT `+workerActionColumns+` FROM worker_actions WHERE task_id = ? AND execution_round = ?`+where+` ORDER BY rowid`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -131,7 +131,7 @@ func (e *Engine) Evaluate(p model.ExecutionPolicy, alias string, args []byte) Ve
 
 // previewPatch 尽力算出修改后的摘要与脱敏差异（决定之前的预览）。目标不存在、摘要不符、oldText 不唯一或
 // 目标不是文本时算不出：返回空摘要与一条说明，实际原因在执行时由声明的失败给出。
-func (e *Engine) previewPatch(c *call) (after string, preview string) {
+func (e *Engine) previewPatch(c *Call) (after string, preview string) {
 	original, f := e.readText(c.Target)
 	if f != nil {
 		return "", deferredPreview("目标无法预览：" + f.Summary)
@@ -228,7 +228,7 @@ func isText(data []byte) bool {
 }
 
 // applyPatch 在原字节上做一次唯一匹配替换；不满足条件时返回声明的失败。
-func applyPatch(original []byte, c *call) ([]byte, *Failure) {
+func applyPatch(original []byte, c *Call) ([]byte, *Failure) {
 	old := []byte(c.Old)
 	switch n := bytes.Count(original, old); n {
 	case 0:

@@ -45,7 +45,7 @@ type Outcome struct {
 // Plan 是一次通过核对的调用的执行计划。读类在 Prepare 里已经把结果算好；写类带着新内容与写前事实。
 type Plan struct {
 	Verdict
-	Call           *call
+	Call           *Call
 	Content        []byte
 	BeforeIdentity string
 	BeforeDigest   string
@@ -110,7 +110,7 @@ func (e *Engine) checkDir(rel string) *Failure {
 }
 
 // prepareRead 读出请求的那一段（按完整 UTF-8 字符截断）并算出整文件摘要。
-func (e *Engine) prepareRead(c *call) (*Result, *Failure) {
+func (e *Engine) prepareRead(c *Call) (*Result, *Failure) {
 	data, f := e.readText(c.Target)
 	if f != nil {
 		return nil, f
@@ -136,7 +136,7 @@ func (e *Engine) prepareRead(c *call) (*Result, *Failure) {
 }
 
 // prepareCreate 核对新建的目标不存在，列出要新建的父目录，并记下预期摘要。
-func (e *Engine) prepareCreate(c *call, plan *Plan) *Failure {
+func (e *Engine) prepareCreate(c *Call, plan *Plan) *Failure {
 	if _, err := e.root.Lstat(c.Target); err == nil {
 		return fail(CodeConflict, "目标已存在，不能新建")
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -167,7 +167,7 @@ func (e *Engine) prepareCreate(c *call, plan *Plan) *Failure {
 }
 
 // preparePatch 核对 baseDigest、oldText 的唯一匹配与结果，算出预期摘要（还没写入）。
-func (e *Engine) preparePatch(c *call, plan *Plan) *Failure {
+func (e *Engine) preparePatch(c *Call, plan *Plan) *Failure {
 	original, f := e.readText(c.Target)
 	if f != nil {
 		return f
