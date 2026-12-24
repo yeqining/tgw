@@ -205,8 +205,8 @@ func TestVectorFileDetectsMismatch(t *testing.T) {
 	if _, err := vf.SearchTopK(2, 2, []float32{1, 0}, []int{0, 1}, 2); !errors.Is(err, ErrVectorFileMismatch) {
 		t.Fatalf("文件长度不符应报 ErrVectorFileMismatch，得到 %v", err)
 	}
-	if _, err := vf.SearchTopK(2, 0, []float32{1, 0}, []int{0, 1}, 2); err != nil || true {
-		// 没有候选槽位时直接返回，不触碰文件。
+	if got, err := vf.SearchTopK(2, 0, []float32{1, 0}, []int{0, 1}, 2); err != nil || len(got) != 0 {
+		t.Fatalf("零槽位应直接返回空结果，得到 %v %v", got, err)
 	}
 	if size, ok := vf.FileInfo(2, 0); ok || size != 3 {
 		t.Fatalf("slotCount = 0 但文件非空时应报告不健康：size=%d ok=%v", size, ok)
