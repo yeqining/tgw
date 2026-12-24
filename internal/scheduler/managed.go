@@ -12,7 +12,7 @@ package scheduler
 //   - finishManaged（managed_finish.go）：按第 3 节的优先级裁决——先排除停止、中断与不确定，
 //     再看终帧与退出码；worker_* 的收尾记录与任务迁移在同一个事务里。
 //
-// T506 起宿主注册五个应用工具（契约第 10 节，见 managed_tools.go）：应用工具的审批按冻结的策略判定
+// T506 起宿主注册应用工具（契约第 10、11 节，见 managed_tools.go）：应用工具的审批按冻结的策略判定
 // （授权内 approve_once、等人 suspend、硬拒绝 deny），tool.request 经二次核对后执行。非应用工具的
 // interaction（计划审批、提问、引擎自带工具）仍然一律 suspend。model.reserve 自 T505b 起是真的预算闸门
 // （契约第 9 节，见 onReserve）。
@@ -34,6 +34,7 @@ import (
 	"tgw/internal/store"
 	"tgw/internal/taskexec"
 	"tgw/internal/workerproto"
+	"tgw/internal/workertools"
 )
 
 // 受管进程的时限与上限（契约第 2 节末、第 8.2 与 8.6 节）。
@@ -177,6 +178,10 @@ type managedRun struct {
 	rootIdentity  string
 	// budgetStop 为真表示工具预算已用完：之后的一切模型请求都以预算拒绝，引擎随即按预算耗尽收尾（10.6）。
 	budgetStop bool
+	// budgetStopReason 是置停表时预扣被拒的原因（tool / debug budget exhausted）：之后拒绝模型请求时沿用。
+	budgetStopReason string
+	// debugManifest 是受理时冻结的调试清单（契约 11.2）；nil 表示没有调试授权。
+	debugManifest *workertools.DebugManifest
 
 	// exitCode 是进程退出后 Wait 的结果；nil 表示没能取到；被本端终止时是 -1。waitErr 是 Wait 的错误。
 	exitCode *int
@@ -491,6 +496,18 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 		s.abortLaunch(t, run, runIDOf(run), "冻结的策略不可用："+err.Error())
 		return err
 	}
+	// 冻结的调试清单（契约 11.2）：解析失败或与策略里的编号对不上时不启动进程。
+	debugManifest, err := workertools.ParseDebugManifest(bNow.DebugChecks)
+	if err != nil {
+		s.abortLaunch(t, run, runIDOf(run), "冻结的调试清单不可用："+err.Error())
+		return err
+	}
+	for _, id := range policy.DebugCheckIDs {
+		if debugManifest.Find(id) == nil {
+			s.abortLaunch(t, run, runIDOf(run), "冻结的调试清单里没有策略授权的检查 "+id)
+			return fmt.Errorf("冻结的调试清单里没有策略授权的检查 %s", id)
+		}
+	}
 
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		s.abortLaunch(t, run, runIDOf(run), "受管引擎的状态目录建不出来："+err.Error())
@@ -513,6 +530,7 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	m.baseURL, m.model, m.inputText = in.baseURL, in.model, inputText
 	m.manifest, m.engineDigest = mf, mf.Files[agent.ManagedHostFile]
 	m.policy, m.policyVersion, m.rootIdentity = policy, bNow.PolicyVersion, bNow.RootIdentity
+	m.debugManifest = debugManifest
 	// 续接与续作带上上一代的会话引用与游标（启动前已读过绑定）
 	if binding != nil {
 		m.sessionID, m.cursor = binding.SessionID, binding.Cursor

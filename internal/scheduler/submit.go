@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -220,6 +221,18 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 			return out, submitErr("execution_invalid", "%s", err.Error())
 		}
 		out.Execution = &policy
+		// 预授权调试检查（契约 11.1、11.2）：校验调试资格并把调试清单冻结进 out.DebugChecks。
+		if len(policy.DebugCheckIDs) > 0 {
+			manifest, err := s.buildDebugManifest(ctx, out)
+			if err != nil {
+				return out, err
+			}
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				return out, submitErr("execution_invalid", "调试清单无法冻结：%s", err.Error())
+			}
+			out.DebugChecks = string(raw)
+		}
 	}
 
 	// 规范生成/修订任务由 TGW 专用提示词驱动，不要求已有 spec.md，也不套普通开发任务的提示词模板。
@@ -284,6 +297,38 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 		out.FullPrompt += s.projectContext(proj)
 	}
 	return s.prepareAcceptance(ctx, out, proj)
+}
+
+// buildDebugManifest 校验调试资格并冻结调试清单（契约 11.1、11.2）。调试检查只对可信项目开放：预设取自任务
+// 所属项目的验收配置；检查要读的固定文件与可变路径必须在策略的可读范围内（不能借检查扩大读权限）。
+func (s *Scheduler) buildDebugManifest(ctx context.Context, in store.TaskInput) (*workertools.DebugManifest, error) {
+	if in.ProjectID == nil {
+		return nil, submitErr("execution_invalid", "调试检查只能在带项目的任务上使用：检查预设属于项目的验收配置")
+	}
+	config, err := s.store.AcceptanceConfig(ctx, *in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := workertools.BuildDebugManifest(ctx, in.Cwd, config.Presets, in.Execution.DebugCheckIDs)
+	if err != nil {
+		return nil, submitErr("execution_invalid", "%s", err.Error())
+	}
+	for _, spec := range manifest.Checks {
+		for _, p := range append(append([]string{}, spec.Mutable...), protectedPathsOf(spec)...) {
+			if !workertools.InRoots(in.Execution.ReadRoots, p) {
+				return nil, submitErr("execution_invalid", "检查 %q 要读的 %s 不在可读范围内", spec.ID, p)
+			}
+		}
+	}
+	return manifest, nil
+}
+
+func protectedPathsOf(spec workertools.CheckSpec) []string {
+	out := make([]string, 0, len(spec.Protected))
+	for _, p := range spec.Protected {
+		out = append(out, p.Path)
+	}
+	return out
 }
 
 // 项目工作区环境变量的名字（FR-231）：启动项目任务的进程时注入，提示词的目录指引也引用它们，

@@ -58,6 +58,10 @@ func (s *Scheduler) submit(in SubmitInput) (*model.Task, error) {
 		if prof.Kind != model.KindOpenWorker {
 			return nil, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
 		}
+		// 带调试检查的策略必须带着冻结的调试清单（经 PrepareSubmit 校验后才有）。
+		if len(in.Execution.DebugCheckIDs) > 0 && strings.TrimSpace(in.DebugChecks) == "" {
+			return nil, submitErr("execution_invalid", "策略带了 debugCheckIds，但调试清单没有冻结：请先经提交校验")
+		}
 		// 带预授权目录的策略必须回送预览时的摘要（契约 10.7）：摘要不符说明策略在预览之后被改过。
 		if len(in.Execution.CreateRoots) > 0 || len(in.Execution.ModifyRoots) > 0 {
 			_, digest := in.Execution.CanonicalJSON()

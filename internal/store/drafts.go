@@ -447,6 +447,11 @@ func (s *Store) dispatchOne(ctx context.Context, tx *sql.Tx, d *model.TaskDraft,
 		if err := s.FreezeWorkerPolicyTx(ctx, tx, task.ID, text, digest, cwd); err != nil {
 			return nil, err
 		}
+		if prepared.DebugChecks != "" {
+			if err := s.SetWorkerDebugChecksTx(ctx, tx, task.ID, prepared.DebugChecks); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := insertAcceptance(ctx, tx, task.ID, now, &prepared); err != nil {
 		return nil, err

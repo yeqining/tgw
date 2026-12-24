@@ -12,6 +12,7 @@ import (
 	"tgw/internal/acceptance"
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 )
 
 // ResolvePlan 把提交时选中的预设固定下来，任务和草稿不能携带可执行程序定义。
@@ -87,6 +88,18 @@ func (s *Scheduler) prepareAcceptance(ctx context.Context, in store.TaskInput, p
 		}
 	}
 	in.Checks = checks
+	// 受管任务的正式验收锁定程序与固定文件（契约 11.5）：程序固定成唯一的绝对路径并记摘要，冻结定义里的
+	// 程序换成锁定的路径；验收前再核对。既有 agent 的任务不变。
+	if in.Execution != nil {
+		for i := range in.Checks {
+			lock, err := workertools.LockCheck(in.Cwd, in.Checks[i])
+			if err != nil {
+				return in, model.Invalid("检查预设 %q 无法锁定程序与固定文件：%v", in.Checks[i].ID, err)
+			}
+			in.Checks[i].Program = lock.Program
+			in.CheckLocks = append(in.CheckLocks, *lock)
+		}
+	}
 	if len(in.Acceptance.Criteria) > 0 {
 		in.FullPrompt += "\n\n交付验收标准：\n- " + strings.Join(in.Acceptance.Criteria, "\n- ")
 	}
@@ -329,6 +342,18 @@ func (s *Scheduler) collectEvidence(ctx context.Context, t *model.Task, a *model
 		if _, err = ResolvePlan(&a.Plan, cfg); err != nil {
 			a.Reason = "检查预设已停用或移除"
 			return
+		}
+		// 受管任务：提交时锁定的程序与固定文件必须原样（契约 11.5）。被替换就不运行，记检查异常。
+		locks, err := s.store.AcceptanceLocks(ctx, t.ID)
+		if err != nil {
+			a.Reason = "无法读取检查的锁定记录"
+			return
+		}
+		for _, lock := range locks {
+			if reason := workertools.VerifyCheckLock(t.Cwd, lock); reason != "" {
+				a.Reason = "检查异常：" + lock.ID + "：" + reason
+				return
+			}
 		}
 		a.Results, err = acceptance.Run(ctx, t.Cwd, a.Digest, checks)
 		if err != nil {

@@ -47,7 +47,7 @@ func TestManagedCompleted(t *testing.T) {
 	if len(runs) != 1 || runs[0].FinishedAt == nil {
 		t.Fatalf("执行记录应有一条并已结束：%+v", runs)
 	}
-	// start 帧：模式 new，工具列表是五个应用工具的别名（契约 10.1），提交号非空。
+	// start 帧：模式 new，工具列表是六个应用工具的别名（契约 10.1、11.3），提交号非空。
 	st := startOf(t, h)
 	if st.Mode != workerproto.ModeNew || st.SubmissionID == "" || st.SessionID != "" ||
 		strings.Join(st.Tools, ",") != strings.Join(workertools.Aliases, ",") {

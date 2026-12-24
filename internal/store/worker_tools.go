@@ -39,6 +39,25 @@ func (s *Store) FreezeWorkerPolicyTx(ctx context.Context, tx *sql.Tx, taskID int
 	return finish(nil)
 }
 
+// SetWorkerDebugChecksTx 在受理事务里把冻结的调试清单写到第 1 轮绑定上（契约 11.2）。已有清单时返回
+// ErrWorkerConflict——调试清单只在受理时写一次。
+func (s *Store) SetWorkerDebugChecksTx(ctx context.Context, tx *sql.Tx, taskID int64, debugChecks string) error {
+	own, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	res, err := own.ExecContext(ctx,
+		`UPDATE worker_bindings SET debug_checks = ?, updated_at = ? WHERE task_id = ? AND execution_round = 1 AND debug_checks = ''`,
+		debugChecks, s.Now(), taskID)
+	if err != nil {
+		return finish(err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return finish(ErrWorkerConflict)
+	}
+	return finish(nil)
+}
+
 // SetWorkerBaselineTx 冻结这一轮的基线：首次启动之前调用一次（契约 10.7）。`baseline_at` 已经非 0 时
 // 返回 ErrWorkerConflict——基线冻结之后不再改写。
 func (s *Store) SetWorkerBaselineTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, rootIdentity, baseline string, at int64) error {
@@ -146,15 +165,16 @@ func (s *Store) SaveWorkerInteractionTx(ctx context.Context, tx *sql.Tx, in *mod
 
 // ---- 动作 ----
 
+// resolved_by 由迁移 015 加入（T506a）：消解这条失败回执的后续成功动作，空串未消解。
 const workerActionColumns = `task_id, execution_round, scope_id, session_id, turn_id, call_id, interaction_id, authorization_id,
 	run_id, generation, tool, args_digest, policy_version, target, change, status,
-	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, created_at, updated_at`
+	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, resolved_by, created_at, updated_at`
 
 func scanWorkerAction(r rowScanner, a *model.WorkerAction) error {
 	return r.Scan(&a.TaskID, &a.ExecutionRound, &a.ScopeID, &a.SessionID, &a.TurnID, &a.CallID, &a.InteractionID,
 		&a.AuthorizationID, &a.RunID, &a.Generation, &a.Tool, &a.ArgsDigest, &a.PolicyVersion, &a.Target,
 		&a.Change, &a.Status, &a.BeforeIdentity, &a.BeforeDigest, &a.ExpectedDigest, &a.AfterDigest,
-		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.CreatedAt, &a.UpdatedAt)
+		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.ResolvedBy, &a.CreatedAt, &a.UpdatedAt)
 }
 
 // ActionKey 是工具调用的业务键（契约 10.5）：scope、会话、回合与调用号。
@@ -169,11 +189,11 @@ func (s *Store) InsertWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.W
 	a.CreatedAt, a.UpdatedAt = now, now
 	_, err := s.queryer(tx).ExecContext(ctx,
 		`INSERT INTO worker_actions (`+workerActionColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID, a.InteractionID, a.AuthorizationID,
 		a.RunID, a.Generation, a.Tool, a.ArgsDigest, a.PolicyVersion, a.Target, a.Change, a.Status,
 		a.BeforeIdentity, a.BeforeDigest, a.ExpectedDigest, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff,
-		a.CreatedAt, a.UpdatedAt)
+		a.ResolvedBy, a.CreatedAt, a.UpdatedAt)
 	return mapErr(err)
 }
 
@@ -193,9 +213,9 @@ func (s *Store) GetWorkerActionTx(ctx context.Context, tx *sql.Tx, taskID int64,
 // SaveWorkerActionTx 写回动作的状态与结果（行必须已存在）：状态、实际写后摘要、结果码与说明、脱敏差异。
 func (s *Store) SaveWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.WorkerAction) error {
 	res, err := s.queryer(tx).ExecContext(ctx,
-		`UPDATE worker_actions SET status = ?, after_digest = ?, result_code = ?, result_summary = ?, diff = ?, updated_at = ?
+		`UPDATE worker_actions SET status = ?, after_digest = ?, result_code = ?, result_summary = ?, diff = ?, resolved_by = ?, updated_at = ?
 		  WHERE task_id = ? AND execution_round = ? AND scope_id = ? AND session_id = ? AND turn_id = ? AND call_id = ?`,
-		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, s.Now(),
+		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, a.ResolvedBy, s.Now(),
 		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID)
 	if err != nil {
 		return err

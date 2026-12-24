@@ -51,6 +51,8 @@ type Plan struct {
 	BeforeDigest   string
 	Parents        []string
 	Read           *Result
+	// Check 只在 kind 为 check 时非空：一次通过启动前核对的调试检查（契约第 11.3 节）。
+	Check *CheckRun
 }
 
 // Prepare 在执行之前重新核对一遍（契约 10.5、10.8 第 1、2 步）：参数、排除项、链接、策略、写前事实。
@@ -61,6 +63,16 @@ func (e *Engine) Prepare(p model.ExecutionPolicy, alias string, args []byte) (*P
 		return nil, f
 	}
 	plan := &Plan{Verdict: Verdict{Tool: alias, Kind: c.Kind, Target: c.Target, Change: c.Change, ArgsDigest: c.Digest}, Call: c}
+	if c.Kind == "check" {
+		// 调试检查：编号不是路径，先按策略核授权，再做启动前核对（程序、固定文件、变更范围）。
+		if d, reason := Classify(p, c.Kind, c.Target, ""); d != Auto {
+			return nil, fail(CodeDenied, "授权不成立："+reason)
+		}
+		if f := e.prepareCheck(plan); f != nil {
+			return nil, f
+		}
+		return plan, nil
+	}
 	isDir := c.Kind == "list" || c.Kind == "search"
 	if PathExcluded(e.rootPath, c.Target, isDir, e.excludeAbs) {
 		return nil, fail(CodeDenied, "目标在排除项里（版本控制、运行数据、缓存、敏感文件或 TGW 自己的数据目录）")
@@ -202,6 +214,8 @@ func (e *Engine) Apply(ctx context.Context, plan *Plan, stop func() bool) Outcom
 		return e.applySearch(ctx, plan)
 	case "create":
 		return e.applyCreate(plan, stopping)
+	case "check":
+		return e.applyCheck(ctx, plan, stop)
 	default:
 		return e.applyPatch(plan, stopping)
 	}

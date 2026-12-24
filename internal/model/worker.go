@@ -135,8 +135,10 @@ type WorkerBinding struct {
 	RootIdentity  string
 	Baseline      string
 	BaselineAt    int64
-	CreatedAt     int64
-	UpdatedAt     int64
+	// DebugChecks 是受理时冻结的调试清单（规范 JSON 文本，契约 11.2）；空串表示没有调试授权。
+	DebugChecks string
+	CreatedAt   int64
+	UpdatedAt   int64
 }
 
 // BudgetVec 是预算的三元组（模型、工具、调试）。

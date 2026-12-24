@@ -101,7 +101,7 @@ func (s *Scheduler) freezeBaseline(t *model.Task, b *model.WorkerBinding) error 
 	return nil
 }
 
-// isAppTool 报告 alias 是不是 T506 注册的五个应用工具（模型侧别名）。
+// isAppTool 报告 alias 是不是注册的应用工具（模型侧别名：T506 的五个读写工具，T506a 的调试检查）。
 func isAppTool(alias string) bool {
 	for _, a := range workertools.Aliases {
 		if a == alias {
@@ -109,6 +109,51 @@ func isAppTool(alias string) bool {
 		}
 	}
 	return false
+}
+
+// checkPresetDrift 核对调试检查的预设在项目当前设置里是否仍是冻结时的那一版（契约 11.3）。返回空串表示
+// 仍一致；否则是硬拒绝的原因。
+func (s *Scheduler) checkPresetDrift(ctx context.Context, rt *runningTask, m *managedRun, id string) string {
+	spec := m.debugManifest.Find(id)
+	if spec == nil {
+		return "检查预设没有预授权：" + id
+	}
+	if rt.task.ProjectID == nil {
+		return "任务没有项目，调试检查不可用"
+	}
+	config, err := s.store.AcceptanceConfig(ctx, *rt.task.ProjectID)
+	if err != nil {
+		return "读不到项目的检查预设"
+	}
+	for _, p := range config.Presets {
+		if p.ID != id {
+			continue
+		}
+		if p.Disabled {
+			return "检查预设已停用：" + id
+		}
+		if workertools.DefinitionDigest(p) != spec.DefinitionDigest {
+			return "检查预设已被修改：" + id
+		}
+		return ""
+	}
+	return "检查预设已不存在：" + id
+}
+
+// confirmedReceipts 读出本轮已确认的写回执：规范目标（小写）→ 写后摘要。调试检查的启动前核对用它判断
+// 工作根里的变化能不能归属到本任务（契约 11.3）。
+func (s *Scheduler) confirmedReceipts(ctx context.Context, m *managedRun) (map[string]string, error) {
+	acts, err := s.store.ListWorkerActionsTx(ctx, nil, m.taskID, m.round, model.ActionConfirmed)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, a := range acts {
+		if a.WriteAction() {
+			out[strings.ToLower(a.Target)] = a.AfterDigest
+		}
+	}
+	return out, nil
 }
 
 // evaluateTool 核对一次调用的参数与路径并按冻结的策略判定（不执行）。args 是协议帧里的参数对象。
@@ -152,6 +197,15 @@ func toolResult(r workertools.Result) workerproto.ToolResult {
 func toolRefs(b *workerproto.ToolRequestBody, interactionID string, ok bool, target, code, status string) string {
 	return fmt.Sprintf(`{"requestId":%q,"sdkInteractionId":%q,"interactionId":%q,"callId":%q,"tool":%q,"target":%q,"ok":%t,"code":%q,"status":%q}`,
 		b.RequestID, b.SDKInteractionID, interactionID, b.CallID, b.Tool, target, ok, code, status)
+}
+
+// checkRefs 是工具事件的引用；调试检查的引用另带预设编号（契约 11.3）。
+func checkRefs(b *workerproto.ToolRequestBody, interactionID string, out workertools.Outcome, target string) string {
+	refs := toolRefs(b, interactionID, out.Result.OK, target, out.Result.Code, out.Status)
+	if b.Tool == workertools.ToolCheck {
+		refs = fmt.Sprintf(`%s,"checkId":%q}`, strings.TrimSuffix(refs, "}"), target)
+	}
+	return refs
 }
 
 // toolSummary 是工具事件的一句脱敏说明（契约 10.10）。
@@ -256,6 +310,15 @@ func (m *managedRun) executeTool(s *Scheduler, rt *runningTask, f workerproto.Fr
 		return false
 	}
 	defer eng.Close()
+	if b.Tool == workertools.ToolCheck {
+		// 调试检查的启动前核对要用本轮已确认的写回执（契约 11.3）。
+		receipts, err := s.confirmedReceipts(ctx, m)
+		if err != nil {
+			m.fail(fmt.Errorf("%w：读已确认的回执失败：%v", workerproto.ErrProtocol, err))
+			return false
+		}
+		eng.SetDebugContext(workertools.DebugContext{Manifest: m.debugManifest, Receipts: receipts})
+	}
 	plan, pre := eng.Prepare(m.policy, b.Tool, args)
 	if pre != nil {
 		// 执行前的核对没有通过（路径变了、策略不允许）：声明的失败，没有任何写入。
@@ -263,22 +326,31 @@ func (m *managedRun) executeTool(s *Scheduler, rt *runningTask, f workerproto.Fr
 			Result: workertools.Result{OK: false, Code: pre.Code, Summary: pre.Summary}, Status: model.ActionFailed})
 	}
 	key := store.ActionKey{ScopeID: m.scopeID, SessionID: b.SessionID, TurnID: b.TurnID, CallID: b.CallID}
+	// 工具扣 (0,1,0)；调试检查双扣 (0,1,1)，任一不足则两项都不扣（契约 11.3、data-model 第 3 节）。
+	kind, costTool, costDebug := model.ReserveTool, 1, 0
+	if b.Tool == workertools.ToolCheck {
+		kind, costTool, costDebug = model.ReserveDebug, 1, 1
+	}
 	res, err := s.store.ReserveWorkerBudgetTx(ctx, nil, store.ReserveInput{
-		TaskID: m.taskID, ExecutionRound: m.round, Kind: model.ReserveTool, OperationID: actionOperation(key),
-		RunID: m.runID, Fingerprint: b.Tool + "\x00" + c.Digest, CostTool: 1,
+		TaskID: m.taskID, ExecutionRound: m.round, Kind: kind, OperationID: actionOperation(key),
+		RunID: m.runID, Fingerprint: b.Tool + "\x00" + c.Digest, CostTool: costTool, CostDebug: costDebug,
 	})
 	if err != nil {
 		m.fail(fmt.Errorf("%w：工具预扣失败：%v", workerproto.ErrProtocol, err))
 		return false
 	}
 	if !res.Allowed {
-		// 工具预算不足：声明的失败；授权作废、不消费；之后的一切模型请求都以预算拒绝，引擎随即收尾
-		// （契约 10.6）。
+		// 预算不足：声明的失败；授权作废、不消费；之后的一切模型请求都以预算拒绝，引擎随即收尾
+		// （契约 10.6）。说明里写明是哪一项用完。
+		short := "工具预算不足，等待追加"
+		if res.Reason == store.ReasonDebugBudget {
+			short = "调试预算不足，等待追加"
+		}
 		m.reservesDenied++
 		m.lastDenial = denyBudget
-		m.budgetStop = true
+		m.budgetStop, m.budgetStopReason = true, res.Reason
 		return m.finishTool(s, f, b, ix, c, nil, workertools.Outcome{
-			Result: workertools.Result{OK: false, Code: workertools.CodeDenied, Summary: "工具预算不足，等待追加"},
+			Result: workertools.Result{OK: false, Code: workertools.CodeDenied, Summary: short},
 			Status: model.ActionDenied})
 	}
 	action := &model.WorkerAction{
@@ -315,6 +387,10 @@ func (m *managedRun) finishTool(s *Scheduler, f workerproto.Frame, b *workerprot
 				Target: c.Target, Change: c.Change, Status: out.Status,
 				ResultCode: out.Result.Code, ResultSummary: clipBytes(out.Result.Summary, 200),
 			}
+			if c.Change != "" {
+				// 写入的失败回执带上写前版本与预期写后摘要：消解时要按「同一目标达成原要求」核对（契约 11.4）。
+				action.BeforeDigest, action.ExpectedDigest = ix.BeforeDigest, ix.AfterDigest
+			}
 			if err := s.store.InsertWorkerActionTx(ctx, tx, action); err != nil {
 				return err
 			}
@@ -336,7 +412,7 @@ func (m *managedRun) finishTool(s *Scheduler, f workerproto.Frame, b *workerprot
 		_, err := s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
 			TaskID: m.taskID, ExecutionRound: m.round, RunID: m.runID, Kind: model.WorkerEventTool,
 			Summary: clipBytes(model.MaskKeyInText(toolSummary(b.Tool, c.Target, out)), managedEventLimit),
-			Refs:    toolRefs(b, ix.InteractionID, out.Result.OK, c.Target, out.Result.Code, out.Status),
+			Refs:    checkRefs(b, ix.InteractionID, out, c.Target),
 		})
 		return err
 	}); err != nil {
@@ -361,6 +437,10 @@ func (m *managedRun) replayTool(s *Scheduler, rt *runningTask, f workerproto.Fra
 		}
 		return reply(workerproto.ToolResult{OK: false, Code: code, Summary: prior.ResultSummary})
 	}
+	if prior.Tool == workertools.ToolCheck {
+		// 调试检查有副作用地运行过（独立副本上执行项目代码）：重放返回已存的回执，不重新运行。
+		return reply(storedCheckResult(prior))
+	}
 	if prior.WriteAction() {
 		verb := "已新建"
 		if prior.Change == model.ChangeModify {
@@ -381,6 +461,17 @@ func (m *managedRun) replayTool(s *Scheduler, rt *runningTask, f workerproto.Fra
 		return reply(workerproto.ToolResult{OK: false, Code: pre.Code, Summary: pre.Summary})
 	}
 	return reply(toolResult(eng.Apply(s.ctx(), plan, nil).Result))
+}
+
+// storedCheckResult 把一条调试检查的回执还原成工具结果（重放用）：证据取自动作行的 diff。
+func storedCheckResult(a *model.WorkerAction) workerproto.ToolResult {
+	r := workerproto.ToolResult{OK: a.ResultCode == workertools.CodeOK, Code: a.ResultCode, Summary: a.ResultSummary}
+	if ev := workertools.ParseCheckEvidence(a.Diff); ev != nil {
+		r.Version = ev.Preset
+		r.Data = map[string]any{"id": a.Target, "status": ev.Status, "exitCode": ev.ExitCode,
+			"durationMs": ev.DurationMS, "presetDigest": ev.Preset, "debug": true}
+	}
+	return r
 }
 
 // persistInteraction 把待办与决定先落库（契约 10.2 第 2 步）。v 为 nil 表示不是应用工具（引擎自带的
@@ -471,6 +562,12 @@ func (m *managedRun) decideTool(s *Scheduler, rt *runningTask, f workerproto.Fra
 	if err != nil {
 		m.fail(fmt.Errorf("%w：%v", workerproto.ErrProtocol, err))
 		return false
+	}
+	if v.Decision == workertools.Auto && b.Tool == workertools.ToolCheck {
+		// 调试检查（契约 11.3）：决定前再核对项目当前设置里的预设——撤权、停用、替换都是硬拒绝。
+		if reason := s.checkPresetDrift(s.ctx(), rt, m, v.Target); reason != "" {
+			v.Decision, v.Code, v.Reason = workertools.Hard, workertools.CodeDenied, reason
+		}
 	}
 	action := workerproto.ActionDeny
 	switch v.Decision {

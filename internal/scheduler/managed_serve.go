@@ -430,10 +430,18 @@ func (m *managedRun) onReserve(s *Scheduler, f workerproto.Frame) bool {
 		return false
 	}
 	if m.budgetStop {
-		// 工具预算已用完（契约 10.6）：之后的模型请求一律以预算不足拒绝，引擎随即按预算耗尽收尾。
-		note("预扣不许可：工具预算已用完，等待追加",
-			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":"tool_budget"}`, b.Purpose, b.OperationID))
-		return deny(denyBudget, "tool budget exhausted")
+		// 工具预算（或调试检查的调试预算，契约 11.3）已用完（契约 10.6）：之后的模型请求一律以预算不足
+		// 拒绝，引擎随即按预算耗尽收尾。
+		reason, label, bucket := m.budgetStopReason, "工具", "tool"
+		if reason == "" {
+			reason = store.ReasonToolBudget
+		}
+		if reason == store.ReasonDebugBudget {
+			label, bucket = "调试", "debug"
+		}
+		note("预扣不许可："+label+"预算已用完，等待追加",
+			fmt.Sprintf(`{"kind":%q,"operationId":%q,"allowed":false,"reason":%q}`, b.Purpose, b.OperationID, bucket+"_budget"))
+		return deny(denyBudget, reason)
 	}
 	if b.SubmissionID != m.submissionID {
 		note("预扣不许可：提交号不是本次启动的",

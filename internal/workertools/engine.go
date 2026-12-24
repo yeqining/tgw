@@ -30,6 +30,8 @@ type Engine struct {
 	rootPath   string
 	identity   string
 	excludeAbs []string
+	// debug 是这一次调用（引擎按调用打开）的调试检查上下文；没有调用 SetDebugContext 时为空。
+	debug DebugContext
 }
 
 // Open 打开工作根并读它的身份。excludeAbs 是落在工作根之内、要按绝对路径排除的目录
@@ -104,6 +106,13 @@ func (e *Engine) Evaluate(p model.ExecutionPolicy, alias string, args []byte) Ve
 		return v
 	}
 	v.Kind, v.Target, v.Change, v.ArgsDigest = c.Kind, c.Target, c.Change, c.Digest
+	if c.Kind == "check" {
+		v.Decision, v.Reason = Classify(p, c.Kind, c.Target, "")
+		if v.Decision == Hard {
+			v.Code = CodeDenied
+		}
+		return v
+	}
 	isDir := c.Kind == "list" || c.Kind == "search"
 	if PathExcluded(e.rootPath, c.Target, isDir, e.excludeAbs) {
 		v.Decision, v.Code, v.Reason = Hard, CodeDenied, "目标在排除项里（版本控制、运行数据、缓存、敏感文件或 TGW 自己的数据目录）"

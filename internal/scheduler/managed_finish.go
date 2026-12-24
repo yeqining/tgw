@@ -22,6 +22,7 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -64,16 +65,18 @@ type managedFacts struct {
 	// usage 是收尾时对账得到的事实（契约 9.7）。网关有记录没有预扣、或有关联不明的调用时是缺陷：
 	// 没有调度器停止原因的执行进核对（不能悄悄算成功）。
 	usage usageReconcile
-	// tools 是收尾时关于工具动作的事实（契约 10.10）：结果不明的写动作、未消解的写失败。
+	// tools 是收尾时关于工具动作的事实（契约 11.4）：结果不明的动作、未消解的失败。
 	tools toolFacts
 }
 
-// toolFacts 是收尾裁决要的工具动作事实（契约第 10.10 节）。
+// toolFacts 是收尾裁决要的工具动作事实（契约第 11.4 节）。
 type toolFacts struct {
 	// unknownWrites：没有回执的写动作（进程在写与回执之间消失）。不能自动重做。
 	unknownWrites int
-	// unresolvedFailedWrites：失败后没有「同目标、同类」的写动作成功回执的写失败。
-	unresolvedFailedWrites int
+	// unknownChecks：没有回执的调试检查（检查执行到一半进程消失）。
+	unknownChecks int
+	// unresolved：按消解规则找不到后续成功回执的失败（读、写、检查与其他）。
+	unresolved int
 }
 
 // settleToolActionsTx 把这一轮里停在 running 的动作改成 unknown，并算出收尾裁决要的事实。
@@ -94,7 +97,133 @@ func (s *Scheduler) settleToolActionsTx(ctx context.Context, tx *sql.Tx, taskID 
 	if err != nil {
 		return toolFacts{}, err
 	}
-	return classifyActions(all), nil
+	facts, resolved := classifyActions(all)
+	// 消解证据写回动作行：原失败保留，resolved_by 指向后续成功回执（契约 11.4）。
+	for _, a := range all {
+		if by := resolved[actionKeyText(a)]; by != "" && a.ResolvedBy != by {
+			a.ResolvedBy = by
+			if err := s.store.SaveWorkerActionTx(ctx, tx, a); err != nil {
+				return toolFacts{}, err
+			}
+		}
+	}
+	return facts, nil
+}
+
+// actionKeyText 是动作键的文字形式（session/turn/call），消解证据用它指向后续成功回执。
+func actionKeyText(a *model.WorkerAction) string {
+	return a.SessionID + "/" + a.TurnID + "/" + a.CallID
+}
+
+// classifyActions 按登记顺序算出结果不明的动作与未消解的失败，并给出每条失败由哪条后续回执消解
+// （契约 11.4 的表）。
+func classifyActions(all []*model.WorkerAction) (toolFacts, map[string]string) {
+	var out toolFacts
+	resolved := map[string]string{}
+	for i, a := range all {
+		isCheck := a.Tool == workertools.ToolCheck
+		switch a.Status {
+		case model.ActionUnknown:
+			if a.WriteAction() {
+				out.unknownWrites++
+			} else if isCheck {
+				out.unknownChecks++
+			}
+		case model.ActionFailed:
+			if r := findResolver(all, i); r != nil {
+				resolved[actionKeyText(a)] = actionKeyText(r)
+			} else {
+				out.unresolved++
+			}
+		case model.ActionConfirmed:
+			// 调试断言失败：执行完成但检查未通过，同样要等同一预设在最终版本上复测通过才算消解。
+			if isCheck && a.ResultCode == workertools.CodeCheckFailed {
+				if r := findResolver(all, i); r != nil {
+					resolved[actionKeyText(a)] = actionKeyText(r)
+				} else {
+					out.unresolved++
+				}
+			}
+		}
+	}
+	return out, resolved
+}
+
+// findResolver 为第 i 条失败找消解它的后续成功回执（契约 11.4）：
+//   - 调试断言失败：同一冻结预设在最终交付版本上复测通过（之后没有别的已确认写回执）；
+//   - 保护机制失效（检查因程序替换、固定文件变化、范围变化、撤权而未启动）：不消解；
+//   - 写失败：同一目标的后续成功写回执达到原要求（写后摘要等于预期写后摘要）；
+//   - 预期写后摘要算不出来的写失败（写前摘要不符）：同工具、同规范化参数的后续成功回执——同样的参数
+//     成功，等于达成了原要求；
+//   - 其余（含读失败）：同工具、同规范化参数的后续成功回执。
+func findResolver(all []*model.WorkerAction, i int) *model.WorkerAction {
+	a := all[i]
+	isCheck := a.Tool == workertools.ToolCheck
+	if isCheck {
+		if a.Status == model.ActionFailed && a.ResultCode == workertools.CodeDenied {
+			return nil
+		}
+		preset := ""
+		if ev := workertools.ParseCheckEvidence(a.Diff); ev != nil {
+			preset = ev.Preset
+		}
+		for j := i + 1; j < len(all); j++ {
+			b := all[j]
+			if b.Status != model.ActionConfirmed || b.Tool != workertools.ToolCheck || b.Target != a.Target ||
+				b.ResultCode != workertools.CodeOK || hasLaterWrite(all, j) {
+				continue
+			}
+			ev := workertools.ParseCheckEvidence(b.Diff)
+			if ev != nil && (preset == "" || ev.Preset == preset) {
+				return b
+			}
+		}
+		return nil
+	}
+	for j := i + 1; j < len(all); j++ {
+		b := all[j]
+		if b.Status != model.ActionConfirmed {
+			continue
+		}
+		if a.WriteAction() {
+			// 写的原要求按预期写后摘要核对：后面用哪种写工具达成都算（新建失败后改用修改）。
+			if b.WriteAction() && strings.EqualFold(b.Target, a.Target) && a.ExpectedDigest != "" && b.AfterDigest == a.ExpectedDigest {
+				return b
+			}
+			if a.ExpectedDigest == "" && b.Tool == a.Tool && strings.EqualFold(b.Target, a.Target) && b.ArgsDigest == a.ArgsDigest {
+				return b
+			}
+			continue
+		}
+		if b.Tool != a.Tool {
+			continue
+		}
+		if strings.EqualFold(b.Target, a.Target) && (b.ArgsDigest == a.ArgsDigest ||
+			(a.Tool == workertools.ToolRead && b.ArgsDigest == fullReadDigest(a.Target))) {
+			return b
+		}
+	}
+	return nil
+}
+
+// hasLaterWrite 报告第 j 条之后还有没有已确认的写回执（有则第 j 条不是最终交付版本上的结果）。
+func hasLaterWrite(all []*model.WorkerAction, j int) bool {
+	for _, b := range all[j+1:] {
+		if b.Status == model.ActionConfirmed && b.WriteAction() {
+			return true
+		}
+	}
+	return false
+}
+
+// fullReadDigest 是「从字节 0 起整段读」的规范化参数摘要：读失败由这样一次成功读取覆盖时算消解。
+func fullReadDigest(target string) string {
+	raw, _ := json.Marshal(map[string]string{"path": target})
+	c, f := workertools.ParseArgs(workertools.ToolRead, raw)
+	if f != nil {
+		return ""
+	}
+	return c.Digest
 }
 
 // settleToolActions 是收尾（finishManaged）用的版本：查不到时按最保守的情况算（有结果不明的写入），
@@ -108,33 +237,6 @@ func (s *Scheduler) settleToolActions(ctx context.Context, taskID int64, round i
 	}); err != nil {
 		slogErr("收尾时核对工具动作失败", "task", taskID, "err", err)
 		return toolFacts{unknownWrites: 1}
-	}
-	return out
-}
-
-// classifyActions 按登记顺序数出结果不明的写动作与未消解的写失败。T506 的消解规则只有一条：
-// 同一个目标、同一类变更（新建或修改）之后有成功的回执；完整的消解规则在 T506a。
-func classifyActions(all []*model.WorkerAction) toolFacts {
-	var out toolFacts
-	for i, a := range all {
-		if !a.WriteAction() {
-			continue
-		}
-		switch a.Status {
-		case model.ActionUnknown:
-			out.unknownWrites++
-		case model.ActionFailed:
-			resolved := false
-			for _, later := range all[i+1:] {
-				if later.Status == model.ActionConfirmed && later.Change == a.Change && strings.EqualFold(later.Target, a.Target) {
-					resolved = true
-					break
-				}
-			}
-			if !resolved {
-				out.unresolvedFailedWrites++
-			}
-		}
 	}
 	return out
 }
@@ -244,9 +346,10 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 	if f.usage.defect() {
 		return reconcile(f.usage.defectText())
 	}
-	if f.tools.unknownWrites > 0 {
-		// 写后没有回执：不记成功、不自动重做，先核对（契约第 4 节第 4 条、10.10）。
-		return reconcile(fmt.Sprintf("有 %d 个写入结果不明：写动作没有回执，不能自动重做", f.tools.unknownWrites))
+	if f.tools.unknownWrites > 0 || f.tools.unknownChecks > 0 {
+		// 写后或检查中没有回执：不记成功、不自动重做，先核对（契约第 4 节第 4 条、11.4）。
+		return reconcile(fmt.Sprintf("有 %d 个动作结果不明（写入 %d、调试检查 %d）：没有回执，不能自动重做",
+			f.tools.unknownWrites+f.tools.unknownChecks, f.tools.unknownWrites, f.tools.unknownChecks))
 	}
 	if f.incompat != "" {
 		return reconcile("宿主与发行清单不符：" + f.incompat)
@@ -286,9 +389,9 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 			// 收不到可信的正常退出记录不补成功（契约第 2 节）
 			return reconcile("终帧报告完成，但没有可信的正常退出记录（" + exitText(f.exitCode) + "）")
 		}
-		if f.tools.unresolvedFailedWrites > 0 {
-			// 引擎报告完成，但有写动作失败后没有同一目标的成功回执：不记成功（FR-514；契约 10.10）。
-			return reconcile(fmt.Sprintf("有 %d 个未消解的写入失败：失败后没有同一目标的成功回执", f.tools.unresolvedFailedWrites))
+		if f.tools.unresolved > 0 {
+			// 引擎报告完成，但有失败没有对应的后续成功回执：不记成功（FR-514；契约 11.4）。
+			return reconcile(fmt.Sprintf("有 %d 个未消解的工具失败：没有按消解规则对应的后续成功回执", f.tools.unresolved))
 		}
 		return managedVerdict{
 			verdict:         verdict{EndReason: model.RunSuccess, Outcome: agent.Completed},

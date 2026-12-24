@@ -153,7 +153,10 @@
 | --- | --- |
 | `worker_bindings` | `debug_checks TEXT NOT NULL DEFAULT ''`：受理时冻结的调试清单（规范 JSON：固定程序与摘要、固定文件、可变路径、全量快照清单，契约 11.2）。`''` 表示没有调试授权 |
 | `worker_actions` | `resolved_by TEXT NOT NULL DEFAULT ''`：消解这条失败回执的后续成功动作的键 `session/turn/call`（契约 11.4）；`''` 未消解 |
+| `task_acceptance` | `locks TEXT NOT NULL DEFAULT ''`：受管任务的正式验收在提交时锁定的检查事实（JSON 数组 `[{id, program, programDigest, protected:[{path, digest}]}]`，契约 11.5）；`''` 表示没有锁定（既有 agent 的任务） |
 
-- 调试验证与新列有测试：`TestMigration015WorkerDebugChecks`（升级前数据不变、默认值、回退清单）。
+- 新列有测试：`TestMigration015WorkerDebugChecks`（升级前的绑定、动作与验收行不变、默认值、回退清单，调试清单与锁定事实的读写）。
 - 调试清单只存摘要与路径，不存检查进程的输出与报告正文。
+- 消解证据的写入与判定有测试：`TestManagedCheckFailureIsResolvedByPassingRetestOnFinalVersion`、`TestManagedCheckRetestNotOnFinalVersionStaysUnresolved`、`TestManagedToolFailedWriteBlocksSuccessUntilResolved`。
+- 正式验收的锁定与调试授权互相独立：`locks` 覆盖验收计划里的每一项自动检查，与 `debug_checks` 是否勾选无关；两个字段都不存检查进程的输出与报告正文。
 - 预扣记录 `kind = 'debug'`（向量 `(0,1,1)`）沿用 `worker_reservations` 与 012 的约束，不加表。

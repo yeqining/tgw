@@ -46,6 +46,12 @@ type TaskInput struct {
 	Execution *model.ExecutionPolicy
 	// PolicyDigest 是提交方回送预览时拿到的策略摘要（有预授权目录时必须与重算结果一致）。
 	PolicyDigest string
+	// CheckLocks 是受管任务的正式验收在提交时锁定的检查事实（契约 11.5）；由调度器在提交校验里算出传入，
+	// 与冻结的检查定义一起落进 task_acceptance。
+	CheckLocks []model.CheckLock
+	// DebugChecks 是受理时冻结的调试清单（规范 JSON 文本，契约 11.2）；由调度器校验后传入，
+	// CreateTask 在受理事务里写进第 1 轮绑定。
+	DebugChecks string
 }
 
 // CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
@@ -127,6 +133,11 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 			text, digest := in.Execution.CanonicalJSON()
 			if err := s.FreezeWorkerPolicyTx(ctx, tx, task.ID, text, digest, cwd); err != nil {
 				return err
+			}
+			if in.DebugChecks != "" {
+				if err := s.SetWorkerDebugChecksTx(ctx, tx, task.ID, in.DebugChecks); err != nil {
+					return err
+				}
 			}
 		}
 		return insertAcceptance(ctx, tx, task.ID, now, in)

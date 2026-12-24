@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"tgw/internal/model"
 	"tgw/internal/scheduler"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 )
 
 // 本文件是任务的提交与操作接口（tasks.md T126、T149；contracts/dashboard-api.md 第 0、1.1、1.5 节）。
@@ -147,7 +149,53 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		}
 		out["warnings"] = warnings
 	}
+	// 预授权的调试检查逐项展示（契约 11.2）：提交前必须让提交者看到每一项将运行什么。
+	out["debugChecks"] = []map[string]any{}
+	if manifest, err := workertools.ParseDebugManifest(prepared.DebugChecks); err == nil && manifest != nil {
+		checks := make([]map[string]any, 0, len(manifest.Checks))
+		for _, c := range manifest.Checks {
+			protected := make([]string, 0, len(c.Protected))
+			for _, pp := range c.Protected {
+				protected = append(protected, pp.Path)
+			}
+			timeout := c.TimeoutSec
+			if timeout == 0 {
+				timeout = workertools.DefaultCheckTimeoutSec
+			}
+			checks = append(checks, map[string]any{
+				"id": c.ID, "name": c.Name, "program": c.Program, "programDigest": c.ProgramDigest,
+				"args": nonNilStrings(c.Args), "timeoutSec": timeout, "report": c.Report,
+				"definitionDigest": c.DefinitionDigest, "protected": protected, "mutable": nonNilStrings(c.Mutable),
+			})
+		}
+		out["debugChecks"] = checks
+		if len(checks) > 0 {
+			warnings, _ := out["warnings"].([]string)
+			out["warnings"] = append(append([]string{}, warnings...),
+				"检查以 TGW 当前用户权限运行；可变路径里的项目代码即使由模型生成也会在检查时执行")
+		}
+	}
+	// 正式验收里带可变路径的预设会在验收时执行项目代码（契约 11.5）：提交前给出同样的风险提示。
+	if len(prepared.Checks) > 0 {
+		warnings, _ := out["warnings"].([]string)
+		warnings = append([]string{}, warnings...)
+		for _, c := range prepared.Checks {
+			if len(c.MutablePaths) > 0 {
+				warnings = append(warnings, fmt.Sprintf("验收检查 %s 的可变路径（%s）里的项目代码会在验收时以 TGW 当前用户权限执行",
+					c.ID, strings.Join(c.MutablePaths, "、")))
+			}
+		}
+		out["warnings"] = warnings
+	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// nonNilStrings 把 nil 切片换成空切片：JSON 里要输出 `[]`，不能是 `null`。
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 // SubmitTask 走「校验 → 递交」两步。specPath 非空时交给校验去解析（相对路径按工作目录）。

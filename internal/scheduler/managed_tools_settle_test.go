@@ -413,8 +413,8 @@ func TestManagedToolUnknownWriteLeadsToReconcile(t *testing.T) {
 	if len(acts) != 1 || acts[0].CallID != "call-crash" {
 		t.Errorf("running 的写动作收尾时应改成 unknown：%+v", acts)
 	}
-	if !f.hasEvent(task.ID, model.TaskPaused, "写入结果不明") {
-		t.Errorf("任务事件应写明有写入结果不明：%+v", f.events(task.ID))
+	if !f.hasEvent(task.ID, model.TaskPaused, "动作结果不明") {
+		t.Errorf("任务事件应写明有动作结果不明：%+v", f.events(task.ID))
 	}
 }
 
@@ -452,22 +452,25 @@ func TestManagedRecoverWithUnknownWriteParksAtReconcile(t *testing.T) {
 	if acts := toolActions(t, f, task.ID, model.ActionUnknown); len(acts) != 1 || acts[0].CallID != "call-crash" {
 		t.Errorf("running 的写动作恢复时应改成 unknown：%+v", acts)
 	}
-	if !f.hasEvent(task.ID, model.TaskPaused, "写入结果不明") {
-		t.Errorf("任务事件应写明有写入结果不明：%+v", f.events(task.ID))
+	if !f.hasEvent(task.ID, model.TaskPaused, "工具动作结果不明") {
+		t.Errorf("任务事件应写明有工具动作结果不明：%+v", f.events(task.ID))
 	}
 }
 
-// TestManagedToolFailedWriteBlocksSuccessUntilResolved：写失败没有同目标、同类的后续成功回执时，引擎报告完成
-// 也不算成功（停在待核对）；之后同一目标修改成功，消解了前面的失败，完成记成功（契约 10.10，T506 的消解规则）。
+// TestManagedToolFailedWriteBlocksSuccessUntilResolved：失败没有按规则对应的后续成功回执时，引擎报告完成也不
+// 算成功（停在待核对）；达到原要求的后续写回执消解前面的失败，完成记成功（契约 11.4）。
 func TestManagedToolFailedWriteBlocksSuccessUntilResolved(t *testing.T) {
-	const before, after = "a\nb\nc\n", "a\nB2\nc\n"
+	const before, content = "别人的内容\n", "要写的内容\n"
+	// 未消解：写前摘要不符的修改失败（预期写后摘要算不出来），之后换了摘要再改一次也不消解。
 	t.Run("未消解", func(t *testing.T) {
 		const prompt = "写失败未消解"
 		tr := &toolTrace{}
-		// 错的写前摘要：执行前的核对失败（conflict），没有写入。
-		f := newManaged(t, toolHost(t, tr, "sess-fail", []toolCall{callPatch(1, "docs/a.md", strings.Repeat("0", 64), "b", "B2")}))
+		f := newManaged(t, toolHost(t, tr, "sess-fail", []toolCall{
+			callPatch(1, "docs/a.md", strings.Repeat("0", 64), "b", "B2"),
+			callPatch(2, "docs/a.md", sha256hex("a\nb\nc\n"), "b", "B2"),
+		}))
 		wd := f.workdir()
-		writeWorkFile(t, wd, "docs/a.md", before)
+		writeWorkFile(t, wd, "docs/a.md", "a\nb\nc\n")
 		task := submitWithPolicy(t, f, prompt, wd, policyOf([]string{"docs"}, []string{"docs"}, nil, []string{"docs"}))
 		f.host(0)
 		f.waitState(prompt, model.TaskPaused)
@@ -476,40 +479,97 @@ func TestManagedToolFailedWriteBlocksSuccessUntilResolved(t *testing.T) {
 		if r.Result.OK || r.Result.Code != workertools.CodeConflict {
 			t.Fatalf("写前摘要不符应是声明的失败 conflict：%+v", r)
 		}
-		if got := readWorkFile(t, wd, "docs/a.md"); got != before {
-			t.Errorf("失败不应改文件：%q", got)
+		if !tr.result(1).Result.OK || readWorkFile(t, wd, "docs/a.md") != "a\nB2\nc\n" {
+			t.Fatalf("第二次修改应成功：%+v", tr.result(1))
 		}
-		if acts := toolActions(t, f, task.ID, model.ActionFailed); len(acts) != 1 || acts[0].ResultCode != workertools.CodeConflict {
-			t.Errorf("应有一条 failed 的动作：%+v", acts)
+		acts := toolActions(t, f, task.ID)
+		if len(acts) != 2 || acts[0].Status != model.ActionFailed || acts[0].ExpectedDigest != "" || acts[1].Status != model.ActionConfirmed ||
+			acts[0].ResolvedBy != "" || acts[1].ResolvedBy != "" {
+			t.Fatalf("预期摘要算不出来的失败不能被别的参数的修改消解：%+v", acts)
 		}
 		if b := bindingAt(t, f, task.ID); b.WaitReason != model.WaitReconcile {
 			t.Errorf("应停在待核对：%+v", b)
 		}
-		if !f.hasEvent(task.ID, model.TaskPaused, "未消解的写入失败") {
-			t.Errorf("任务事件应写明有未消解的写入失败：%+v", f.events(task.ID))
+		if !f.hasEvent(task.ID, model.TaskPaused, "未消解的工具失败") {
+			t.Errorf("任务事件应写明有未消解的工具失败：%+v", f.events(task.ID))
 		}
 	})
-	t.Run("同目标后续成功", func(t *testing.T) {
+	// 消解：新建因为文件已存在而失败（预期写后摘要是已知的），之后改用修改达到同样的内容。
+	t.Run("同一目标达成原要求", func(t *testing.T) {
 		const prompt = "写失败已消解"
 		tr := &toolTrace{}
 		f := newManaged(t, toolHost(t, tr, "sess-resolve", []toolCall{
-			callPatch(1, "docs/a.md", strings.Repeat("0", 64), "b", "B2"),
-			callPatch(2, "docs/a.md", sha256hex(before), "b", "B2"),
+			callCreate(1, "docs/a.md", content),
+			callPatch(2, "docs/a.md", sha256hex(before), before, content),
 		}))
 		wd := f.workdir()
 		writeWorkFile(t, wd, "docs/a.md", before)
+		task := submitWithPolicy(t, f, prompt, wd, policyOf([]string{"docs"}, []string{"docs"}, []string{"docs"}, []string{"docs"}))
+		f.host(0)
+		waitDone(t, f, prompt)
+
+		if r := tr.result(0); r.Result.OK || r.Result.Code != workertools.CodeConflict {
+			t.Fatalf("已存在的目标应是 conflict：%+v", r)
+		}
+		if r := tr.result(1); !r.Result.OK || r.Result.Version != sha256hex(content) {
+			t.Fatalf("第二次修改应成功并达到原内容：%+v", r)
+		}
+		if got := readWorkFile(t, wd, "docs/a.md"); got != content {
+			t.Errorf("消解后的内容不对：%q", got)
+		}
+		acts := toolActions(t, f, task.ID)
+		if len(acts) != 2 || acts[0].Status != model.ActionFailed || acts[0].ExpectedDigest != sha256hex(content) ||
+			acts[1].Status != model.ActionConfirmed || acts[0].ResolvedBy != acts[1].SessionID+"/"+acts[1].TurnID+"/"+acts[1].CallID {
+			t.Errorf("失败应保留并由后续成功回执消解：%+v", acts)
+		}
+	})
+	// 写前摘要算不出来：修改因为写前摘要不符失败（预期写后摘要是空的），先把文件改回预期的写前版本，
+	// 再用同样的参数重试成功即消解。
+	t.Run("写前摘要算不出来时同参数重试成功", func(t *testing.T) {
+		const stale, want = "x\nb\nc\n", "a\nb\nc\n"
+		prompt := "写前摘要不符后重试"
+		tr := &toolTrace{}
+		f := newManaged(t, toolHost(t, tr, "sess-write-retry", []toolCall{
+			callPatch(1, "docs/a.md", sha256hex(want), "a", "A2"),
+			callPatch(2, "docs/a.md", sha256hex(stale), "x", "a"),
+			callPatch(3, "docs/a.md", sha256hex(want), "a", "A2"),
+		}))
+		wd := f.workdir()
+		writeWorkFile(t, wd, "docs/a.md", stale)
 		task := submitWithPolicy(t, f, prompt, wd, policyOf([]string{"docs"}, []string{"docs"}, nil, []string{"docs"}))
 		f.host(0)
 		waitDone(t, f, prompt)
 
-		if r := tr.result(1); !r.Result.OK {
-			t.Fatalf("第二次修改应成功：%+v", r)
+		acts := toolActions(t, f, task.ID)
+		if len(acts) != 3 || acts[0].Status != model.ActionFailed || acts[0].ExpectedDigest != "" ||
+			acts[0].ResolvedBy != acts[2].SessionID+"/"+acts[2].TurnID+"/"+acts[2].CallID || acts[2].Status != model.ActionConfirmed {
+			t.Errorf("同参数的后续成功写应消解写前摘要不符的失败：%+v", acts)
 		}
-		if got := readWorkFile(t, wd, "docs/a.md"); got != after {
-			t.Errorf("消解后的内容不对：%q", got)
+		if got := readWorkFile(t, wd, "docs/a.md"); got != "A2\nb\nc\n" {
+			t.Errorf("重试后的内容不对：%q", got)
 		}
-		if acts := toolActions(t, f, task.ID); len(acts) != 2 || acts[0].Status != model.ActionFailed || acts[1].Status != model.ActionConfirmed {
-			t.Errorf("应有先失败后成功两条动作：%+v", acts)
+	})
+	// 读失败：文件当时不存在，之后建好并用同样的参数读成功即消解。
+	t.Run("同参数重试成功", func(t *testing.T) {
+		const prompt = "读失败已消解"
+		tr := &toolTrace{}
+		f := newManaged(t, toolHost(t, tr, "sess-read-resolve", []toolCall{
+			callRead(1, "out/a.md"),
+			callCreate(2, "out/a.md", content),
+			callRead(3, "out/a.md"),
+		}))
+		wd := f.workdir()
+		task := submitWithPolicy(t, f, prompt, wd, policyOf(nil, []string{"out"}, []string{"out"}, nil))
+		f.host(0)
+		waitDone(t, f, prompt)
+
+		if r := tr.result(0); r.Result.OK || r.Result.Code != workertools.CodeMissing {
+			t.Fatalf("读不存在的文件应是 missing：%+v", r)
+		}
+		acts := toolActions(t, f, task.ID)
+		if len(acts) != 3 || acts[0].Status != model.ActionFailed || acts[0].ResolvedBy != acts[2].SessionID+"/"+acts[2].TurnID+"/"+acts[2].CallID ||
+			acts[2].Status != model.ActionConfirmed {
+			t.Errorf("读失败应由同参数的后续成功读取消解：%+v", acts)
 		}
 	})
 }
@@ -536,7 +596,7 @@ func TestSubmitExecutionPolicyIsValidatedAndFrozen(t *testing.T) {
 		{"预授权目录不能是工作根", policyOf(nil, nil, []string{"."}, nil)},
 		{"目录越界", policyOf([]string{"../x"}, nil, nil, nil)},
 		{"排除目录", policyOf(nil, []string{".git"}, nil, nil)},
-		{"调试检查在 T506 不开放", &model.ExecutionPolicy{DebugCheckIDs: []int64{1}}},
+		{"没有项目的调试检查", &model.ExecutionPolicy{DebugCheckIDs: []string{"unit"}}},
 		{"必交文件不在可写范围", &model.ExecutionPolicy{WriteRoots: []string{"docs"}, ReadRoots: []string{"docs"},
 			RequiredFiles: []model.RequiredFile{{Path: "out/x.txt", Change: model.ChangeEither}}}},
 		{"必交文件的变更类型不对", policyOf(nil, []string{"docs"}, nil, nil)},

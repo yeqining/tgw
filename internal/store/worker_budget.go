@@ -17,9 +17,9 @@ import (
 
 // 预算不足时 Reason 的取值：说明哪一项用完。宿主把它原样带回引擎（turn_budget_denied.reason）。
 const (
-	reasonModelBudget = "model budget exhausted"
-	reasonToolBudget  = "tool budget exhausted"
-	reasonDebugBudget = "debug budget exhausted"
+	ReasonModelBudget = "model budget exhausted"
+	ReasonToolBudget  = "tool budget exhausted"
+	ReasonDebugBudget = "debug budget exhausted"
 )
 
 // ErrBudgetVersion 表示请求声明的预算版本不是当前版本（过期），或同一请求号带着不同的内容重来（冲突）。
@@ -119,11 +119,11 @@ func (s *Store) ReserveWorkerBudgetTx(ctx context.Context, tx *sql.Tx, in Reserv
 	left := b.BudgetLeft()
 	switch {
 	case in.CostModel > left.Model:
-		return s.denyReserveTx(ctx, own, finish, in, b, reasonModelBudget)
+		return s.denyReserveTx(ctx, own, finish, in, b, ReasonModelBudget)
 	case in.CostTool > left.Tool:
-		return s.denyReserveTx(ctx, own, finish, in, b, reasonToolBudget)
+		return s.denyReserveTx(ctx, own, finish, in, b, ReasonToolBudget)
 	case in.CostDebug > left.Debug:
-		return s.denyReserveTx(ctx, own, finish, in, b, reasonDebugBudget)
+		return s.denyReserveTx(ctx, own, finish, in, b, ReasonDebugBudget)
 	}
 
 	// 4. 允许：记录、已用量、事件。

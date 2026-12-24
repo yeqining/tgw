@@ -40,7 +40,7 @@ func (d Decision) String() string {
 func DefaultPolicy() model.ExecutionPolicy {
 	return model.ExecutionPolicy{
 		ReadRoots: []string{rootSelf}, WriteRoots: []string{rootSelf},
-		CreateRoots: []string{}, ModifyRoots: []string{}, RequiredFiles: []model.RequiredFile{}, DebugCheckIDs: []int64{},
+		CreateRoots: []string{}, ModifyRoots: []string{}, RequiredFiles: []model.RequiredFile{}, DebugCheckIDs: []string{},
 	}
 }
 
@@ -75,10 +75,22 @@ func NormalizePolicy(in *model.ExecutionPolicy) (model.ExecutionPolicy, error) {
 		return p, err
 	}
 	p.RequiredFiles = files
-	if len(in.DebugCheckIDs) > 0 {
-		return p, errors.New("调试检查在后续任务开放，本次提交不能带 debugCheckIds")
+	// 调试检查预设编号（契约第 11.2 节）：排序去重；编号是否存在、能否调试由提交校验查（要读设置与工作根）。
+	ids := make([]string, 0, len(in.DebugCheckIDs))
+	for _, id := range in.DebugCheckIDs {
+		if id == "" || len(id) > 128 {
+			return p, errors.New("debugCheckIds 里有无编号或过长的项")
+		}
+		ids = append(ids, id)
 	}
-	p.DebugCheckIDs = []int64{}
+	sort.Strings(ids)
+	uniq := ids[:0]
+	for i, id := range ids {
+		if i == 0 || id != ids[i-1] {
+			uniq = append(uniq, id)
+		}
+	}
+	p.DebugCheckIDs = uniq
 	return p, nil
 }
 
@@ -185,6 +197,15 @@ func ParsePolicy(text string) (model.ExecutionPolicy, error) {
 // kind 是 list / search / read / create / patch，target 是已校验的相对路径（`.` 是根），
 // change 取 "" / create / modify。返回判定与原因（Auto 时为空串）。
 func Classify(p model.ExecutionPolicy, kind, target, change string) (Decision, string) {
+	if kind == "check" {
+		// 调试检查只认逐项预授权的预设编号（契约 11.3）；没有勾选的不可用，不落到「等人决定」。
+		for _, id := range p.DebugCheckIDs {
+			if id == target {
+				return Auto, ""
+			}
+		}
+		return Hard, "检查预设没有预授权：" + target
+	}
 	switch change {
 	case model.ChangeCreate:
 		if !InRoots(p.WriteRoots, target) {

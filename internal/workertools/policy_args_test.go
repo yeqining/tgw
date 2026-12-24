@@ -41,9 +41,20 @@ func TestNormalizePolicyDefaultsAndValidation(t *testing.T) {
 		ReadRoots: []string{"src", "docs", "SRC", "."}, WriteRoots: []string{"out"},
 		CreateRoots: []string{"out/new", "out/new"}, ModifyRoots: []string{"out/impl"},
 		RequiredFiles: []model.RequiredFile{{Path: "out/report.md", Change: "either"}, {Path: "out/new/a.txt", Change: "create"}},
+		DebugCheckIDs: []string{"unit", "lint", "unit"},
 	})
 	if err != nil {
 		t.Fatalf("合法策略应通过：%v", err)
+	}
+	// 调试检查（契约 11.3）：勾选的预设授权内直接执行，没有勾选的硬拒绝。
+	if got := strings.Join(ok.DebugCheckIDs, ","); got != "lint,unit" {
+		t.Errorf("调试检查编号应排序去重：%v", ok.DebugCheckIDs)
+	}
+	if d, reason := Classify(ok, "check", "unit", ""); d != Auto {
+		t.Errorf("勾选的预设应授权内直接执行，实际 %v（%s）", d, reason)
+	}
+	if d, _ := Classify(ok, "check", "not-picked", ""); d != Hard {
+		t.Errorf("没有勾选的预设应硬拒绝，实际 %v", d)
 	}
 	if got := strings.Join(ok.ReadRoots, ","); got != ".,docs,src" {
 		t.Errorf("目录应排序去重（大小写不同的同一目录只留先出现的那个）：%v", ok.ReadRoots)
@@ -70,7 +81,8 @@ func TestNormalizePolicyDefaultsAndValidation(t *testing.T) {
 		{"必交物落在 004 排除项", model.ExecutionPolicy{RequiredFiles: []model.RequiredFile{{Path: "out/app.log", Change: "create"}}}, "排除项"},
 		{"必交物不在写根", model.ExecutionPolicy{WriteRoots: []string{"out"}, RequiredFiles: []model.RequiredFile{{Path: "src/a.txt", Change: "modify"}}}, "必须同时在可读与可写范围内"},
 		{"必交物只读", model.ExecutionPolicy{ReadRoots: []string{}, RequiredFiles: []model.RequiredFile{{Path: "a.txt", Change: "create"}}}, "必须同时在可读与可写范围内"},
-		{"调试检查非空", model.ExecutionPolicy{DebugCheckIDs: []int64{1}}, "debugCheckIds"},
+		{"调试检查编号为空", model.ExecutionPolicy{DebugCheckIDs: []string{""}}, "debugCheckIds"},
+		{"调试检查编号过长", model.ExecutionPolicy{DebugCheckIDs: []string{strings.Repeat("x", 129)}}, "debugCheckIds"},
 	}
 	for _, c := range bad {
 		if _, err := NormalizePolicy(&c.in); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -186,6 +198,7 @@ func TestParseArgsClosedSchemas(t *testing.T) {
 		{ToolCreate, `{"path":"out/a.txt","content":"你好"}`, "create"},
 		{ToolCreate, `{"path":"out/a.txt","content":""}`, "create"},
 		{ToolPatch, `{"path":"a.txt","baseDigest":"` + strings.Repeat("b", 64) + `","oldText":"x","newText":""}`, "patch"},
+		{ToolCheck, `{"id":"unit"}`, "check"},
 	}
 	for _, c := range good {
 		call, f := ParseArgs(c.alias, []byte(c.raw))
@@ -248,6 +261,11 @@ func TestParseArgsClosedSchemas(t *testing.T) {
 		{"文件工具不接受根", ToolRead, `{"path":"."}`, CodeInvalid},
 		{"新建不接受根", ToolCreate, `{"path":".","content":"x"}`, CodeInvalid},
 		{"未知工具", "project__delete", `{"path":"a.txt"}`, CodeUnsupported},
+		{"检查缺 id", ToolCheck, `{}`, CodeInvalid},
+		{"检查多余字段", ToolCheck, `{"id":"unit","path":"x"}`, CodeInvalid},
+		{"检查 id 为空", ToolCheck, `{"id":""}`, CodeInvalid},
+		{"检查 id 过长", ToolCheck, `{"id":"` + strings.Repeat("x", 129) + `"}`, CodeInvalid},
+		{"检查 id 类型不符", ToolCheck, `{"id":7}`, CodeInvalid},
 	}
 	for _, c := range bad {
 		_, f := ParseArgs(c.alias, []byte(c.raw))

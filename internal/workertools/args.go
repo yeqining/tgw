@@ -12,17 +12,18 @@ import (
 
 // 工具参数的解析与规范化（契约第 10.3 节）：封闭结构、越界检查、规范化 JSON 与摘要。
 
-// 五个工具的模型侧别名与逻辑名。
+// 六个工具的模型侧别名与逻辑名（`check` 是 T506a 接通的调试检查，契约第 11.3 节）。
 const (
 	ToolList   = "project__list"
 	ToolSearch = "project__search"
 	ToolRead   = "project__read"
 	ToolCreate = "project__create"
 	ToolPatch  = "project__patch"
+	ToolCheck  = "project__check"
 )
 
 // Aliases 是注册的全部别名（start.tools 的顺序）。
-var Aliases = []string{ToolList, ToolSearch, ToolRead, ToolCreate, ToolPatch}
+var Aliases = []string{ToolList, ToolSearch, ToolRead, ToolCreate, ToolPatch, ToolCheck}
 
 // 结果码（plan 第 4 节）：成功是 ok，其余九个是声明的失败。
 const (
@@ -65,7 +66,7 @@ func fail(code, summary string) *Failure { return &Failure{Code: code, Summary: 
 // Call 是一次调用的规范化参数。
 type Call struct {
 	Kind    string // list / search / read / create / patch
-	Target  string // 已校验的相对路径（`.` 是根）
+	Target  string // 已校验的相对路径（`.` 是根）；check 是检查预设编号
 	Change  string // "" / create / modify
 	Offset  int
 	Limit   int
@@ -122,6 +123,10 @@ type patchArgs struct {
 	BaseDigest string  `json:"baseDigest"`
 	OldText    string  `json:"oldText"`
 	NewText    *string `json:"newText"`
+}
+
+type checkArgs struct {
+	ID string `json:"id"`
 }
 
 // ParseArgs 按工具的封闭结构解析并校验参数（不碰文件系统）。失败时返回 *Failure。
@@ -208,15 +213,27 @@ func ParseArgs(alias string, raw []byte) (*Call, *Failure) {
 			return nil, fail(CodeInvalid, "baseDigest 必须是 64 位小写十六进制的文件摘要")
 		}
 		c.Kind, c.Target, c.Base, c.Old, c.New = "patch", a.Path, a.BaseDigest, a.OldText, *a.NewText
+	case ToolCheck:
+		var a checkArgs
+		if f := decodeStrict(raw, &a); f != nil {
+			return nil, f
+		}
+		if a.ID == "" || len(a.ID) > 128 || strings.ContainsAny(a.ID, "\x00\r\n") {
+			return nil, fail(CodeInvalid, "id 必须是 1 到 128 个字符的检查预设编号")
+		}
+		c.Kind, c.Target = "check", a.ID
 	default:
 		return nil, fail(CodeUnsupported, "没有注册这个工具："+alias)
 	}
-	allowRoot := c.Kind == "list" || c.Kind == "search"
-	target, reason := ValidateRelPath(c.Target, allowRoot)
-	if reason != "" {
-		return nil, fail(CodeInvalid, reason)
+	// 检查预设编号不是路径，不做路径校验。
+	if c.Kind != "check" {
+		allowRoot := c.Kind == "list" || c.Kind == "search"
+		target, reason := ValidateRelPath(c.Target, allowRoot)
+		if reason != "" {
+			return nil, fail(CodeInvalid, reason)
+		}
+		c.Target = target
 	}
-	c.Target = target
 	c.Change = changeOf(c.Kind)
 	if f := c.checkText(); f != nil {
 		return nil, f
@@ -290,6 +307,10 @@ func (c *Call) canonical() []byte {
 			Path    string `json:"path"`
 			Content string `json:"content"`
 		}{c.Target, c.Content}
+	case "check":
+		v = struct {
+			ID string `json:"id"`
+		}{c.Target}
 	default:
 		v = struct {
 			Path       string `json:"path"`

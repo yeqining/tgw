@@ -20,7 +20,8 @@ type ExecutionPolicy struct {
 	CreateRoots   []string       `json:"createRoots"`
 	ModifyRoots   []string       `json:"modifyRoots"`
 	RequiredFiles []RequiredFile `json:"requiredFiles"`
-	DebugCheckIDs []int64        `json:"debugCheckIds"`
+	// DebugCheckIDs 是逐项预授权的调试检查预设编号（契约第 11 节；T506a 开放）。
+	DebugCheckIDs []string `json:"debugCheckIds"`
 }
 
 // canonicalPolicy 是规范 JSON 的形状：字段顺序固定（契约 10.7），数组不为 nil（空数组写成 []）。
@@ -31,7 +32,7 @@ type canonicalPolicy struct {
 	CreateRoots   []string       `json:"createRoots"`
 	ModifyRoots   []string       `json:"modifyRoots"`
 	RequiredFiles []RequiredFile `json:"requiredFiles"`
-	DebugCheckIDs []int64        `json:"debugCheckIds"`
+	DebugCheckIDs []string       `json:"debugCheckIds"`
 }
 
 // CanonicalJSON 返回策略的规范 JSON 文本与摘要（`sha256:` 加 64 位小写十六进制，契约 10.7）。
@@ -40,7 +41,7 @@ func (p ExecutionPolicy) CanonicalJSON() (string, string) {
 	c := canonicalPolicy{
 		V: 1, ReadRoots: nonNilStrings(p.ReadRoots), WriteRoots: nonNilStrings(p.WriteRoots),
 		CreateRoots: nonNilStrings(p.CreateRoots), ModifyRoots: nonNilStrings(p.ModifyRoots),
-		RequiredFiles: nonNilFiles(p.RequiredFiles), DebugCheckIDs: nonNilInts(p.DebugCheckIDs),
+		RequiredFiles: nonNilFiles(p.RequiredFiles), DebugCheckIDs: nonNilStrings(p.DebugCheckIDs),
 	}
 	b, _ := json.Marshal(c)
 	sum := sha256.Sum256(b)
@@ -50,13 +51,6 @@ func (p ExecutionPolicy) CanonicalJSON() (string, string) {
 func nonNilStrings(v []string) []string {
 	if v == nil {
 		return []string{}
-	}
-	return v
-}
-
-func nonNilInts(v []int64) []int64 {
-	if v == nil {
-		return []int64{}
 	}
 	return v
 }
@@ -157,8 +151,10 @@ type WorkerAction struct {
 	ResultCode      string
 	ResultSummary   string
 	Diff            string
-	CreatedAt       int64
-	UpdatedAt       int64
+	// ResolvedBy 是消解这条失败回执的后续成功动作（`session/turn/call`）；空串未消解（契约 11.4）。
+	ResolvedBy string
+	CreatedAt  int64
+	UpdatedAt  int64
 }
 
 // WriteAction 报告这是不是有副作用的动作（新建或修改）。

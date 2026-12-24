@@ -134,17 +134,22 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 				if toolErr != nil {
 					return toolErr
 				}
-				unknown := tools.unknownWrites
+				unknown := tools.unknownWrites + tools.unknownChecks
 				unknownNote := ""
 				if unknown > 0 {
-					unknownNote = fmt.Sprintf("；另有 %d 个写入结果不明（写后没有回执），需要核对", unknown)
+					unknownNote = fmt.Sprintf("；另有 %d 个工具动作结果不明（写入 %d、调试检查 %d，没有回执），需要核对",
+						unknown, tools.unknownWrites, tools.unknownChecks)
 				}
 				if wr.ReapedAt == nil {
 					endReason = model.RunPaused
 					reconcileDetail = fmt.Sprintf("TGW 在受管宿主运行期间重启：这一代的活动时长采用最后一次固化的下界 %d 毫秒，离线区间未计入，需要核对", wr.ActiveMs) + unknownNote
 				} else if unknown > 0 {
 					endReason = model.RunPaused
-					reconcileDetail = "TGW 重启时这一代有写入结果不明" + unknownNote
+					what := "写入"
+					if tools.unknownWrites == 0 {
+						what = "调试检查"
+					}
+					reconcileDetail = "TGW 重启时这一代有" + what + "结果不明" + unknownNote
 				} else {
 					// 进程已回收、还没裁决就被杀：回收时刻可信，用它与启动时刻之差补齐尾段（契约 9.6）。
 					if gap := *wr.ReapedAt - wr.StartedAt; gap > wr.ActiveMs {

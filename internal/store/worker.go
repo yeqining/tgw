@@ -105,11 +105,12 @@ func ensureWorkerBindingTx(ctx context.Context, tx *sql.Tx, taskID int64, round 
 // workerBindingColumns 与 scanWorkerBinding 的顺序必须一致。预算、已用量、版本、活动毫秒、尝试编号
 // 由迁移 012 加入（T505b）；旧的绑定行在这些列上是表定义的默认值。
 // 策略、摘要、版本、工作根、身份、基线与冻结时刻由迁移 014 加入（T506）；旧的绑定行在它们上是默认值。
+// 调试清单由迁移 015 加入（T506a）；旧的绑定行是空串（没有调试授权）。
 const workerBindingColumns = `task_id, execution_round, agent_id, project_id, scope_id, state_dir, session_id, submission_id, cursor,
 	waiting_generation, COALESCE(wait_reason, ''), has_session, base_url,
 	budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms, attempt,
 	input_tokens, output_tokens, usage_unverified,
-	policy, policy_digest, policy_version, work_root, root_identity, baseline, baseline_at,
+	policy, policy_digest, policy_version, work_root, root_identity, baseline, baseline_at, debug_checks,
 	created_at, updated_at`
 
 func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
@@ -121,7 +122,7 @@ func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
 		&b.BudgetVersion, &b.ActiveMs, &b.Attempt,
 		&b.InputTokens, &b.OutputTokens, &b.UsageUnverified,
 		&b.Policy, &b.PolicyDigest, &b.PolicyVersion, &b.WorkRoot, &b.RootIdentity, &b.Baseline, &b.BaselineAt,
-		&b.CreatedAt, &b.UpdatedAt); err != nil {
+		&b.DebugChecks, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return err
 	}
 	if waitGen.Valid {
