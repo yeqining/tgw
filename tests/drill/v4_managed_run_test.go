@@ -30,20 +30,26 @@ import (
 
 // managedWorld 是一次受管演练的环境：网关、脚本化假上游、受管 agent。
 type managedWorld struct {
-	g     *gateway
-	dist  string
-	exe   string // 演练实例的 tgw.exe（换端口重启时用）
-	up    *scriptedUpstream
-	agent int64
-	group int64
-	model string
+	g        *gateway
+	dist     string
+	exe      string // 演练实例的 tgw.exe（换端口重启时用）
+	up       *scriptedUpstream
+	agent    int64
+	group    int64
+	upstream int64
+	model    string
 }
 
 // newManagedWorld 起一个带发行包的 TGW 进程，登记并启用受管 agent，建上游与组。
 func newManagedWorld(t *testing.T, steps map[int]scriptStep) *managedWorld {
 	t.Helper()
+	return newManagedWorldWithBinary(t, steps, tgwBin)
+}
+
+func newManagedWorldWithBinary(t *testing.T, steps map[int]scriptStep, bin string) *managedWorld {
+	t.Helper()
 	dist := requireManagedDist(t)
-	g, dir, exe := startManagedGateway(t, dist)
+	g, dir, exe := startManagedGatewayBinary(t, dist, bin)
 	up := startScriptedUpstream(t, steps)
 	create := func(path string, body any) int64 {
 		var v struct {
@@ -67,7 +73,7 @@ func newManagedWorld(t *testing.T, steps map[int]scriptStep) *managedWorld {
 	}
 	// 本演练的网关是自己启动的：t.TempDir() 在 TestMain 收尾之前清理，所以先停进程，否则数据目录删不掉。
 	t.Cleanup(func() { stopProcess(g.cmd) })
-	return &managedWorld{g: g, dist: dir, exe: exe, up: up, agent: agentID, group: group, model: "ow-model"}
+	return &managedWorld{g: g, dist: dir, exe: exe, up: up, agent: agentID, group: group, upstream: upID, model: "ow-model"}
 }
 
 // submit 提交一个交给受管 agent 的任务。演练的工作目录是空的，所以跳过规格文档（noSpec）。

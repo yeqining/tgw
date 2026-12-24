@@ -385,7 +385,42 @@ func TestManagedRecoverWithoutReapedParksAtReconcile(t *testing.T) {
 	}
 }
 
-// TestManagedRecoverReapedRunRefillsTailAndRequeues：进程已被回收、还没裁决就被杀（reaped_at 非空）。
+// 有完成帧但没有裁决，不论用量是否核实都不能自动派发。对账异常只能记一次。
+func TestManagedRecoverCompletedBeforeSettlement(t *testing.T) {
+	for _, defect := range []bool{false, true} {
+		name := "verified"
+		if defect {
+			name = "defect"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newManaged(t, waitingScript(t))
+			id := f.submitManaged("完成终帧后崩溃").ID
+			waitHost(t, func() bool { return hostSeen(f.host(0), workerproto.TypeInput) }, "宿主收到指令")
+			crashManaged(t, f)
+			wr, err := f.st.LatestWorkerRunTx(ctx, nil, id)
+			if err != nil || wr == nil || wr.ReapedAt == nil {
+				t.Fatalf("缺少回收事实 %v %+v", err, wr)
+			}
+			end, received, code := string(workerproto.EndCompleted), true, 0
+			if _, err := f.st.UpdateWorkerRunTx(ctx, nil, wr.RunID, store.WorkerRunPatch{EndStatus: &end, EndReceived: &received, ExitCode: &code}); err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if defect {
+				recordCall(t, f, "unreserved", &wr.RunID, nil, 50, 10)
+				want = 1
+			}
+			recoverAfterCrash(t, f)
+			b := bindingAt(t, f, id)
+			if f.task(id).State != model.TaskPaused || b.WaitReason != model.WaitReconcile || b.UsageUnverified != want || f.sched.activeLowerBound(ctx, id) != nil || f.hostCount() != 1 {
+				t.Fatalf("已回收的完成帧应停在核对，未核实代数应为 %d：%+v", want, b)
+			}
+		})
+	}
+}
+
+// TestManagedRecoverReapedRunRefillsTailAndRequeues：进程已被回收、没有终帧、还没裁决就被杀（reaped_at 非空）。
 // 计时可信：用 reaped_at − started_at 补足这一代的活动时长，然后照常按重启回排队（同一尝试，不消耗自动重试）。
 func TestManagedRecoverReapedRunRefillsTailAndRequeues(t *testing.T) {
 	shortActiveTick(t)

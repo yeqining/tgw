@@ -138,7 +138,8 @@
 | 启动时剩余时限非正（上限被调到低于已用）：不启动进程、直接按超时裁决；重试是新尝试 | `TestManagedRemainingTimeExhaustedDoesNotLaunch` | 通过 |
 | SC-511 的计时断言——假时钟设置 60 秒，运行 20 秒、等待 10 分钟、再运行 40 秒后超时：等待不计时，继续后沿用剩余时限，超时后的自动重试是新尝试 | `TestManagedTimingMatchesSC511Timeline` | 通过 |
 | 重启恢复：`reaped_at` 为空 → 保留下界、停在待核对（等待连接 reconcile、事件写下界与未计入的离线区间、不重启宿主） | `TestManagedRecoverWithoutReapedParksAtReconcile` | 通过 |
-| 重启恢复：`reaped_at` 非空 → 用回收时刻与启动时刻之差补齐尾段、收尾 aborted、按重启回排队（同一尝试） | `TestManagedRecoverReapedRunRefillsTailAndRequeues` | 通过 |
+| 重启恢复：`reaped_at` 非空，无终帧、无不明动作且用量正常，补齐尾段并按重启回排队（同一尝试） | `TestManagedRecoverReapedRunRefillsTailAndRequeues` | 通过 |
+| 重启恢复：已回收并收到完成帧但未裁决，收尾 reconcile，增加决定版本，已核实的用量或未核实的代数只记一次，不附计时下界 | `TestManagedRecoverCompletedBeforeSettlement`、`TestV4DrillManagedCrashWindows` | 通过 |
 | 对账计数：两次预扣没有网关记录 → ok（unsent 2，预扣保留）；结论写进运行记录与 run_end 事件 | `TestManagedUsageReconcileCountsReservationsAndCalls` | 通过 |
 | 网关有记录没有预扣（泄漏）→ 进核对、轮次用量不累计（未核实加一）、任务级 tokens 照旧按调用记录汇总 | `TestManagedUsageLeakGoesToReconcile` | 通过 |
 | 执行期间这个 Key 有调用没有归属到任何执行 → 计费关联尚未核实，进核对 | `TestManagedUsageUnassociatedCallGoesToReconcile` | 通过 |

@@ -11,6 +11,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/taskexec"
+	"tgw/internal/workerproto"
 )
 
 func slogInfo(msg string, args ...any) { slog.Info(msg, args...) }
@@ -107,7 +108,7 @@ func (s *Scheduler) maybeFinishShutdown() {
 //   - reaped_at 为空：TGW 在宿主进程还活着时被杀。不把离线时长算进去，保留最后固化的 active_ms 作下界，
 //     任务转 paused、等待连接记 reconcile，task_runs 的结束原因记 paused，事件写明下界与未计入的离线区间。
 //   - reaped_at 非空：进程已被回收、还没裁决就被杀。用 reaped_at − started_at 补足这一代的活动毫秒，
-//     然后照常回排队（restart）。
+//     若完成帧尚未裁决、动作不明或用量对账异常则先核对，其他情形按重启回排队。
 //
 // 必须在 Start 之前调用（循环还没起来，不存在并发）。
 func (s *Scheduler) Recover(ctx context.Context) error {
@@ -143,13 +144,6 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 				if wr.ReapedAt == nil {
 					endReason = model.RunPaused
 					reconcileDetail = fmt.Sprintf("TGW 在受管宿主运行期间重启：这一代的活动时长采用最后一次固化的下界 %d 毫秒，离线区间未计入，需要核对", wr.ActiveMs) + unknownNote
-				} else if unknown > 0 {
-					endReason = model.RunPaused
-					what := "写入"
-					if tools.unknownWrites == 0 {
-						what = "调试检查"
-					}
-					reconcileDetail = "TGW 重启时这一代有" + what + "结果不明" + unknownNote
 				} else {
 					// 进程已回收、还没裁决就被杀：回收时刻可信，用它与启动时刻之差补齐尾段（契约 9.6）。
 					if gap := *wr.ReapedAt - wr.StartedAt; gap > wr.ActiveMs {
@@ -165,7 +159,13 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 					runTokens = &tok
 					if usage.defect() {
 						endReason = model.RunPaused
-						reconcileDetail = "用量对账异常：" + usage.defectText()
+						reconcileDetail = "用量对账异常：" + usage.defectText() + unknownNote
+					} else if unknown > 0 {
+						endReason = model.RunPaused
+						reconcileDetail = "TGW 重启时这一代已回收" + unknownNote
+					} else if wr.EndReceived && wr.EndStatus == string(workerproto.EndCompleted) {
+						endReason = model.RunPaused
+						reconcileDetail = "TGW 重启时已收到完成终帧，但交付核对及收尾尚未提交，不能自动重做"
 					} else {
 						// 这一代不再裁决：进程已退出，任务将按重启回排队并由下一代续接。
 						if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleAborted,
@@ -182,8 +182,7 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 			if runTokens != nil {
 				rf.InputTokens, rf.OutputTokens = &runTokens.In, &runTokens.Out
 			}
-			if err := s.store.FinishRunTx(ctx, tx, run.RunID, rf); err != nil &&
-				!errors.Is(err, store.ErrRunFinished) {
+			if err := s.store.FinishRunTx(ctx, tx, run.RunID, rf); err != nil {
 				return err
 			}
 			if runTokens != nil {
@@ -211,6 +210,10 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 			_, err = s.store.TransitionTx(ctx, tx, run.TaskID, model.TaskQueued, "进程重启", model.SourceRestart)
 			return err
 		})
+		if errors.Is(err, store.ErrRunFinished) {
+			// 另一处已经完成收尾。本事务补写的动作、用量等事实一并回滚。
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -219,15 +222,21 @@ func (s *Scheduler) Recover(ctx context.Context) error {
 	return nil
 }
 
-// parkRecoveredRunTx 把重启时还在运行、计时只能给出下界的受管执行停在待核对（契约 9.6）：
-// 这一代收尾记 reconcile，任务的等待连接记 reconcile（原在 running 的转 paused），提交号记 reconcile，
-// 并写一条事件写明下界与未计入的离线区间。与任务迁移、结束记录在同一个事务里。
+// parkRecoveredRunTx 在同一事务内登记核对、提交号和任务迁移。已回收的代次由
+// writeRecoveredUsageTx 记账，只有未回收时才需要另记未核实用量和活动时长下界。
 func (s *Scheduler) parkRecoveredRunTx(ctx context.Context, tx *sql.Tx, run *model.TaskRun, wr *model.WorkerRun, detail string) error {
 	if _, err := s.store.FinishWorkerRunTx(ctx, tx, run.RunID, model.WorkerSettleReconcile, detail); err != nil {
 		return err
 	}
-	// 这一代的用量没有核实（离线区间里的调用无从对账）：不写进轮次累计，只把未核实的代数加一。
-	if err := s.store.AddWorkerUsageTx(ctx, tx, run.TaskID, wr.ExecutionRound, 0, 0, false); err != nil {
+	refs := fmt.Sprintf(`{"runId":%q,"generation":%d,"waitReason":%q}`, run.RunID, wr.Generation, model.WaitReconcile)
+	if wr.ReapedAt == nil {
+		refs = fmt.Sprintf(`{"runId":%q,"generation":%d,"waitReason":%q,"activeLowerBoundMs":%d}`,
+			run.RunID, wr.Generation, model.WaitReconcile, wr.ActiveMs)
+		if err := s.store.AddWorkerUsageTx(ctx, tx, run.TaskID, wr.ExecutionRound, 0, 0, false); err != nil {
+			return err
+		}
+	}
+	if _, err := s.store.BumpWorkerVersionTx(ctx, tx, run.TaskID); err != nil {
 		return err
 	}
 	if err := s.store.SetWorkerWaitTx(ctx, tx, run.TaskID, &wr.Generation, model.WaitReconcile); err != nil {
@@ -248,8 +257,7 @@ func (s *Scheduler) parkRecoveredRunTx(ctx context.Context, tx *sql.Tx, run *mod
 	if _, err := s.store.AppendWorkerEventTx(ctx, tx, &model.WorkerEvent{
 		TaskID: run.TaskID, ExecutionRound: wr.ExecutionRound, RunID: run.RunID, Kind: model.WorkerEventStop,
 		Summary: clipBytes(detail, managedEventLimit),
-		Refs: fmt.Sprintf(`{"runId":%q,"generation":%d,"waitReason":%q,"activeLowerBoundMs":%d}`,
-			run.RunID, wr.Generation, model.WaitReconcile, wr.ActiveMs),
+		Refs:    refs,
 	}); err != nil {
 		return err
 	}

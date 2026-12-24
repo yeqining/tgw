@@ -48,8 +48,13 @@ func requireManagedDist(t *testing.T) managedDist {
 // 受管引擎按「tgw.exe 同目录的发行清单」发现，所以启动的必须是发行目录里的这一份，不是共用的 tgwBin。
 func startManagedGateway(t *testing.T, dist managedDist) (*gateway, string, string) {
 	t.Helper()
+	return startManagedGatewayBinary(t, dist, tgwBin)
+}
+
+func startManagedGatewayBinary(t *testing.T, dist managedDist, bin string) (*gateway, string, string) {
+	t.Helper()
 	dir := t.TempDir()
-	for _, src := range []string{tgwBin, filepath.Join(dist.dir, agent.ManagedHostFile), filepath.Join(dist.dir, agent.ManagedRunnerFile), filepath.Join(dist.dir, agent.ManagedManifestFile)} {
+	for _, src := range []string{bin, filepath.Join(dist.dir, agent.ManagedHostFile), filepath.Join(dist.dir, agent.ManagedRunnerFile), filepath.Join(dist.dir, agent.ManagedManifestFile)} {
 		data, err := os.ReadFile(src)
 		if err != nil {
 			t.Fatalf("读取 %s 失败：%v", src, err)
@@ -58,7 +63,7 @@ func startManagedGateway(t *testing.T, dist managedDist) (*gateway, string, stri
 			t.Fatalf("写入 %s 失败：%v", filepath.Base(src), err)
 		}
 	}
-	exe := filepath.Join(dir, filepath.Base(tgwBin))
+	exe := filepath.Join(dir, filepath.Base(bin))
 	g, err := startGatewayExe(exe, filepath.Join(dir, "data"), "127.0.0.1", freePort())
 	if err != nil {
 		t.Fatalf("启动带发行包的 TGW 失败：%v", err)

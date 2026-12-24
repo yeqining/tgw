@@ -61,21 +61,32 @@ func TestV4DrillManagedExtendBudget(t *testing.T) {
 	}
 }
 
-func TestV4DrillManagedRestrictPending(t *testing.T) {
-	w := newManagedWorld(t, map[int]scriptStep{
-		1: {Kind: "tool", Calls: []scriptedCall{{ID: "create", Name: "project__create", Args: map[string]any{"path": "out/x", "content": "x"}}}},
-		2: {Kind: "text", Text: "第二项任务已完成。"},
-	})
+func (w *managedWorld) singleSlot(t *testing.T) {
+	t.Helper()
+	w.setSchedule(t, 1)
+}
+
+func (w *managedWorld) setSchedule(t *testing.T, slots int) {
+	t.Helper()
 	var config struct {
 		Schedule map[string]any `json:"schedule"`
 	}
 	if r := w.g.api("GET", "/api/settings", nil, &config); r.status != 200 || config.Schedule == nil {
 		t.Fatalf("读取调度配置 %d", r.status)
 	}
-	config.Schedule["maxConcurrent"] = 1
+	config.Schedule["maxConcurrent"] = slots
+	config.Schedule["retryIntervalMs"] = drillIntervalMS
 	if r := w.g.api("PUT", "/api/settings", config, nil); r.status != 200 {
-		t.Fatalf("设置唯一执行位失败 %d %s", r.status, r.body)
+		t.Fatalf("设置调度参数失败 %d %s", r.status, r.body)
 	}
+}
+
+func TestV4DrillManagedRestrictPending(t *testing.T) {
+	w := newManagedWorld(t, map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "create", Name: "project__create", Args: map[string]any{"path": "out/x", "content": "x"}}}},
+		2: {Kind: "text", Text: "第二项任务已完成。"},
+	})
+	w.singleSlot(t)
 	id := w.submit(t, "待批准")
 	if task, ok := w.waitTaskState(t, id, "paused", 40*time.Second); !ok {
 		t.Fatalf("未挂起 %s", task.State)
