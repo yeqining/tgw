@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -237,5 +238,62 @@ func TestWorkerPolicyFreezeAndBaseline(t *testing.T) {
 	}
 	if got, _ := s.GetWorkerBindingTx(ctx, nil, other.ID, 1); got != nil {
 		t.Errorf("回滚后不应有绑定行：%+v", got)
+	}
+}
+
+// TestDispatchBatchFreezesPolicyInOneTransaction：草稿整批转正时，受管任务的策略与摘要在同一个事务里冻结
+// （契约 10.7）：每条任务各有一条第 1 轮绑定；批里有一条失败时整批回滚，不留任务也不留授权。
+func TestDispatchBatchFreezesPolicyInOneTransaction(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := context.Background()
+	p := mustProject(t, s, "受管草稿项目")
+	sp, err := s.CreateSpec(ctx, SpecInput{ProjectID: p.ID, Title: "报告", Requirement: "写报告"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specPath := filepath.Join(p.Cwd, "specs", "001-report", "spec.md")
+	if err := s.SetSpecGenerated(ctx, sp.ID, specPath, "s", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReplaceDrafts(ctx, sp.ID, []DraftInput{{Title: "A", UserPrompt: "a"}, {Title: "B", UserPrompt: "b"}}); err != nil {
+		t.Fatalf("生成草稿失败：%v", err)
+	}
+	drafts, err := s.ListDrafts(ctx, p.ID)
+	if err != nil || len(drafts) != 2 {
+		t.Fatalf("应有两条草稿：%+v %v", drafts, err)
+	}
+	policy := model.ExecutionPolicy{ReadRoots: []string{"."}, WriteRoots: []string{"out"}, CreateRoots: []string{"out"},
+		ModifyRoots: []string{}, RequiredFiles: []model.RequiredFile{}, DebugCheckIDs: []int64{}}
+	text, digest := policy.CanonicalJSON()
+	inputs := []TaskInput{
+		{Cwd: p.Cwd, UserPrompt: "a", FullPrompt: "full a", Execution: &policy},
+		{Cwd: p.Cwd, UserPrompt: "b", FullPrompt: "full b", Execution: &policy},
+	}
+	// 批里有一条缺验收方案 → 整批回滚：不留任务，也不留策略授权。
+	bad := append([]TaskInput(nil), inputs...)
+	bad[1].RequireAcceptance = true
+	if _, err := s.DispatchBatch(ctx, drafts, bad); err == nil {
+		t.Fatal("第二条缺验收方案时整批应失败")
+	}
+	var n int
+	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("回滚后不应留下任务：%d（%v）", n, err)
+	}
+	if err := s.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM worker_bindings`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("回滚后不应留下绑定：%d（%v）", n, err)
+	}
+	tasks, err := s.DispatchBatch(ctx, drafts, inputs)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("整批转正应成功：%v", err)
+	}
+	cwdAbs, _ := model.NormalizeCwd(p.Cwd)
+	for _, task := range tasks {
+		b, err := s.GetWorkerBindingTx(ctx, nil, task.ID, 1)
+		if err != nil || b == nil {
+			t.Fatalf("任务 %d 应有第 1 轮绑定：%v", task.ID, err)
+		}
+		if b.Policy != text || b.PolicyDigest != digest || b.PolicyVersion != 1 || b.WorkRoot != cwdAbs {
+			t.Errorf("任务 %d 的绑定应冻结策略与摘要：%+v", task.ID, b)
+		}
 	}
 }

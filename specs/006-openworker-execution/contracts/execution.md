@@ -340,6 +340,14 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 上表的两个实测来自补丁自带的测试 `runtime_tgw_gate_tests.rs` 的 `gate_denial_ends_the_turn_as_budget_exhausted`（打开特性 `tgw-request-gate` 才编译）。闸门接到 TGW 之后，单回合（1 次请求）与带一次提问的真实演练已逐条对应：网关请求数 = 预扣记录数 = 网关调用记录数，用途都是 `inference`。**还没有用真实引擎做到的**：两次以上推理带工具回传的多回合任务要等应用工具（T506）；收尾摘要与压缩至今只在补丁的单元测试里触发过（摘要）或从未触发过（压缩），届时在 T506、T507 的演练里回填本节。
 
+**T506 带工具往返的多回合实测（2026-12-24）**。发行包重建后的宿主（`tgw-openworker.exe` SHA-256 `9ff0aa04…d2636`，runner `5a104f38…6bb5`），发行清单的能力是 `application_callbacks` 与 `application_tools`。[tests/drill/v4_managed_run_test.go](../../../tests/drill/v4_managed_run_test.go) 的 `TestV4DrillManagedToolRoundtrip`（读两份输入 → 新建必交报告 → 回读 → 报告完成）：
+
+| 假上游请求 | 预扣记录 | 网关调用记录 | 用途与向量 | 对账 |
+| --- | --- | --- | --- | --- |
+| 5 | 9：`model` 5 条、`tool` 4 条 | 5 | 模型请求的用途都是 `inference`，向量 `(1,0,0)`；工具调用的参数指纹以工具名开头，向量 `(0,1,0)` | `ok`：预扣 9、调用 5；预算 32/64/3、已用 5/4/0；轮次用量 = 任务用量 = 网关记录之和 |
+
+即「两次以上推理、中间有工具回传」的多回合里，每次模型请求仍恰好一条预扣记录、一条网关调用记录，没有出现别的用途的请求（`summary`、`compaction` 仍未在真实进程上触发）。`TestV4DrillManagedWriteSuspendsWithoutPreAuth`（1 次请求、1 条预扣、1 条调用，随后挂起）与 `TestV4DrillManagedToolHardDenied`（硬拒绝之后模型再请求一次：2 次请求、2 条预扣、2 条调用，工具预算不扣）同样逐条对应。
+
 ### 9.3 许可的四种结果
 
 宿主发出 `model.reserve` 后等 `model.permit`。四种结果，宿主与引擎各自的动作：

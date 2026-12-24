@@ -812,6 +812,11 @@ func TestV4DrillManagedToolRoundtrip(t *testing.T) {
 		if !r.Allowed {
 			t.Errorf("预扣不应被拒：%+v", r)
 		}
+		// 契约 9.2 的实测边界：带工具往返的多回合里模型请求的用途都是 inference；工具预扣的指纹带工具名。
+		if r.Kind == "model" && (r.Purpose != "inference" || r.CostModel != 1) ||
+			r.Kind == "tool" && !strings.HasPrefix(r.Purpose, "project__") {
+			t.Errorf("预扣的用途或向量不对：%+v", r)
+		}
 	}
 	if kinds["model"] != 5 || kinds["tool"] != 4 || len(facts.reservations) != 9 {
 		t.Errorf("预扣应是 5 次模型请求与 4 次工具调用：%+v", facts.reservations)

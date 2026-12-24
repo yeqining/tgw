@@ -25,7 +25,7 @@
 - [x] T505a 依赖 T504。按方案第 2 节导入固定快照、清单、补丁和自有桥接工程，双 release 加 strip，锁定构建、自检、许可与哈希可复核。
 - [x] T505 依赖 T505a、T504a。按契约第 1 至 3 节实现双向管道与进程树，覆盖串号、丢帧、截断、重复终帧、长 stderr 和阻塞取消。
 - [x] T505b 依赖 T505。按数据模型第 3 节实现请求前预扣、断点计时与用量对账。含辅助请求、并发抢最后一份、断线重放及 SC-511。
-- [ ] T506 依赖 T505b。冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。
+- [x] T506 依赖 T505b。冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。
 - [ ] T506a 依赖 T506。按 004 检查边界实现预授权调试和失败消解，覆盖程序替换、撤销、变更范围、检查双扣、修复后复测及独立取证。
 - [ ] T507 依赖 T506a。落地审批、拒绝、回答、预算追加、收紧权限与核对。并发决定只生效一次，过期待办与普通继续无法绕过，等待不占位。
 
@@ -50,7 +50,67 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 
 ## 完成记录
 
-每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T505 的完成记录如下（T505a 的记录在 T504 之后）；T505b 起尚未实施。
+每项按[验证记录格式](quickstart.md)追加实际证据、失败及跳过项。2026-12-18 原探针还有三项限定。T501 无原运行输出，T502 的 429、503、断流各一次注入在单次尝试补丁后额外重发 0 次，T503 的待批进程以 `exit(23)` 自行退出。它们分别由上述三个任务补充验证。T501 至 T506 的完成记录如下（最新的在前；T505a 的记录在 T504 之后）；T506a 起尚未实施。
+
+### T506 · 冻结策略和基线，接入列表、搜索、读、写与回执（2026-12-24，完成）
+
+**对应**：契约第 10 节（10.1 到 10.13）与 8.4 的 T506 注记；数据模型 014（`worker_interactions`、`worker_actions`、绑定的策略与基线列）；FR-503、FR-505、FR-506、FR-509、FR-515。
+
+**与成功标准的关系**：SC-502 的「同一任务至少两次推理、中间一次工具回传」在真实进程上走通；SC-508 的越界拒绝（穿越、链接、敏感文件、范围外写入）有完整用例。预算的越界（第 65 次工具）留给 T512，调试检查与失败消解留给 T506a。
+
+| SC | T506 已验证的部分 | 还差的部分（属于谁） |
+| --- | --- | --- |
+| SC-502 | 真实进程里两次以上推理、中间有工具往返：读两份输入 → 新建必交报告 → 回读 → 完成，5 次模型请求、4 次工具调用，预扣 9 条与网关调用 5 条对账 ok（`TestV4DrillManagedToolRoundtrip`）；重放、关联失败六种、跨代授权、工作根替换不执行（调度器用例） | 工具上限第 65 次、压缩与收尾摘要为第 33 次——T512 |
+| SC-508 | 越权读写 0 次：范围外写入硬拒绝（`TestManagedToolHardDenyOutsideWritableRoots`、`TestV4DrillManagedToolHardDenied`）；穿越与排除项（`TestValidateRelPathAndExclusion`、`TestListSearchPagingLimitsAndExclusions`）；符号链接、目录联接与硬链接（`TestLinksAndHardlinksAreRejected`）；工作根替换（`TestRootReplacementIsDetected`、`TestManagedToolRootReplacedStopsRun`） | 合成标记扫描、伪造帧、撤权——T506a、T507、T512 |
+
+**完成条件与证据**：「冻结策略和基线，接入列表、搜索、读、写与回执。验证根替换、链接、磁盘满、中文路径、并发冲突和代次失效。」
+
+- **冻结策略**：`CreateTask`（以及草稿转正的 `DispatchBatch`）在受理事务里把规范化策略、摘要、策略版本与工作根写进第 1 轮绑定；带预授权目录的提交必须回送预览摘要（`TestSubmitExecutionPolicyIsValidatedAndFrozen`、`TestTaskPreviewSubmitAndExecutionView`、`TestWorkerPolicyFreezeAndBaseline`、`TestDispatchBatchFreezesPolicyInOneTransaction`）。非受管 agent 带 `execution` 是 422 `execution_not_supported`。
+- **冻结基线**：首次取得执行位、启动任何进程之前冻结必交文件的存在性与摘要、工作根身份（`TestManagedToolReadIsAuthorizedAndExecuted` 断言第一条事件是 `baseline`；`TestV4DrillManagedToolRoundtrip` 断言必交文件当时不存在）。
+- **列表、搜索、读、写与回执**：工具引擎 `internal/workertools`（`TestReadSegmentsVersionAndConflicts`、`TestCreateAndPatchWithReceipts`、`TestListSearchPagingLimitsAndExclusions`、`TestParseArgsClosedSchemas`）；调度器的决定、二次核对、预算、意图与回执（`TestManagedToolReadIsAuthorizedAndExecuted`、`TestManagedToolListIsAuthorizedAndPaged`、`TestManagedToolCreatePreAuthorizedWritesAndReceipts`、`TestManagedToolPatchPreAuthorizedModifiesAndReceipts`、`TestManagedToolReplayReturnsStoredReceipt`、`TestManagedToolBudgetExhaustedStopsRun`）；真实进程（`TestV4DrillManagedToolRoundtrip`、`TestV4DrillManagedWriteSuspendsWithoutPreAuth`、`TestV4DrillManagedToolHardDenied`）。
+- **根替换**：`TestRootReplacementIsDetected`（工具引擎）、`TestManagedToolRootReplacedStopsRun`（调度器：终止进程、转待核对）。
+- **链接**：`TestLinksAndHardlinksAreRejected`（目录链接、符号链接、硬链接；经链接的读、写、列、搜一律拒绝）。
+- **磁盘满**：`TestDiskFullLeavesTargetUntouched`（修改与新建各一次，写到一半失败时目标原样、无临时文件与半截文件残留）。
+- **中文路径**：`TestChinesePathsEndToEnd`、`TestManagedToolCreatePreAuthorizedWritesAndReceipts`、`TestV4DrillManagedToolRoundtrip`。
+- **并发冲突**：`TestConcurrentModificationIsAConflictNotAnOverwrite`（动手前、改名前各一次）、`TestCreateRacedByExternalWriteIsAConflict`（排他创建）。
+- **代次失效**：`TestManagedToolAuthorizationFromPreviousGenerationIsRejected`（上一代的授权在这一代无效）、`TestManagedToolConsumedAuthorizationCannotBeReused`、`TestManagedToolCorrelationFailuresStopRun`（六种关联不符）。
+- **收尾裁决**：写入结果不明不记成功（`TestManagedToolUnknownWriteLeadsToReconcile`、`TestManagedRecoverWithUnknownWriteParksAtReconcile`）；未消解的写失败不记成功，同目标后续成功则消解（`TestManagedToolFailedWriteBlocksSuccessUntilResolved`）。
+- **宿主**：`tools/openworker-bridge` 注册五个工具、关联门与 `tool.request / tool.result` 通路（补丁 0003），单元测试 79 项通过。
+- **反向验证**：`t506-negative.py`（不入库）逐条改坏 17 处实现（关联不比对参数摘要、不看代次、已消费的授权可复用、预算不足也执行、不核对工作根身份、收尾不改 unknown、未消解失败与结果不明不拦成功、提交不校验策略、不要摘要、摘要不符也受理、身份变化照常通过、不拒绝链接、不拒绝硬链接、改名前不再核对、新建不排他、写坏不清理），对应测试全部失败；按原字节恢复后全部通过、工作树干净。
+
+**没有做或被替代的**：
+
+- `suspend` 的解除（人工批准、拒绝、回答）与预算追加、核对接口属于 T507：T506 里未预授权的写入挂起后任务停在 `paused`，普通「继续」仍被拒。
+- 调试检查（`project.check`）、完整失败消解规则属于 T506a；T506 的消解规则只有「同一目标、同一类变更之后有成功回执」一条。
+- 看板页面与命令行的交互属于 T510；T506 只有接口与演练。
+- 契约 10.9 写明 T506 不引入新的并发控制：同一任务里工具天然串行，两个任务共用工作根时各用各的授权键。
+
+**没有做或被替代的**：
+
+- `suspend` 的解除（人工批准、拒绝、回答）与预算追加、核对接口属于 T507：T506 里未预授权的写入挂起后任务停在 `paused`，普通「继续」仍被拒。
+- 调试检查（`project.check`）与完整失败消解规则属于 T506a（规格已写入契约第 11 节）；T506 的消解规则只有「同一目标、同一类变更之后有成功回执」一条。
+- 看板页面与命令行的交互属于 T510；T506 只有接口与演练。
+- 契约 10.9 写明 T506 不引入新的并发控制：同一任务里工具天然串行，两个任务共用工作根时各用各的授权键。
+- 工具预扣只跑了 4 次，没有跑到第 65 次；工具上限的越界实测留给 T512。
+
+**构建与验证事实**（2026-12-24，Windows Server 2022 amd64，Go 1.26.11，Rust 1.96.0-x86_64-pc-windows-gnu；上游提交 `5cc16c23c8dd9f196f26d341b825fac956fc9e7a`，补丁 0001、0002、0003；先 `source .local/env.sh`，`TEMP`、`TMP` 指到 `D:\tmp\gw-go-temp`——这台机器 C 盘已满）。
+
+| 文件 | 字节 | SHA-256 |
+| --- | --- | --- |
+| `tgw-openworker.exe` | 33,326,080 | `9ff0aa04c98961e600536030ad5e41dd3f867d200f37858e5d534e3f6e5d2636` |
+| `openworker-harness.exe` | 37,392,896 | `5a104f3854026049f2147bc32be900407e05e2d05f5724622996251b0fd36bb5` |
+
+- 发行清单的 `capabilities` 是 `application_callbacks` 与 `application_tools`。第一次重建（带补丁 0003，宿主 `510d2629…`）在真实演练里发现第二次工具调用沿用请求号 `ix-1` 被 TGW 判成协议错误，修正宿主后重建了第二次（`dca86fc`），上表是第二次的产物。
+- **宿主单元测试**：`cargo test --release --locked --features tgw-single-attempt,tgw-request-gate` 79 项通过、0 失败。
+- **仓库检查**：`scripts/check.ps1 -WithDrill` 退出码 0，输出「全部检查通过」：gofmt、vet、`go test`（`tgw/internal/scheduler` 124.088s、`tgw/internal/store` 51.343s、`tgw/internal/admin` 5.862s、`tgw/internal/workertools` 12.887s、`tgw/tests/drill` 1105.500s、`tgw/tests/integration` 156.596s 等全部 `ok`）、看板 lint、Prettier、组件测试（22 个文件 157 项）。
+- **受管演练**：`TestV4DrillManaged*` 10 个用例全部通过，其中工具往返的输入 `inputs/a.txt`（`A\nB\n`，SHA-256 `daee1cd25194ae952d046ad9b9c81d3c07dc5332440b58d6d7461b248be56712`）与 `inputs/b.txt`（`A\n`，`06f961b802bc46ee168555f066d28f4f0e9afdf3f88174c1ee6f9de004fc30a0`）前后不变，交付 `reports/summary.md`（`A=2\nB=1\n`，`5c96bf61a4e28e2fde6f17be3e7c56266ed259655d9f16813b455429e4cbed92`）与模型给的内容逐字节相同。
+- **反向验证**：`python -B D:\tmp\tgw-ow-build\out\t506-negative.py` 退出码 0：基线 13 组测试通过；逐条改坏 17 处实现，对应测试全部失败；按原字节恢复后全部通过、工作树干净。第一轮发现「新建不是排他创建」没有用例护住（改成 `O_TRUNC` 时测试照常通过），补了 `TestCreateRacedByExternalWriteIsAConflict`（`ebc9cbe`）。
+- **清单核对**：`python -B specs/006-openworker-execution/checklists/verify.py` 的输出是「006 静态核对通过：19 条 FR，11 条 SC，16 项任务（未完成 8），214 处本地文件链接，7 个回归锚点，6 份归档。未执行产品验收。」。
+- **跳过与失败项**：没有跳过项。`tests/drill/v2_real_test.go` 仍按既有规则跳过（要设置 `TGW_T163_*`）。`scripts/check.ps1`（不带演练）第一次整轮里 `TestUS1SameUpstreamMultipleMembers` 失败过一次（随机选路 200 次里没出现「先选 bad 再切到同上游 good」），单跑通过，随后带演练的整轮通过——与 `.local/NOTES.md` 里已记的偶发失败相同，与本次改动无关。
+
+**证据位置**（不入库）：`D:\tmp\tgw-ow-build\out\check-t506-drill.log`、`drill-v4-t506.log`、`ow-host-test-t506b.log`、`t506-negative.log`、`ow-build-t506.log`。
+
+**下一条可恢复命令**：`scripts/check.ps1 -WithDrill`（仓库根，先 `source .local/env.sh`，`TEMP`、`TMP` 指到 `D:\tmp\gw-go-temp`；受管演练要求 `dist/` 与调度器同版本）。下一项：T506a。
 
 ### T505b · 请求前预扣、断点计时与用量对账（2026-12-23，完成）
 
