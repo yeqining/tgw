@@ -31,6 +31,9 @@ pub const END: &str = "end";
 /// 模型请求发出前的预扣（宿主 → TGW）与它的应答（TGW → 宿主）。契约第 9 节。
 pub const MODEL_RESERVE: &str = "model.reserve";
 pub const MODEL_PERMIT: &str = "model.permit";
+/// 应用工具的一次调用与它的结果（契约第 10 节）。
+pub const TOOL_REQUEST: &str = "tool.request";
+pub const TOOL_RESULT: &str = "tool.result";
 
 /// 预扣的用途。8.3 定的三个值；引擎里其余几种用途如实上报它自己的小写名称
 ///（`auto_approver`、`guardrail`、`helper`、`title`，契约 9.2）。只在特性

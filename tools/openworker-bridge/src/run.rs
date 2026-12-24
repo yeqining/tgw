@@ -19,6 +19,8 @@
 //! 这一层只面对 `Engine` trait（事件、结论、取消、关闭）；真实的 SDK 实现在 `engine.rs`。
 //! 协议时序因此可以用假引擎测试，不必每次都链接并启动 runner。
 
+use std::sync::Arc;
+
 use serde_json::{json, Value};
 
 use crate::proto::{clip, split_text, Frame, Line, LineReader, Sender, Tracker, ACK, END, MAX_DETAIL, MAX_SUMMARY, PROGRESS};
@@ -135,7 +137,9 @@ pub trait Engine {
     /// 取消当前回合（TGW 发了 cancel）。之后结论是 Cancelled。
     fn cancel(&mut self, reason: String) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
     /// 把一条决定交给 SDK（按 SDK 交互号）。全部待办都有决定后，引擎自己续跑这一回合。
-    fn respond(&mut self, sdk_interaction_id: String, action: String, answer: String)
+    /// `authorization_id` 是 TGW 随 `approve_once` 给的一次授权号：应用工具的决定交给引擎之前
+    /// 要先登记它（契约第 10.2 节第 3 步）；其余动作为空串。
+    fn respond(&mut self, sdk_interaction_id: String, action: String, answer: String, authorization_id: String)
     -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
     /// 安全关闭：排空 SDK 事件、关闭会话存储。之后才报告终帧并退出（契约第 2 节）。
     fn shutdown(&mut self) -> impl std::future::Future<Output = ()> + Send;
@@ -184,6 +188,8 @@ pub struct Start {
     pub cursor: i64,
     pub model: String,
     pub base_url: String,
+    /// `start.tools`：TGW 允许的应用工具（模型侧别名）。必须与本进程注册的名字一致（契约第 10.1 节）。
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,11 +252,14 @@ pub fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R) -> Inbox {
 }
 
 /// Wire 是一代进程的协议端点：对端的序号核对与本方向的发送端。
+///
+/// 发送端放在共享句柄里：应用工具的回调跑在 SDK 自己的任务上，要发 `tool.request`（契约第 10 节）。
+/// 序号在发送端里分配，发送端与句柄由同一把锁保护，两个任务同时发也不会拿到同一个序号。
 pub struct Wire {
     run_id: String,
     generation: u32,
     tracker: Tracker,
-    sink: Box<dyn Sink>,
+    sink: Arc<std::sync::Mutex<Box<dyn Sink>>>,
     /// end_sent 保证恰好一个终帧。
     end_sent: bool,
 }
@@ -258,7 +267,12 @@ pub struct Wire {
 impl Wire {
     /// new 组一个端点。`tracker` 来自握手（已记下 start 是 TGW 方向的第 1 帧）。
     pub fn new(run_id: &str, generation: u32, tracker: Tracker, sink: Box<dyn Sink>) -> Self {
-        Self { run_id: run_id.to_owned(), generation, tracker, sink, end_sent: false }
+        Self { run_id: run_id.to_owned(), generation, tracker, sink: Arc::new(std::sync::Mutex::new(sink)), end_sent: false }
+    }
+
+    /// 本方向的发送端句柄：应用工具的通道（`tools::ToolHost`）用它发帧。
+    pub fn sink_handle(&self) -> Arc<std::sync::Mutex<Box<dyn Sink>>> {
+        Arc::clone(&self.sink)
     }
 
     /// 发一帧。写失败说明 TGW 已不再读（它终止了这次执行）：按协议失败处理。
@@ -269,7 +283,7 @@ impl Wire {
             }
             self.end_sent = true;
         }
-        self.sink.send(kind, body).map_err(|e| {
+        self.sink.lock().unwrap().send(kind, body).map_err(|e| {
             eprintln!("tgw-openworker：写 {kind} 帧失败：{e}");
             Exit(format!("写 {kind} 帧失败：{e}"))
         })
@@ -300,7 +314,7 @@ impl Wire {
 
     /// 本方向下一帧将用的序号（见 `Sink::next_seq`）。
     pub fn next_seq(&self) -> u32 {
-        self.sink.next_seq()
+        self.sink.lock().unwrap().next_seq()
     }
 
     /// 发 `ack{through}`：告知 TGW 已持久化到哪一帧。
@@ -354,12 +368,16 @@ pub fn parse_start(generation: u32, body: &Value) -> anyhow::Result<Start> {
     if !body["tools"].is_array() {
         anyhow::bail!("start.tools 应为数组（可为空数组）");
     }
+    let tools = body["tools"]
+        .as_array()
+        .map(|items| items.iter().map(|v| v.as_str().unwrap_or_default().to_owned()).collect())
+        .unwrap_or_default();
     // round 在线上是 JSON 数字；这里限定在 u32 内，避免把一个离谱的大数当成轮次。
     let round = match body["round"].as_u64() {
         Some(r) if (1..=u32::MAX as u64).contains(&r) => r as u32,
         _ => anyhow::bail!("start.round 应为正整数"),
     };
-    Ok(Start { generation, task_id, round, submission_id, mode, session_id, cursor, model, base_url })
+    Ok(Start { generation, task_id, round, submission_id, mode, session_id, cursor, model, base_url, tools })
 }
 
 /// end_frame 组终帧。`pending` 是仍未决定的中断的 SDK 号；非挂起终帧里为空数组。
@@ -446,7 +464,9 @@ async fn run_process() -> i32 {
         eprintln!("tgw-openworker：{e:#}");
         return EXIT_PROTOCOL;
     }
-    let mut engine = match crate::engine::open(&hs.start).await {
+    // 应用工具的通道与关联门（契约第 10 节）：回调与协议循环共用本方向的发送端。
+    let tools = crate::tools::ToolHost::new(wire.sink_handle());
+    let mut engine = match crate::engine::open(&hs.start, tools.clone()).await {
         Ok(e) => e,
         Err(e) => {
             eprintln!("tgw-openworker：引擎启动失败：{e:#}");
@@ -455,5 +475,5 @@ async fn run_process() -> i32 {
             return EXIT_FAILED;
         }
     };
-    crate::drive::drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut host).await
+    crate::drive::drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut host, &tools).await
 }

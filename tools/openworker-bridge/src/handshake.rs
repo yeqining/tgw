@@ -102,7 +102,7 @@ mod tests {
         let ready = hs.ready_body();
         assert_eq!(ready["protocol"], 1);
         assert_eq!(ready["engineVersion"], crate::engine_version());
-        assert_eq!(ready["capabilities"], json!(["application_callbacks"]));
+        assert_eq!(ready["capabilities"], json!(["application_callbacks", "application_tools"]));
     }
 
     #[test]

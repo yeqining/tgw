@@ -6,8 +6,9 @@
 //!     `start` 帧里。Key 只留在内存（`Credentials::secure(..).memory_only()`），不进帧、不落盘。
 //!   - 模型请求全部经 TGW：`ModelProvider::chat_completions` 指向 start.baseUrl，每次请求带
 //!     `X-TGW-Task-Run` 头（运行编号），网关据此把调用归到这次执行。引擎自己 `no_proxy` 且禁止重定向。
-//!   - T505 阶段不注册任何应用工具（契约第 8.4 节）：宿主与 runner 之间没有工具回调，
-//!     `tool.request` 不会产生。计划的更新与提问仍会产生中断。
+//!   - T506 起注册五个应用工具 `project.*`（契约第 10 节）：每个调用先在引擎里挂起等 TGW 的决定，
+//!     决定交给引擎之后引擎发 `tool_started` 并调用回调，回调经关联门向 TGW 发 `tool.request`。
+//!     计划的更新与提问仍会产生中断。
 //!
 //! 事件与结论的取得方式（SDK 事实，`harness-sdk/src/agents/session.rs`）：
 //!
@@ -36,6 +37,7 @@ use serde_json::Value;
 use crate::run::{
     Checkpoint, Diagnostic, Engine, Event, FromEngine, Interrupt, Mode, Outcome, SessionRef as WireSession, Start,
 };
+use crate::tools::{self, ToolHost};
 
 /// 环境变量（契约第 8.6 节）。
 pub const ENV_STATE: &str = "TGW_OPENWORKER_STATE";
@@ -47,7 +49,10 @@ pub const ENV_RUN_ID: &str = "TGW_OPENWORKER_RUN_ID";
 const RUN_HEADER: &str = "X-TGW-Task-Run";
 
 /// agent 的标识。会话引用里带它，续接时必须一致。
-pub const AGENT_ID: &str = "worker";
+///
+/// T506 改了标识（`worker` → `worker-tools`）：给已有的 agent 加应用工具与旧会话的 scope 冲突
+/// （契约第 10.1 节）。旧状态目录里的会话属于旧 agent，无法续接。
+pub const AGENT_ID: &str = "worker-tools";
 /// provider 的名字。会话保存 provider 的 `(api, base_url)`，续接时地址不同即被引擎拒绝（FR-512）。
 const PROVIDER: &str = "tgw";
 
@@ -86,6 +91,8 @@ pub struct SdkEngine {
     messages: Option<tokio::sync::mpsc::Receiver<FromEngine>>,
     /// 泵与引擎共享的检查点与待办：结论到达时泵写，`checkpoint()` / `respond()` 读。
     shared: Arc<Mutex<Shared>>,
+    /// 应用工具的通道与关联门（契约第 10 节）：泵登记 `tool_started`，回调从这里发 `tool.request`。
+    tools: Arc<ToolHost>,
     /// 已经答复过的 SDK 交互号（同一待办重复答复由 TGW 的判重挡住，这里防重复调用）。
     answered: std::collections::BTreeSet<String>,
 }
@@ -113,8 +120,9 @@ impl Shared {
     }
 }
 
-/// 按 start 帧建引擎：起 Harness、建 agent。环境变量此时读入，Key 只留在内存。
-pub async fn open(start: &Start) -> anyhow::Result<SdkEngine> {
+/// 按 start 帧建引擎：起 Harness、注册应用工具、建 agent。环境变量此时读入，Key 只留在内存。
+/// `tools` 由调用方按本进程的发送端建好（`ToolHost::new`），引擎与事件泵共用它。
+pub async fn open(start: &Start, tools: Arc<ToolHost>) -> anyhow::Result<SdkEngine> {
     let state_dir = PathBuf::from(env(ENV_STATE)?);
     let workspace = PathBuf::from(env(ENV_WORKSPACE)?);
     let key = env(ENV_KEY)?;
@@ -145,13 +153,16 @@ pub async fn open(start: &Start) -> anyhow::Result<SdkEngine> {
         .model_provider(provider)
         .start()
         .await?;
-    // 单 agent：开计划，关自动记忆、定时任务、团队与未注册工具；每个工具调用都要决定
-    //（T505 没有应用工具，这里只会有引擎自带的会话工具）。
+    // 应用工具必须先注册、再创建 agent（agent 定义在创建时就解析工具名）。
+    harness.register_tools(tools::NAMESPACE, tools::registry(tools.clone())).await?;
+    // 单 agent：开计划，关自动记忆、定时任务、团队与未注册工具；每个工具调用都要决定。
+    let names: Vec<String> = tools::NAMES.iter().map(|n| tools::qualified(n)).collect();
     let handle = harness
         .create_agent(
             Agent::new(AGENT_ID)
                 .instructions(INSTRUCTIONS)
                 .default_model(Model::new(PROVIDER, &start.model))
+                .tools(names)
                 .approvals(Approvals::Always)
                 .planning(true)
                 .memory(false)
@@ -166,6 +177,7 @@ pub async fn open(start: &Start) -> anyhow::Result<SdkEngine> {
         session_id: String::new(),
         messages: None,
         shared: Arc::new(Mutex::new(Shared::default())),
+        tools,
         answered: std::collections::BTreeSet::new(),
     })
 }
@@ -234,7 +246,13 @@ impl Engine for SdkEngine {
         Ok(())
     }
 
-    async fn respond(&mut self, sdk_interaction_id: String, action: String, answer: String) -> anyhow::Result<()> {
+    async fn respond(
+        &mut self,
+        sdk_interaction_id: String,
+        action: String,
+        answer: String,
+        authorization_id: String,
+    ) -> anyhow::Result<()> {
         let session = self.session.as_ref().ok_or_else(|| anyhow::anyhow!("会话还没打开"))?.clone();
         if !self.answered.insert(sdk_interaction_id.clone()) {
             anyhow::bail!("待办 {sdk_interaction_id} 已经答复过");
@@ -250,6 +268,10 @@ impl Engine for SdkEngine {
             let all = shared.interruptions.iter().all(|i| self.answered.contains(&i.id));
             (i, all)
         };
+        // 决定交给引擎之前登记（契约第 10.2 节第 3 步）：回调里的关联门按它核对。
+        if let InterruptionKind::Approval { tool, arguments, .. } = &i.kind {
+            self.tools.record_decided(&sdk_interaction_id, tool, arguments, &authorization_id);
+        }
         let response = match (i.kind.clone(), action.as_str()) {
             (InterruptionKind::Approval { .. }, "approve_once") => Response::Approve(ApprovalDecision::Once),
             (InterruptionKind::Approval { .. }, "deny") => Response::Deny,
@@ -268,8 +290,9 @@ impl Engine for SdkEngine {
 
     async fn shutdown(&mut self) {
         // 排空 SDK 事件并安全关闭会话存储，然后才报告终帧并退出（契约第 2 节）。
-        // 先丢掉接收端：泵在发送端失效后退出，不会永远挂着。
+        // 先丢掉接收端：泵在发送端失效后退出，不会永远挂着。还在等 tool.result 的回调随之结束。
         self.messages = None;
+        self.tools.abandon();
         if let Err(e) = self.harness.shutdown().await {
             eprintln!("tgw-openworker：关闭引擎失败：{e}");
         }
@@ -289,12 +312,14 @@ impl SdkEngine {
         let (tx, rx) = tokio::sync::mpsc::channel::<FromEngine>(64);
         self.messages = Some(rx);
         let shared = self.shared.clone();
+        let tools = self.tools.clone();
         tokio::spawn(async move {
             let result = match source {
                 Source::Sent { run, mut events } => {
                     while let Some(item) = events.next().await {
                         match item {
                             Ok(ev) => {
+                                record_tool_started(&tools, &ev);
                                 if let Some(mapped) = map_event(ev) {
                                     if tx.send(FromEngine::Event(mapped)).await.is_err() {
                                         return;
@@ -311,6 +336,7 @@ impl SdkEngine {
                 }
                 Source::Streamed(mut stream) => {
                     while let Some(ev) = stream.next().await {
+                        record_tool_started(&tools, &ev);
                         if let Some(mapped) = map_event(ev) {
                             if tx.send(FromEngine::Event(mapped)).await.is_err() {
                                 return;
@@ -327,6 +353,31 @@ impl SdkEngine {
             let outcome = result.as_ref().map(project_outcome).map_err(|e| anyhow::anyhow!("{e}"));
             let _ = tx.send(FromEngine::Outcome(outcome)).await;
         });
+    }
+}
+
+/// record_tool_started 把 `tool_started` 事件里的调用键与交互号登记进关联门（契约第 10.2 节第 4 步）。
+/// 交互号与日志里的参数来自补丁 0003 加的两个字段；映射必须先于回调知道，所以放在映射进度之前。
+fn record_tool_started(tools: &ToolHost, ev: &RunEvent) {
+    if let RunEvent::ToolStarted {
+        session_id,
+        turn_id,
+        call_id,
+        interaction_id,
+        model_alias,
+        tool,
+        journal_arguments,
+        ..
+    } = ev
+    {
+        tools.record_started(
+            session_id,
+            turn_id.as_deref(),
+            call_id,
+            interaction_id.as_deref(),
+            model_alias.as_deref().unwrap_or(tool.as_str()),
+            journal_arguments.as_ref(),
+        );
     }
 }
 

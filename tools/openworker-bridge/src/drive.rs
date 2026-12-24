@@ -4,14 +4,17 @@
 //!   continue: 等 input → 开始工作（新提交号，沿用原会话）
 //!   resume:   直接恢复原回合（TGW 不发 input）
 //!
-//! 工作期间同时等两件事：引擎的事件（发 progress）与 TGW 的帧（cancel / ack / decision）。
+//! 工作期间同时等两件事：引擎的事件（发 progress）与 TGW 的帧（cancel / ack / decision / tool.result）。
+//! 应用工具的回调在 SDK 自己的任务里跑（`tools`）：这里只把 `tool.result` 转交给它，并在把
+//! `approve_once / deny` 交给引擎之前把决定登记进关联门（契约第 10 节）。
 //! 等引擎的间隙不停发 `progress{wait}`，让 TGW 暂停 30 秒的握手计时（契约第 8.2 节）。
 //! 结论出来后先 `shutdown`（排空 SDK 事件、关闭会话存储），再发恰好一个终帧并返回退出码。
 
 use serde_json::json;
 
 use crate::gate::{self, GateHost};
-use crate::proto::{Frame, ACK, CANCEL, DECISION, END, INPUT, MODEL_PERMIT, MODEL_RESERVE, SESSION};
+use crate::proto::{Frame, ACK, CANCEL, DECISION, END, INPUT, MODEL_PERMIT, MODEL_RESERVE, SESSION, TOOL_RESULT};
+use crate::tools::{self, ToolHost};
 use crate::run::{
     end_for_cancel, end_frame, Checkpoint, Engine, Event, Exit, Inbox, Mode, Outcome, Start, Wire, EXIT_FAILED,
     EXIT_OK, EXIT_PROTOCOL, ST_COMPLETED, ST_FAILED, ST_INTERRUPTED, ST_LIMITED,
@@ -27,7 +30,14 @@ pub async fn drive<E: Engine>(
     wire: &mut Wire,
     engine: &mut E,
     host: &mut GateHost,
+    tools: &ToolHost,
 ) -> i32 {
+    // start.tools 必须与本进程注册的应用工具完全一致（契约第 10.1 节）：TGW 以为的可用工具与
+    // 引擎实际给模型的不一致时，任何一方都不知道工具名会不会被执行。按协议错误停止、不发终帧。
+    if !tools::tools_match(&start.tools) {
+        eprintln!("tgw-openworker：start.tools 与本进程注册的应用工具不一致：{:?}（应为 {:?}）", start.tools, tools::aliases());
+        return broken(engine, Exit("start.tools 与注册的应用工具不一致".into())).await;
+    }
     let session = match engine.open_session(start).await {
         Ok(s) => s,
         Err(e) => {
@@ -75,7 +85,7 @@ pub async fn drive<E: Engine>(
         engine.shutdown().await;
         return EXIT_FAILED;
     }
-    run_loop(start, inbox, wire, engine, host).await
+    run_loop(start, inbox, wire, engine, host, tools).await
 }
 
 /// 结果：还有没有下一轮。
@@ -143,7 +153,14 @@ async fn broken<E: Engine>(engine: &mut E, exit: Exit) -> i32 {
 ///
 /// 两边放在同一个 `select!` 里：等模型、等工具、等结论的任何时候都能收到 cancel（契约第 8.2 节）。
 /// 引擎给中断时转去处理待办（`handle_interrupted`）；全部待办都有决定后引擎续跑，回到这里再等。
-async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, engine: &mut E, host: &mut GateHost) -> i32 {
+async fn run_loop<E: Engine>(
+    start: &Start,
+    inbox: &mut Inbox,
+    wire: &mut Wire,
+    engine: &mut E,
+    host: &mut GateHost,
+    tools: &ToolHost,
+) -> i32 {
     let mut cancelled_by: Option<String> = None;
     loop {
         // 等引擎的时候暂停 TGW 的握手计时（契约第 8.2 节）：先发一条 wait；之后每来一条非 wait 的进度
@@ -152,7 +169,7 @@ async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, 
         if let Err(exit) = wire.progress(&Event::Wait) {
             return broken(engine, exit).await;
         }
-        let outcome = match wait_outcome(inbox, wire, engine, host, &start.submission_id, &mut cancelled_by).await {
+        let outcome = match wait_outcome(inbox, wire, engine, host, tools, &start.submission_id, &mut cancelled_by).await {
             Ok(outcome) => outcome,
             Err(code) => return code,
         };
@@ -201,7 +218,7 @@ async fn run_loop<E: Engine>(start: &Start, inbox: &mut Inbox, wire: &mut Wire, 
                 return cancel_exit(&reason);
             }
             Outcome::Interrupted(inters) => {
-                if let Some(code) = handle_interrupted(inbox, wire, engine, &inters, &mut cancelled_by).await {
+                if let Some(code) = handle_interrupted(inbox, wire, engine, &inters, &mut cancelled_by, tools).await {
                     return code;
                 }
                 // 全部待办都有决定，引擎已续跑：回到循环开头再等
@@ -218,6 +235,7 @@ async fn wait_outcome<E: Engine>(
     wire: &mut Wire,
     engine: &mut E,
     host: &mut GateHost,
+    tools: &ToolHost,
     submission_id: &str,
     cancelled_by: &mut Option<String>,
 ) -> Result<anyhow::Result<Outcome>, i32> {
@@ -279,6 +297,11 @@ async fn wait_outcome<E: Engine>(
                     // 不是协议错误（契约 9.3：应答帧不合法归「许可不确定」）。
                     host.resolve(&frame.body);
                 }
+                TOOL_RESULT => {
+                    // 应用工具的结果交给等它的回调；不属于任何等待中请求的（重复、迟到）丢弃，
+                    // 不是协议错误（契约第 10.2 节第 8 步）。
+                    tools.resolve(&frame.body);
+                }
                 other => {
                     return Err(broken(engine, Exit(format!("运行中收到 {other} 帧"))).await);
                 }
@@ -295,6 +318,7 @@ async fn handle_interrupted<E: Engine>(
     engine: &mut E,
     inters: &[crate::run::Interrupt],
     cancelled_by: &mut Option<String>,
+    tools: &ToolHost,
 ) -> Option<i32> {
     if inters.is_empty() {
         let cp = engine.checkpoint();
@@ -341,6 +365,7 @@ async fn handle_interrupted<E: Engine>(
                 let reply_to = body["replyTo"].as_u64();
                 let action = body["action"].as_str().unwrap_or_default().to_owned();
                 let answer = body["answer"].as_str().unwrap_or_default().to_owned();
+                let authorization_id = body["authorizationId"].as_str().unwrap_or_default().to_owned();
                 let Some((_, _, sent_seq)) = ids.iter().find(|(r, s, _)| r == &request_id && s == &sdk_id) else {
                     return Some(broken(engine, Exit(format!("decision 对应不上任何 interaction：{request_id}/{sdk_id}"))).await);
                 };
@@ -365,7 +390,14 @@ async fn handle_interrupted<E: Engine>(
                         return Some(EXIT_OK);
                     }
                     "approve_once" | "deny" | "answer" => {
-                        if let Err(e) = engine.respond(sdk_id.clone(), action.clone(), answer).await {
+                        // 应用工具的 approve_once 必须带 authorizationId（回调按它向 TGW 引用这次授权，
+                        // 契约第 10.5 节）。缺了就不交付：没有可引用的一次授权，回调的关联门必然拒绝，
+                        // 不如在这里停下。引擎自带工具（计划审批等）的批准不带授权号。
+                        let app_tool = inters.iter().find(|i| i.id == sdk_id).is_some_and(|i| tools::aliases().contains(&i.tool));
+                        if action == "approve_once" && app_tool && authorization_id.is_empty() {
+                            return Some(broken(engine, Exit(format!("应用工具的 approve_once 没有带 authorizationId：{request_id}/{sdk_id}"))).await);
+                        }
+                        if let Err(e) = engine.respond(sdk_id.clone(), action.clone(), answer, authorization_id).await {
                             eprintln!("tgw-openworker：回复待办失败：{e:#}");
                             let cp = engine.checkpoint();
                             engine.shutdown().await;
@@ -391,6 +423,10 @@ async fn handle_interrupted<E: Engine>(
                         return Some(broken(engine, Exit(format!("未知的 decision.action：{other}"))).await);
                     }
                 }
+            }
+            TOOL_RESULT => {
+                // 批量待办里前一条已批准并开始执行时，它的结果会在这时到达：转交给回调。
+                tools.resolve(&frame.body);
             }
             other => {
                 return Some(broken(engine, Exit(format!("等 decision 时收到 {other} 帧"))).await);

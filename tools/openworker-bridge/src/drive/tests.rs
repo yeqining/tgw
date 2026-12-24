@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::proto::{Sender, START};
+use crate::proto::{Sender, START, TOOL_REQUEST, TOOL_RESULT};
 use crate::run::{Checkpoint, Event, FromEngine, Interrupt, Outcome, SessionRef, Start};
 
 // ---- 测试用的写端：把发出的帧记在内存里 ----
@@ -62,10 +62,10 @@ fn tgw_frame(sender: &mut Sender, kind: &str, body: Value) -> Vec<u8> {
     line
 }
 
-fn start_body(mode: &str, session_id: &str, cursor: i64) -> Value {
+fn start_body(mode: &str, session_id: &str, cursor: i64, tools: &[String]) -> Value {
     json!({
         "taskId": "7", "round": 1, "submissionId": "sub-1", "mode": mode, "sessionId": session_id,
-        "cursor": cursor, "model": "m", "baseUrl": "http://127.0.0.1:1/v1", "tools": [],
+        "cursor": cursor, "model": "m", "baseUrl": "http://127.0.0.1:1/v1", "tools": tools,
         "budget": {"model": 32, "tool": 64, "debug": 3}
     })
 }
@@ -81,6 +81,7 @@ fn start_of(mode: crate::run::Mode, session_id: &str, cursor: i64) -> Start {
         cursor,
         model: "m".into(),
         base_url: "http://127.0.0.1:1/v1".into(),
+        tools: crate::tools::aliases(),
     }
 }
 
@@ -97,6 +98,8 @@ struct FakeEngine {
     session_open: bool,
     cancelled: Vec<String>,
     responded: Vec<(String, String, String)>,
+    /// 每条决定随带的 authorizationId（应用工具的 approve_once 带它，其余为空）。
+    authorizations: Vec<(String, String)>,
     shutdowns: u32,
     cp: Checkpoint,
     cancel_signal: Option<std::sync::Arc<tokio::sync::Notify>>,
@@ -113,8 +116,6 @@ struct Hold {
 }
 
 impl Hold {
-    /// 只有带特性的用例需要「先答复许可、后出结论」的时序。
-    #[cfg(feature = "tgw-request-gate")]
     fn release(&self) {
         self.open.store(true, std::sync::atomic::Ordering::SeqCst);
         self.signal.notify_one();
@@ -136,7 +137,6 @@ impl FakeEngine {
         self
     }
     /// 结论要等调用方拿到的那把闸门放行（`Hold::release`）。
-    #[cfg(feature = "tgw-request-gate")]
     fn holding_outcome(mut self) -> (Self, std::sync::Arc<Hold>) {
         let hold = std::sync::Arc::new(Hold::default());
         self.hold = Some(hold.clone());
@@ -190,7 +190,8 @@ impl Engine for FakeEngine {
         }
         Ok(())
     }
-    async fn respond(&mut self, id: String, action: String, answer: String) -> anyhow::Result<()> {
+    async fn respond(&mut self, id: String, action: String, answer: String, authorization_id: String) -> anyhow::Result<()> {
+        self.authorizations.push((id.clone(), authorization_id));
         self.responded.push((id, action, answer));
         // 全部待办答复后引擎续跑，直到新的结论
         if let Some(next) = self.outcome_after_respond.take() {
@@ -211,7 +212,7 @@ async fn run_case(start: &Start, script: Vec<(String, Value)>, mut engine: FakeE
     // TGW → 宿主的管道：start 由握手消费，其余的帧留给 drive。脚本全部写好再跑（数据量小，不会满）。
     let mut sender = Sender::new("run-1", 1);
     let mut input_bytes: Vec<u8> = Vec::new();
-    input_bytes.extend(tgw_frame(&mut sender, START, start_body(mode_name(start.mode), &start.session_id, start.cursor)));
+    input_bytes.extend(tgw_frame(&mut sender, START, start_body(mode_name(start.mode), &start.session_id, start.cursor, &start.tools)));
     for (kind, body) in script {
         input_bytes.extend(tgw_frame(&mut sender, &kind, body));
     }
@@ -222,11 +223,12 @@ async fn run_case(start: &Start, script: Vec<(String, Value)>, mut engine: FakeE
     let rec = Recorder::default();
     let sink = MemSink { sender: hs.sender, rec: rec.clone() };
     let mut wire = Wire::new(&hs.run_id, hs.start.generation, hs.tracker, Box::new(sink));
+    let tools = crate::tools::ToolHost::new(wire.sink_handle());
     // 10 秒兜底：协议循环卡住时测试失败而不是挂死
     // 这些测试里没有引擎会向发送前闸门提问：协议循环拿到的是只有协议一侧的端点。
     let code = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut crate::gate::host_only()),
+        drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut crate::gate::host_only(), &tools),
     )
     .await
     .expect("drive 超时");
@@ -320,14 +322,16 @@ where
     F: Fn(&str, &Value, u32, &Feed, &mut Sender) + Send + 'static,
 {
     // 这些用例里没有引擎会向发送前闸门提问：协议循环拿到只有协议一侧的端点。
-    run_reactive_with_host(start, engine, crate::gate::host_only(), on_frame).await
+    run_reactive_with_host(start, engine, crate::gate::host_only(), None, on_frame).await
 }
 
 /// 同 `run_reactive`，但发送前闸门的协议一侧由调用方给（带特性的用例里它连着引擎一侧的询问器）。
+/// `with_tools` 在应用工具的通道建好之后被调用一次（`None` 表示用例不需要）：用它模拟 SDK 的回调任务。
 async fn run_reactive_with_host<F>(
     start: &Start,
     mut engine: FakeEngine,
     host: crate::gate::GateHost,
+    with_tools: Option<&dyn Fn(std::sync::Arc<crate::tools::ToolHost>)>,
     on_frame: F,
 ) -> (i32, Recorder, FakeEngine)
 where
@@ -361,7 +365,7 @@ where
     // TGW → 宿主方向：start 是第 1 帧（握手消费），之后的帧由回调在看到宿主的帧之后发出。
     let feed = Feed::default();
     let mut tgw = Sender::new("run-1", 1);
-    feed.push(&mut tgw, START, start_body(mode_name(start.mode), &start.session_id, start.cursor));
+    feed.push(&mut tgw, START, start_body(mode_name(start.mode), &start.session_id, start.cursor, &start.tools));
     let mut inbox = crate::run::spawn_reader(feed.clone());
     let hs = crate::handshake::handshake(&mut inbox).await.expect("握手应成功");
     // 握手给出的发送端已记下 start（第 1 帧），所以 TGW 方向的序号从 2 接着递增。
@@ -375,10 +379,14 @@ where
     };
     let mut wire = Wire::new(&hs.run_id, hs.start.generation, hs.tracker, Box::new(sink));
     let mut host = host;
+    let tools = crate::tools::ToolHost::new(wire.sink_handle());
+    if let Some(with) = with_tools {
+        with(tools.clone());
+    }
     // 10 秒兜底：协议循环卡住时测试失败而不是挂死
     let code = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut host),
+        drive(&hs.start, &mut inbox, &mut wire, &mut engine, &mut host, &tools),
     )
     .await
     .expect("drive 超时");
@@ -713,7 +721,7 @@ where
         // 回调是 Fn（每来一帧调用一次），而应答只应发生一次：装进 Mutex<Option>，取出来用；
         // 第二次就是测试失败。用 Mutex 是因为 Fn 闭包里拿不到可变借用。
         let reply = std::sync::Mutex::new(Some(reply));
-        let (code, rec, _) = run_reactive_with_host(&start, engine, host, move |kind, body, seq, feed, tgw| {
+        let (code, rec, _) = run_reactive_with_host(&start, engine, host, None, move |kind, body, seq, feed, tgw| {
             match kind {
                 crate::proto::SESSION => {
                     // 新建顺序（契约第 2 节）：session → ack → input
@@ -778,4 +786,168 @@ fn a_permit_for_another_operation_is_uncertain() {
     });
     assert_eq!(code, EXIT_OK);
     assert!(matches!(&got, Err(crate::gate::Refusal::Uncertain { .. })), "{got:?}");
+}
+
+// ---- 应用工具（契约第 10 节）----
+
+/// 一条应用工具的审批中断。
+fn approval(id: &str, tool: &str, args: Value) -> Interrupt {
+    Interrupt {
+        id: id.into(),
+        session_id: "sess-1".into(),
+        kind: "approval",
+        tool: tool.into(),
+        args,
+        question: String::new(),
+        options: vec![],
+        code: String::new(),
+    }
+}
+
+/// 契约第 10.1 节：`start.tools` 必须与本进程注册的应用工具完全一致。TGW 以为的可用工具与引擎
+/// 实际给模型的不一致时，任何一方都不知道一个工具名会不会被执行：按协议错误停止，不发终帧。
+#[test]
+fn start_tools_must_match_the_registered_tools() {
+    let mut start = start_of(Mode::New, "", 0);
+    start.tools = Vec::new();
+    let engine = FakeEngine::with_outcome(Outcome::Completed);
+    let (code, rec, engine) = block(run_case(&start, vec![], engine));
+    assert_eq!(code, EXIT_PROTOCOL, "工具清单不一致是协议错误（退出码 4）");
+    assert!(rec.kinds().iter().all(|k| k != "end"), "协议错误时不发终帧：{:?}", rec.kinds());
+    assert!(!engine.session_open, "在打开会话之前就停下");
+    assert_eq!(engine.shutdowns, 1, "出错也要关闭引擎");
+}
+
+/// 应用工具的 `approve_once` 必须带 `authorizationId`（回调按它向 TGW 引用这次授权）。缺了就不交付。
+#[test]
+fn an_app_tool_approval_without_authorization_is_not_delivered() {
+    let start = start_of(Mode::New, "", 0);
+    let ix = approval("i-1", "project__create", json!({"path": "a.txt", "content": "x"}));
+    let engine = FakeEngine::with_outcome(Outcome::Interrupted(vec![ix]));
+    let (code, rec, engine) = block(run_reactive(&start, engine, |kind, _body, seq, feed, tgw| {
+        match kind {
+            crate::proto::SESSION => {
+                feed.push(tgw, ACK, json!({"through": seq}));
+                feed.push(tgw, INPUT, json!({"submissionId": "sub-1", "text": "做"}));
+            }
+            "interaction" => {
+                feed.push(tgw, DECISION, json!({
+                    "replyTo": seq, "requestId": "ix-1", "sdkInteractionId": "i-1", "action": "approve_once"
+                }));
+            }
+            _ => {}
+        }
+    }));
+    assert_eq!(code, EXIT_PROTOCOL, "缺授权号的批准不交付给引擎");
+    assert!(engine.responded.is_empty(), "决定不应交给引擎：{:?}", engine.responded);
+    assert!(rec.kinds().iter().all(|k| k != "end"), "协议错误时不发终帧：{:?}", rec.kinds());
+}
+
+/// 带授权号的批准原样交给引擎：回调的关联门之后按这个授权号发 `tool.request`。
+#[test]
+fn an_app_tool_approval_carries_its_authorization_to_the_engine() {
+    let start = start_of(Mode::New, "", 0);
+    let ix = approval("i-1", "project__create", json!({"path": "a.txt", "content": "x"}));
+    let mut engine = FakeEngine::with_outcome(Outcome::Interrupted(vec![ix]));
+    engine.outcome_after_respond = Some(Outcome::Completed);
+    let (code, rec, engine) = block(run_reactive(&start, engine, |kind, _body, seq, feed, tgw| {
+        match kind {
+            crate::proto::SESSION => {
+                feed.push(tgw, ACK, json!({"through": seq}));
+                feed.push(tgw, INPUT, json!({"submissionId": "sub-1", "text": "做"}));
+            }
+            "interaction" => {
+                feed.push(tgw, DECISION, json!({
+                    "replyTo": seq, "requestId": "ix-1", "sdkInteractionId": "i-1", "action": "approve_once",
+                    "authorizationId": "auth-7-1"
+                }));
+            }
+            _ => {}
+        }
+    }));
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(engine.responded, vec![("i-1".into(), "approve_once".into(), String::new())]);
+    assert_eq!(engine.authorizations, vec![("i-1".into(), "auth-7-1".into())]);
+    assert_eq!(rec.body("end")["status"], "completed", "答复后引擎续跑并完成");
+}
+
+/// 回调任务发出 `tool.request` 之后，协议循环在「运行中」把 TGW 的 `tool.result` 转交回回调。
+/// 引擎的结论等回调拿到结果才给出：转交必须发生在运行期间。
+#[test]
+fn tool_result_reaches_the_callback_waiting_for_it() {
+    use crate::tools::host::CallKey;
+    let start = start_of(Mode::New, "", 0);
+    let (engine, hold) = FakeEngine::with_outcome(Outcome::Completed).holding_outcome();
+    let got: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+    let spawn = |tools: Arc<crate::tools::ToolHost>| {
+        let got = got.clone();
+        let hold = hold.clone();
+        tokio::spawn(async move {
+            let args = json!({"path": "docs/a.txt", "offset": 0});
+            tools.record_decided("i-1", "project__read", &args, "auth-7-1");
+            tools.record_started("sess-1", Some("turn-1"), "call-1", Some("i-1"), "project__read", Some(&args));
+            let key = CallKey {
+                session: "sess-1".into(),
+                turn: "turn-1".into(),
+                call: "call-1".into(),
+                tool: "project__read".into(),
+            };
+            let outcome = tools.invoke(args, key).await;
+            *got.lock().unwrap() = Some(outcome.map(|_| ()).map_err(|e| format!("{e:#}")));
+            hold.release();
+        });
+    };
+    let (code, rec, _engine) = block(run_reactive_with_host(
+        &start,
+        engine,
+        crate::gate::host_only(),
+        Some(&spawn),
+        |kind, body, seq, feed, tgw| {
+            match kind {
+                crate::proto::SESSION => {
+                    feed.push(tgw, ACK, json!({"through": seq}));
+                    feed.push(tgw, INPUT, json!({"submissionId": "sub-1", "text": "做"}));
+                }
+                TOOL_REQUEST => {
+                    feed.push(tgw, TOOL_RESULT, json!({
+                        "replyTo": seq, "requestId": body["requestId"], "callId": body["callId"],
+                        "turnId": body["turnId"],
+                        "result": {"ok": true, "code": "ok", "summary": "已读取", "data": {"content": "你好"}}
+                    }));
+                }
+                _ => {}
+            }
+        },
+    ));
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(*got.lock().unwrap(), Some(Ok(())), "回调应拿到 TGW 的结果");
+    let request = rec.body(TOOL_REQUEST);
+    assert_eq!(request["requestId"], "tool-1");
+    assert_eq!(request["sessionId"], "sess-1");
+    assert_eq!(request["turnId"], "turn-1");
+    assert_eq!(request["callId"], "call-1");
+    assert_eq!(request["sdkInteractionId"], "i-1");
+    assert_eq!(request["authorizationId"], "auth-7-1");
+    assert_eq!(request["tool"], "project__read");
+    let kinds = rec.kinds();
+    let at = kinds.iter().position(|k| k == TOOL_REQUEST).expect("应发出 tool.request");
+    assert_eq!(kinds[at - 1], "progress", "请求之前先发 progress{{wait}}");
+    assert_eq!(rec.body("end")["status"], "completed");
+}
+
+/// 运行中收到一条没有等待中回调的 `tool.result`（重复、迟到）：丢弃，不影响回合（契约第 10.2 节第 8 步）。
+#[test]
+fn a_tool_result_nobody_asked_for_is_dropped_and_the_turn_goes_on() {
+    let start = start_of(Mode::New, "", 0);
+    let engine = FakeEngine::with_outcome(Outcome::Completed).events(vec![Event::Text("ok".into())]);
+    let (code, rec, _) = block(run_case(&start, vec![
+        (ACK.to_owned(), json!({"through": 2})),
+        (INPUT.to_owned(), json!({"submissionId": "sub-1", "text": "做这件事"})),
+        (TOOL_RESULT.to_owned(), json!({
+            "replyTo": 2, "requestId": "tool-9", "callId": "call-9", "turnId": "turn-1",
+            "result": {"ok": true, "code": "ok", "summary": "迟到"}
+        })),
+    ], engine));
+    assert_eq!(code, EXIT_OK, "没有人等这条结果：不是协议错误");
+    assert_eq!(rec.body("end")["status"], "completed");
 }

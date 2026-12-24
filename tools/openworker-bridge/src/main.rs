@@ -27,12 +27,13 @@ mod gate;
 mod handshake;
 mod proto;
 mod run;
+mod tools;
 
 /// 受管进程协议的版本（契约第 2 节的 v1）。
 const PROTOCOL: u32 = 1;
 
 /// 宿主报告的能力。清单里的 capabilities 必须与这一份相同。
-const CAPABILITIES: &[&str] = &["application_callbacks"];
+const CAPABILITIES: &[&str] = &["application_callbacks", tools::CAPABILITY];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -190,7 +191,7 @@ mod tests {
     #[test]
     fn protocol_and_capabilities_match_the_contract() {
         assert_eq!(PROTOCOL, 1, "契约第 2 节的 v1");
-        assert_eq!(CAPABILITIES, ["application_callbacks"]);
+        assert_eq!(CAPABILITIES, ["application_callbacks", "application_tools"]);
     }
 
     #[test]
