@@ -22,7 +22,7 @@
 | `GET /api/projects/{id}/specs/{specId}` | 规范详情，包含实时读取的 `files`（`spec.md`、`plan.md`、`tasks.md` 路径与正文预览）及关联生成任务状态 |
 | `POST /api/projects/{id}/specs/{specId}/revise` | 修订规范 `{ "feedback": "...", "agentId": ... }` → 续接原会话递交 `spec_revise` 任务（202），状态切为 `revising` |
 | `POST /api/projects/{id}/specs/{specId}/confirm` | 确认规范：校验 `spec.md` 存在，将状态置为 `confirmed` 并记录确认时间与文件 mtime 指纹（200） |
-| `POST /api/projects/{id}/specs/{specId}/generate-queue` | 仅 `confirmed` 状态允许（否则 409 `spec_not_confirmed`）；按 `tasks.md` 阶段拆解（或 `spec.md` 兜底）生成草稿队列写入 `task_drafts`（201 返回草稿列表） |
+| `POST /api/projects/{id}/specs/{specId}/generate-queue` | 仅 `confirmed` 状态允许（否则 409 `spec_not_confirmed`）；按 `tasks.md` 正文的未勾选列表项拆解，无分段仍逐条保留，跳过代码、引用与注释示例（无可拆条目用 `spec.md` 兜底）生成草稿队列写入 `task_drafts`（201 返回草稿列表） |
 
 ## 3. 草稿任务队列接口（`/api/projects/{id}/drafts`）
 
