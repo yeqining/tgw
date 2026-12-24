@@ -17,6 +17,11 @@
    "file": "patches/0002-tgw-request-gate.patch",
    "sha256": "184a530afddae6b92f5b02842a310acef66b13b240dc0ef7da14ccc28c384773",
    "purpose": "TGW 构建专用特性 tgw-request-gate：每一次模型请求发出之前先经过发送前闸门，由宿主向 TGW 预算（FR-518、FR-504；契约第 9 节）"
+  },
+  {
+   "file": "patches/0003-tgw-tool-start-id.patch",
+   "sha256": "fc181304475cb0acf39809a02736377862983ebf5240c71881c567d5ffe9c60c",
+   "purpose": "TGW 构建专用：RunEvent::ToolStarted 带上批准这次调用的 SDK 交互号与日志里的参数（契约第 10 节的关联门）"
   }
  ],
  "files": {
@@ -1149,6 +1154,7 @@
   "harness-sdk/Cargo.toml": "756e110b8499b7f00c2196964561791a758762605fe7cd979dbc80a173e3e784",
   "runtime/src/runtime.rs": "252732f0fa5c28d57d393a23f760c608d57b815165ebff75ad3fcd8976f1f3c5",
   "runtime/src/model.rs": "6b9d777a0e9a7caca0d0273aaed135fc293d5749ddfaf73dd7e77dadec1d7dae",
-  "runtime/src/runtime_tgw_gate_tests.rs": "87e109fb0d5e74d48d6f858f2445943d970267c153e2d044c0c8f7102c5aaac7"
+  "runtime/src/runtime_tgw_gate_tests.rs": "87e109fb0d5e74d48d6f858f2445943d970267c153e2d044c0c8f7102c5aaac7",
+  "harness-sdk/src/agents/session.rs": "668e3833f73da592f0b2546cc5377bbe09251ee899107a14bdf49289b15758fb"
  }
 }
