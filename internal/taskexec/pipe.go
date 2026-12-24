@@ -42,7 +42,7 @@ type PipeProcess interface {
 	CloseStdin()
 	// StderrTail 返回到目前为止保留的标准错误诊断（每行至多 StderrLineMax 字节，累计不超过 StderrLimit）。
 	StderrTail() string
-	// StdoutOverflow 报告标准输出是否因为超过缓冲上限丢过内容（进程写出的不是受限的控制帧）。
+	// StdoutOverflow 报告标准输出缓冲是否触发过背压。泵会暂停读取，不丢弃内容。
 	StdoutOverflow() bool
 }
 
@@ -196,7 +196,7 @@ func (p *pipeProc) Stderr() io.Reader { return strings.NewReader("") }
 // Stdout 返回标准输出（已整读进缓冲，读到 EOF 即对端关闭且缓冲读空）。
 func (p *pipeProc) Stdout() io.Reader { return p.stdout }
 
-// StdoutOverflow 报告标准输出是否因为超过缓冲上限丢过内容。
+// StdoutOverflow 报告标准输出缓冲是否触发过背压。
 func (p *pipeProc) StdoutOverflow() bool { return p.stdout.Overflow() }
 
 func (p *pipeProc) Stdin() io.Writer { return p }

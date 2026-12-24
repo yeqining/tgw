@@ -294,9 +294,12 @@ func TestStartPipeStdoutBackpressure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer p.Terminate()
-	// 先不读：泵把缓冲填到上限后停住，子进程阻塞在写。等一会儿再核对它确实没有继续推进
-	//（缓冲存量不超过上限）。
-	time.Sleep(300 * time.Millisecond)
+	// 在观察到背压前不消费输出。并发构建时子进程启动可能超过原来的固定等待。
+	deadline := time.Now().Add(10 * time.Second)
+	for !p.StdoutOverflow() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	observed := p.StdoutOverflow()
 	// 慢慢读完：内容一字不少、按序到达
 	buf := make([]byte, 4096)
 	total := 0
@@ -323,8 +326,8 @@ func TestStartPipeStdoutBackpressure(t *testing.T) {
 	if err != nil || code != 0 {
 		t.Fatalf("退出码 %d err=%v", code, err)
 	}
-	if !p.StdoutOverflow() {
-		t.Error("应记下背压曾生效")
+	if !observed || !p.StdoutOverflow() {
+		t.Error("读取前应已触发背压，读完后仍应保留记录")
 	}
 }
 
