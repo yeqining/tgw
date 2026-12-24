@@ -706,3 +706,149 @@ T506a：`project.check`、调试双扣、失败消解与独立取证；T507：`s
 ### 11.6 留给后续任务
 
 T507：`suspend` 的解除（`approve_once / deny / answer`）、`restrict`（收紧权限后撤销尚未执行的授权）、核对与预算追加的接口、恢复投递；T508：五个强杀窗口；T509：规范任务、必交物交付核对与验收；T511：资料工具。
+
+## 12. 审批、回答、预算追加、收紧权限与核对实施细则（2026-12-24 补，T507 部分；实现以此为准）
+
+T506 的三种决定里，`suspend` 之后任务停在已暂停、进程已退出、执行位已释放。本节定死人工决定怎么进来、怎么只生效一次、重新取得执行位后怎么交给引擎，以及预算追加、收紧权限与核对。事件游标接口、`needsAction` 筛选、会话清除、看板与命令行在 T510；五个强杀窗口的实测在 T508。
+
+### 12.1 快照、决定版本与待办
+
+`GET /api/tasks/{id}` 的 `execution` 在 10.12 的 `round / policy / policyDigest / baseline` 之外，T507 起按第 5 节带：`version`、`policyVersion`、`waitReason`、`pending[]`、`artifacts[]`、`budget{limit, used, remaining, attempt, activeMs, maxRunMs}`、`lastSeq`。
+
+- `version` 是**任务级决定版本**（`worker_tasks.version`，受理时为 1）。只在策略、待办或可用动作变化时加 1：出现新的待办、待办被处理或作废、等待连接建立或解除、策略收紧、预算追加。普通进度、新的事件、新的工具回执都不加。
+- 等待期间任务没有进程；只有任务处于已暂停且绑定有等待连接时 `pending[]` 非空，`waitReason` 是第 3 节的细因（`approval / question / budget / reconcile / safety`）。
+
+| `kind` | `interactionId` | `actions` | `expectedDigest` | 其余字段 |
+| --- | --- | --- | --- | --- |
+| `approval` | `in-<任务号>-<序号>`（`worker_interactions.interaction_id`） | `approve_once`、`deny` | 待办审阅摘要（12.3） | `tool`、`path`、`diff`、`before`、`after`、`source{runId, turnId}`、`summary` |
+| `question` | 同上 | `answer` | 空 | `question`、`options[]`、`source`、`summary` |
+| `budget` | `budget` | `extend_budget` | 空 | `budget{limit, used, remaining}`、`summary` |
+| `reconcile` | `reconcile` | `reconcile` | 现场摘要（12.7） | `resolutions[]`（`keep`、`replan` 中实际可用的）、`actions[]`（待核对的动作：调用号、工具、目标、状态、写前与预期摘要、当前摘要）、`activeLowerBoundMs?`、`summary` |
+| `safety` | `safety` | `reconcile` | 安全摘要（12.7） | `code`、`summary` |
+
+- `summary` 是固定格式的脱敏说明。`diff` 是 10.8 的脱敏差异；差异不能安全展示时不带 `diff`，`actions` 里去掉 `approve_once`。
+- 已决但还没投递的待办不在 `pending[]` 里（它们不再等人）：事件里有「已批准（人工）…，待投递」。
+- `artifacts[]` 是必交物的清单：`{path, change, before, after, source, status}`——`before` 是基线（当时不存在记 `absent`），`after` 是此刻的摘要，`source` 取 `engine`（本轮有已确认的写回执）、`external`（与基线不同但没有本轮回执）或 `none`（与基线相同），`status` 取 `delivered / missing / changed`。
+- `worker_tasks.pending = 1` 标记「待我处理」：任务已暂停且有等待连接。
+
+### 12.2 决定接口与只生效一次
+
+`POST /api/tasks/{id}/execution/interactions/{interactionId}`，请求体 `{round, version, requestId, action, expectedDigest?, answer?, resolution?, remainingGoal?, acceptedActiveMs?}`。
+
+- 调度器在循环里串行处理，每条决定一个事务：
+  1. 任务存在且是受管任务，否则 404。
+  2. **先判重**：`worker_decisions` 里已有这个 `requestId`：请求摘要相同 → 返回 202 与最新快照（不再生效第二次）；摘要不同 → 409 `decision_conflict`。
+  3. `round`、`version` 与当前一致，否则 409 `version_conflict`。
+  4. `interactionId` 是此刻的待办（12.1 的表），否则 409 `pending_gone`（已处理、已作废、任务已取消都算）。
+  5. `action` 适合这类待办、参数合法，否则 422 `decision_invalid`。
+  6. 动作自己的核对（12.3 到 12.7），不符时 409 或 422。
+  7. 落库：决定、失效标志、待办计数、等待连接、任务迁移、事件、决定记录（`worker_decisions`）在同一个事务里；`version` 加 1。返回 202 与最新快照。
+- 请求摘要 = SHA-256（规范 JSON，键按字典序、无空白、UTF-8）的十六进制，输入是 `{action, answer, expectedDigest, interactionId, acceptedActiveMs, remainingGoal, resolution}`（不含 `round`、`version`、`requestId`）。`requestId` 为 1 至 128 个字符。
+- `expectedDigest` 统一写成 `sha256:` 加 64 位小写十六进制。`approval` 的待办审阅摘要的输入是 `{afterDigest, argsDigest, beforeDigest, interactionId, kind:"approval", target, tool, v:1}`。
+- 并发：同一待办的两条并发决定只有先到的一条生效；后到的一条因为 `version` 已变或待办已不是待办得到 409。重复点击（同一 `requestId`）只生效一次。旧页面带着旧 `version` 提交得到 409 `version_conflict`。
+- 普通「继续」对带等待连接的任务仍返回 409（10.12、T505 起），不能绕过待办。
+
+### 12.3 批准与拒绝
+
+**批准**（`action = approve_once`）：
+
+1. 核对摘要：`expectedDigest` 等于这条待办此刻的审阅摘要，否则 409 `digest_mismatch`。
+2. 核对目标未变：新建的目标此刻仍不存在；修改的目标此刻的摘要仍等于展示的写前摘要。变了 → 这条待办作废（`decision` 回到 `suspend`、`expire_reason = target_changed`、授权号作废，事件「目标已变化，原决定作废，重新预览」），等待连接解除、任务放回排队；宿主续接后引擎重发同一条中断，TGW 重新核权并生成新预览，再次挂起等人。本次请求返回 409 `target_changed`，`version` 加 1。
+3. 落库：`decision = approve_once`、`authorization_id = auth-<任务号>-<序号>`、`decision_at`、`delivered = 0`；事件「已批准（人工）：<工具> <目标>」。最后一项待办解决且没有别的等待原因时，等待连接解除并 `paused → queued`（同一事务，来源 `decision`）；还有别的待办时保持暂停，细因取剩余待办的主因。持久化的批准不等于工具已执行。
+4. 投递：任务重新取得执行位后以 `resume`（回合没结束）或 `continue`（回合已结束）启动。引擎重发同一条中断（同一 SDK 交互号）时，TGW 核对工具、回合与参数摘要未变，回 `decision{approve_once, authorizationId}`，记 `delivered = 1` 并把这条待办绑到这一代进程。参数变了 → 原决定作废（`expire_reason = args_changed`），按新请求重新核权。宿主这一代没有重发这条中断就结束 → 批准作废（`expire_reason = gone`，授权号作废，事件记下），之后不产生任何写入。
+5. 执行：与 T506 相同（`tool.request` 二次核对 → 预扣 → 登记意图并消费授权 → 执行 → 回执）。执行前照常核对路径、策略版本、工作根身份与停止信号；文件变了按 `conflict` 结束，不写。
+
+**拒绝**（`action = deny`）：核对摘要与目标同上（第 1、2 步；目标变了同样作废并重新预览）。落库 `decision = deny`，写一条 `worker_actions`（`status = denied`、`result_code = user_denied`、`result_summary = 使用者拒绝`），事件「已拒绝（人工）：<工具> <目标>」，排队规则同批准。投递时回 `decision{deny}`，引擎据此选择别的合规方案。
+
+- **等价请求一律硬拒绝**：同一执行轮次里，工具相同、规范目标相同（不区分大小写）、拟议效果相同（`expected_digest` 相同）的请求——不管调用号、回合或路径写法是否不同——在决定时直接硬拒绝，原因是「使用者已拒绝过等价的操作」。已拒绝的仅记未执行，不扣预算。
+- 人工决定只对这一条待办、这一轮、这一会话有效。
+
+### 12.4 回答
+
+- `action = answer`，`answer` 必须与待办的某个选项逐字一致，否则 422 `decision_invalid`。
+- 落库 `decision = answer`，答复正文加密存进 `answer_enc`；事件只写「已回答（人工）：<问题摘要>」，不写正文。
+- 投递：引擎重发同一条提问时回 `decision{answer}`，`delivered = 1` 后清除 `answer_enc`；这一代没有重发就结束 → 作废并清除。
+
+### 12.5 预算追加
+
+- 只在等待细因是 `budget` 时可用，否则 422 `decision_invalid`。请求里的 `version` 是任务级决定版本；预算版本在同一事务里读出核对（`ExtendWorkerBudgetTx`）。
+- 一份是 32 / 64 / 3（`DefaultBudgetShare`）：三项总额同时加、已用量不变、预算版本加 1。
+- 落库：决定记录（`worker_decisions`，`action = extend_budget`）、等待连接解除、`paused → queued`、事件「已追加预算」；`version` 加 1。预算停表是每一代进程自己的状态，新一代重新判定余额。额度、文件或策略核对不能用追加预算解除。
+- 同一 `requestId` 重放不重复追加。
+
+### 12.6 收紧权限
+
+`POST /api/tasks/{id}/execution/restrict`，请求体 `{round, version, requestId, execution}`；判重域与决定共用（12.2 的第 1 到 3 步），适用对象是非终态的受管任务。
+
+- **只能收紧**：`execution` 里给出的每个数组（`readRoots`、`writeRoots`、`createRoots`、`modifyRoots`、`debugCheckIds`）去重后都必须是当前策略对应数组的子集；没给出的字段保持原值；`requiredFiles` 不许改（给出就必须与冻结的相同）。越界、扩大到工作根、给出不合规的路径 → 422 `execution_invalid`，什么都不改。
+- 生效：规范化后的新策略写回绑定（`policy`、`policy_digest`，`policy_version` 加 1，策略只减不增）；`version` 加 1；事件「策略已收紧：…」。
+- **许可失效**：还没消费的一次性授权（`decision = approve_once` 且 `consumed = 0`，含还没投递的）一律作废（`expire_reason = restricted`）。已消费的动作保持回执。
+- 任务在运行时：请求停止这一代（按暂停处理，说明「策略已收紧」），在途工具按 T506 的停止规则结束，已发生的写入保留记录；任务停在已暂停，由使用者决定是否继续。队列中的任务带着新策略等待启动；已暂停的任务保持暂停。
+- **旧会话的上下文**：这一轮里已经成功读过、此刻落在新可读范围之外的路径（`worker_actions` 里 `confirmed` 的 `list / search / read` 动作），说明旧会话含已撤权的内容，禁止再发送该上下文：任务停在待核对（细因 `reconcile`），只提供 `replan`（12.7）。没有这样的读取时旧会话可续接。
+
+### 12.7 核对
+
+结果不确定时任务停在待核对（第 3 节）。`pending[]` 给出一条 `kind = reconcile` 的待办，携带现场：
+
+- 现场摘要的输入是 `{actions:[{after, before, callId, current, expected, resultCode, status, target, tool}], activeLowerBoundMs, generation, round, v:1}`；`current` 是生成快照时读到的文件摘要（缺失记 `absent`）。`actions` 是本轮里 `unknown` 的动作和按 11.4 未消解的失败，按登记顺序。`expectedDigest` 是它的 SHA-256。
+- `safety` 待办的摘要输入是 `{code, kind:"safety", v:1}`。
+
+**`reconcile` 请求**：`{action:"reconcile", expectedDigest, resolution:"keep"|"replan", acceptedActiveMs?, remainingGoal?}`；`safety` 不带 `resolution`。摘要不符 → 409 `digest_mismatch`；`expectedDigest` 不符时不改任何东西。
+
+**`keep`**（确认当前事实，续接可证实的剩余步骤）只在下列条件都成立时提供，`resolutions` 里才有它；硬提交不满足条件的 `keep` → 422：
+
+1. 上一代进程已回收，没有活着的进程；
+2. 绑定有会话且网关地址没变（变了只能 `replan`）；
+3. 工作根身份没变、冻结的策略与发行清单可用（保护机制可用）；
+4. 活动时长有未核实的下界时（快照给出 `activeLowerBoundMs`），请求回送相等的 `acceptedActiveMs`。
+
+效果：
+
+- 本轮里 `unknown` 的动作和未消解的失败记 `reconciled = keep`（使用者已核对并确认现场），之后不再拦成功；下界被确认时记为这一尝试的活动时长（事件写明）；等待连接解除、任务放回排队。
+- 续接方式：上一回合已结束（收到终帧）→ `continue`，TGW 把已核实的进度与剩余目标写进续作指令（12.8）；回合没结束 → `resume`。
+- 续接后引擎为同一个调用键再发 `tool.request` 时，按下表处理（不重新要求人工批准：那条批准就是给这一次调用的）：
+
+| 那条 `unknown` 的动作 | 文件此刻的摘要 | 处理 |
+| --- | --- | --- |
+| 写 | 等于预期写后摘要 | 回已存的结果，不重写；动作记 `confirmed`、`reconciled = keep` |
+| 写 | 等于写前摘要（新建的目标仍不存在） | 证明没提交：按原意图重新执行（预扣、登记、执行、回执照常） |
+| 写 | 都不是 | 以 `conflict` 结束（写前摘要不符），记一条失败，不写文件 |
+| 调试检查 | — | 重新核权后再执行一次（检查在独立副本上运行，没有副作用） |
+
+**`replan`**（作废旧许可，按剩余目标另建续作）：`remainingGoal` 必填，1 至 4000 个字符，脱敏后落库。
+
+- 作废所有还没消费的授权与还没投递的决定（`expire_reason = replan`）；`unknown` 与未消解的动作记 `reconciled = replan`。
+- 绑定上的会话引用清掉（旧上下文不再发送），剩余目标存进绑定的 `replan_goal`，等待连接解除、任务放回排队。下一次启动是 `new` 模式（新会话），同一执行轮次、同一预算与尝试——不能突破原授权、补造成功或重置预算。
+- 原会话不可续接（地址变了、会话丢失）时只有 `replan`。无法证明属于本轮的文件不补记为引擎交付。
+
+### 12.8 续作指令
+
+`continue` 与 `replan` 之后发给引擎的文本由 TGW 组装（脱敏，不含原文）：
+
+```
+续作：上一回合已结束（或「重新规划」）。已核实的进度：<本轮已确认的写回执：路径、变更类型>。剩余目标：<必交物里还没有成功回执的路径；replan 时是使用者写的剩余目标>。
+原任务说明：
+<任务说明>
+```
+
+`resume` 不发指令。没有任何已确认的写回执时如实写「没有已核实的进度」。
+
+### 12.9 取消与作废的汇总
+
+| 原因 | `worker_interactions` | 效果 |
+| --- | --- | --- |
+| 目标已变（12.3） | `decision = suspend`、`expire_reason = target_changed` | 重新预览、重新走授权 |
+| 参数变了 | `expire_reason = args_changed` | 按新请求重新核权 |
+| 引擎没有重发 | `expire_reason = gone` | 批准或回答不产生任何效果 |
+| 策略收紧（12.6） | `expire_reason = restricted` | 未消费的授权失效 |
+| 重新规划（12.7） | `expire_reason = replan` | 旧许可作废，另建续作 |
+| 取消任务 | `expire_reason = cancelled` | 未消费的许可与未投递的决定失效 |
+
+所有等待类型都可以走原取消路由。取消、暂停、让路、超时仍按 T505 终止进程树与在途工具。
+
+### 12.10 本节没做的
+
+- 事件游标接口、`needsAction` 筛选、会话清除、看板与命令行 —— T510。
+- `safety` 类中断：宿主还没有接引擎的 `resume_safety`，现在的宿主也没有登记任何需要安全检查的处理器，产生不了这类中断。TGW 侧照第 3 节挂起（细因 `safety`），`reconcile` 重验 TGW 自己的保护（工作根身份、冻结策略、发行清单）后放回排队。
+- 五个强杀窗口的实测与恢复后的补结果 —— T508。
+

@@ -160,3 +160,19 @@
 - 消解证据的写入与判定有测试：`TestManagedCheckFailureIsResolvedByPassingRetestOnFinalVersion`、`TestManagedCheckRetestNotOnFinalVersionStaysUnresolved`、`TestManagedToolFailedWriteBlocksSuccessUntilResolved`。
 - 正式验收的锁定与调试授权互相独立：`locks` 覆盖验收计划里的每一项自动检查，与 `debug_checks` 是否勾选无关；两个字段都不存检查进程的输出与报告正文。
 - 预扣记录 `kind = 'debug'`（向量 `(0,1,1)`）沿用 `worker_reservations` 与 012 的约束，不加表。
+
+### 016_worker_decisions.sql（T507，契约第 12 节）
+
+在 015 之上加列，不加表：
+
+| 表（加列） | 变化 |
+| --- | --- |
+| `worker_tasks` | `version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1)`：任务级决定版本（契约 12.1），只在策略、待办或可用动作变化时加 1 |
+| `worker_interactions` | `question TEXT NOT NULL DEFAULT ''`、`options TEXT NOT NULL DEFAULT '[]'`：提问的脱敏问题与选项（JSON 数组）；`answer_enc TEXT NOT NULL DEFAULT ''`：答复正文（加密），确认投递或作废后清除（契约 12.4） |
+| `worker_actions` | `reconciled TEXT NOT NULL DEFAULT '' CHECK (reconciled IN ('', 'keep', 'replan'))`：核对结论（契约 12.7） |
+| `worker_bindings` | `replan_goal TEXT NOT NULL DEFAULT ''`：重新规划时使用者写的剩余目标（契约 12.7），下一次启动取走后清空 |
+
+- `worker_decisions` 的 `action` 在 `extend_budget` 之外增加 `approve_once / deny / answer / reconcile / restrict`，判重域不变（`(task_id, request_id)`）。
+- `worker_actions.result_code = 'user_denied'` 标记使用者的拒绝（契约 12.3 的等价判定按工具、规范目标与预期写后摘要查这一行）。
+- `worker_tasks.pending` 在任务已暂停且绑定有等待连接时置 1，否则置 0（契约 12.1）。
+- 新列只存脱敏内容：问题摘要与选项按既有脱敏规则处理，答复正文加密，其余列都不含原文。
