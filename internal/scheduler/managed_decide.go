@@ -58,9 +58,6 @@ func execNotFound(format string, args ...any) error {
 	return &model.ExecutionError{Status: 404, Code: "not_found", Message: fmt.Sprintf(format, args...)}
 }
 
-// codeTargetChanged 是「目标已变，原决定作废并重新预览」的内部标记：作废与放回排队已经提交，按 409 回答。
-const codeTargetChanged = "target_changed"
-
 // managedTask 取任务并确认它是受管任务（非受管任务的决定接口回 404）。
 func (s *Scheduler) managedTask(ctx context.Context, taskID int64) (*model.Task, *model.AgentProfile, error) {
 	task, err := s.store.GetTask(ctx, taskID)
@@ -110,10 +107,10 @@ func (s *Scheduler) decideExecution(taskID int64, in executionDecision) (*model.
 	err = s.store.InTx(ctx, func(tx *sql.Tx) error {
 		return s.applyDecisionTx(ctx, tx, task, prof, in, hash, pre)
 	})
-	var ee *model.ExecutionError
-	if err != nil && errors.As(err, &ee) && ee.Code == codeTargetChanged {
+	// 目标变化是提交后的业务冲突，事务失败必须优先返回存储错误。
+	if err == nil && pre.targetNow == "changed" {
 		s.notify(taskID)
-		return nil, &model.ExecutionError{Status: 409, Code: "target_changed", Message: ee.Message}
+		return nil, &model.ExecutionError{Status: 409, Code: "target_changed", Message: "目标已变化，原决定作废，将重新预览"}
 	}
 	if err != nil {
 		return nil, err
@@ -183,7 +180,7 @@ func (s *Scheduler) decisionPrecheck(ctx context.Context, task *model.Task, prof
 	switch req.Action {
 	case model.DecisionApproveOnce, model.DecisionDeny:
 		ix := f.ix
-		if ix == nil || ix.Kind != workerproto.InteractionApproval || ix.Decision != model.InteractSuspend {
+		if ix == nil || ix.ExpireReason != "" || ix.Kind != workerproto.InteractionApproval || ix.Decision != model.InteractSuspend {
 			return nil, execConflict("pending_gone", "待办 %s 不是待批准的请求", in.interactionID)
 		}
 		if req.ExpectedDigest != model.PendingDigest(ix) {
@@ -203,7 +200,7 @@ func (s *Scheduler) decisionPrecheck(ctx context.Context, task *model.Task, prof
 		}
 	case model.DecisionAnswer:
 		ix := f.ix
-		if ix == nil || ix.Kind != workerproto.InteractionQuestion || ix.Decision != model.InteractSuspend {
+		if ix == nil || ix.ExpireReason != "" || ix.Kind != workerproto.InteractionQuestion || ix.Decision != model.InteractSuspend {
 			return nil, execConflict("pending_gone", "待办 %s 不是待回答的提问", in.interactionID)
 		}
 		var options []string
@@ -351,7 +348,6 @@ func (s *Scheduler) applyApprovalTx(ctx context.Context, tx *sql.Tx, task *model
 	}
 	*ix = *fresh
 	now := s.clock.Now()
-	authorization := ""
 	if pre.targetNow == "changed" {
 		// 目标已变：这条待办作废、重新走授权；等待连接解除、任务放回排队，下一代的重新核权会生成新预览。
 		ix.Decision, ix.AuthorizationID, ix.DecisionAt, ix.Delivered = model.InteractSuspend, "", 0, false
@@ -366,17 +362,14 @@ func (s *Scheduler) applyApprovalTx(ctx context.Context, tx *sql.Tx, task *model
 		if _, err := s.store.BumpWorkerVersionTx(ctx, tx, task.ID); err != nil {
 			return err
 		}
-		if err := s.requeueAfterDecisionTx(ctx, tx, task, round, "目标已变化，重新预览"); err != nil {
+		if err := s.store.SetWorkerWaitTx(ctx, tx, task.ID, nil, ""); err != nil {
 			return err
 		}
-		return &model.ExecutionError{Status: 409, Code: codeTargetChanged, Message: "目标已变化，原决定作废，将重新预览"}
+		return s.requeueAfterDecisionTx(ctx, tx, task, round, "目标已变化，重新预览")
 	}
 	action := req.Action
-	switch action {
-	case model.DecisionApproveOnce:
+	if action == model.DecisionApproveOnce {
 		ix.AuthorizationID = "auth-" + strings.TrimPrefix(ix.InteractionID, "in-")
-	case model.DecisionDeny:
-		authorization = ""
 	}
 	ix.Decision, ix.DecisionAt, ix.Delivered, ix.ExpireReason = action, now, false, ""
 	if err := s.store.SaveWorkerInteractionTx(ctx, tx, ix); err != nil {
@@ -410,7 +403,6 @@ func (s *Scheduler) applyApprovalTx(ctx context.Context, tx *sql.Tx, task *model
 	if err := s.decisionEventTx(ctx, tx, task.ID, round, summary, decisionRefs(ix, action)); err != nil {
 		return err
 	}
-	_ = authorization
 	return s.settlePendingsTx(ctx, tx, task, round, "待办已处理")
 }
 
@@ -609,13 +601,12 @@ func (s *Scheduler) settlePendingsTx(ctx context.Context, tx *sql.Tx, task *mode
 	}
 	kinds := map[string]int{}
 	for _, ix := range ixs {
-		kinds[ix.Kind]++
+		if ix.ExpireReason == "" {
+			kinds[ix.Kind]++
+		}
 	}
 	if r := primaryWaitReason(kinds); r != "" {
 		return s.store.SetWorkerWaitTx(ctx, tx, task.ID, nil, r)
-	}
-	if _, err := s.store.BumpWorkerVersionTx(ctx, tx, task.ID); err != nil {
-		return err
 	}
 	if err := s.store.SetWorkerWaitTx(ctx, tx, task.ID, nil, ""); err != nil {
 		return err
@@ -1098,7 +1089,7 @@ func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model
 	switch binding.WaitReason {
 	case model.WaitApproval, model.WaitQuestion:
 		for _, ix := range ixs {
-			if ix.Kind == workerproto.InteractionApproval || ix.Kind == workerproto.InteractionQuestion {
+			if ix.ExpireReason == "" && (ix.Kind == workerproto.InteractionApproval || ix.Kind == workerproto.InteractionQuestion) {
 				snap.Pending = append(snap.Pending, pendingOf(ix))
 			}
 		}

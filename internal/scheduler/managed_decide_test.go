@@ -4,11 +4,46 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"tgw/internal/model"
 	"tgw/internal/workerproto"
 )
+
+func TestManagedDecisionTargetChangedCommits(t *testing.T) {
+	for _, action := range []string{model.DecisionApproveOnce, model.DecisionDeny} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			f := newManaged(t, toolHost(t, &toolTrace{}, "sess-change", []toolCall{callCreate(1, "out/x.txt", "x")}))
+			wd := f.workdir()
+			task := submitWithPolicy(t, f, "目标变化", wd, nil)
+			f.waitState("目标变化", model.TaskPaused)
+			snap, err := f.sched.ExecutionSnapshot(ctx, task.ID)
+			if err != nil || snap == nil || len(snap.Pending) != 1 {
+				t.Fatalf("快照异常 %v %+v", err, snap)
+			}
+			p := snap.Pending[0]
+			writeWorkFile(t, wd, "out/x.txt", "external")
+			result, err := f.sched.DecideExecution(ctx, task.ID, p.InteractionID, model.ExecutionDecision{
+				Round: snap.Round, Version: snap.Version, RequestID: "changed", Action: action, ExpectedDigest: p.ExpectedDigest})
+			var e *model.ExecutionError
+			if result != nil || !errors.As(err, &e) || e.Status != 409 || e.Code != "target_changed" {
+				t.Fatalf("未得到预期冲突 %v", err)
+			}
+			ix := toolInteraction(t, f, task.ID, "sdk-1")
+			next, err := f.sched.ExecutionSnapshot(ctx, task.ID)
+			if err != nil || next == nil {
+				t.Fatal(err)
+			}
+			if next.Version != snap.Version+1 || ix.ExpireReason != model.ExpireTargetChanged || ix.AuthorizationID != "" ||
+				len(next.Pending) != 0 || next.WaitReason != "" || readWorkFile(t, wd, "out/x.txt") != "external" {
+				t.Fatalf("冲突没有提交：版本 %d → %d，作废原因 %q，等待 %q，待办 %d", snap.Version, next.Version, ix.ExpireReason, next.WaitReason, len(next.Pending))
+			}
+			f.host(1)
+		})
+	}
+}
 
 // TestManagedRestrictStopsRunningGenerationAsPause：收紧权限时在途的这一代按暂停停止（契约 12.6）。
 // 宿主收到的 cancel 帧是 paused（宿主的词表里没有 restricted），任务停在已暂停，策略版本加 1。
