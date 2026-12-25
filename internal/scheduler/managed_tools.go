@@ -260,6 +260,14 @@ func (m *managedRun) onToolRequest(s *Scheduler, rt *runningTask, f workerproto.
 		m.resumeIntent(s, rt, f, &b, ix, c, prior, args)
 		return
 	}
+	if workertools.IsContextTool(b.Tool) {
+		if prior != nil {
+			m.replayContextTool(s, rt, f, &b, prior, c)
+			return
+		}
+		m.executeContextTool(s, rt, f, &b, ix, c)
+		return
+	}
 	if prior != nil {
 		m.replayTool(s, rt, f, &b, prior, args)
 		return
@@ -308,7 +316,8 @@ func (s *Scheduler) correlateTool(m *managedRun, b *workerproto.ToolRequestBody,
 		if prior.Tool != b.Tool || prior.ArgsDigest != c.Digest {
 			return nil, nil, nil, errors.New("同一个调用键带着不同的工具或参数")
 		}
-		if prior.Status != model.ActionConfirmed && prior.Status != model.ActionDenied {
+		if prior.Status != model.ActionConfirmed && prior.Status != model.ActionDenied &&
+			!(workertools.IsContextTool(b.Tool) && prior.Status == model.ActionFailed) {
 			return nil, nil, nil, fmt.Errorf("这个调用键已有状态为 %s 的记录，不能再执行", prior.Status)
 		}
 		return ix, prior, c, nil

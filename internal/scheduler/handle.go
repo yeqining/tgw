@@ -73,22 +73,34 @@ func (s *Scheduler) submit(in SubmitInput) (*model.Task, error) {
 		if len(in.Execution.DebugCheckIDs) > 0 && strings.TrimSpace(in.DebugChecks) == "" {
 			return nil, submitErr("execution_invalid", "策略带了 debugCheckIds，但调试清单没有冻结：请先经提交校验")
 		}
-		// 带预授权目录的策略必须回送预览时的摘要（契约 10.7）：摘要不符说明策略在预览之后被改过。
-		if len(in.Execution.CreateRoots) > 0 || len(in.Execution.ModifyRoots) > 0 {
-			_, digest := in.Execution.CanonicalJSON()
+		// 带预授权目录或资料授权的策略必须回送预览时的摘要（契约 10.7；t511 第 2.5 节）：
+		// 摘要不符说明策略、附件版本、服务范围或归属在预览之后被改过。
+		_, digest := in.Execution.CanonicalJSON()
+		needDigest := len(in.Execution.CreateRoots) > 0 || len(in.Execution.ModifyRoots) > 0 || in.ContextDigest != ""
+		if needDigest {
+			expected := model.ContextSubmitDigest(digest, in.ContextDigest)
 			if strings.TrimSpace(in.PolicyDigest) == "" {
-				return nil, submitErr("policy_digest_required", "策略带了预授权目录（createRoots / modifyRoots），请先预览并回送 policyDigest")
+				reason := "策略带了预授权目录（createRoots / modifyRoots），请先预览并回送 policyDigest"
+				if in.ContextDigest != "" && len(in.Execution.CreateRoots) == 0 && len(in.Execution.ModifyRoots) == 0 {
+					reason = "任务开启了资料能力（附件或知识库），请先预览并回送 policyDigest"
+				}
+				return nil, submitErr("policy_digest_required", "%s", reason)
 			}
-			if in.PolicyDigest != digest {
-				se := submitErr("policy_digest_mismatch", "策略摘要与提交内容不符：预览之后策略被改过，请重新预览")
+			if in.PolicyDigest != expected {
+				se := submitErr("policy_digest_mismatch", "策略摘要与提交内容不符：预览之后策略、附件或服务范围被改过，请重新预览")
 				se.Status = 409
-				se.with("policyDigest", digest)
+				se.with("policyDigest", expected)
 				return nil, se
 			}
 		}
 	}
 	task, err := s.store.CreateTask(ctx, &in)
 	if err != nil {
+		if errors.Is(err, store.ErrContextConflict) {
+			se := submitErr("policy_digest_mismatch", "附件归属或版本已变化，请重新预览")
+			se.Status = 409
+			return nil, se
+		}
 		return nil, err
 	}
 	s.recordSpecBaseline(task)

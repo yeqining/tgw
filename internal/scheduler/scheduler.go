@@ -63,6 +63,9 @@ type Options struct {
 	AdapterFor func(kind model.AgentKind) (agent.Adapter, bool)
 	// Notify 在任务状态变化后被调用（看板推送 tasks.changed）。在循环 goroutine 里调用，不要阻塞。
 	Notify func(taskID int64)
+	// ContextRetriever 是受管资料工具的知识库检索接口（T511 第 3.2 节）：由 cmd/tgw 注入 admin.RAGService
+	// 的适配实现，调度器不导入 admin；只接受已绑定的项目与范围。
+	ContextRetriever model.ContextRetriever
 	// TailLines 是输出末尾保留的行数；0 表示默认 2000。
 	TailLines int
 }

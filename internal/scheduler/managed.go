@@ -188,6 +188,12 @@ type managedRun struct {
 	afterStopDetail string
 	// delivered 是这一代已经投递过人工决定的 SDK 交互号（重发时不再回答第二次）。
 	delivered map[string]bool
+	// contextAuth 是本轮冻结的资料授权（T511）；nil 表示没有资料授权（P1 与其他任务）。
+	contextAuth *contextAuth
+	// tools 是这次启动的 start.tools：六个 project 别名，按授权追加 context__attachment / context__search。
+	tools []string
+	// contextCache 是本次进程内已成功的资料工具结果（按动作键）：重放时只复用可证明的原结果。
+	contextCache map[string]workerproto.ToolResult
 
 	// exitCode 是进程退出后 Wait 的结果；nil 表示没能取到；被本端终止时是 -1。waitErr 是 Wait 的错误。
 	exitCode *int
@@ -220,7 +226,7 @@ func newManagedRun(taskID int64, runID string, generation, round int, mode, scop
 	return &managedRun{taskID: taskID, runID: runID, generation: generation, round: round, mode: mode,
 		submissionID: "sub-" + runID, scopeID: scopeID, stateDir: stateDir,
 		state: mstAwaitReady, stopCh: make(chan struct{}), seenRequests: map[string]int{}, seenPending: map[string]bool{},
-		delivered: map[string]bool{}}
+		delivered: map[string]bool{}, tools: workertools.Aliases, contextCache: map[string]workerproto.ToolResult{}}
 }
 
 // requestStop 记下调度器要求停止的原因：同一代次以第一个已接受者为准（契约第 3 节）。
@@ -348,7 +354,7 @@ func (s *Scheduler) managedInputText(mode string, t *model.Task, b *model.Worker
 		return "", nil
 	}
 	if b == nil || (mode == workerproto.ModeNew && b.ReplanGoal == "") {
-		return t.FullPrompt, nil
+		return t.FullPrompt + contextPromptSection(b), nil
 	}
 	actions, err := s.store.ListWorkerActionsTx(s.ctx(), nil, t.ID, b.ExecutionRound, model.ActionConfirmed)
 	if err != nil {
@@ -391,7 +397,34 @@ func (s *Scheduler) managedInputText(mode string, t *model.Task, b *model.Worker
 	if goal == "" {
 		goal = "按原任务说明完成剩余步骤"
 	}
-	return model.MaskKeyInText(fmt.Sprintf("续作：%s。已核实的进度：%s。剩余目标：%s。\n原任务说明：\n%s", why, strings.Join(progress, "、"), goal, t.FullPrompt)), nil
+	return model.MaskKeyInText(fmt.Sprintf("续作：%s。已核实的进度：%s。剩余目标：%s。\n原任务说明：\n%s", why, strings.Join(progress, "、"), goal, t.FullPrompt)) + contextPromptSection(b), nil
+}
+
+// contextPromptSection 把选中的附件编号、脱敏显示名、大小、冻结版本与检索范围作为数据提供给模型
+// （t511 第 3 节：正文只经工具回传）。没有资料授权（或已全部收紧为空）时返回空串。
+func contextPromptSection(b *model.WorkerBinding) string {
+	if b == nil || strings.TrimSpace(b.ContextPolicy) == "" {
+		return ""
+	}
+	p, err := model.ParseContextPolicy(b.ContextPolicy)
+	if err != nil || p == nil || !p.Enabled() {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n\n## 资料（只能经 context 工具读取，正文不在此处）\n")
+	if len(p.Attachments) > 0 {
+		sb.WriteString("\n已授权的附件（context.attachment 的 id 为编号）：\n")
+		for _, a := range p.Attachments {
+			fmt.Fprintf(&sb, "- 编号 %d：%s（%d 字节，版本 %s）\n", a.ID, a.Name, a.Size, a.Version)
+		}
+	}
+	if p.Knowledge.Enabled {
+		sb.WriteString("\n知识库检索范围：本项目与全局（context.search）。\n")
+		if p.Knowledge.Embedding == "" {
+			sb.WriteString("未配置嵌入服务：检索只使用本地关键词。\n")
+		}
+	}
+	return sb.String()
 }
 
 // launchManaged 启动一次受管执行：备好输入 → 一个事务里写库（queued → running、task_runs、代次、
@@ -582,6 +615,22 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 			return fmt.Errorf("冻结的调试清单里没有策略授权的检查 %s", id)
 		}
 	}
+	// T511：冻结的资料授权与工具组合。P2 任务启动时引擎缺 context_tools 能力，停止并提示修复，
+	// 不能降为无资料重跑（t511 第 3 节）。
+	ctxAuth, err := s.loadContextAuth(ctx, nil, t.ID, round)
+	if err != nil {
+		s.abortLaunch(t, run, runIDOf(run), "冻结的资料授权不可用："+err.Error())
+		return err
+	}
+	if strings.TrimSpace(bNow.ContextPolicy) != "" && !mf.HasCapability(agent.CapabilityContextTools) {
+		detail := "受管引擎缺少 context_tools 资料能力：请修复或换回完整发行包后重试（不能降为无资料重跑）"
+		s.abortLaunch(t, run, runIDOf(run), detail)
+		return errors.New(detail)
+	}
+	toolList := workertools.Aliases
+	if ctxAuth != nil {
+		toolList = contextToolsFor(ctxAuth)
+	}
 
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		s.abortLaunch(t, run, runIDOf(run), "受管引擎的状态目录建不出来："+err.Error())
@@ -604,6 +653,7 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	m.baseURL, m.model, m.inputText = in.baseURL, in.model, inputText
 	m.manifest, m.engineDigest = mf, mf.Files[agent.ManagedHostFile]
 	m.policy, m.policyVersion, m.rootIdentity = policy, bNow.PolicyVersion, bNow.RootIdentity
+	m.contextAuth, m.tools = ctxAuth, toolList
 	m.debugManifest = debugManifest
 	// 续接与续作带上上一代的会话引用与游标（启动前已读过绑定）
 	if binding != nil {

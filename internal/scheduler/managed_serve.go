@@ -53,7 +53,7 @@ func (m *managedRun) serve(s *Scheduler, rt *runningTask) {
 	if err := m.send(workerproto.TypeStart, &workerproto.StartBody{
 		TaskID: strconv.FormatInt(m.taskID, 10), Round: m.round, SubmissionID: m.submissionID,
 		Mode: m.mode, SessionID: m.resumeSession(), Cursor: int(m.resumeCursor(s)), Model: m.model, BaseURL: m.baseURL,
-		Tools: workertools.Aliases, Budget: budget,
+		Tools: m.tools, Budget: budget,
 	}); err != nil {
 		return
 	}
@@ -513,6 +513,9 @@ func (m *managedRun) onInteraction(s *Scheduler, rt *runningTask, f workerproto.
 	}
 	if b.Kind == workerproto.InteractionApproval && isAppTool(b.Tool) {
 		return m.decideTool(s, rt, f, &b)
+	}
+	if b.Kind == workerproto.InteractionApproval && workertools.IsContextTool(b.Tool) {
+		return m.decideContextTool(s, f, &b)
 	}
 	ix, err := s.persistInteraction(m, &b, nil, workerproto.ActionSuspend)
 	if err != nil {

@@ -543,6 +543,9 @@ func (s *Scheduler) applyReconcileTx(ctx context.Context, tx *sql.Tx, task *mode
 		if err := s.expireUndeliveredTx(ctx, tx, task.ID, round, model.ExpireReplan); err != nil {
 			return err
 		}
+		if err := s.store.ClearWorkerContextReplanTx(ctx, tx, task.ID, round); err != nil {
+			return err
+		}
 		if err := s.store.SetWorkerReplanGoalTx(ctx, tx, task.ID, round, strings.TrimSpace(model.MaskKeyInText(req.RemainingGoal))); err != nil {
 			return err
 		}
@@ -627,8 +630,8 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 	if !validRequestID(req.RequestID) {
 		return nil, execInvalid("请求编号不能为空，也不能超过 128 个字符")
 	}
-	if req.Execution == nil {
-		return nil, execInvalid("请给出要收紧的执行策略")
+	if req.Execution == nil && req.AttachmentIDs == nil {
+		return nil, execInvalid("请给出要收紧的执行策略或资料范围")
 	}
 	hash := model.RestrictHash(req)
 	if prev, err := s.store.GetWorkerDecisionTx(ctx, nil, taskID, req.RequestID); err != nil {
@@ -670,11 +673,22 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 				req.Round, req.Version, round, wt.Version)
 		}
 		text, digest := pre.policy.CanonicalJSON()
-		if err := s.store.RestrictWorkerPolicyTx(ctx, tx, task.ID, round, pre.binding.PolicyVersion, text, digest); err != nil {
-			if errors.Is(err, store.ErrWorkerConflict) {
+		revokedAtt := 0
+		var rerr error
+		if pre.contextStored {
+			rerr = s.store.RestrictWorkerPolicyAndContextTx(ctx, tx, task.ID, round, pre.binding.PolicyVersion,
+				text, digest, pre.contextJSON, pre.contextDigest, pre.replanRequired)
+			if rerr == nil {
+				revokedAtt, rerr = s.store.RevokeWorkerContextAttachmentsTx(ctx, tx, task.ID, round, pre.keepAttachments, s.clock.Now())
+			}
+		} else {
+			rerr = s.store.RestrictWorkerPolicyTx(ctx, tx, task.ID, round, pre.binding.PolicyVersion, text, digest)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, store.ErrWorkerConflict) {
 				return execConflict("version_conflict", "策略版本已变化，请刷新后重试")
 			}
-			return err
+			return rerr
 		}
 		// 还没消费的一次性授权作废（含还没投递的）。
 		ixs, err := s.store.ListWorkerInteractionsTx(ctx, tx, task.ID, round, model.InteractApproveOnce)
@@ -696,13 +710,20 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 			return err
 		}
 		version := wt.Version + 1
+		ctxDigest := pre.binding.ContextDigest
+		if pre.contextStored {
+			ctxDigest = pre.contextDigest
+		}
 		if err := s.recordDecisionTx(ctx, tx, task.ID, round, req.RequestID, model.DecisionRestrict, hash,
-			fmt.Sprintf(`{"version":%d,"policyDigest":%q}`, version, digest), version); err != nil {
+			fmt.Sprintf(`{"version":%d,"policyDigest":%q,"contextDigest":%q}`, version, digest, ctxDigest), version); err != nil {
 			return err
 		}
-		if err := s.decisionEventTx(ctx, tx, task.ID, round,
-			fmt.Sprintf("策略已收紧（策略版本 %d，作废未消费的授权 %d 项）", pre.binding.PolicyVersion+1, voided),
-			fmt.Sprintf(`{"action":%q,"policyDigest":%q,"policyVersion":%d}`, model.DecisionRestrict, digest, pre.binding.PolicyVersion+1)); err != nil {
+		summary := fmt.Sprintf("策略已收紧（策略版本 %d，作废未消费的授权 %d 项）", pre.binding.PolicyVersion+1, voided)
+		if revokedAtt > 0 {
+			summary += fmt.Sprintf("，撤销资料附件 %d 项", revokedAtt)
+		}
+		if err := s.decisionEventTx(ctx, tx, task.ID, round, summary,
+			fmt.Sprintf(`{"action":%q,"policyDigest":%q,"policyVersion":%d,"contextDigest":%q}`, model.DecisionRestrict, digest, pre.binding.PolicyVersion+1, ctxDigest)); err != nil {
 			return err
 		}
 		// 在途的这一代按暂停停止（契约 12.6）：在途工具按 T506 的停止规则结束，由使用者决定是否继续；
@@ -710,9 +731,16 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 		if task.State == model.TaskRunning {
 			stopRunning = true
 		}
-		// 旧会话含已撤权的内容时不能续接：停在待核对，只提供重新规划。
+		// 旧会话含已撤权的内容、或 T511 资料授权收紧/工具组合改变时不能续接：停在待核对，只提供重新规划。
 		if pre.revokedRead != "" {
 			parkDetail = "旧会话读过已撤权的内容（" + pre.revokedRead + "），不能继续发送该上下文：请重新规划"
+		}
+		if pre.replanRequired {
+			if parkDetail == "" {
+				parkDetail = "资料授权已收紧，工具组合或可用上下文已变化：旧结果不能再发送，请重新规划到干净会话或取消"
+			}
+		}
+		if parkDetail != "" {
 			if !task.State.Terminal() && task.State != model.TaskRunning {
 				if _, err := s.store.TransitionTx(ctx, tx, task.ID, model.TaskPaused, "策略收紧："+parkDetail, model.SourceUser); err != nil && !errors.Is(err, store.ErrInvalidTransition) {
 					return err
@@ -743,9 +771,14 @@ func (s *Scheduler) restrictExecution(taskID int64, req model.ExecutionRestrict)
 
 // restrictFacts 是收紧权限预检的结果。
 type restrictFacts struct {
-	binding     *model.WorkerBinding
-	policy      model.ExecutionPolicy
-	revokedRead string
+	binding         *model.WorkerBinding
+	policy          model.ExecutionPolicy
+	revokedRead     string
+	contextStored   bool
+	contextJSON     string
+	contextDigest   string
+	keepAttachments []int64
+	replanRequired  bool
 }
 
 // restrictPrecheck 核对只能收紧（契约 12.6）：给出的数组都是当前策略的子集，必交物不许改。
@@ -771,7 +804,10 @@ func (s *Scheduler) restrictPrecheck(ctx context.Context, task *model.Task, req 
 	if err != nil {
 		return nil, execInvalid("冻结的策略无法解析")
 	}
-	given := *req.Execution
+	var given model.ExecutionPolicy
+	if req.Execution != nil {
+		given = *req.Execution
+	}
 	// 先规范化给出的部分：它自己是合法的策略（会带回缺省的目录）。
 	norm, err := workertools.NormalizePolicy(&given)
 	if err != nil {
@@ -840,6 +876,93 @@ func (s *Scheduler) restrictPrecheck(ctx context.Context, task *model.Task, req 
 		return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: err.Error()}
 	}
 	f := &restrictFacts{binding: binding, policy: final}
+	// T511 资料授权收紧：只接受当前授权内的子集，省略保持、[] 撤掉全部附件，知识库只允许显式 false。
+	var oldCtx *model.ContextPolicy
+	if strings.TrimSpace(binding.ContextPolicy) != "" {
+		oldCtx, err = model.ParseContextPolicy(binding.ContextPolicy)
+		if err != nil {
+			return nil, execInvalid("冻结的资料授权无法解析")
+		}
+	}
+	wantKnowledge := oldCtx != nil && oldCtx.Knowledge.Enabled
+	if given.AllowKnowledgeSet {
+		if given.AllowKnowledge {
+			if oldCtx == nil || !oldCtx.Knowledge.Enabled {
+				return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: "只能收紧：当前任务没有开启知识库授权"}
+			}
+		} else {
+			wantKnowledge = false
+		}
+	}
+	newCtx := model.ContextPolicy{ProjectID: 0, Attachments: []model.ContextAttachment{}, Knowledge: model.ContextKnowledge{Enabled: wantKnowledge}}
+	if oldCtx != nil {
+		newCtx.ProjectID, newCtx.ProjectUUID = oldCtx.ProjectID, oldCtx.ProjectUUID
+		if wantKnowledge {
+			newCtx.Knowledge = oldCtx.Knowledge
+			newCtx.Knowledge.Enabled = true
+		}
+		oldIDs := map[int64]model.ContextAttachment{}
+		for _, a := range oldCtx.Attachments {
+			oldIDs[a.ID] = a
+		}
+		if req.AttachmentIDs != nil {
+			seen := map[int64]bool{}
+			keep := make([]int64, 0, len(*req.AttachmentIDs))
+			for _, id := range *req.AttachmentIDs {
+				if id <= 0 || seen[id] {
+					return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: "attachmentIds 必须是无重复的正整数数组"}
+				}
+				seen[id] = true
+				if _, ok := oldIDs[id]; !ok {
+					return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: fmt.Sprintf("只能收紧：附件 %d 不在当前授权里", id)}
+				}
+				keep = append(keep, id)
+			}
+			for _, id := range keep {
+				newCtx.Attachments = append(newCtx.Attachments, oldIDs[id])
+			}
+		} else {
+			newCtx.Attachments = append(newCtx.Attachments, oldCtx.Attachments...)
+		}
+	} else {
+		if req.AttachmentIDs != nil && len(*req.AttachmentIDs) > 0 {
+			return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: "只能收紧：当前任务没有附件授权"}
+		}
+		if req.AttachmentIDs != nil {
+			for _, id := range *req.AttachmentIDs {
+				if id <= 0 {
+					return nil, &model.ExecutionError{Status: 422, Code: "execution_invalid", Message: "attachmentIds 必须是无重复的正整数数组"}
+				}
+			}
+		}
+	}
+	contextChanged := false
+	if oldCtx != nil {
+		f.contextStored = true
+		n := newCtx.Normalize()
+		f.contextJSON, f.contextDigest = n.StoredJSON()
+		f.keepAttachments = n.ContextAttachmentIDs()
+		contextChanged = len(n.Attachments) != len(oldCtx.Attachments) || (oldCtx.Knowledge.Enabled && !n.Knowledge.Enabled)
+		// 工具组合改变或撤掉任何附件，都可能已有旧上下文被使用：标记只能重新规划到干净会话。
+		if contextChanged {
+			hasCtx := binding.HasSession || task.State == model.TaskRunning
+			if !hasCtx {
+				acts, aerr := s.store.ListWorkerActionsTx(ctx, nil, task.ID, wt.ExecutionRound)
+				if aerr != nil {
+					return nil, aerr
+				}
+				for _, a := range acts {
+					if workertools.IsContextTool(a.Tool) {
+						hasCtx = true
+						break
+					}
+				}
+			}
+			if hasCtx {
+				f.replanRequired = true
+			}
+		}
+	}
 	f.revokedRead, err = s.revokedSessionRead(ctx, binding, final.ReadRoots)
 	if err != nil {
 		return nil, err
@@ -1038,6 +1161,16 @@ func (s *Scheduler) reconcileState(ctx context.Context, task *model.Task, prof *
 	if revoked != "" {
 		scene.keepWhy = "旧会话读过已撤权的内容"
 		return scene, nil
+	}
+	if binding.ContextReplanRequired {
+		scene.keepWhy = "资料授权已收紧或工具组合已变化，旧上下文不能续接"
+		return scene, nil
+	}
+	for _, a := range pending {
+		if workertools.IsContextTool(a.Tool) && a.Status == model.ActionUnknown {
+			scene.keepWhy = "有结果不明的资料工具动作，不能确认现场"
+			return scene, nil
+		}
 	}
 	// keep：会话还在、端点没变、保护机制可用（契约 12.7）。
 	switch {

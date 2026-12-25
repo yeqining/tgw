@@ -32,6 +32,22 @@ func (m *managedRun) deliverDecision(s *Scheduler, rt *runningTask, seq int, b *
 			if ix.Decision == model.InteractApproveOnce {
 				same = same && ix.PolicyVersion == m.policyVersion && ix.RootIdentity == m.rootIdentity && v.Decision != workertools.Hard && ix.AuthorizationID != ""
 			}
+		} else if workertools.IsContextTool(b.Tool) {
+			// T511：资料工具按当前冻结的资料授权重新核对（只认授权内允许与硬拒绝）。
+			raw, err := json.Marshal(b.Args)
+			if err != nil {
+				return false, err
+			}
+			c, fail := workertools.ParseArgs(b.Tool, raw)
+			ok := fail == nil && c != nil && m.contextAuth != nil && m.contextAuth.allows(c)
+			if ok {
+				same = same && c.Digest == ix.ArgsDigest && c.Target == ix.Target
+			} else {
+				same = same && ix.Decision == model.InteractDeny
+			}
+			if ix.Decision == model.InteractApproveOnce {
+				same = same && ok && ix.PolicyVersion == m.policyVersion && ix.RootIdentity == m.rootIdentity && ix.AuthorizationID != ""
+			}
 		} else {
 			same = same && ix.Decision == model.InteractDeny
 		}

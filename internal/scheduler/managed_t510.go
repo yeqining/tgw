@@ -477,7 +477,11 @@ type snapshotBase struct {
 	ixs      []*model.WorkerInteraction
 	receipts []model.ExecutionReceipt
 	session  *model.ExecutionSession
-	sig      string
+	// T511：当前轮次的冻结资料范围（未启用为 nil）、授权行与跨轮动作。
+	ctxPolicy *model.ContextPolicy
+	ctxRows   []store.ContextAttachmentRow
+	actions   []*model.WorkerAction
+	sig       string
 }
 
 func snapshotSignature(task *model.Task, wt *model.WorkerTask, b *model.WorkerBinding) string {
@@ -536,7 +540,18 @@ func (s *Scheduler) readSnapshotBase(ctx context.Context, taskID int64, now, ret
 		if err != nil {
 			return err
 		}
+		base.actions = actions
 		base.receipts = buildReceipts(actions)
+		if strings.TrimSpace(b.ContextPolicy) != "" {
+			if cp, perr := model.ParseContextPolicy(b.ContextPolicy); perr == nil && cp.Enabled() {
+				base.ctxPolicy = cp
+				rows, rerr := s.store.GetWorkerContextAttachmentsTx(ctx, tx, taskID, wt.ExecutionRound, false)
+				if rerr != nil {
+					return rerr
+				}
+				base.ctxRows = rows
+			}
+		}
 		base.sig = snapshotSignature(task, base.wt, b)
 		return nil
 	})
@@ -653,6 +668,10 @@ func (s *Scheduler) snapshotFromBase(ctx context.Context, base *snapshotBase) *m
 	if base.prof != nil {
 		snap.Budget.MaxRunMs = base.prof.MaxRunMS
 	}
+	// T511：资料范围与跨轮回执（文件与文档可用性在事务外核对，不回显旧正文）。
+	preview, receipts := s.contextSnapshot(ctx, base)
+	snap.Context = preview
+	snap.ContextReceipts = receipts
 	_ = task
 	return snap
 }

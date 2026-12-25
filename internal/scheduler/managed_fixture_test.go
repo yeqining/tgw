@@ -31,6 +31,8 @@ type managedFixture struct {
 	agentID int64
 	// start 是每次启动宿主时调用的函数：返回假宿主与它的脚本。为 nil 时用 newHost。
 	start func(spec taskexec.PipeSpec) (*fakeHost, hostScript)
+	// configure 在造调度器之前调用（可以改发行清单、给 Options 加布局或检索接口）；重启时再用一次。
+	configure func(f *managedFixture, o *Options)
 	// mu 保护下面三项：启动在循环 goroutine 里，测试线程读。
 	mu     sync.Mutex
 	hosts  []*fakeHost // 按启动顺序排列的假宿主
@@ -51,8 +53,15 @@ func newManagedRaw(t *testing.T, script hostScript) *managedFixture {
 
 func newManagedWith(t *testing.T, script hostScript, wrap bool) *managedFixture {
 	t.Helper()
+	return newManagedConfig(t, script, wrap, nil)
+}
+
+// newManagedConfig 与 newManagedWith 相同，但在造调度器之前把发行目录与 Options 交给 configure 调整
+// （T511：带 context_tools 的清单、工作区布局与检索接口）。
+func newManagedConfig(t *testing.T, script hostScript, wrap bool, configure func(f *managedFixture, o *Options)) *managedFixture {
+	t.Helper()
 	ts := newTestSched(t)
-	f := &managedFixture{testSched: ts, t: t, dir: filepath.Join(ts.dir, "dist")}
+	f := &managedFixture{testSched: ts, t: t, dir: filepath.Join(ts.dir, "dist"), configure: configure}
 	f.writeManifest(t, nil)
 	ctx := context.Background()
 	g, err := ts.st.CreateGroup(ctx, store.GroupInput{ModelName: "ow-model"})
@@ -78,11 +87,15 @@ func newManagedWith(t *testing.T, script hostScript, wrap bool) *managedFixture 
 		h := newFakeHost(spec)
 		return h, wrapped
 	}
-	ts.sched = New(Options{
+	opts := Options{
 		Store: ts.st, Clock: ts.clock, DataDir: ts.dir, BaseURL: "http://127.0.0.1:8787",
 		ManagedDir: f.dir, StartPipe: f.startPipe,
 		Notify: func(id int64) { ts.notify(id) },
-	})
+	}
+	if configure != nil {
+		configure(f, &opts)
+	}
+	ts.sched = New(opts)
 	ts.sched.Start()
 	t.Cleanup(func() { _ = ts.sched.Close() })
 	return f
@@ -145,11 +158,15 @@ func (f *managedFixture) restartAt(baseURL string) {
 		f.t.Fatalf("关闭调度器失败：%v", err)
 	}
 	f.t.Cleanup(func() { _ = f.sched.Close() })
-	f.sched = New(Options{
+	opts := Options{
 		Store: f.st, Clock: f.clock, DataDir: f.testSched.dir, BaseURL: baseURL,
 		ManagedDir: f.dir, StartPipe: f.startPipe,
 		Notify: func(id int64) { f.notify(id) },
-	})
+	}
+	if f.configure != nil {
+		f.configure(f, &opts)
+	}
+	f.sched = New(opts)
 	f.sched.Start()
 }
 

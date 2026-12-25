@@ -76,6 +76,8 @@ type toolFacts struct {
 	unknownWrites int
 	// unknownChecks：没有回执的调试检查（检查执行到一半进程消失）。
 	unknownChecks int
+	// unknownContext：没有回执的资料工具动作（T511：结果不可证，不能复用或补造）。
+	unknownContext int
 	// unresolved：按消解规则找不到后续成功回执的失败（读、写、检查与其他）。
 	unresolved int
 }
@@ -132,6 +134,8 @@ func classifyActions(all []*model.WorkerAction) (toolFacts, map[string]string) {
 				out.unknownWrites++
 			} else if isCheck {
 				out.unknownChecks++
+			} else if workertools.IsContextTool(a.Tool) {
+				out.unknownContext++
 			}
 		case model.ActionFailed:
 			if r := findResolver(all, i); r != nil {
@@ -162,6 +166,9 @@ func classifyActions(all []*model.WorkerAction) (toolFacts, map[string]string) {
 //   - 其余（含读失败）：同工具、同规范化参数的后续成功回执。
 func findResolver(all []*model.WorkerAction, i int) *model.WorkerAction {
 	a := all[i]
+	if workertools.IsContextTool(a.Tool) {
+		return findContextResolver(all, i)
+	}
 	isCheck := a.Tool == workertools.ToolCheck
 	if isCheck {
 		if a.Status == model.ActionFailed && a.ResultCode == workertools.CodeDenied {
@@ -204,6 +211,40 @@ func findResolver(all []*model.WorkerAction, i int) *model.WorkerAction {
 		}
 		if strings.EqualFold(b.Target, a.Target) && (b.ArgsDigest == a.ArgsDigest ||
 			(a.Tool == workertools.ToolRead && b.ArgsDigest == fullReadDigest(a.Target))) {
+			return b
+		}
+	}
+	return nil
+}
+
+// findContextResolver 为 T511 的资料工具失败找消解它的后续成功回执（t511 第 4.2 节）：
+//   - 附件：同轮同授权范围、同附件同冻结版本的后续成功读取，且请求范围覆盖原失败请求范围；
+//   - 检索：同轮同授权范围、同规范化参数的后续成功检索。
+func findContextResolver(all []*model.WorkerAction, i int) *model.WorkerAction {
+	a := all[i]
+	ra := model.ParseContextReceiptStored(a.ContextReceipt)
+	if ra == nil {
+		return nil
+	}
+	for j := i + 1; j < len(all); j++ {
+		b := all[j]
+		if b.Status != model.ActionConfirmed || b.Tool != a.Tool || b.Reconciled != "" {
+			continue
+		}
+		rb := model.ParseContextReceiptStored(b.ContextReceipt)
+		if rb == nil || rb.PolicyDigest != ra.PolicyDigest {
+			continue
+		}
+		if a.Tool == workertools.ToolContextAttachment {
+			if ra.Request == nil || rb.Request == nil || rb.Request.AttachmentID != ra.Request.AttachmentID || rb.Version != ra.Version {
+				continue
+			}
+			if rb.Request.Offset <= ra.Request.Offset && rb.Request.Offset+rb.Request.Length >= ra.Request.Offset+ra.Request.Length {
+				return b
+			}
+			continue
+		}
+		if b.ArgsDigest == a.ArgsDigest {
 			return b
 		}
 	}
@@ -352,10 +393,10 @@ func judgeManaged(f managedFacts, calls []*model.Call) managedVerdict {
 	if f.usage.defect() {
 		return reconcile(f.usage.defectText())
 	}
-	if f.tools.unknownWrites > 0 || f.tools.unknownChecks > 0 {
+	if f.tools.unknownWrites > 0 || f.tools.unknownChecks > 0 || f.tools.unknownContext > 0 {
 		// 写后或检查中没有回执：不记成功、不自动重做，先核对（契约第 4 节第 4 条、11.4）。
-		return reconcile(fmt.Sprintf("有 %d 个动作结果不明（写入 %d、调试检查 %d）：没有回执，不能自动重做",
-			f.tools.unknownWrites+f.tools.unknownChecks, f.tools.unknownWrites, f.tools.unknownChecks))
+		return reconcile(fmt.Sprintf("有 %d 个动作结果不明（写入 %d、调试检查 %d、资料读取 %d）：没有回执，不能自动重做",
+			f.tools.unknownWrites+f.tools.unknownChecks+f.tools.unknownContext, f.tools.unknownWrites, f.tools.unknownChecks, f.tools.unknownContext))
 	}
 	if f.incompat != "" {
 		return reconcile("宿主与发行清单不符：" + f.incompat)

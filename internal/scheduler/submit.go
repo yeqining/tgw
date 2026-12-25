@@ -217,6 +217,9 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 			return out, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
 		}
 		if out.TaskKind == model.TaskKindSpecGen || out.TaskKind == model.TaskKindSpecRevise {
+			if len(out.AttachmentIDs) > 0 || (out.Execution != nil && out.Execution.AllowKnowledge) {
+				return out, submitErr("execution_invalid", "规范生成与修订不使用项目资料：请去掉附件与知识库开关")
+			}
 			dir, why := workertools.ValidateRelPath(out.SpecDir, false)
 			if proj == nil || !sameDirectory(cwd, proj.Cwd) || why != "" || !strings.HasPrefix(dir, "specs/") || strings.Count(dir, "/") != 1 {
 				return out, submitErr("execution_invalid", "受管规范只能写入本项目指定的 specs 子目录")
@@ -250,6 +253,15 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 				return out, submitErr("execution_invalid", "调试清单无法冻结：%s", err.Error())
 			}
 			out.DebugChecks = string(raw)
+		}
+		// T511：普通受管任务的资料授权（附件逐项授权与项目/全局知识库）。规范任务不支持资料。
+		if out.TaskKind != model.TaskKindSpecGen && out.TaskKind != model.TaskKindSpecRevise {
+			if err := s.prepareManagedContext(ctx, proj, &out); err != nil {
+				return out, err
+			}
+		} else {
+			out.ContextPolicy, out.ContextDigest, out.ContextBindings, out.ContextEnabled = "", "", nil, false
+			out.ContextPreview = nil
 		}
 	}
 

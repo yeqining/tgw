@@ -118,6 +118,12 @@ func sendToolRequest(t *testing.T, h *fakeHost, session string, c toolCall, auth
 // 终帧 completed 并退出。
 func toolHost(t *testing.T, tr *toolTrace, session string, calls []toolCall) hostScript {
 	t.Helper()
+	return toolHostReady(t, tr, session, calls, hostReady)
+}
+
+// toolHostReady 与 toolHost 相同，但 ready 帧由调用方给（发行清单的能力不同时用）。
+func toolHostReady(t *testing.T, tr *toolTrace, session string, calls []toolCall, ready func(*testing.T, *fakeHost)) hostScript {
+	t.Helper()
 	next, ended := 0, false
 	advance := func(h *fakeHost) {
 		if next >= len(calls) {
@@ -133,7 +139,7 @@ func toolHost(t *testing.T, tr *toolTrace, session string, calls []toolCall) hos
 		}
 		switch fr.Type {
 		case workerproto.TypeStart:
-			hostReady(t, h)
+			ready(t, h)
 			hostSession(t, h, startOf(t, h), session)
 		case workerproto.TypeInput:
 			advance(h)
