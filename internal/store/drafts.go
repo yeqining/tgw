@@ -189,10 +189,10 @@ func insertDraft(ctx context.Context, db interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, d *model.TaskDraft) error {
 	res, err := db.ExecContext(ctx, `INSERT INTO task_drafts (project_id, spec_session_id, sort_order, title,
-		user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at,acceptance,depends_on,execution,spec_gen_task_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?)`,
+		user_prompt, priority, agent_id, spec_path, no_spec, status, created_at, updated_at,acceptance,depends_on,execution,spec_gen_task_id,attachment_ids)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?,?,?)`,
 		d.ProjectID, nullInt64(d.SpecSessionID), d.SortOrder, d.Title, d.UserPrompt, d.Priority, nullInt64(d.AgentID),
-		nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt, acceptanceJSON(d.Acceptance), acceptanceJSON(d.DependsOn), acceptanceJSON(d.Execution), nullInt64(d.SpecGenTaskID))
+		nullStr(d.SpecPath), d.NoSpec, d.Status, d.CreatedAt, d.UpdatedAt, acceptanceJSON(d.Acceptance), acceptanceJSON(d.DependsOn), acceptanceJSON(d.Execution), nullInt64(d.SpecGenTaskID), attachmentIDsJSON(d.AttachmentIDs))
 	if err != nil {
 		return mapErr(err)
 	}

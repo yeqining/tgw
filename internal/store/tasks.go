@@ -152,6 +152,10 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 				return err
 			}
 			if in.ContextPolicy != "" {
+				if task.ProjectID == nil {
+					// 资料授权只属于项目任务（调度器的提交校验已挡住；这里是受理事务的兜底）。
+					return fmt.Errorf("%w：没有项目的任务不能带资料授权", ErrContextConflict)
+				}
 				if err := s.SetWorkerContextPolicyTx(ctx, tx, task.ID, 1, in.ContextPolicy, in.ContextDigest, false); err != nil {
 					return err
 				}

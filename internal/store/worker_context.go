@@ -230,26 +230,36 @@ type ProtectedContextAttachment struct {
 	RelPath      string
 }
 
-// ListProtectedContextAttachments 列出当前仍受保护、不能清理或删除的附件附件文件：
-//   - 当前轮次（worker_tasks.execution_round）未撤销的授权，且任务未终结，或验收存在且未通过；
-//   - 或任务这一轮还有在途运行（settle_state = 'pending'）：撤权后仍要等旧进程与读取结束。
+// protectedContextAttachmentsSQL 是「仍受保护的资料附件」集合（清理、显式删除与项目删除联动清理共用同一判定）：
+//   - 当前轮次未撤销的授权，且任务未终结，或验收未结：排队、等待、暂停、恢复、待核对与可返工阶段都受保护。
+//     还没有运行过的排队任务还没有 worker_tasks 行，按第 1 轮算；
+//   - 或这一轮还有在途运行（settle_state = 'pending'）：撤权后仍要等旧进程与读取结束才解除保护。
 //
 // 历史轮次只读的来源回执不永久占用文件（data-model 5.2）。
-func (s *Store) ListProtectedContextAttachments(ctx context.Context) ([]ProtectedContextAttachment, error) {
-	rows, err := s.db.QueryContext(ctx, `
+const protectedContextAttachmentsSQL = `
 SELECT DISTINCT wca.attachment_id, wca.cache_root, wca.rel_path
   FROM worker_context_attachments wca
-  JOIN worker_tasks wt ON wt.task_id = wca.task_id AND wt.execution_round = wca.execution_round
   JOIN tasks t ON t.id = wca.task_id
  WHERE wca.revoked_at = 0
+   AND wca.execution_round = COALESCE((SELECT wt.execution_round FROM worker_tasks wt WHERE wt.task_id = wca.task_id), 1)
    AND (t.state NOT IN ('done', 'failed', 'cancelled')
         OR EXISTS (SELECT 1 FROM task_acceptance a WHERE a.task_id = t.id AND a.status <> 'passed')
         OR EXISTS (SELECT 1 FROM worker_runs r WHERE r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'))
 UNION
 SELECT DISTINCT wca.attachment_id, wca.cache_root, wca.rel_path
   FROM worker_context_attachments wca
-  JOIN worker_runs r ON r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'
- ORDER BY 1, 2, 3`)
+  JOIN worker_runs r ON r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'`
+
+// AttachmentProtected 报告一项附件此刻是否仍受保护（清理与删除共用同一判定）。
+func (s *Store) AttachmentProtected(ctx context.Context, attachmentID int64) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+protectedContextAttachmentsSQL+`) WHERE attachment_id = ?`, attachmentID).Scan(&n)
+	return n > 0, err
+}
+
+// ListProtectedContextAttachments 列出当前仍受保护、不能清理或删除的附件文件。
+func (s *Store) ListProtectedContextAttachments(ctx context.Context) ([]ProtectedContextAttachment, error) {
+	rows, err := s.db.QueryContext(ctx, protectedContextAttachmentsSQL+` ORDER BY 1, 2, 3`)
 	if err != nil {
 		return nil, err
 	}
@@ -265,45 +275,12 @@ SELECT DISTINCT wca.attachment_id, wca.cache_root, wca.rel_path
 	return out, rows.Err()
 }
 
-// AttachmentProtected 报告一项附件此刻是否仍受保护（清理与删除共用同一判定）。
-func (s *Store) AttachmentProtected(ctx context.Context, attachmentID int64) (bool, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM (
-  SELECT 1 FROM worker_context_attachments wca
-    JOIN worker_tasks wt ON wt.task_id = wca.task_id AND wt.execution_round = wca.execution_round
-    JOIN tasks t ON t.id = wca.task_id
-   WHERE wca.attachment_id = ? AND wca.revoked_at = 0
-     AND (t.state NOT IN ('done', 'failed', 'cancelled')
-          OR EXISTS (SELECT 1 FROM task_acceptance a WHERE a.task_id = t.id AND a.status <> 'passed')
-          OR EXISTS (SELECT 1 FROM worker_runs r WHERE r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'))
-  UNION ALL
-  SELECT 1 FROM worker_context_attachments wca
-    JOIN worker_runs r ON r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'
-   WHERE wca.attachment_id = ?
-)`, attachmentID, attachmentID).Scan(&n)
-	return n > 0, err
-}
-
 // DeleteAttachmentIfUnused 在一个事务里核对保护引用并删除附件记录；受保护时返回 ErrAttachmentInUse，
 // 不删除任何东西（文件本体由调用方随后删除）。
 func (s *Store) DeleteAttachmentIfUnused(ctx context.Context, id int64) error {
 	return s.InTx(ctx, func(tx *sql.Tx) error {
 		var n int
-		if err := tx.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM (
-  SELECT 1 FROM worker_context_attachments wca
-    JOIN worker_tasks wt ON wt.task_id = wca.task_id AND wt.execution_round = wca.execution_round
-    JOIN tasks t ON t.id = wca.task_id
-   WHERE wca.attachment_id = ? AND wca.revoked_at = 0
-     AND (t.state NOT IN ('done', 'failed', 'cancelled')
-          OR EXISTS (SELECT 1 FROM task_acceptance a WHERE a.task_id = t.id AND a.status <> 'passed')
-          OR EXISTS (SELECT 1 FROM worker_runs r WHERE r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'))
-  UNION ALL
-  SELECT 1 FROM worker_context_attachments wca
-    JOIN worker_runs r ON r.task_id = wca.task_id AND r.execution_round = wca.execution_round AND r.settle_state = 'pending'
-   WHERE wca.attachment_id = ?
-)`, id, id).Scan(&n); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+protectedContextAttachmentsSQL+`) WHERE attachment_id = ?`, id).Scan(&n); err != nil {
 			return err
 		}
 		if n > 0 {

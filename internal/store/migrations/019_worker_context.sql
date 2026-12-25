@@ -24,7 +24,9 @@ CREATE TABLE worker_context_attachments (
   revoked_at       INTEGER NOT NULL DEFAULT 0 CHECK (revoked_at >= 0),
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
-  PRIMARY KEY (task_id, execution_round, attachment_id)
+  PRIMARY KEY (task_id, execution_round, attachment_id),
+  -- 关联本轮绑定：绑定行随任务删除，逐项授权随之删除。attachment_id 不设外键（历史引用不随原始附件删除而丢失）。
+  FOREIGN KEY (task_id, execution_round) REFERENCES worker_bindings(task_id, execution_round) ON DELETE CASCADE
 );
 -- 按附件编号查保护引用（清理、显式删除与项目删除联动清理共用）。
 CREATE INDEX idx_worker_context_attachments_attachment ON worker_context_attachments (attachment_id);
