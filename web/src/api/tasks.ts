@@ -1,11 +1,18 @@
 // 任务相关的接口调用（specs/002-task-scheduler/contracts/dashboard-api.md 第 1、4 节）。
 // 由 index.ts 并入 api 对象，页面只通过 api 访问后端。
 
-import { apiGet, apiPatch, apiPost, request } from './client';
+import { apiDeleteBody, apiGet, apiPatch, apiPost, request } from './client';
 import type {
   AcceptanceAction,
   AcceptanceDecision,
+  ExecutionDecision,
+  ExecutionEventPage,
+  ExecutionRestrictInput,
+  ExecutionSessionClearInput,
+  ExecutionSnapshot,
   Page,
+  PreviewDraftInput,
+  PreviewResult,
   ScheduleSettings,
   Task,
   TaskDetail,
@@ -76,6 +83,20 @@ export const taskCalls = {
   retryTask: (id: number) => apiPost<Task>(`/tasks/${id}/retry`),
   /** 修改优先级（任意非终态；202）。 */
   patchTaskPriority: (id: number, priority: TaskPriority) => apiPatch<Task>(`/tasks/${id}`, { priority }),
+  /** 受管任务的提交预览（只读，不建任务、不产生许可；T510 契约第 2 节）。 */
+  previewTask: (input: TaskSubmitInput | PreviewDraftInput) => apiPost<PreviewResult>('/tasks/preview', input),
+  /** 跨轮事件分页（只读当前任务的脱敏事件；T510 契约第 4 节）。 */
+  getExecutionEvents: (id: number, after = 0, limit = 100) =>
+    apiGet<ExecutionEventPage>(`/tasks/${id}/execution/events`, { after, limit }),
+  /** 对一条待办作出决定（202 返回最新执行快照）。 */
+  decideExecution: (id: number, interactionId: string, decision: ExecutionDecision) =>
+    apiPost<ExecutionSnapshot>(`/tasks/${id}/execution/interactions/${encodeURIComponent(interactionId)}`, decision),
+  /** 收紧执行策略（202 返回最新执行快照）。 */
+  restrictExecution: (id: number, input: ExecutionRestrictInput) =>
+    apiPost<ExecutionSnapshot>(`/tasks/${id}/execution/restrict`, input),
+  /** 显式清除私有会话（202 返回最新执行快照）。 */
+  clearExecutionSession: (id: number, input: ExecutionSessionClearInput) =>
+    apiDeleteBody<ExecutionSnapshot>(`/tasks/${id}/execution/session`, input),
 };
 
 export type { ScheduleSettings, Task, TaskDetail, TaskListQuery, TaskPriority, TaskPromptView, TaskSubmitInput };

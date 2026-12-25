@@ -20,23 +20,22 @@ import {
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { Link } from 'react-router-dom';
+import { useEffect, useState } from 'react';
 import { TaskOutput } from './TaskOutput';
 import { AcceptancePanel } from './AcceptancePanel';
-import { useState } from 'react';
+import { ExecutionDetail } from './ExecutionDetail';
+import { TaskRunsTable } from './TaskRunsTable';
 import { api } from '../api';
-import type { Task, TaskDetail, TaskEvent, TaskPriority, TaskRun } from '../api/types';
+import type { ExecutionSnapshot, Task, TaskDetail, TaskEvent, TaskPriority } from '../api/types';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtElapsed, fmtNumber, fmtTime, fmtUntil } from '../lib/format';
+import { waitReasonLabel } from '../lib/execution';
 import {
   SOURCE_LABEL,
   TASK_PRIORITY_COLOR,
   TASK_PRIORITY_LABEL,
   TASK_PRIORITY_OPTIONS,
-  TASK_QUOTA_KIND_LABEL,
-  TASK_RUN_END_COLOR,
-  TASK_RUN_END_LABEL,
   TASK_STATE_COLOR,
   TASK_STATE_LABEL,
 } from '../lib/labels';
@@ -78,6 +77,25 @@ function TaskDetailBody({ taskId, onChanged }: { taskId: number; onChanged?: () 
     res.refresh();
     onChanged?.();
   };
+
+  const applySnapshot = (snap: ExecutionSnapshot) => {
+    if (res.data) res.setData({ ...res.data, execution: snap });
+    afterAction();
+  };
+
+  // 页面重新可见或网络恢复时先核对版本与最新状态（事件游标另由 useExecutionEvents 追平）。
+  useEffect(() => {
+    const refresh = () => res.refresh();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', refresh);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', refresh);
+    };
+  }, [res.refresh]);
 
   const handlePause = (t: Task) =>
     run(async () => {
@@ -132,6 +150,7 @@ function TaskDetailBody({ taskId, onChanged }: { taskId: number; onChanged?: () 
       tailLines={tailLines}
       onTailLinesChange={setTailLines}
       onRefresh={afterAction}
+      onSnapshot={applySnapshot}
       onPause={() => handlePause(detail)}
       onResume={() => handleResume(detail)}
       onRetry={() => handleRetry(detail)}
@@ -147,6 +166,7 @@ interface ContentProps {
   tailLines: number;
   onTailLinesChange: (n: number) => void;
   onRefresh: () => void;
+  onSnapshot: (snap: ExecutionSnapshot) => void;
   onPause: () => void;
   onResume: () => void;
   onRetry: () => void;
@@ -176,6 +196,7 @@ function TaskDetailContent({
   tailLines,
   onTailLinesChange,
   onRefresh,
+  onSnapshot,
   onPause,
   onResume,
   onRetry,
@@ -184,68 +205,11 @@ function TaskDetailContent({
 }: ContentProps) {
   const isTerminal = TERMINAL.has(detail.state);
   const canPause = PAUSABLE.has(detail.state);
-  const canResume = RESUMABLE.has(detail.state);
+  const waitReason = detail.waitReason || detail.execution?.waitReason || '';
+  const waiting = Boolean(waitReason) || Boolean(detail.needsAction) || Boolean(detail.execution?.pending?.length);
+  const resumable = RESUMABLE.has(detail.state);
+  const canResume = resumable && !waiting;
   const canRetry = detail.state === 'failed' || detail.state === 'waiting_quota';
-
-  const runColumns: ColumnsType<TaskRun> = [
-    {
-      title: '次序',
-      dataIndex: 'seq',
-      key: 'seq',
-      width: 110,
-      render: (_, r) => (
-        <Space size={4} wrap>
-          <Typography.Text strong>#{r.seq}</Typography.Text>
-          {r.isAutoRetry && <Tag color="orange">自动重试</Tag>}
-          {r.resumed && <Tag>续接会话</Tag>}
-          <Link to={`/calls?taskRunId=${encodeURIComponent(r.runId)}&range=all`}>调用日志</Link>
-        </Space>
-      ),
-    },
-    {
-      title: '起止时间',
-      key: 'time',
-      render: (_, r) => (
-        <div style={{ fontSize: 12 }}>
-          <div>起：{fmtTime(r.startedAt)}</div>
-          <div>止：{r.finishedAt ? fmtTime(r.finishedAt) : '执行中'}</div>
-        </div>
-      ),
-    },
-    {
-      title: '结果',
-      key: 'result',
-      width: 180,
-      render: (_, r) => {
-        if (!r.endReason) return <Tag color="processing">执行中</Tag>;
-        const label = TASK_RUN_END_LABEL[r.endReason] ?? r.endReason;
-        const color = TASK_RUN_END_COLOR[r.endReason] ?? 'default';
-        const quotaLabel = r.quotaKind ? (TASK_QUOTA_KIND_LABEL[r.quotaKind] ?? r.quotaKind) : '';
-        return (
-          <Space direction="vertical" size={2}>
-            <Space size={4} wrap>
-              <Tag color={color}>{label}</Tag>
-              {r.exitCode !== null && <Typography.Text type="secondary">退出码 {r.exitCode}</Typography.Text>}
-            </Space>
-            {quotaLabel && (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                {quotaLabel}
-              </Typography.Text>
-            )}
-          </Space>
-        );
-      },
-    },
-    {
-      title: 'Token（输入 / 输出）',
-      key: 'tokens',
-      width: 150,
-      render: (_, r) =>
-        r.inputTokens === null && r.outputTokens === null
-          ? '—'
-          : `${fmtNumber(r.inputTokens ?? 0)} / ${fmtNumber(r.outputTokens ?? 0)}`,
-    },
-  ];
 
   const eventColumns: ColumnsType<TaskEvent> = [
     {
@@ -341,8 +305,14 @@ function TaskDetailContent({
                 暂停
               </Button>
             )}
-            {canResume && (
-              <Button size="small" type="primary" disabled={busy} onClick={onResume}>
+            {resumable && (
+              <Button
+                size="small"
+                type="primary"
+                disabled={busy || !canResume}
+                title={waiting ? '有等待人工处理的待办时不能普通继续' : undefined}
+                onClick={onResume}
+              >
                 继续
               </Button>
             )}
@@ -371,7 +341,25 @@ function TaskDetailContent({
         )}
       </div>
 
-      <AcceptancePanel detail={detail} onChanged={onRefresh} />
+      {waiting && !isTerminal && (
+        <Alert
+          type="warning"
+          showIcon
+          message={`等待人工处理：${waitReasonLabel(waitReason) || '待办'}`}
+          description="请在下方「待办」里处理后再继续执行；有等待时不能普通继续，仍可取消任务。"
+        />
+      )}
+
+      {detail.execution ? (
+        <ExecutionDetail
+          detail={detail}
+          onChanged={onRefresh}
+          onSnapshot={onSnapshot}
+          acceptance={<AcceptancePanel detail={detail} onChanged={onRefresh} />}
+        />
+      ) : (
+        <AcceptancePanel detail={detail} onChanged={onRefresh} />
+      )}
       {/* 醒目状态横幅 */}
       {detail.noSpec && (
         <Alert
@@ -491,19 +479,15 @@ function TaskDetailContent({
         ]}
       />
 
-      {/* 执行记录 */}
-      <Divider orientation="left" plain style={{ margin: '4px 0' }}>
-        执行记录（{detail.runs.length}）
-      </Divider>
-      <Table<TaskRun>
-        rowKey="runId"
-        size="small"
-        columns={runColumns}
-        scroll={{ x: 630 }}
-        dataSource={detail.runs}
-        pagination={false}
-        locale={{ emptyText: '尚未执行' }}
-      />
+      {/* 执行记录（受管任务的执行进程在「步骤」分区里展示） */}
+      {!detail.execution && (
+        <>
+          <Divider orientation="left" plain style={{ margin: '4px 0' }}>
+            执行记录（{detail.runs.length}）
+          </Divider>
+          <TaskRunsTable runs={detail.runs} />
+        </>
+      )}
 
       {/* 状态变化历史 */}
       <Divider orientation="left" plain style={{ margin: '4px 0' }}>

@@ -6,20 +6,25 @@
 // 组件名保留 TaskSubmitDrawer：它被任务页、项目详情页与测试引用，改名只增加噪音；
 // 实现已是弹窗（Modal），并且和其余表单弹窗一样只能通过按钮关闭。
 
-import { Alert, App, Button, Checkbox, Form, Input, Modal, Select, Space, Tag, Typography } from 'antd';
+import { Alert, App, Button, Checkbox, Divider, Form, Input, Modal, Select, Space, Tag, Typography } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { AcceptanceField, cleanPlan, useProjectAcceptance } from './AcceptanceFields';
+import { ExecutionPolicyFields } from './ExecutionPolicyFields';
+import { ExecutionPreviewSummary } from './ExecutionPreviewSummary';
 import { TaskSpecEditor } from './TaskSpecEditor';
 import { api, ApiError, errorMessage } from '../api';
 import type {
   AcceptancePlan,
   AgentProfile,
+  ExecutionPolicyInput,
+  PreviewResult,
   Project,
   Task,
   TaskAttachment,
   TaskPriority,
   TaskSubmitInput,
 } from '../api/types';
+import { cleanExecutionPolicy, defaultExecutionPolicy } from '../lib/execution';
 import { fmtBytes } from '../lib/format';
 import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
@@ -90,11 +95,67 @@ function TaskSubmitForm({
     candidates?: string[];
   } | null>(null);
 
+  const [execPolicy, setExecPolicy] = useState<ExecutionPolicyInput | null>(null);
+  const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewErr, setPreviewErr] = useState<string | null>(null);
+  const [switchNotice, setSwitchNotice] = useState<string | null>(null);
+  const previewTokenRef = useRef(0);
+
   const noSpec = Form.useWatch('noSpec', form) ?? false;
   const selectedProjectId = Form.useWatch('projectId', form);
+  const watchedAgentId = Form.useWatch('agentId', form);
+  const watchedCwd = Form.useWatch('cwd', form) ?? '';
+  const watchedSpecPath = Form.useWatch('specPath', form) ?? '';
   const { config, error } = useProjectAcceptance(selectedProjectId);
   const enabledAgents = agents.filter((a) => a.enabled);
   const initialProject = defaultProjectId ? projects.find((p) => p.id === defaultProjectId) : undefined;
+  const selectedProject = projects.find((p) => p.id === selectedProjectId);
+  const finalAgentId =
+    watchedAgentId !== undefined && watchedAgentId !== null
+      ? watchedAgentId
+      : (selectedProject?.defaultAgentId ?? enabledAgents[0]?.id ?? null);
+  const finalAgent = finalAgentId !== null ? (agents.find((a) => a.id === finalAgentId) ?? null) : null;
+  const isManaged = finalAgent?.kind === 'openworker';
+  const specLabel = noSpec
+    ? '无规格文档'
+    : watchedSpecPath.trim()
+      ? watchedSpecPath.trim()
+      : '自动查找工作目录下的规范';
+
+  const invalidatePreview = () => {
+    previewTokenRef.current += 1;
+    setPreview(null);
+    setPreviewErr(null);
+    setPreviewing(false);
+  };
+
+  const resolveFinalAgentId = (values: { projectId?: number; agentId?: number }): number | null => {
+    if (values.agentId !== undefined && values.agentId !== null) return values.agentId;
+    const proj = projects.find((p) => p.id === values.projectId);
+    return proj?.defaultAgentId ?? enabledAgents[0]?.id ?? null;
+  };
+
+  // 切换 agent 时提示未保存的授权，并重置受管执行范围（不把受管字段转发给旧 agent）。
+  const noteAgentSwitch = (prevId: number | null, nextId: number | null) => {
+    if (prevId === nextId) return;
+    const prevAgent = prevId !== null ? agents.find((a) => a.id === prevId) : undefined;
+    const nextAgent = nextId !== null ? agents.find((a) => a.id === nextId) : undefined;
+    const hadCustom = execPolicy !== null;
+    setExecPolicy(null);
+    setSwitchNotice(null);
+    invalidatePreview();
+    setSubmitErr(null);
+    if (hadCustom) {
+      setSwitchNotice(
+        nextAgent?.kind === 'openworker'
+          ? '已切换 agent：之前编辑的执行范围授权已重置，请重新编辑并预览后再提交。'
+          : '已切换为非受管 agent：之前编辑的执行范围授权不会生效，也不会转发给它。',
+      );
+    } else if (nextAgent?.kind === 'openworker' && prevAgent?.kind !== 'openworker') {
+      setSwitchNotice('已切换为受管引擎：默认逐次批准写入，不预授权免批写入或调试检查；请先预览执行范围再提交。');
+    }
+  };
 
   const openEditor = async () => {
     try {
@@ -136,8 +197,12 @@ function TaskSubmitForm({
   const handleProjectChange = (pid: number | undefined) => {
     resetSpec();
     setAttachments([]);
+    invalidatePreview();
     form.setFieldValue('acceptance', null);
-    if (!pid) return;
+    if (!pid) {
+      noteAgentSwitch(finalAgentId, resolveFinalAgentId({ projectId: undefined, agentId: undefined }));
+      return;
+    }
     const proj = projects.find((p) => p.id === pid);
     if (!proj) return;
     form.setFieldsValue({
@@ -145,6 +210,7 @@ function TaskSubmitForm({
       priority: proj.defaultPriority,
       agentId: proj.defaultAgentId ?? undefined,
     });
+    noteAgentSwitch(finalAgentId, resolveFinalAgentId({ projectId: pid, agentId: proj.defaultAgentId ?? undefined }));
   };
 
   const handleUploadAttachment = async (file: File) => {
@@ -172,9 +238,7 @@ function TaskSubmitForm({
     }
   };
 
-  const handleSubmit = async (values: SubmitFormValues) => {
-    setSubmitting(true);
-    setSubmitErr(null);
+  const buildInput = (values: SubmitFormValues, policyDigest?: string): TaskSubmitInput => {
     const input: TaskSubmitInput = {
       acceptance: cleanPlan(values.acceptance),
       cwd: values.cwd.trim(),
@@ -185,19 +249,71 @@ function TaskSubmitForm({
     if (values.projectId !== undefined && values.projectId !== null) {
       input.projectId = values.projectId;
     }
-    if (attachments.length > 0) {
-      input.attachmentIds = attachments.map((a) => a.id);
-    }
     if (values.agentId !== undefined && values.agentId !== null) {
       input.agentId = values.agentId;
     }
     if (!input.noSpec && values.specPath && values.specPath.trim() !== '') {
       input.specPath = values.specPath.trim();
     }
+    if (isManaged) {
+      input.execution = cleanExecutionPolicy(execPolicy ?? defaultExecutionPolicy());
+      if (policyDigest) input.policyDigest = policyDigest;
+    } else if (attachments.length > 0) {
+      // P1：受管引擎不发送附件；旧 agent 保留附件流程。
+      input.attachmentIds = attachments.map((a) => a.id);
+    }
+    return input;
+  };
+
+  const runPreview = async (valuesArg?: SubmitFormValues): Promise<PreviewResult | null> => {
+    let values = valuesArg;
+    if (!values) {
+      try {
+        await form.validateFields();
+      } catch {
+        return null;
+      }
+      values = form.getFieldsValue();
+    }
+    const token = ++previewTokenRef.current;
+    setPreviewing(true);
+    setPreviewErr(null);
+    try {
+      const res = await api.previewTask({ ...buildInput(values), requireAcceptance: true });
+      if (token !== previewTokenRef.current) return null;
+      setPreview(res);
+      return res;
+    } catch (err) {
+      if (token !== previewTokenRef.current) return null;
+      setPreview(null);
+      setPreviewErr(errorMessage(err));
+      return null;
+    } finally {
+      if (token === previewTokenRef.current) setPreviewing(false);
+    }
+  };
+
+  const handleSubmit = async (values: SubmitFormValues) => {
+    if (isManaged && !preview) {
+      // 受管提交必须先预览：第一次提交只拿预览摘要，由使用者确认后再回送 policyDigest。
+      await runPreview(values);
+      return;
+    }
+    setSubmitting(true);
+    setSubmitErr(null);
+    const input = buildInput(values, isManaged ? preview?.policyDigest : undefined);
     try {
       const created = await api.submitTask(input);
       onCreated(created);
     } catch (err) {
+      if (
+        isManaged &&
+        err instanceof ApiError &&
+        (err.code === 'policy_digest_required' || err.code === 'policy_digest_mismatch')
+      ) {
+        // 摘要失效：作废旧预览，保留输入，由使用者重新预览（不自动换摘要重投）。
+        invalidatePreview();
+      }
       if (err instanceof ApiError) {
         setSubmitErr({
           message: err.message,
@@ -228,6 +344,10 @@ function TaskSubmitForm({
       onFinish={handleSubmit}
       onValuesChange={(changed) => {
         if ('cwd' in changed) resetSpec();
+        invalidatePreview();
+        if ('agentId' in changed || 'projectId' in changed) {
+          noteAgentSwitch(finalAgentId, resolveFinalAgentId(form.getFieldsValue()));
+        }
       }}
     >
       {enabledAgents.length === 0 && (
@@ -239,6 +359,8 @@ function TaskSubmitForm({
           description="请先到「agent」页扫描并启用一个 agent，再提交任务。"
         />
       )}
+
+      {switchNotice && <Alert type="info" showIcon style={{ marginBottom: 16 }} message={switchNotice} />}
 
       {submitErr && (
         <Alert
@@ -281,6 +403,7 @@ function TaskSubmitForm({
                     onClick={() => {
                       form.setFieldsValue({ specPath: path, noSpec: false });
                       setSubmitErr(null);
+                      invalidatePreview();
                     }}
                   >
                     {path}
@@ -330,6 +453,7 @@ function TaskSubmitForm({
                 onClick={() => {
                   if (form.getFieldValue('cwd') !== dir) resetSpec();
                   form.setFieldValue('cwd', dir);
+                  invalidatePreview();
                 }}
               >
                 {dir}
@@ -348,7 +472,48 @@ function TaskSubmitForm({
       </Form.Item>
 
       <AcceptanceField config={config} projectId={selectedProjectId} error={error} />
-      {selectedProjectId && (
+      {isManaged && (
+        <>
+          <Divider orientation="left" plain style={{ margin: '4px 0 12px' }}>
+            执行范围与授权（受管引擎）
+          </Divider>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="受管引擎默认逐次批准写入"
+            description="显式选择优先于项目默认和系统默认，最终范围以服务端解析与预览摘要为准；修改表单会作废旧预览。"
+          />
+          <ExecutionPolicyFields
+            value={execPolicy ?? defaultExecutionPolicy()}
+            onChange={(v) => {
+              setExecPolicy(v ?? defaultExecutionPolicy());
+              invalidatePreview();
+            }}
+            presets={config?.presets}
+            projectId={selectedProjectId}
+          />
+          {preview && (
+            <div style={{ marginTop: 12 }}>
+              <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                预览摘要（确认后回送策略摘要提交）
+              </Typography.Text>
+              <ExecutionPreviewSummary
+                preview={preview}
+                agents={agents}
+                presets={config?.presets}
+                projectName={selectedProject?.name}
+                cwd={watchedCwd.trim()}
+                specLabel={specLabel}
+              />
+            </div>
+          )}
+          {previewErr && (
+            <Alert type="error" showIcon style={{ marginTop: 12 }} message="预览失败" description={previewErr} />
+          )}
+        </>
+      )}
+      {selectedProjectId && !isManaged && (
         <Form.Item
           label="大文件附件（存入 .tmp 缓存目录）"
           extra="图片、日志、导出包等大文件会存入项目的 .tmp 缓存目录，不占 .tgw/memory 空间，任务提示词里会自动附带路径。"
@@ -385,6 +550,19 @@ function TaskSubmitForm({
             )}
           </Space>
         </Form.Item>
+      )}
+      {isManaged && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="受管引擎暂不支持附件与项目资料（P1）"
+          description={
+            attachments.length > 0
+              ? '附件入口已隐藏，已选择的附件不会随受管任务发送，也不会拼进提示词；需要附件时请改用旧 agent。'
+              : '附件入口已隐藏，附件不会随受管任务发送，也不会拼进提示词；需要附件时请改用旧 agent。'
+          }
+        />
       )}
 
       <Space size={12} wrap style={{ display: 'flex' }} align="start">
@@ -451,11 +629,21 @@ function TaskSubmitForm({
         />
       )}
 
-      <Space>
-        <Button type="primary" htmlType="submit" loading={submitting} disabled={uploading || !enabledAgents.length}>
-          提交任务
+      <Space wrap>
+        <Button
+          type="primary"
+          htmlType="submit"
+          loading={submitting || previewing}
+          disabled={uploading || !enabledAgents.length || previewing || submitting}
+        >
+          {isManaged ? (preview ? '确认并提交' : '预览执行范围') : '提交任务'}
         </Button>
-        <Button onClick={onClose} disabled={submitting}>
+        {isManaged && preview && (
+          <Button htmlType="button" loading={previewing} disabled={submitting} onClick={() => void runPreview()}>
+            重新预览
+          </Button>
+        )}
+        <Button onClick={onClose} disabled={submitting || previewing}>
           取消
         </Button>
       </Space>

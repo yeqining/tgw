@@ -424,8 +424,17 @@ export interface KeyInput {
 // agent（规格 FR-101 到 FR-108、FR-133、FR-146；契约第 2 节）
 // ---------------------------------------------------------------------------
 
-/** agent 的种类。v0.2 支持 Claude Code 与 Codex。 */
-export type AgentKind = 'claude-code' | 'codex';
+/** agent 的种类。v0.2 支持 Claude Code 与 Codex；v0.4 增加随包交付的受管执行引擎 OpenWorker。 */
+export type AgentKind = 'claude-code' | 'codex' | 'openworker';
+
+/** 受管引擎（OpenWorker）的发现与自检结果（006 contracts/execution.md 第 5 节）。 */
+export interface ManagedAgentInfo {
+  version: string;
+  protocol: number;
+  selfTest: 'ok' | 'missing' | 'incompatible' | 'failed';
+  reason: string;
+  capabilities: string[];
+}
 
 /** 扫描本机找到的一个可运行的 agent（通过了最小调用验证）。 */
 export interface AgentFound {
@@ -435,10 +444,11 @@ export interface AgentFound {
   version: string;
 }
 
-/** 扫描响应：found 是可运行的候选，registered 是已登记的 agent 编号。 */
+/** 扫描响应：found 是可运行的候选，registered 是已登记的 agent 编号；managed 是随包引擎（包里没有时为 null）。 */
 export interface AgentScanResult {
   found: AgentFound[];
   registered: number[];
+  managed?: ManagedAgentInfo | null;
 }
 
 /** 一档配置（主配置或子 agent 配置）绑定的 token group 与累计用量。 */
@@ -479,6 +489,8 @@ export interface AgentProfile {
   subagent: AgentTier | null;
   /** 当前执行中的任务数。 */
   runningCount: number;
+  /** 受管引擎的发现与自检结果；只有 kind === 'openworker' 时出现。 */
+  managed?: ManagedAgentInfo;
   createdAt: number;
   updatedAt: number;
 }
@@ -726,6 +738,9 @@ export interface CheckPreset {
   timeoutSec: number;
   report?: string;
   disabled?: boolean;
+  /** 受管调试检查的固定文件与可变路径（006 契约第 11.1 节）。 */
+  protectedPaths?: string[];
+  mutablePaths?: string[];
 }
 
 export interface AcceptanceConfig {
@@ -771,6 +786,219 @@ export interface AcceptanceDecision {
 }
 export type AcceptanceFilter = 'reviewing' | 'issues' | 'blocked' | 'passed' | 'checking';
 
+// ---------------------------------------------------------------------------
+// 受管执行（OpenWorker；006 契约 t510.md 第 2 至 5 节）
+// ---------------------------------------------------------------------------
+
+/** 等待人工处理的细因（006 契约第 3 节）。 */
+export type WaitReason = 'approval' | 'question' | 'budget' | 'reconcile' | 'safety';
+
+export type RequiredFileChange = 'create' | 'modify' | 'either';
+
+export interface RequiredFile {
+  path: string;
+  change: RequiredFileChange;
+}
+
+/** 规范化的执行策略（服务端返回的形态）。 */
+export interface ExecutionPolicy {
+  readRoots: string[];
+  writeRoots: string[];
+  createRoots: string[];
+  modifyRoots: string[];
+  requiredFiles: RequiredFile[];
+  debugCheckIds: string[];
+  allowKnowledge?: boolean;
+}
+
+/** 提交或收紧时给出的执行策略（省略的字段保持缺省）。 */
+export interface ExecutionPolicyInput {
+  readRoots?: string[];
+  writeRoots?: string[];
+  createRoots?: string[];
+  modifyRoots?: string[];
+  requiredFiles?: RequiredFile[];
+  debugCheckIds?: string[];
+  allowKnowledge?: boolean;
+}
+
+export interface ExecutionBudgetVec {
+  model: number;
+  tool: number;
+  debug: number;
+}
+
+export interface ExecutionBudget {
+  limit: ExecutionBudgetVec;
+  used: ExecutionBudgetVec;
+  remaining: ExecutionBudgetVec;
+  attempt: number;
+  activeMs: number;
+  maxRunMs: number | null;
+}
+
+export interface ExecutionSource {
+  runId: string;
+  turnId: string;
+}
+
+export interface ReconcileItem {
+  callId: string;
+  tool: string;
+  target: string;
+  status: string;
+  before: string;
+  expected: string;
+  current: string;
+  resultCode: string;
+}
+
+export interface ExecutionPending {
+  interactionId: string;
+  kind: string;
+  actions: string[];
+  expectedDigest?: string;
+  summary: string;
+  tool?: string;
+  path?: string;
+  diff?: string;
+  before?: string;
+  after?: string;
+  source?: ExecutionSource;
+  question?: string;
+  options?: string[];
+  budget?: ExecutionBudget;
+  resolutions?: string[];
+  items?: ReconcileItem[];
+  activeLowerBoundMs?: number;
+  code?: string;
+}
+
+export interface ExecutionArtifact {
+  path: string;
+  change: string;
+  before: string;
+  after: string;
+  source: string;
+  status: string;
+  deliverySource?: string;
+  fromAcceptanceRound?: number;
+  fromSource?: string;
+}
+
+export interface ExecutionReceipt {
+  round: number;
+  runId: string;
+  tool: string;
+  target: string;
+  status: string;
+  resultCode: string;
+  summary: string;
+  change?: string;
+  before?: string;
+  after?: string;
+  diff?: string;
+}
+
+export type SessionState = 'none' | 'protected' | 'retained' | 'clearing' | 'failed' | 'cleared';
+
+export interface ExecutionSession {
+  state: SessionState;
+  canClear: boolean;
+  expiresAt: number | null;
+  reason: string;
+}
+
+export interface ExecutionSnapshot {
+  round: number;
+  version: number;
+  policy?: ExecutionPolicy | null;
+  policyDigest?: string;
+  policyVersion: number;
+  waitReason: WaitReason | '' | null;
+  pending: ExecutionPending[];
+  artifacts: ExecutionArtifact[];
+  receipts: ExecutionReceipt[];
+  session: ExecutionSession | null;
+  budget: ExecutionBudget;
+  lastSeq: number;
+  minAfter: number;
+  baseline?: unknown;
+}
+
+export interface ExecutionDecision {
+  round: number;
+  version: number;
+  requestId: string;
+  action: string;
+  expectedDigest?: string;
+  answer?: string;
+  resolution?: string;
+  remainingGoal?: string;
+  acceptedActiveMs?: number;
+}
+
+export interface ExecutionRestrictInput {
+  round: number;
+  version: number;
+  requestId: string;
+  execution: ExecutionPolicyInput;
+}
+
+export interface ExecutionSessionClearInput {
+  round: number;
+  version: number;
+  requestId: string;
+  confirm: boolean;
+}
+
+export interface ExecutionEventItem {
+  seq: number;
+  round: number;
+  runId: string | null;
+  at: number;
+  kind: string;
+  summary: string;
+}
+
+export interface ExecutionEventPage {
+  items: ExecutionEventItem[];
+  nextAfter: number;
+  hasMore: boolean;
+}
+
+export interface PreviewDebugCheck {
+  id: string;
+  name: string;
+  program: string;
+  programDigest?: string;
+  args: string[];
+  timeoutSec: number;
+  report?: string;
+  definitionDigest?: string;
+  protected: string[];
+  mutable: string[];
+}
+
+export interface PreviewResult {
+  agentId: number;
+  source: 'api' | 'draft';
+  execution: ExecutionPolicy | null;
+  acceptance?: AcceptancePlan | null;
+  budget: ExecutionBudgetVec;
+  policyDigest: string;
+  warnings: string[];
+  debugChecks: PreviewDebugCheck[];
+  dependsOn?: number[];
+}
+
+export interface PreviewDraftInput {
+  projectId: number;
+  draftId: number;
+  requireAcceptance?: boolean;
+  acceptance?: AcceptancePlan;
+}
+
 export interface Task {
   blockedBy?: number[];
   acceptance?: TaskAcceptance;
@@ -811,6 +1039,10 @@ export interface Task {
   specSessionId?: number | null;
   /** 任务种类（v0.3）。 */
   taskKind?: TaskKind;
+  /** 是否等待人工处理（受管任务已暂停且有等待连接；T510 契约第 3 节）。 */
+  needsAction?: boolean;
+  /** 等待细因；没有等待时为空或省略。 */
+  waitReason?: WaitReason | '' | null;
 }
 
 /** 单次执行记录（contracts/dashboard-api.md 1.4 节）。 */
@@ -826,6 +1058,10 @@ export interface TaskRun {
   quotaKind: TaskQuotaKind | '' | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  /** 受管运行的执行轮次、代次与尝试；旧 agent 的运行省略。 */
+  executionRound?: number;
+  generation?: number;
+  attempt?: number;
 }
 
 /** 任务状态变更历史（contracts/dashboard-api.md 1.4 节）。 */
@@ -847,6 +1083,8 @@ export interface TaskDetail extends Task {
   runs: TaskRun[];
   events: TaskEvent[];
   outputTail: string;
+  /** 受管任务的执行快照；旧任务为 null 或省略（T510 契约第 3 节）。 */
+  execution?: ExecutionSnapshot | null;
 }
 
 /** 提交任务（POST /api/tasks）。 */
@@ -861,6 +1099,10 @@ export interface TaskSubmitInput {
   title?: string;
   projectId?: number | null;
   attachmentIds?: number[];
+  /** 受管任务的执行策略与预览拿到的摘要（T510 契约第 2 节）。 */
+  execution?: ExecutionPolicyInput;
+  policyDigest?: string;
+  requireAcceptance?: boolean;
 }
 
 /** 任务列表筛选（GET /api/tasks）。 */
@@ -873,6 +1115,9 @@ export interface TaskListQuery {
   cwd?: string;
   q?: string;
   includeFinished?: boolean;
+  /** 只看待我处理的任务；waitReason 可重复，多个原因取并集（T510 契约第 3 节）。 */
+  needsAction?: boolean;
+  waitReason?: WaitReason | WaitReason[];
   page?: number;
   pageSize?: number;
 }
@@ -1024,6 +1269,10 @@ export interface TaskDraft {
   noSpec: boolean;
   status: DraftStatus;
   taskId: number | null;
+  /** 受管任务的执行策略覆盖；null 表示不覆盖（T510 契约第 2 节）。 */
+  execution?: ExecutionPolicy | null;
+  /** 锁版规范的确认版本（生成或修订任务号）；普通草稿为空。 */
+  specGenTaskId?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1039,6 +1288,7 @@ export interface CreateDraftInput {
   specSessionId?: number | null;
   specPath?: string | null;
   noSpec?: boolean;
+  execution?: ExecutionPolicyInput | null;
 }
 
 export interface PatchDraftInput {
@@ -1049,6 +1299,7 @@ export interface PatchDraftInput {
   userPrompt?: string;
   priority?: TaskPriority;
   agentId?: number | null;
+  execution?: ExecutionPolicyInput | null;
 }
 
 export interface TaskAttachment {

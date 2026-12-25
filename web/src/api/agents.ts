@@ -19,10 +19,10 @@ export const agentCalls = {
   /** 修改名称、启动参数、并发上限、最长运行时长。 */
   patch: (id: number, input: AgentInput) => apiPatch<AgentProfile>(`/agents/${id}`, input),
   /**
-   * 启用：必须已确认无人值守的风险（ackUnattended）并选定主配置的 token group。
-   * 响应含 Key 明文——只出现这一次（规格 FR-105）。
+   * 启用：必须已确认无人值守的风险（ackUnattended）并选定主配置的 token group；
+   * 受管引擎还需确认受管风险（ackManagedRisk）。响应含 Key 明文——只出现这一次（规格 FR-105）。
    */
-  enable: (id: number, input: { ackUnattended: boolean; mainGroupId: number }) =>
+  enable: (id: number, input: { ackUnattended: boolean; mainGroupId: number; ackManagedRisk?: boolean }) =>
     apiPost<AgentEnabled>(`/agents/${id}/enable`, input),
   /** 停用：TGW 先暂停这个 agent 正在执行的任务，再吊销它的 Key。 */
   disable: (id: number) => apiPost<AgentProfile>(`/agents/${id}/disable`),
