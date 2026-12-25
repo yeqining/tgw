@@ -530,3 +530,115 @@ func TestAttachmentAvailabilityProtectionAndCacheClean(t *testing.T) {
 		t.Errorf("未受保护的附件应能删除：%d %v", code, out)
 	}
 }
+
+// TestMixedOldAndManagedDraftAttachments：同一批草稿里旧 agent 与受管草稿混排。旧 agent 草稿仍按原草稿绑定
+// 把附件挂到任务上并把路径注入提示词；受管草稿只授权显式选择的附件，不挪用草稿上未选择的附件，
+// 提示词里也不出现附件路径。受管草稿需要回送摘要，旧 agent 草稿不需要。
+func TestMixedOldAndManagedDraftAttachments(t *testing.T) {
+	e := newContextAPIEnv(t, []string{"application_callbacks", "context_tools"})
+	ctx := context.Background()
+	managedAtt := e.addAttachment("managed.txt", "受管草稿显式选择的资料")
+	oldAgent, err := e.st.CreateAgent(ctx, store.AgentInput{Kind: model.KindClaudeCode, Name: "claude", ExePath: "claude.cmd", Version: "1.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGroup, err := e.st.CreateGroup(ctx, store.GroupInput{ModelName: "old-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.st.EnableAgent(ctx, oldAgent.ID, store.EnableAgentInput{AckUnattended: true, MainGroupID: oldGroup.ID, BaseURL: "http://127.0.0.1:8787"}); err != nil {
+		t.Fatal(err)
+	}
+	oldDraft, err := e.st.CreateDraft(ctx, e.proj.ID, nil, store.DraftInput{
+		Title: "旧 agent 草稿", UserPrompt: "旧 agent 草稿任务", NoSpec: true, AgentID: &oldAgent.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, size, err := workspace.SaveAttachment(e.layout, e.proj.UUID, "old.txt", strings.NewReader("旧 agent 的附件"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAtt, err := e.st.AddAttachment(ctx, store.AttachmentInput{
+		ProjectID: &e.proj.ID, DraftID: &oldDraft.ID, FileName: "old.txt", RelPath: rel, MimeType: "text/plain", SizeBytes: size,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedDraft, err := e.st.CreateDraft(ctx, e.proj.ID, nil, store.DraftInput{
+		Title: "受管草稿", UserPrompt: "受管草稿任务", NoSpec: true, AgentID: &e.agentID,
+		AttachmentIDs: []int64{managedAtt.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 只预览受管草稿：旧 agent 草稿不需要摘要。
+	code, out := e.call(e.a.previewTask, http.MethodPost, "/api/tasks/preview", nil, map[string]any{
+		"projectId": e.proj.ID, "draftId": managedDraft.ID, "prompt": "受管草稿任务", "noSpec": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("受管草稿预览失败：%d %v", code, out)
+	}
+	digest, _ := out["policyDigest"].(string)
+	if digest == "" {
+		t.Fatalf("受管草稿预览应返回摘要：%v", out)
+	}
+	if cp, _ := out["context"].(map[string]any); cp == nil || len(cp["attachments"].([]any)) != 1 {
+		t.Fatalf("受管草稿预览应只列显式选择的附件：%v", out["context"])
+	}
+
+	pv := map[string]string{"id": fmt.Sprint(e.proj.ID)}
+	code, out = e.call(e.a.dispatchProjectDrafts, http.MethodPost, "/api/projects/{id}/drafts/dispatch", pv, map[string]any{
+		"draftIds":      []int64{oldDraft.ID, managedDraft.ID},
+		"policyDigests": map[string]string{fmt.Sprint(managedDraft.ID): digest},
+	})
+	if code != http.StatusAccepted {
+		t.Fatalf("旧 agent 与受管草稿混批调度应 202：%d %v", code, out)
+	}
+	items, _ := out["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("混批应转正两份草稿：%v", out)
+	}
+	tasks, _, err := e.st.ListTasks(ctx, store.TaskFilter{})
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("应落库 2 个任务：%d %v", len(tasks), err)
+	}
+	var oldTask, managedTask *model.Task
+	for _, task := range tasks {
+		switch {
+		case strings.HasPrefix(task.UserPrompt, "旧 agent 草稿任务"):
+			oldTask = task
+		case strings.HasPrefix(task.UserPrompt, "受管草稿任务"):
+			managedTask = task
+		}
+	}
+	if oldTask == nil || managedTask == nil {
+		t.Fatalf("任务描述不符：%+v", tasks)
+	}
+	if !strings.Contains(oldTask.FullPrompt, "old.txt") || strings.Contains(oldTask.FullPrompt, "managed.txt") {
+		t.Errorf("旧 agent 任务提示词应只带自己的附件路径：%q", oldTask.FullPrompt)
+	}
+	if strings.Contains(managedTask.FullPrompt, "managed.txt") || strings.Contains(managedTask.FullPrompt, "old.txt") {
+		t.Errorf("受管任务提示词不应出现附件路径：%q", managedTask.FullPrompt)
+	}
+	if got, _ := e.st.GetAttachment(ctx, oldAtt.ID); got.TaskID == nil || *got.TaskID != oldTask.ID {
+		t.Errorf("旧 agent 草稿的附件应改挂到旧任务上：%+v", got)
+	}
+	if got, _ := e.st.GetAttachment(ctx, managedAtt.ID); got.TaskID == nil || *got.TaskID != managedTask.ID || got.DraftID != nil {
+		t.Errorf("受管草稿所选附件应归到受管任务且脱离草稿：%+v", got)
+	}
+	var count int
+	if err := e.st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM worker_bindings WHERE task_id = ?", managedTask.ID).Scan(&count); err != nil || count != 1 {
+		t.Errorf("受管任务应冻结本轮绑定：%d %v", count, err)
+	}
+	if err := e.st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM worker_bindings WHERE task_id = ?", oldTask.ID).Scan(&count); err != nil || count != 0 {
+		t.Errorf("旧 agent 任务不应有受管绑定：%d %v", count, err)
+	}
+	if err := e.st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM worker_context_attachments WHERE task_id = ? AND attachment_id = ?", managedTask.ID, managedAtt.ID).Scan(&count); err != nil || count != 1 {
+		t.Errorf("受管任务应逐项授权所选附件：%d %v", count, err)
+	}
+	if err := e.st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM worker_context_attachments WHERE task_id = ? AND attachment_id = ?", managedTask.ID, oldAtt.ID).Scan(&count); err != nil || count != 0 {
+		t.Errorf("受管任务不应拿到旧草稿的附件授权：%d %v", count, err)
+	}
+}
