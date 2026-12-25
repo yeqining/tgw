@@ -354,6 +354,15 @@ func TestV4DrillManagedRunCompleted(t *testing.T) {
 	if !ok {
 		t.Fatalf("受管任务应在 60 秒内完成，实测 %s（%v）；宿主诊断：\n%s", task.State, deref(task.FailureReason), w.g.log.String())
 	}
+	// 旧客户端不传 execution、摘要或验收方案，不能自动生成验收通过的记录。
+	var detail struct {
+		TaskKind          model.TaskKind
+		Acceptance        *model.Acceptance
+		AcceptanceHistory []model.Acceptance
+	}
+	if r := w.g.api("GET", fmt.Sprintf("/api/tasks/%d", id), nil, &detail); r.status != 200 || detail.TaskKind != model.TaskKindNormal || detail.Acceptance != nil || len(detail.AcceptanceHistory) != 0 {
+		t.Fatalf("兼容提交应保留未验收状态 %d %+v", r.status, detail)
+	}
 	if task.SessionID == nil || *task.SessionID == "" {
 		t.Error("任务上应记下会话标识（续接要用）")
 	}
@@ -944,6 +953,52 @@ func TestV4DrillManagedToolHardDenied(t *testing.T) {
 // managedDebugScript 是调试检查演练的检查入口：工作目录里的 inputs/value.txt 含 value=ok 才以 0 退出。
 const managedDebugScript = "@echo off\r\nif not \"%~1\"==\"\" if not exist \"%~1\" exit /b 5\r\nfindstr /C:\"value=ok\" inputs\\value.txt >nul 2>&1\r\nif errorlevel 1 exit /b 1\r\nexit /b 0\r\n"
 
+func debugRepairSteps() map[int]scriptStep {
+	const bad = "value=bad\n"
+	sum := sha256.Sum256([]byte(bad))
+	return map[int]scriptStep{
+		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
+			Args: map[string]any{"path": "inputs/value.txt", "content": bad}}}},
+		2: {Kind: "tool", Calls: []scriptedCall{{ID: "call-check-1", Name: "project__check",
+			Args: map[string]any{"id": "content"}}}},
+		3: {Kind: "tool", Calls: []scriptedCall{{ID: "call-fix", Name: "project__patch",
+			Args: map[string]any{"path": "inputs/value.txt", "baseDigest": hex.EncodeToString(sum[:]), "oldText": "bad", "newText": "ok"}}}},
+		4: {Kind: "tool", Calls: []scriptedCall{{ID: "call-check-2", Name: "project__check",
+			Args: map[string]any{"id": "content"}}}},
+		5: {Kind: "text", Text: "检查未通过后已修复，复测通过，任务完成。"},
+	}
+}
+
+// configureManagedChecks 为调试和正式验收登记不同的检查入口，正式验收额外要求工作目录外的依赖。
+func (w *managedWorld) configureManagedChecks(t *testing.T, cwd string, projectID int64) (cmd, ready string, execution map[string]any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cwd, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, "scripts", "check.cmd"), []byte(managedDebugScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd = os.Getenv("ComSpec")
+	if cmd == "" {
+		cmd = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	}
+	preset := map[string]any{"id": "content", "name": "内容检查", "program": cmd, "args": []string{"/c", `scripts\check.cmd`},
+		"timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
+	// 只有正式检查要求外部依赖就绪。它的状态不改变交付目录或预设定义。
+	ready = filepath.Join(t.TempDir(), "ready")
+	formal := map[string]any{"id": "formal", "name": "独立验收", "program": cmd, "args": []string{"/c", `scripts\check.cmd`, ready}, "timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
+	if r := w.g.api(http.MethodPut, fmt.Sprintf("/api/projects/%d/acceptance", projectID),
+		map[string]any{"presets": []map[string]any{preset, formal}}, nil); r.status != http.StatusOK {
+		t.Fatalf("PUT 验收配置失败：status=%d body=%s", r.status, r.body)
+	}
+	execution = map[string]any{
+		"readRoots": []string{"inputs", "scripts"}, "writeRoots": []string{"inputs"},
+		"createRoots": []string{"inputs"}, "modifyRoots": []string{"inputs"}, "debugCheckIds": []string{"content"},
+		"requiredFiles": []model.RequiredFile{{Path: "inputs/value.txt", Change: model.ChangeCreate}},
+	}
+	return cmd, ready, execution
+}
+
 // TestV4DrillManagedDebugCheckRepairAndRetest：预授权调试检查在正式进程上的一整圈（契约第 11 节，T506a）。
 // 真实宿主把第六个工具 project__check 注册给模型；模型先建 inputs/value.txt（value=bad），调用预先勾选的检查
 // 预设；TGW 完成启动前核对（程序与固定文件未被替换、变化都在可变路径里并能归属到本轮的写回执），在独立副本上
@@ -961,50 +1016,16 @@ func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("检查程序是 cmd.exe 与批处理脚本，只在 Windows 上运行")
 	}
-	const bad, fixed = "value=bad\n", "value=ok\n"
-	sum := sha256.Sum256([]byte(bad))
-	w := newManagedWorld(t, map[int]scriptStep{
-		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
-			Args: map[string]any{"path": "inputs/value.txt", "content": bad}}}},
-		2: {Kind: "tool", Calls: []scriptedCall{{ID: "call-check-1", Name: "project__check",
-			Args: map[string]any{"id": "content"}}}},
-		3: {Kind: "tool", Calls: []scriptedCall{{ID: "call-fix", Name: "project__patch",
-			Args: map[string]any{"path": "inputs/value.txt", "baseDigest": hex.EncodeToString(sum[:]), "oldText": "bad", "newText": "ok"}}}},
-		4: {Kind: "tool", Calls: []scriptedCall{{ID: "call-check-2", Name: "project__check",
-			Args: map[string]any{"id": "content"}}}},
-		5: {Kind: "text", Text: "检查未通过后已修复，复测通过，任务完成。"},
-	})
+	const fixed = "value=ok\n"
+	w := newManagedWorld(t, debugRepairSteps())
 	cwd := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(cwd, "scripts"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cwd, "scripts", "check.cmd"), []byte(managedDebugScript), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := os.Getenv("ComSpec")
-	if cmd == "" {
-		cmd = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
-	}
 	var proj struct {
 		ID int64 `json:"id"`
 	}
 	if r := w.g.api(http.MethodPost, "/api/projects", map[string]any{"name": "调试检查项目", "cwd": cwd}, &proj); r.status >= 300 || proj.ID == 0 {
 		t.Fatalf("POST /api/projects 失败：status=%d body=%s", r.status, r.body)
 	}
-	preset := map[string]any{"id": "content", "name": "内容检查", "program": cmd, "args": []string{"/c", `scripts\check.cmd`},
-		"timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
-	// 只有正式检查要求外部依赖就绪。它的状态不改变交付目录或预设定义。
-	ready := filepath.Join(t.TempDir(), "ready")
-	formal := map[string]any{"id": "formal", "name": "独立验收", "program": cmd, "args": []string{"/c", `scripts\check.cmd`, ready}, "timeoutSec": 60, "protectedPaths": []string{"scripts/check.cmd"}, "mutablePaths": []string{"inputs"}}
-	if r := w.g.api(http.MethodPut, fmt.Sprintf("/api/projects/%d/acceptance", proj.ID),
-		map[string]any{"presets": []map[string]any{preset, formal}}, nil); r.status != http.StatusOK {
-		t.Fatalf("PUT 验收配置失败：status=%d body=%s", r.status, r.body)
-	}
-	execution := map[string]any{
-		"readRoots": []string{"inputs", "scripts"}, "writeRoots": []string{"inputs"},
-		"createRoots": []string{"inputs"}, "modifyRoots": []string{"inputs"}, "debugCheckIds": []string{"content"},
-		"requiredFiles": []model.RequiredFile{{Path: "inputs/value.txt", Change: model.ChangeCreate}},
-	}
+	cmd, ready, execution := w.configureManagedChecks(t, cwd, proj.ID)
 	// 预览逐项展示这一项检查（契约 11.2）。
 	var preview struct {
 		DebugChecks []struct {

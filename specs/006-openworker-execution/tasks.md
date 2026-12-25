@@ -36,7 +36,7 @@ T504 在组件尚未交付时允许用测试清单验证缺件和迁移，真实
 ## Phase 3 · US3 / US4，恢复与验收
 
 - [x] T508 依赖 T507。按契约第 4 节强杀五处并重启，复核每次写入、计费和收尾。覆盖端口变化、混合队列、让路、停用、超时与孤儿进程。
-- [ ] T509 依赖 T508。接通规范三文件、修订、锁版、草稿和 004 验收，验证首次新建后返工、重交、仅重跑、记忆、依赖及兼容提交。
+- [x] T509 依赖 T508。接通规范三文件、修订、锁版、草稿和 004 验收，验证首次新建后返工、重交、仅重跑、记忆、依赖及兼容提交。
 - [ ] T510 依赖 T509。按 [T510 实施契约](contracts/t510.md)接通受管启用与策略预览、跨页待办、跨轮事件、交付与验收、会话清除及 CLI。按第 7 节验证两种屏宽、键盘、深链、双窗口、断线与清理、旧 agent 回归，回填实测证据。
 
 T510 协作时先读[分工和接口样例](contracts/t510.md)，各方分别负责服务端、看板配置与提交、看板列表与详情、CLI 与联调。先核对 T509 三文件、草稿和返工的接口与证据。联调沿用[验证步骤](quickstart.md)，执行待办和验收决定分别使用各自的版本。T511 资料能力和 T512 发布验收单列。
@@ -52,7 +52,17 @@ T510 协作时先读[分工和接口样例](contracts/t510.md)，各方分别负
 
 ## 完成记录
 
-### T509 · 规范三文件与草稿分派（2026-12-25，进行中）
+### T509 · 兼容提交、中断恢复与同批验收（2026-12-25，完成）
+
+对应 FR-502、FR-507、FR-514、FR-518 及 SC-504、SC-506、SC-507 的开发验证。基于 `69b775c`，本轮只扩展演练、组件测试和验证步骤。环境沿用 T507 的 Windows Server 2022 amd64、Go 1.26.11、上游及补丁，两个发行文件的 SHA-256 与 T507 相同。复用 T508 的临时 Go overlay、正式宿主、回环假上游和 004 的独立检查副本，不接付费上游。
+
+- [TestV4DrillManagedSpecRecoveryAndAcceptance](../../tests/drill/v4_spec_test.go) 在成功事务提交后、通知前中断。先读取落库的审阅状态、会话、路径和更新时间，再用普通构建连启两次，逐项比对未变。每次都只有 1 条成功记录、0 条普通验收、5 次模型请求、3 次写入，项目记忆没有规范任务。初次断言误将越界拒绝也算作写入，现分别核对 1 条拒绝和 3 条确认回执。
+- 接着续用原会话修订，确认三文件并拆出同批 A、B。A 新建 `inputs/value.txt`，从 `value=bad` 改为 `value=ok`，调试复测通过。独立验收因外部依赖未就绪退出 5。补齐依赖后仅重跑，交付摘要、执行编号、验收轮次不变，新增宿主和模型请求均为 0。人工退回后修改原文件并独立验收，首轮证据仍可查询。A 第 2 轮通过前 B 启动 0 次，通过后 1 次，累计模型请求 17 次。两项各归档一次。
+- [TestV4DrillManagedRunCompleted](../../tests/drill/v4_managed_run_test.go) 省略策略、摘要和验收方案后正常完成，详情无验收对象及历史。[兼容提交执行成功后列表和详情仍标为未验收，内部规范任务不显示该标签](../../web/src/components/__tests__/acceptance.test.tsx) 覆盖列表、详情及内部任务的区别。
+- [TestV4DrillManagedCrashWindows](../../tests/drill/v4_crash_test.go) 重跑写入前、写入后、收到终帧和回收进程四处断点。[TestV4DrillManagedPendingRestart](../../tests/drill/v4_pending_restart_test.go) 重跑待批准及决定落库后重启，均只写入 1 次。外部重交后返工及权限收紧沿用下方证据，同轮复跑通过。
+- `go test ./tests/drill -run '^TestV4DrillManaged(SpecLifecycle|SpecRecoveryAndAcceptance|RunCompleted|DebugCheckRepairAndRetest|CrashWindows|PendingRestart|Rework|ReworkRestrict|ReworkGuard|RequiredDelivery)$' -count=1 -timeout 12m -v` 退出 0，10 项全部通过，耗时 166.027 秒，无跳过。 `GOFLAGS="-p=1"` 下运行 `scripts/check.ps1` 退出 0，调度器 120.299 秒、存储 23.753 秒、集成 150.960 秒，看板 22 个文件 159 项通过。本轮未修改运行时代码。跨轮事件补读、会话清理按 [T510 契约](contracts/t510.md)继续，发布验收矩阵留至 T512。
+
+### T509 · 规范三文件与草稿分派（2026-12-25，阶段记录）
 
 对应 FR-502、FR-503、FR-507、FR-514、FR-518 和 SC-507 的规范与依赖部分。基于 `5fb897e` 的代码，期间合入 T510 文档 `0ad818e`。Windows Server 2022 amd64、Go 1.26.11，上游、补丁及两份发行文件的 SHA-256 已核对与 T507 相同。按[复用范围](../001-token-gateway/research/2026-12-24-reuse.md)沿用 003 的 goldmark 拆解、010 的草稿策略列、004 的依赖图和验收事务，017 只增加草稿对应的规范版本。
 
@@ -60,9 +70,9 @@ T510 协作时先读[分工和接口样例](contracts/t510.md)，各方分别负
 - 同一演练从核实过的文本拆出 A、B。缺预览返回 422，修改 A 后只更新 A 的摘要时 B 的摘要过期，整批返回 409。A 首交 `first`，退回后修改为 `second`，交付清单保留初始 `create` 要求并衔接两次内容摘要。退回前后及返工待审期间 B 启动 0 次，A 通过后 B 进入验收。两项通过后项目记忆各一条，规范生成与修订均未归档。
 - [TestSpecVersionGuardsDraftBatch](../../internal/store/worker_spec_test.go) 核对修改时间相同的两次规范版本，过期确认、重新拆队列和转正全部拒绝，批内已插入的独立任务回滚。显式禁写与清除策略分别保留空数组和空策略。[TestMigration010WidensAgentKind](../../internal/store/migrate010_test.go) 使用旧列集建升级前数据。
 - `GOFLAGS="-p=1 -count=1"`，两次 `scripts/check.ps1 -WithDrill` 均退出 1，演练包均通过（1376.736 秒、1384.419 秒）。第一次集成通过，看板记忆测试在文本填入前断言，已在 `04724d2` 修正等待。第二次看板 158 项通过，[TestUS1SameUpstreamMultipleMembers](../../tests/integration/us1_test.go) 未抽中所需选路顺序。未改 Go，`go test ./tests/integration -count=1 -p=1 -timeout 9m` 退出 0（164.529 秒），随后 `scripts/check.ps1` 退出 0，集成 211.248 秒、看板 22 个文件 158 项。未使用付费上游，未作发布验收。
-- 续作先用 `go test ./tests/drill -run '^TestV4DrillManagedSpecLifecycle$' -count=1 -timeout 4m -v` 核对本轮。T509 尚需补兼容提交的未验收标识、规范回调中断恢复和 quickstart 第 5 步同一批内的调试、独立验收与仅重跑联合证据。跨轮补读与清理归 T510。
+- 续作先用 `go test ./tests/drill -run '^TestV4DrillManagedSpecLifecycle$' -count=1 -timeout 4m -v` 核对本轮。兼容提交的未验收标识、规范回调中断恢复和 quickstart 第 5 步联合证据已在上方收尾记录补齐。跨轮补读与清理归 T510。
 
-### T509 · 返工与跨轮权限（2026-12-25，进行中）
+### T509 · 返工与跨轮权限（2026-12-25，阶段记录）
 
 对应 FR-507、FR-514、FR-518，覆盖 SC-506、SC-507、SC-508、SC-511 的部分场景。基于 `2b6929a`，沿用 T507 的 Windows amd64 环境、Go 1.26.11、上游与补丁，已核对两个发行文件摘要一致。按[复用范围](../001-token-gateway/research/2026-12-24-reuse.md)沿用 004 的验收版本与排队事务、003 的记忆归档和受管宿主的会话续作。
 
@@ -73,7 +83,7 @@ T510 协作时先读[分工和接口样例](contracts/t510.md)，各方分别负
 - 设置 `GOFLAGS="-p=1 -count=1"` 运行 `scripts/check.ps1 -WithDrill` 退出 0。调度器 134.098 秒、存储 29.194 秒、集成 187.791 秒、演练 1463.919 秒，看板 22 个文件 158 项。使用真实宿主和回环假上游，未启用付费上游，未作发布验收。
 - 续作先核对 003 的规范生成、修订、锁版与草稿分派，补三文件授权、依赖放行和规范回调证据。可用 `go test ./tests/drill -run '^TestV4DrillManagedRework$' -count=1 -v` 回归本轮。事件跨轮补读和清理仍待 T510 核实。
 
-### T509 · 首次交付、外部重交与仅重跑（2026-12-25，进行中）
+### T509 · 首次交付、外部重交与仅重跑（2026-12-25，阶段记录）
 
 对应 FR-507、FR-514、FR-518，覆盖 SC-506、SC-507 的部分场景。基于 `3d9f390`，环境、上游、补丁和两个发行文件摘要同 T507，未改 Rust。按[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)沿用受管工具的工作根与文本检查、004 的收尾事务、验收快照和检查副本，在已有指纹计算的同一份字节流上核实必交文件。
 

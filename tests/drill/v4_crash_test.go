@@ -49,6 +49,11 @@ func buildCrashGateway(t *testing.T) string {
 		"m.end = &b":          "m.end = &b\ndrillCheckpoint(\"end\")",
 		"m.persistRun(s, rt)": "m.persistRun(s, rt)\ndrillCheckpoint(\"reaped\")",
 	})
+	// 规范审阅已经随成功事务提交，但通知和进程内善后尚未开始。
+	const afterCommit = "ex.pendingAcceptance = evidence != nil"
+	instrument("finish.go", map[string]string{
+		afterCommit: afterCommit + "\nif ex.managed != nil && t.TaskKind == model.TaskKindSpecGen && next == model.TaskDone { drillCheckpoint(\"spec_committed\") }",
+	})
 	write("zz_drill_checkpoint.go", `package scheduler
 import ("os"; "time")
 func drillCheckpoint(stage string) {
@@ -71,6 +76,49 @@ func drillCheckpoint(stage string) {
 		t.Fatalf("构建断点版 TGW：%v %s", err, out)
 	}
 	return bin
+}
+
+func waitDrillCheckpoint(t *testing.T, marker, window string) {
+	t.Helper()
+	for deadline := time.Now().Add(40 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if data, err := os.ReadFile(marker); err == nil && string(data) == window {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("没有命中断点 %s", window)
+		}
+	}
+}
+
+// 使用正式构建重启，断点版和正常版共用同一份发行包与数据根。
+func (w *managedWorld) standardBinary(t *testing.T) string {
+	t.Helper()
+	normal := filepath.Join(w.dist, "standard"+filepath.Ext(tgwBin))
+	data, err := os.ReadFile(tgwBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(normal, data, 0755); err != nil {
+		t.Fatal(err)
+	}
+	return normal
+}
+
+func (w *managedWorld) restartStandard(t *testing.T, normal string, afterStop func()) {
+	t.Helper()
+	port, dir := w.g.port, w.g.dataDir
+	stopProcess(w.g.cmd)
+	waitPortFreeDrill(port)
+	if afterStop != nil {
+		afterStop()
+	}
+	g, err := startGatewayExe(normal, dir, "127.0.0.1", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stopProcess(g.cmd) })
+	w.g = g
+	w.exe = normal
 }
 
 // 提交只写 pending。成功一次才允许登记一次 checking 和一次 reviewing。
@@ -114,14 +162,7 @@ func TestV4DrillManagedCrashWindows(t *testing.T) {
 				"readRoots": []string{"reports"}, "writeRoots": []string{"reports"}, "createRoots": []string{"reports"},
 				"requiredFiles": []map[string]any{{"path": "reports/a.txt", "change": "create"}},
 			}, reportReview())
-			for deadline := time.Now().Add(40 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-				if data, err := os.ReadFile(marker); err == nil && string(data) == window {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("没有命中断点 %s，事件 %v", window, w.workerFacts(t, id).events)
-				}
-			}
+			waitDrillCheckpoint(t, marker, window)
 			before := w.snapshot(t, id)
 			facts := w.workerFacts(t, id)
 			reaped := window == "reaped"
@@ -140,27 +181,10 @@ func TestV4DrillManagedCrashWindows(t *testing.T) {
 			}
 			db.Close()
 			waitHost := watchDrillHost(t, pid)
-			port, dir := w.g.port, w.g.dataDir
-			normal := filepath.Join(w.dist, "standard"+filepath.Ext(tgwBin))
-			data, err := os.ReadFile(tgwBin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(normal, data, 0755); err != nil {
-				t.Fatal(err)
-			}
+			normal := w.standardBinary(t)
 			for restart := 1; restart <= 2; restart++ {
-				stopProcess(w.g.cmd)
-				waitPortFreeDrill(port)
-				if restart == 1 {
-					waitHost()
-				}
-				g, err := startGatewayExe(normal, dir, "127.0.0.1", port)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { stopProcess(g.cmd) })
-				w.g = g
+				w.restartStandard(t, normal, waitHost)
+				waitHost = nil
 				next := w.snapshot(t, id)
 				if state := w.task(t, id).State; state != "paused" || next.WaitReason != "reconcile" || len(next.Pending) != 1 || next.Version != before.Version+1 || next.Round != before.Round || (next.Pending[0].ActiveLowerBound == nil) != reaped {
 					t.Fatalf("重启 %d 状态 %s 版本 %d→%d 等待 %q 待办 %+v", restart, state, before.Version, next.Version, next.WaitReason, next.Pending)
