@@ -89,13 +89,14 @@
 ```json
 {
   "query": "怎么回滚已经执行的迁移",
-  "mode": "hybrid",                       // keyword（未配置或降级）| hybrid | hybrid+rerank
-  "reranked": true,                       // 为假且配置了重排时表示本次重排失败、已回退
+  "mode": "hybrid+rerank",
+  "reranked": true,
+  "rerankConfigured": true,
   "results": [
     {
       "docId": 7, "title": "迁移规范.md", "projectId": 3, "projectName": "TGW",
-      "score": 0.83,                      // 融合后的分数，0 到 1
-      "sources": ["semantic", "keyword"], // 命中来源
+      "scope": "project", "score": 0.83,
+      "sources": ["semantic", "keyword"],
       "chunk": { "content": "……命中的子块原文……", "startRune": 1200, "endRune": 1495 },
       "parent": { "content": "……所属父块的完整原文……", "seq": 1, "startRune": 980, "endRune": 2980 },
       "snippet": "……带 [命中词] 标记的片段（关键词命中时）"
@@ -104,7 +105,7 @@
 }
 ```
 
-`mode` 为 `keyword` 时结构同 v0.3（`results[].docId/title/snippet`），`chunk` 与 `parent` 为空对象，保证旧调用方不受影响。
+`mode` 为 `keyword` 时保留旧调用方使用的 `items` 以及 `results[].docId/title/snippet`，没有命中块时可省略 `chunk` 与 `parent`。`hybrid` 表示混合检索，`hybrid+rerank` 表示已成功重排。`rerankConfigured` 表示配置状态，`reranked` 表示本次是否实际重排。`sources` 列出命中来源。受管工具只返回 [T511 第 3 节](../../006-openworker-execution/contracts/t511.md)限定的字段，不透传原始查询或完整父块。
 
 ## 7. 系统配置与 `.tmp` 缓存清理接口（`/api/system/*`）
 
@@ -126,3 +127,5 @@
 ## v0.4 的受管执行增量
 
 项目默认、规范生成和修订、草稿新增编辑和批量调度按 [006 第 5 节](../../006-openworker-execution/contracts/execution.md)解析最终 agent 与 `execution`。受管规范生成的草稿用只读 `specGenTaskId` 标明确认版本，重新修订后必须按新版本再拆队列。显式清空草稿覆盖用 `null`，目录数组 `[]` 关闭对应能力。切换 agent 不得静默丢掉授权限制。规范目标由后端生成，提交越界选项返回 422。调度时绑定过期、重复调度或锁版指纹变化返回 409，无权引用和不支持的资料类型返回 422，整批不落部分任务。
+
+资料能力启用后按 [T511 第 1、2、4 节](../../006-openworker-execution/contracts/t511.md)处理普通项目任务及草稿的顶层 `attachmentIds` 与 `execution.allowKnowledge`。草稿更新省略选择表示保留，`[]` 清空。预览返回 `context`，受理核对 `policyDigest` 或每项 `policyDigests`。只绑定本次选择的附件，工具不取得上传路径。`DELETE /api/projects/{id}/attachments/{attId}` 对受保护项返回 409 `attachment_in_use`。`POST /api/system/cache/clean` 另给 `skippedAttachments`，保留原 `skippedActive` 含义。原有知识库检索页面和旧 agent 的接口不变。

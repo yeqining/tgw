@@ -28,7 +28,8 @@ if ($LASTEXITCODE -ne 0) { throw '任务依赖、覆盖或引用需核对' }
 | T506 至 T507 | [工具表](plan.md)、[审批规则](contracts/execution.md)、[检查边界](../004-task-acceptance/evidence.md) | 授权失败时工具零执行，检查只在可信副本运行，默认无预授权。 |
 | T508 至 T509 | [恢复与接口](contracts/execution.md)、[工作区](../003-project-workspace/spec.md)、[验收](../004-task-acceptance/spec.md) | 用真实 TGW、正式桥接、回环假上游和独立目录，核验跨重启与跨轮结果。 |
 | T510 | [协作分工、请求与验收](contracts/t510.md)、[看板](../005-dashboard-usability/spec.md)、[CLI](../002-task-scheduler/contracts/cli.md) | 复核 T509 基线，按第 2 节构建独立发行目录，按 T510 第 7 节汇总真实浏览器、命令行与会话清理证据。 |
-| T511、T512 | [验收矩阵](checklists/requirements.md)、[第三方声明](../../THIRD_PARTY_NOTICES.md) | 先确认发行范围，再记录所有必测原始结果、缺口与回退证据。 |
+| T511 | [资料接口及断言](contracts/t511.md)、[持久化第 5 节](data-model.md)、[实施分工](plan.md) | T510 已完成，先核对旧版拒绝，再实现项目授权、资料工具与来源。每个模块定向验证。 |
+| T512 | [发行验收](contracts/t512.md)、[取证表](checklists/release.md)、[验收矩阵](checklists/requirements.md)、[第三方声明](../../THIRD_PARTY_NOTICES.md) | 完整范围依赖 T511。按同一候选报告全部必测、缺口和恢复证据。 |
 
 ## 2. 验证顺序
 
@@ -41,47 +42,86 @@ git diff --check
 if ($LASTEXITCODE -ne 0) { throw '变更格式错误' }
 ```
 
-- Go 或看板改动执行 `& .\scripts\check.ps1`。涉及调度器、适配器或网关链路再执行 `& .\scripts\check.ps1 -WithDrill`。逐条检查退出码、跳过项及原始 SC 行。缺少看板依赖时检查脚本可能跳过前端，须按仓库构建方式补齐后复验。T504a 复验旧 SC-111，新增阻塞期间时间线单独归档。
-- T505a 交付时新增锁定构建及测试入口，明确写出最终命令并在此回填。上游副本必须先核对清单、按序应用补丁再构建，宿主和 runner 分别使用 `cargo build --locked --release`，GNU 工具链追加 `-j 1`。执行 `cargo test --locked` 覆盖桥接协议、单次生成、辅助请求许可、乱序和清理。实测原版与补丁后行为，禁止把正式开关关闭的构建装入发布包。
-  **回填（2026-12-21）**：锁定构建与测试入口是 `scripts/openworker-build.ps1`、`scripts/openworker-licenses.ps1` 与 `tests/drill/v4_managed_test.go`。最终命令（仓库根，PowerShell 7，先 `. .\.local\env.ps1`）：
+### 2.1 开发期先定向检查
 
-  ```powershell
-  pwsh -NoProfile -File scripts/openworker-build.ps1                 # 核对清单→合成 build/→runner 与宿主各一次 cargo build --locked --release -j 1→门禁→自检→dist/
-  pwsh -NoProfile -File scripts/openworker-build.ps1 -VerifyOnly     # 只逐文件核对上游副本与清单
-  pwsh -NoProfile -File scripts/openworker-licenses.ps1 -SkipBuild   # 按两棵依赖树生成 licenses/openworker/ 与声明片段
-  cd tools/openworker-bridge
-  $hostTarget = 'D:\tmp\tgw-ow-build\ow-release\host'   # 与 openworker-build.ps1 的 -Target 一致（默认 D:\tmp\tgw-ow-build\ow-release）
-  cargo test --locked --release --features tgw-single-attempt --offline --target-dir $hostTarget   # 11 项单元测试
-  cd ../..; go test ./tests/drill/ -run TestV4DrillManagedRealPackage -count=1 -v                 # 真实发行包登记与启用（需 dist/）
-  ```
-
-  `scripts/openworker-build.ps1` 在生成 `dist/` 前核对 `cargo metadata` 解析出的 `openworker-runtime` 特性集里确有 `tgw-single-attempt`（正式开关），没有就拒绝出包。T505a 的 `cargo test --locked` 覆盖的是宿主工程现有的 11 项单元测试（自检入口的纯函数、版本解析、协议与能力常量）；「单次生成、辅助请求许可、乱序」的桥接行为随 T505、T505b 的协议实现加入，单次生成本身在 T502 的补丁前后对照里已实测。
-  **回填（2026-12-22，T505）**：宿主实现受管进程协议之后，上面 `cargo test` 那一条现在是 **41 项**（封套编解码 13、握手 4、主循环 10、引擎投影 3，加上原有的 11 项）。真实引擎演练增加六条，与登记启用那条在同一个包里：
-
-  ```powershell
-  cd tools/openworker-bridge
-  cargo test --locked --release --features tgw-single-attempt --offline --target-dir $hostTarget   # 41 项（见上）
-  cd ../..
-  # TEMP、TMP 若是 8.3 短路径，SC-204 的演练会失败（与本任务无关）；设成完整路径，具体值见本机的 .local/NOTES.md
-  go test ./tests/drill/ -run 'TestV4DrillManaged' -count=1 -v   # 真实 TGW 进程 + 发行包里的宿主（需 dist/；不在时跳过）
-  ```
-
-  「乱序」已在 T505 覆盖（同序号同字节重复丢弃、同序号不同内容与跳号都是协议错误）；「辅助请求许可」是 `model.reserve / model.permit`，两端已实现并有测试，宿主侧真正发送要等 T505b 接入请求边界。
-- T505 至 T512 新增的真实引擎演练使用专用测试配置，正式验证入口必须检查引擎存在、版本、哈希及能力。缺项即失败。原有不装 Rust 的开发检查可单独运行，不能据此签发 006 通过。所有新增演练将独立断言的数值、任务号、round 和 runId 写入脱敏证据。
-- 看板或路由变更必须先构建，再用真实浏览器验证。T510 起受管场景须把本次验证过的两个引擎文件和清单放入同一独立发行目录。下面只展示 TGW 构建和浏览器调用，执行受管场景前先完成上述配套打包。
+按改动选择下面的命令。先核对已有回归，再为 [T511 第 5 节](contracts/t511.md)和 [T512](contracts/t512.md)逐条增加可失败的断言。下面的已有用例只能验证各自的原行为。每个模块完成就运行对应单测或组件测试，新演练首次运行用准确的单条名称。通过后提交独立检查点，更新本机记录。此时不跑全套演练和全量浏览器。
 
 ```powershell
-$out = Join-Path ([IO.Path]::GetTempPath()) ("tgw-e2e-" + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $out | Out-Null
+go test ./internal/admin -run '^TestP1ManagedAttachmentsAndKnowledgeRejected$' -count=1
+if ($LASTEXITCODE -ne 0) { throw 'P1 拒绝与旧附件兼容失败' }
+go test ./internal/workspace -run '^TestCleanTmpSkipsActive$' -count=1
+if ($LASTEXITCODE -ne 0) { throw '缓存清理回归失败' }
+go test ./tests/integration -run '^(TestV3AttachmentTaskOwnership|TestV3DraftSpecOwnershipAndMissingAttachment|TestV3SC212ModelConfigSecurityAndUnconfiguredFallback)$' -count=1
+if ($LASTEXITCODE -ne 0) { throw '003 归属或检索回归失败' }
+```
+
+`scripts/check.ps1 -Changed -Short` 只适合相对 HEAD 仍有改动时快速检查。真实宿主联调先确认发行物齐备，再按下面的已存在用例定向复测。将新场景的真实名称回填任务记录，禁止把匹配零项或缺包跳过算成通过。
+
+```powershell
+& .\scripts\check.ps1 -DrillOnly -Run '^TestV4DrillManagedRework$'
+if ($LASTEXITCODE -ne 0) { throw '返工接线回归失败' }
+```
+
+预算、计时、决定和清理竞态优先用假宿主与假时钟。新演练尽量控制在 10 秒内。真实计时用例按[仓库约定](../../AGENTS.md)登记慢测与独占运行要求。完整证据不能使用 `-Short`。
+
+### 2.2 Rust 发行物与独立目录
+
+宿主改动集中后构建一次。保持既有缓存，按本机记录分别复用发行和测试 target。长构建可使用构建脚本支持的后台模式，核对完成日志和实际产物后再使用。不要在运行中的构建目录重复合成。旧 T505a、T505 的测试数量和命令只作[历史记录](tasks.md)，正式验证按下面的两个特性执行。
+
+```powershell
+if ($env:TGW_OPENWORKER_LOWMEM -eq '1') { throw '低内存变体不能用作发行包' }
+pwsh -NoProfile -File scripts/openworker-build.ps1
+if ($LASTEXITCODE -ne 0) { throw '上游、锁定构建或自检失败' }
+pwsh -NoProfile -File scripts/openworker-licenses.ps1 -SkipBuild
+if ($LASTEXITCODE -ne 0) { throw '许可核对失败' }
+```
+
+上面的构建入口会核对原始快照和补丁，检查正式特性并生成 `third_party/openworker/dist/`。仅核实来源可用 `-VerifyOnly`。已完成相同输入的正式构建时，保留完整日志并核实摘要，无需再次编译。已有宿主测试缓存时按本机记录将 `$hostTestTarget` 设为其绝对路径。首次构建可用下列默认测试目录。
+
+```powershell
+if (-not (Get-Variable -Name hostTestTarget -ValueOnly -ErrorAction SilentlyContinue)) {
+    $hostTestTarget = Join-Path ([IO.Path]::GetTempPath()) 'tgw-ow-build/ow-check-gate-host'
+}
+cargo test --manifest-path tools/openworker-bridge/Cargo.toml --locked --release --offline --features 'tgw-single-attempt,tgw-request-gate' -j 1 --target-dir $hostTestTarget
+if ($LASTEXITCODE -ne 0) { throw '宿主正式特性测试失败' }
+```
+
+构建包含新看板的 TGW，使用独立目录。以下只准备运行文件。T512 还须按[发行物清单](contracts/t512.md)放入许可、说明及软件物料清单，核对版本、协议、能力和两个文件摘要，生成归档并解压核实。实施时在此补录实际的打包命令。
+
+```powershell
+$out = Join-Path ([IO.Path]::GetTempPath()) ("tgw-v04-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
 $env:TGW_BIN = Join-Path $out 'tgw.exe'
 & .\scripts\build.ps1 -Output $env:TGW_BIN
-if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $env:TGW_BIN)) { throw '构建失败' }
-# 受管测试在此配套放置同版本的宿主、runner 与发布清单。
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $env:TGW_BIN)) { throw 'TGW 构建失败' }
+$dist = 'third_party/openworker/dist'
+foreach ($name in 'tgw-openworker.exe','openworker-harness.exe','openworker-manifest.json') {
+    Copy-Item -LiteralPath (Join-Path $dist $name) -Destination $out -ErrorAction Stop
+}
+$manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $out 'openworker-manifest.json') | ConvertFrom-Json -ErrorAction Stop
+foreach ($name in 'tgw-openworker.exe','openworker-harness.exe') {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash
+    if ($hash -ne $manifest.files.$name) { throw "发行文件摘要不符 $name" }
+}
+& $env:TGW_BIN --version
+if ($LASTEXITCODE -ne 0) { throw 'TGW 版本读取失败' }
+& (Join-Path $out 'tgw-openworker.exe') --self-test
+if ($LASTEXITCODE -ne 0) { throw '引擎自检失败' }
+```
+
+### 2.3 全部开发完成后集中验证一次
+
+在同一候选上执行第 1 节、探针和格式检查，再执行下列两项。`-WithDrill` 已含普通检查，演练在其他检查通过后单独开始。核实未跳过看板、受管演练或实际断言。浏览器前将 `$env:TGW_BIN` 指向本次验证的解压目录中 `tgw.exe` 的绝对路径，确认三件配套引擎物料在同一目录。运行日志放在包外。
+
+```powershell
+& .\scripts\check.ps1 -WithDrill
+if ($LASTEXITCODE -ne 0) { throw '集中检查或演练失败，先核对已运行范围' }
+if (-not $env:TGW_BIN -or !(Test-Path -LiteralPath $env:TGW_BIN)) { throw '未指定本次发行目录的 tgw.exe' }
 npm --prefix web run test:e2e
 if ($LASTEXITCODE -ne 0) { throw '看板端到端验证失败' }
 ```
 
-清理时只处理本次创建且核验归属的临时目录与进程，先归档证据。预期跳过的付费用例单列，不作通过依据。
+集中失败时先对失败项单独串行复跑，已自动复跑的保留两次日志。定向修复后只重验受影响项，补齐未执行部分。旧 SC-111 仍须有完整演练记录。清理只处理本次创建且核验归属的临时目录与进程，先归档证据。付费用例按设计跳过并单列，不作通过依据。
 
 ## 3. 最小验收场景
 
@@ -93,6 +133,7 @@ if ($LASTEXITCODE -ne 0) { throw '看板端到端验证失败' }
 4. 用三个相互独立的样例触及模型、工具和检查上限。构造多工具回合使工具先达限，另测压缩或收尾为第 33 次请求。第 4 次检查被拒时工具余额也不得减少。重放同一追加请求和冲突请求，核对上限仅变为 64、128、6 一次，已用量不变。按 SC-511 的假时钟断言在截止前 1 毫秒仍运行，到点只裁决一次。
 5. 生成、修订并确认三份规范，拆出 A、B 并显式让 B 依赖 A。A 先调试失败再修复，正式验收单独失败，验证仅重跑不启动 agent。人工退回后修改首轮新建文件并通过，B 才可启动。另测外部重交后再返工，验收轮次 3、执行轮次 2。按任务事件游标跨两轮补读、清理过期前缀后重取快照，核对待办、步骤和历史均不重不漏。
 6. 在旧库副本升级、故障恢复和停用后回归。干净 Windows amd64 只安装发行包，不依赖 Rust、Node、Python 或其他 agent。假上游与测试控制器可在测试设备独立运行，目标机器只使用随包程序和系统能力，TGW 对引擎仍仅提供本机回环地址。只验 P1 时验证资料工具明确不可用；验完整范围时再完成 SC-510。
+7. 完整范围按 [T511 第 5 节](contracts/t511.md)准备同名资料和受控检索服务。复核甲与全局各自的来源、未选附件和乙的标记零泄露、向量关闭和重排失败、撤权与重启、受保护时跳过清理和解除保护后的失效反馈。切回无资料任务验证六工具及旧 agent 不变。
 
 T509 沿用 T508 的临时断点，在规范生成成功的收尾事务提交后、通知之前终止测试实例。用普通构建连续恢复两次，核对同一规范、会话、写回执、用量、终态记录及项目记忆，再从原会话修订并走完第 5 步。另核对兼容客户端省略验收方案时，普通任务完成后没有验收记录，列表与详情均标明未验收，内部规范任务不显示普通任务的验收标签。
 

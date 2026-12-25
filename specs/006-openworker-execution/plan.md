@@ -2,7 +2,7 @@
 
 [规格](spec.md) · [源码依据](../001-token-gateway/research/openworker-2026-12-18.md) · [执行契约](contracts/execution.md) · [数据与事务](data-model.md) · [实施顺序](tasks.md) · [Phase 1 实测](research/2026-12-18-engine-probe.md)
 
-本页的目录与表名（`third_party/openworker/`、`tools/openworker-bridge/`、`010_openworker_kind.sql`、`worker_*`）均为拟定，尚未创建。
+截至 2026-12-25，T510 开发验证完成。现有[上游来源](../../third_party/openworker/)、[受管宿主](../../tools/openworker-bridge/)和[迁移](../../internal/store/migrations/)是后续接入基线。第 8、9 节分别规定待实施的 T511 与 T512。已完成部分的实测记录见[任务清单](tasks.md)。
 
 ## 1. 选择与代价
 
@@ -55,13 +55,13 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
     "tgw-openworker.exe": "<64 位小写十六进制的 SHA-256>",
     "openworker-harness.exe": "<64 位小写十六进制的 SHA-256>"
   },
-  "capabilities": ["application_callbacks"]
+  "capabilities": ["application_callbacks", "application_tools"]
 }
 ```
 
 - `protocol` 是受管进程协议的版本，必须等于 TGW 实现的版本（1），否则按 `incompatible` 处理。
 - `files` 列出包里每个可执行文件的大小写规范化的 SHA-256。少一个文件、摘要对不上、清单读不了或字段不合法，都按 `missing` 处理，不启动任何程序。
-- `capabilities` 是宿主在 `ready` 帧里报告的能力，清单与 `--self-test` 的输出必须一致。
+- `capabilities` 是宿主在 `ready` 帧里报告的能力，清单与 `--self-test` 的输出必须一致。上例为 T510 的 P1 能力。T511 完整包另加 `context_tools`，每个任务实际注册的工具仍由本轮授权决定。
 - 清单本身的可信度来自**它与 `tgw.exe` 在同一个发行包里**：TGW 不联网校验，也不接受包外路径。清单的格式与字段由 T505a 的构建脚本生成并随包验证。
 
 **实测确认的构建事实**（2026-12-18，详见[记录](research/2026-12-18-engine-probe.md)第 2 到 4 节）：
@@ -111,7 +111,7 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 | `read` | `{path,offset?,length?,version?}`，首段从字节 0 开始，非零 offset 必须带上段返回的版本，最多 64 KiB，返回 UTF-8 完整字符、摘要及下一个字节位置。跨段版本变化返回冲突。 |
 | `create / patch` | 新建 `{path,content}`，仅在授权内创建必要的普通父目录并记录。修改 `{path,baseDigest,oldText,newText}`，oldText 非空且在原版本逐字只匹配一次，按原字节替换。拒绝无变化、空结果、非文本。单文件最多 4 MiB，单次动作参数编码后最多 256 KiB。 |
 | `check` | 只接收 `{id}`，返回冻结预设版本、检查的交付摘要和脱敏结果，按检查与工具双扣。 |
-| `attachment / context.search` | 只接收 `{id,offset?,length?}` 或 `{query,limit?}`。附件按 read 分段，知识库查询限制 10 条、64 KiB，带来源和降级标记。项目和全局范围由服务端决定，使用 003 的现有检索配置。 |
+| `context.attachment / context.search` | 只接收 `{id,offset?,length?}` 或 `{query,limit?}`。附件按 read 分段并核对提交时冻结的整文件版本。知识库查询最多 10 条、64 KiB，带来源和降级标记。项目和全局范围由服务端决定，使用 003 的现有检索配置，见 [T511 第 3 节](contracts/t511.md) |
 
 每次回调先确认执行许可，读取和审批只在验证根身份后进行。`readRoots`、`writeRoots` 分别约束列出/读取和写入。修改与必交物核对要求目标同时可读可写，读权限为空时只允许无需回读给模型的排他新建，内部核对仅返回成功或失败。必交文件不得落入 [004 排除项](../../internal/acceptance/snapshot.go)。显式选择的规范、项目规则、记忆和附件只在相应授权内可读，缺少必要输入在提交前说明并拒绝。
 
@@ -123,7 +123,7 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 
 **预算与时间**。按 [FR-518、FR-519](spec.md) 及[计数表](data-model.md)执行。预算属于执行轮次，时限属于一次尝试。提交和确认返工都要展示上限及信任范围。
 
-实测（[记录](research/2026-12-18-engine-probe.md)第 8 节）：引擎自带的步数上限在模型请求前生效，超限的工具不会执行。预算耗尽时引擎会自己再发一次不带工具的收尾摘要请求，TGW 侧的预扣必须把这类辅助请求计入。TGW 侧的逐次预扣（`model.reserve / model.permit`）还没有实现，属于 T505b。
+实测（[记录](research/2026-12-18-engine-probe.md)第 8 节）：引擎自带的步数上限在模型请求前生效，超限的工具不会执行。预算耗尽时引擎会自己再发一次不带工具的收尾摘要请求，TGW 侧的预扣必须把这类辅助请求计入。T505b 已接通逐次预扣（`model.reserve / model.permit`），见[契约第 9 节](contracts/execution.md)。T511 复用工具预算，T512 重新核对 SC-511。
 
 ## 5. 数据与迁移
 
@@ -135,6 +135,8 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 - `014_worker_tools.sql`（T506）：应用工具要的策略与基线四组列（`worker_bindings` 的 `policy / policy_digest / policy_version / work_root / root_identity / baseline / baseline_at`）与两张新表 `worker_interactions`、`worker_actions`。列与约束见[数据模型](data-model.md)，判定、预扣与回执见[执行契约第 10 节](contracts/execution.md)。`project.check`、资料工具与 `worker_effects` 留给后续任务。
 - `015_worker_debug_checks.sql`（T506a）：调试检查、失败消解与正式验收锁定要的三列——`worker_bindings.debug_checks`（受理时冻结的调试清单：固定程序与摘要、固定文件、可变路径、全量快照清单）、`worker_actions.resolved_by`（消解证据）与 `task_acceptance.locks`（受管任务的正式验收在提交时锁定的程序与固定文件，契约 11.5）。预扣记录的 `debug` 种类沿用 012 的约束，不加表。
 - `016_worker_decisions.sql`（T507）：人工决定与核对要的四组列——`worker_tasks.version`（任务级决定版本）、`worker_interactions` 的 `question / options / answer_enc`（提问与加密的答复）、`worker_actions.reconciled`（核对结论）、`worker_bindings.replan_goal`（重新规划的剩余目标），见数据模型 016 与契约第 12 节。
+- [013](../../internal/store/migrations/013_worker_usage.sql) 已补上预扣与调用对账。[017](../../internal/store/migrations/017_worker_draft_version.sql) 固定草稿规范版本，[018](../../internal/store/migrations/018_worker_session_retention.sql) 保存计时下界与会话留存状态。
+- T511 拟在 018 后增加 019，给草稿选择、每轮授权、附件引用与资料回执加存储，见[数据模型第 5 节](data-model.md)。不修改旧迁移，不回填历史权限。
 
 - `agent_profiles.kind` 需扩展 CHECK。**不要按 SQLite 重建表流程（建新表、搬数据、DROP、RENAME）做**：它是被引用方（`agent_tiers` 级联删除，`projects`、`task_drafts` 置空）。2026-12-20 用 TGW 同一驱动（modernc.org/sqlite 3.54.1）实测，在外键开启的单个事务里 DROP 被引用的父表**不报错**，但会把它当成删除了全部行，触发全部级联动作：`agent_tiers` 三行全部消失、两个引用被置空，提交后 `foreign_key_check` 零违规。迁移 007 的重建可用，只因为 `group_members` 是子表、没有被谁引用。
 - 也不要在事务外关外键来绕开：现有迁移器经连接池执行 SQL（`store.go` 设 4 条连接），`PRAGMA foreign_keys` 只作用于拿到的那条连接，随后的迁移事务可能落在另一条仍开着外键的连接上。
@@ -162,3 +164,21 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 | 任务状态没变也会产生步骤。连接重建不能补回漏掉的步骤 | 沿用 [worker_events](../../internal/store/worker.go) 和 [tasks.changed](../../web/src/api/stream.ts)，提交后合并通知。客户端按任务补读，保留期清理与待核对证据分开 |
 | 仅校验策略中的预设 ID 无法识别同名检查被换掉。把草稿摘要当作策略摘要会误报冲突 | 普通任务复用 [PrepareSubmit](../../internal/scheduler/submit.go)，草稿复用 [ResolveDraftBatch](../../internal/store/drafts.go)。分别校验用户看到的预览和实际受理的内容。冻结策略仍按契约 10.7 保存 |
 | 规范任务结束后其他修订可能共用私有目录。单看一行任务就删除会破坏续接 | 复用 [保留期](../../internal/store/retention.go)和[调度器的作用域归属](../../internal/scheduler/managed.go)。统一登记、阻止续接、删除、核实与重启恢复，见[数据模型](data-model.md) |
+
+## 8. T511 接入顺序与协作边界
+
+先读[检索和打包复用核对](../001-token-gateway/research/2026-12-25-openworker-context-release.md)与[T511 实施契约](contracts/t511.md)。先固定四种授权组合、旧能力拒绝、同名资料和服务降级的请求响应样例，再分模块实现。共享模型、迁移和 API 类型各由一人维护。以下各行给出交接对象，具体分配可合并。
+
+| 工作与改动范围 | 实施顺序及交付 |
+| --- | --- |
+| 服务端受理和持久化 · `model / store / scheduler` | 从 `ExecutionPolicy`、`PrepareSubmit`、`ResolveDraftBatch` 拆清普通任务、保存草稿与整批受理。先测 P1 摘要不变，再接 019、资料摘要、绑定冲突、返工和撤销。调度器是唯一修改任务状态的组件 |
+| 受控资料与清理 · `workspace / workertools / admin` | 复用[附件存取](../../internal/workspace/attachments.go)、[清理](../../internal/workspace/cleanup.go)和[既有检索](../../internal/admin/rag_semantic.go)。由 `cmd/tgw` 把只接受已授权请求的检索接口注入调度器，接口只用中立的请求和结果类型。禁止 `scheduler` 导入 `admin`、`workspace` 或 `workertools` 自行访问任务库。改造缓存清理与显式删除共用的保护检查 |
+| 工具协议 · `workerproto / scheduler / tools/openworker-bridge` | 先对齐[工具注册](../../tools/openworker-bridge/src/tools.rs)、[运行入口](../../tools/openworker-bridge/src/run.rs)与[回调处理](../../internal/scheduler/managed_tools.go)。先校验再创建引擎。四种集合分别验证新会话和恢复，复用许可、预扣、回执与撤权，不更改上游原文。宿主改动集中构建 |
+| 接口和看板 · `admin / web` | 在[任务提交](../../internal/admin/tasks_actions.go)和[草稿](../../internal/admin/drafts.go)处分开旧路径与受管引用。复用 T510 提交抽屉、项目草稿、任务详情和授权收紧。共享类型和示例先确定，再实现选择、来源、失效与清理反馈 |
+| 联调与回归 · `tests / web/e2e` | 用两个项目、回环上游和可记录输入的假检索服务对照。事务、并发和时钟用定向测试。真实宿主只验证接线、回传和恢复。按[契约第 5 节](contracts/t511.md)逐项留证 |
+
+## 9. T512 的发行链
+
+复用第 2 节锁定构建、现有检查脚本和系统 ZIP 能力。[发行契约](contracts/t512.md)规定打包文件、依赖许可、版本一致性、干净机与恢复步骤。实施时补齐本地打包和验收入口，回填可重复的命令及[用户说明](../../docs/usage.md)。不得让新引擎成为旧网关独立开发或运行的前提。
+
+T510 的回归、T511 的开发断言、T512 的正式候选验收分别存证。开发中先定向验证，候选就绪后集中跑一次完整门槛。按[取证表](checklists/release.md)核实范围、实际运行项与缺口。切换到 P1 范围必须有明确依据，不因 T511 失败自动降级。

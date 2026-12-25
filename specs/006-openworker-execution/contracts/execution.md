@@ -1,6 +1,6 @@
 # 执行契约 v1 · TGW ↔ OpenWorker
 
-[功能要求](../spec.md) · [职责和数据](../plan.md) · [Phase 1 实测](../research/2026-12-18-engine-probe.md)　以下为待实现的互操作约定。SDK 观察与产品要求分开记录，编号和事务见[数据模型](../data-model.md)。
+[功能要求](../spec.md) · [职责和数据](../plan.md) · [Phase 1 实测](../research/2026-12-18-engine-probe.md)　T510 的受管执行为现有基线。第 13 节汇总剩余 [T511 资料能力](t511.md)和 [T512 发行验收](t512.md)对各节的增量。编号和事务见[数据模型](../data-model.md)。
 
 ## 1. 四种编号
 
@@ -88,6 +88,8 @@
 ## 5. 看板和 CLI 增量
 
 T510 按[看板、命令行与会话管理实施契约](t510.md)接入。第 10.12 节记录 T506 当时的最小接口，第 12 节规定决定与判重。T510 补齐提交预览、跨页筛选、跨轮事件、会话清除和客户端交互。
+
+T511 启用后，项目普通任务和项目草稿的预览、受理、详情及收紧权限增加[资料授权与回执](t511.md)。显式使用资料的只读任务同样必须回送预览摘要。无资料任务沿用 T510。
 
 沿用现有 Host 校验、`X-TGW-Session`、错误结构及分页约定。旧 agent 可省略所有新增字段。写操作由调度器串行裁决。待办号、版本和 requestId 均由服务端校验。所有查询响应只返回脱敏数据。
 
@@ -253,7 +255,7 @@ Phase 2 注记「未完成的授权或检查路径一律关闭」。在 T505：
 
 ### 8.6 进程与环境
 
-- 宿主以 `--run` 参数启动（无参数仍是自检入口，`--version` / `--self-test` 不变）。TGW 启动它时：标准输入、标准输出是协议管道；标准错误只写诊断。宿主的环境 = 系统环境去掉 `OPENWORKER_*`，追加 `TGW_OPENWORKER_STATE=<数据根>/agents/openworker/<agentId>/<scopeId>`（SDK 状态目录，会话续接用）、`TGW_OPENWORKER_WORKSPACE=<任务工作目录>`、`TGW_OPENWORKER_KEY=<对外 Key 明文>`（仅环境变量，不进帧、不落盘；`Credentials::secure(&key).memory_only()`）、`TGW_OPENWORKER_RUN_ID=<runId>`（进 `X-TGW-Task-Run` 头）。Key 读取后只留在内存。
+- 宿主以 `--run` 参数启动，`--version` 与 `--self-test` 接口不变。标准输入、标准输出是协议管道，标准错误只写脱敏诊断。按[方案第 4 节](../plan.md)构造环境，只保留运行所需的系统变量，排除外部 `OPENWORKER_*`、既有 `TGW_OPENWORKER_*`、无关凭据、代理与配置目录。由 TGW 注入 `TGW_OPENWORKER_STATE=<数据根>/agents/openworker/<agentId>/<scopeId>`（SDK 状态目录）、`TGW_OPENWORKER_WORKSPACE=<任务工作目录>`、`TGW_OPENWORKER_KEY=<对外 Key 明文>`（仅环境传递，不进帧、不落盘，`Credentials::secure(&key).memory_only()`）、`TGW_OPENWORKER_RUN_ID=<runId>`（进 `X-TGW-Task-Run` 头）。Key 读取后只留在内存。T512 按 SC-508 核对实际进程环境。
 - stderr 诊断每行限 4096 字节，超长截断加 `…`；TGW 侧累计上限 256 KiB，超出后丢弃后续行并记一条「诊断溢出」。stderr 不解析为帧。
 - 进程树沿用 taskexec 的 Job Object/进程组：挂起、取消、超时、重启都终止整棵树；`end` 已收但进程未退出时，TGW 至多等 10 秒再终止。
 - 管道两端持续并发读写；TGW 的帧处理在独立 goroutine 里，只把「要改任务状态的事实」作为事件递交给调度器循环，处理帧的过程绝不阻塞事件循环。
@@ -860,4 +862,14 @@ T506 的三种决定里，`suspend` 之后任务停在已暂停、进程已退�
 - 事件游标接口、`needsAction` 筛选、会话清除、看板与命令行 —— T510。
 - `safety` 类中断：宿主还没有接引擎的 `resume_safety`，现在的宿主也没有登记任何需要安全检查的处理器，产生不了这类中断。TGW 侧照第 3 节挂起（细因 `safety`），`reconcile` 重验 TGW 自己的保护（工作根身份、冻结策略、发行清单）后放回排队。
 - 五个强杀窗口的实测与恢复后的补结果 —— T508。
+
+## 13. T511 与 T512 的增量和兼容
+
+| 对应章节 | 适用条件和优先规则 |
+| --- | --- |
+| 第 2、8、10.1、11.3 节 | 协议 1 保持原有帧。P1 和未授权任务沿用六工具。完整包的宿主增加 `context_tools` 能力，按 [T511 第 3 节](t511.md)从 `start.tools` 选择固定组合，绝不接受任意工具定义 |
+| 第 5、10.7、10.12 节 | 受管项目任务顶层 `attachmentIds`、`execution.allowKnowledge`、草稿覆盖、`context` 预览和摘要冲突按 [T511 第 2 节](t511.md)。知识库开关必须进入资料授权摘要，不重算历史 v1 策略 |
+| 第 9、10.2 至 10.8 节 | 每次资料工具走原中断关联和一次性授权。回执重放须复核来源和撤权。不得重新发起搜索冒充原结果，见[数据模型第 5 节](../data-model.md) |
+| 第 12.1、12.6、12.7 节 | 详情增加 `execution.context` 与 `execution.contextReceipts`，收紧可带顶层 `attachmentIds`。已撤权内容或工具组合变化不能用旧会话续发。来源、清理冲突和可用性见 [T511 第 4 节](t511.md) |
+| 发行验证 | [T512](t512.md)复核每个可执行文件的来源、版本和实际能力，覆盖旧宿主、缺件与不匹配。自检成功只证明登记条件，真实工具回传与独立交付检查仍须另验 |
 
