@@ -355,3 +355,72 @@ func TestManagedEnvWhitelist(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyManagedLaunch：启动任务前的核对在宿主进程运行之前拦住缺件、替换、清单损坏、协议/版本/能力不符。
+func TestVerifyManagedLaunch(t *testing.T) {
+	// 正常包与 --version 一致。
+	dir := packageDir(t, nil)
+	if mf, err := verifyManagedLaunch(context.Background(), dir, managedOptions{run: goodRun(t, dir)}); err != nil || mf == nil || mf.EngineVersion != "0.1.0-beta.7" {
+		t.Fatalf("正常的发行包应通过启动前核对：mf=%+v err=%v", mf, err)
+	}
+	// 缺件：三个文件各自缺失。
+	for _, drop := range []string{ManagedHostFile, ManagedRunnerFile, ManagedManifestFile} {
+		d := packageDir(t, nil)
+		good := goodRun(t, d)
+		if err := os.Remove(filepath.Join(d, drop)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyManagedLaunch(context.Background(), d, managedOptions{run: good}); err == nil || !strings.Contains(err.Error(), drop) {
+			t.Errorf("缺 %s 应被拦住并点名文件：%v", drop, err)
+		}
+	}
+	// 替换文件：摘要不符，且不调用宿主。
+	for _, name := range []string{ManagedHostFile, ManagedRunnerFile} {
+		d := packageDir(t, nil)
+		if err := os.WriteFile(filepath.Join(d, name), []byte("tampered"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ran := false
+		run := func(context.Context, string, []string) (string, int, error) { ran = true; return "", 0, nil }
+		if _, err := verifyManagedLaunch(context.Background(), d, managedOptions{run: run}); err == nil || !strings.Contains(err.Error(), name) || ran {
+			t.Errorf("%s 被替换应在运行宿主前拦住并点名文件：err=%v ran=%v", name, err, ran)
+		}
+	}
+	// 清单损坏、协议不符。
+	d := packageDir(t, nil)
+	goodBroken := goodRun(t, d)
+	if err := os.WriteFile(filepath.Join(d, ManagedManifestFile), []byte("{broken"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyManagedLaunch(context.Background(), d, managedOptions{run: goodBroken}); err == nil {
+		t.Error("损坏的清单应被拦住")
+	}
+	d = packageDir(t, func(m *Manifest) { m.Protocol = ManagedProtocol + 1 })
+	if _, err := verifyManagedLaunch(context.Background(), d, managedOptions{run: goodRun(t, d)}); err == nil || !strings.Contains(err.Error(), "协议") {
+		t.Errorf("协议不符应被拦住：%v", err)
+	}
+	// 版本与能力不符：清单没变、宿主 --version 变更，应在启动宿主前拦住（--version 本身只用假执行）。
+	for name, mutate := range map[string]func(*versionInfo){
+		"版本": func(v *versionInfo) { v.EngineVersion = "9.9.9" },
+		"能力": func(v *versionInfo) { v.Capabilities = []string{"application_callbacks", "context_tools"} },
+	} {
+		d := packageDir(t, nil)
+		good := goodRun(t, d)
+		bad := func(ctx context.Context, exe string, args []string) (string, int, error) {
+			out, code, err := good(ctx, exe, args)
+			if err != nil || code != 0 || len(args) != 1 || args[0] != "--version" {
+				return out, code, err
+			}
+			var vi versionInfo
+			if json.Unmarshal([]byte(out), &vi) == nil {
+				mutate(&vi)
+				raw, _ := json.Marshal(vi)
+				return string(raw), 0, nil
+			}
+			return out, code, err
+		}
+		if _, err := verifyManagedLaunch(context.Background(), d, managedOptions{run: bad}); err == nil || !strings.Contains(err.Error(), "不一致") {
+			t.Errorf("%s 不符应被拦住：%v", name, err)
+		}
+	}
+}

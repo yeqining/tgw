@@ -96,7 +96,7 @@ func recoverAfterCrash(t *testing.T, f *managedFixture) {
 	t.Helper()
 	f.sched = New(Options{
 		Store: f.st, Clock: f.clock, DataDir: f.testSched.dir, BaseURL: "http://127.0.0.1:8787",
-		ManagedDir: f.dir, StartPipe: f.startPipe,
+		ManagedDir: f.dir, StartPipe: f.startPipe, VerifyManaged: func(string) error { return nil },
 		Notify: func(id int64) { f.notify(id) },
 	})
 	if err := f.sched.Recover(context.Background()); err != nil {

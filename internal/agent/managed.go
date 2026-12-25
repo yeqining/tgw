@@ -230,6 +230,61 @@ func discover(ctx context.Context, baseDir string, opt managedOptions) Managed {
 	return m
 }
 
+// VerifyManagedLaunch 在做启动受管宿主之前的核对：三个文件存在、清单合法、两个引擎文件的实际摘要与
+// 清单一致、协议为本实现版本，并且宿主 `--version` 报告的协议、引擎版本、桥接版本与能力都与清单一致。
+// 它不启动 runner 握手，也不运行任务宿主；登记后至任务启动前包被换掉、清单被改坏或版本/能力不符时，
+// 调度器在启动任何受管进程之前就拒绝（T512 契约第 4.3 节）。
+func VerifyManagedLaunch(baseDir string) (*Manifest, error) {
+	return verifyManagedLaunch(context.Background(), baseDir, managedOptions{})
+}
+
+func verifyManagedLaunch(ctx context.Context, baseDir string, opt managedOptions) (*Manifest, error) {
+	run := opt.run
+	if run == nil {
+		run = runManaged
+	}
+	exists := opt.exists
+	if exists == nil {
+		exists = func(p string) bool { return isRegularFile(p) }
+	}
+	host := filepath.Join(baseDir, ManagedHostFile)
+	runner := filepath.Join(baseDir, ManagedRunnerFile)
+	manifestPath := filepath.Join(baseDir, ManagedManifestFile)
+	for _, f := range []struct{ path, name string }{{host, ManagedHostFile}, {runner, ManagedRunnerFile}, {manifestPath, ManagedManifestFile}} {
+		if !exists(f.path) {
+			return nil, errors.New(missingReason(f.name))
+		}
+	}
+	mf, err := ReadManifest(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range []struct{ path, name string }{{host, ManagedHostFile}, {runner, ManagedRunnerFile}} {
+		got, err := fileSHA256(f.path)
+		if err != nil {
+			return nil, fmt.Errorf("%s 读不了：%v", f.name, err)
+		}
+		if got != mf.Files[f.name] {
+			return nil, fmt.Errorf("%s 的 SHA-256 与发行清单不符：清单 %s，实际 %s", f.name, short(mf.Files[f.name]), short(got))
+		}
+	}
+	if mf.Protocol != ManagedProtocol {
+		return nil, fmt.Errorf("引擎的受管进程协议是第 %d 版，这个 TGW 实现的是第 %d 版：请使用与引擎同一个发行包的 tgw.exe", mf.Protocol, ManagedProtocol)
+	}
+	out, code, err := run(ctx, host, []string{"--version"})
+	if err != nil || code != 0 {
+		return nil, fmt.Errorf("%s --version 没有成功退出（退出码 %d）：%v", ManagedHostFile, code, err)
+	}
+	var vi versionInfo
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &vi); err != nil {
+		return nil, fmt.Errorf("%s --version 的输出不是合法的 JSON：%v", ManagedHostFile, err)
+	}
+	if vi.Protocol != mf.Protocol || vi.EngineVersion != mf.EngineVersion || vi.BridgeVersion != mf.BridgeVersion || !sameStrings(vi.Capabilities, mf.Capabilities) {
+		return nil, fmt.Errorf("%s --version 报告的内容与发行清单不一致：宿主与清单可能不是同一次构建的产物，请重新安装同一个发行包", ManagedHostFile)
+	}
+	return mf, nil
+}
+
 // ReadManifest 读 baseDir 里的发行清单并校验必要的字段。调度器启动受管宿主之前用它核对 ready 帧，
 // 与 Discover 共用同一份解析，避免两处对「清单合法」的判断不一致。
 func ReadManifest(baseDir string) (*Manifest, error) {

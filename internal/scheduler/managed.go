@@ -258,6 +258,18 @@ func managedScope(t *model.Task) string {
 func scopeIDForTask(taskID int64) string { return "task-" + strconv.FormatInt(taskID, 10) }
 
 // managedDir 是受管引擎所在目录：Options.ManagedDir 优先，否则 tgw.exe 所在的目录。
+// verifyManagedLaunch 在启动受管宿主之前核对发行包；测试夹具可通过 Options.VerifyManaged 替换。
+func (s *Scheduler) verifyManagedLaunch() (*agent.Manifest, error) {
+	dir := s.managedDir()
+	if s.opts.VerifyManaged != nil {
+		if err := s.opts.VerifyManaged(dir); err != nil {
+			return nil, err
+		}
+		return agent.ReadManifest(dir)
+	}
+	return agent.VerifyManagedLaunch(dir)
+}
+
 func (s *Scheduler) managedDir() string {
 	if s.opts.ManagedDir != "" {
 		return s.opts.ManagedDir
@@ -427,12 +439,6 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	if err != nil {
 		return err
 	}
-	// ready 帧必须与发行清单一致（契约第 8.3 节）。清单读不了或不合法时不启动：包坏了，
-	// 不能让一个来历不明的宿主跑起来（agent 启用时已经核对过一次，这里防的是启用之后包被换）。
-	mf, err := agent.ReadManifest(s.managedDir())
-	if err != nil {
-		return fmt.Errorf("受管引擎的发行清单不可用：%w", err)
-	}
 	// 有未解除的等待连接：不启动（FR-510）。端点变了的话把细因改成核对并说明（FR-512）。
 	if binding.Waiting() {
 		if binding.BaseURL != "" && binding.BaseURL != in.baseURL && binding.WaitReason != model.WaitReconcile {
@@ -552,6 +558,16 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	})
 	if err != nil {
 		return err
+	}
+
+	// ready 帧必须与发行清单一致（契约第 8.3 节）。启动任何受管进程之前先核对包：三个文件、摘要、协议，
+	// 并运行宿主 --version 与清单比对（agent 启用时已经核对过一次，这里防的是启用之后包被换）。
+	// 放在已建运行记录之后：失败走与「宿主启动失败」相同的收尾，进程启动 0 次且任务失败原因可查。
+	mf, err := s.verifyManagedLaunch()
+	if err != nil {
+		detail := "受管引擎启动前校验未通过：" + err.Error()
+		s.abortLaunch(t, run, run.RunID, detail)
+		return errors.New(detail)
 	}
 
 	// 启动时的剩余时限（契约 9.6）：maxRunMs − 当前尝试的累计活动毫秒。非正时不启动进程、直接按超时裁决。

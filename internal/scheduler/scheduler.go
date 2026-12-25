@@ -56,6 +56,9 @@ type Options struct {
 	// ManagedDir 是受管引擎所在目录（发行清单、宿主与 runner）。为空时用 tgw.exe 所在的目录
 	// （agent.ManagedDir）。受管引擎只从这一个固定位置取，不看 agent 的 exePath 之外的任何路径。
 	ManagedDir string
+	// VerifyManaged 覆盖受管任务启动前的发行包核对（测试夹具用）：返回错误则不启动宿主。
+	// 为 nil 时调用 agent.VerifyManagedLaunch：核对三个文件、摘要、协议与宿主 --version 清单一致性。
+	VerifyManaged func(baseDir string) error
 	// AdapterFor 覆盖「按种类选适配器」：返回 ok 为真时用它，否则回落到登记表（agent.NewAdapter）。
 	// 集成测试与演练用它给 kind = claude-code 的 agent 换上假 agent 的适配器（agent.Fake）——
 	// 假 agent 不是第三种种类（规格 data-model 2.2 节的 kind 只有 claude-code 与 codex），

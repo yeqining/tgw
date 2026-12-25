@@ -89,7 +89,7 @@ func newManagedConfig(t *testing.T, script hostScript, wrap bool, configure func
 	}
 	opts := Options{
 		Store: ts.st, Clock: ts.clock, DataDir: ts.dir, BaseURL: "http://127.0.0.1:8787",
-		ManagedDir: f.dir, StartPipe: f.startPipe,
+		ManagedDir: f.dir, StartPipe: f.startPipe, VerifyManaged: func(string) error { return nil },
 		Notify: func(id int64) { ts.notify(id) },
 	}
 	if configure != nil {
@@ -160,7 +160,7 @@ func (f *managedFixture) restartAt(baseURL string) {
 	f.t.Cleanup(func() { _ = f.sched.Close() })
 	opts := Options{
 		Store: f.st, Clock: f.clock, DataDir: f.testSched.dir, BaseURL: baseURL,
-		ManagedDir: f.dir, StartPipe: f.startPipe,
+		ManagedDir: f.dir, StartPipe: f.startPipe, VerifyManaged: func(string) error { return nil },
 		Notify: func(id int64) { f.notify(id) },
 	}
 	if f.configure != nil {
