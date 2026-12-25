@@ -86,7 +86,16 @@ cargo test --manifest-path tools/openworker-bridge/Cargo.toml --locked --release
 if ($LASTEXITCODE -ne 0) { throw '宿主正式特性测试失败' }
 ```
 
-构建包含新看板的 TGW，使用独立目录。以下只准备运行文件。T512 还须按[发行物清单](contracts/t512.md)放入许可、说明及软件物料清单，核对版本、协议、能力和两个文件摘要，生成归档并解压核实。实施时在此补录实际的打包命令。
+构建包含新看板的 TGW，使用独立目录。以下只准备运行文件。T512 按[发行物清单](contracts/t512.md)放入许可、说明及软件物料清单，核对版本、协议、能力和两个文件摘要，生成归档并解压核实。实际打包入口是 `scripts/package.ps1`（要求干净工作树、拒绝 `TGW_OPENWORKER_LOWMEM=1`；核对上游快照与补丁、正式特性下的许可依赖树和引擎清单/版本/自检；从新暂存目录按白名单收集文件、生成软件物料清单与离线说明、生成排序固定时间戳的 ZIP 与包外 `.zip.sha256`，并解压到新目录复核）：
+
+```powershell
+pwsh -NoProfile -File scripts/package.ps1
+# 默认输出 dist\tgw-0.4.0-windows-amd64.zip 与 dist\tgw-0.4.0-windows-amd64.zip.sha256
+# 复用已构建的 tgw.exe 验证可重复性：
+# pwsh -NoProfile -File scripts/package.ps1 -SkipBuild -TgwExe <解压目录>\tgw.exe -OutDir <临时目录>
+```
+
+只准备独立目录运行文件（排查用，不产生发行包）时：
 
 ```powershell
 $out = Join-Path ([IO.Path]::GetTempPath()) ("tgw-v04-" + [guid]::NewGuid())
@@ -114,8 +123,12 @@ if ($LASTEXITCODE -ne 0) { throw '引擎自检失败' }
 在同一候选上执行第 1 节、探针和格式检查，再执行下列两项。`-WithDrill` 已含普通检查，演练在其他检查通过后单独开始。核实未跳过看板、受管演练或实际断言。浏览器前将 `$env:TGW_BIN` 指向本次验证的解压目录中 `tgw.exe` 的绝对路径，确认三件配套引擎物料在同一目录。运行日志放在包外。
 
 ```powershell
+python -B specs/006-openworker-execution/checklists/verify.py
+python -B -m unittest discover -s specs/006-openworker-execution/research/probe -p 'test_*.py'
+git diff --check
 & .\scripts\check.ps1 -WithDrill
 if ($LASTEXITCODE -ne 0) { throw '集中检查或演练失败，先核对已运行范围' }
+# 从只读候选归档解压到新目录（可含空格与中文），再把 TGW_BIN 指向其中的 tgw.exe
 if (-not $env:TGW_BIN -or !(Test-Path -LiteralPath $env:TGW_BIN)) { throw '未指定本次发行目录的 tgw.exe' }
 npm --prefix web run test:e2e
 if ($LASTEXITCODE -ne 0) { throw '看板端到端验证失败' }
