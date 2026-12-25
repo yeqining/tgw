@@ -32,11 +32,15 @@ pub async fn drive<E: Engine>(
     host: &mut GateHost,
     tools: &ToolHost,
 ) -> i32 {
-    // start.tools 必须与本进程注册的应用工具完全一致（契约第 10.1 节）：TGW 以为的可用工具与
-    // 引擎实际给模型的不一致时，任何一方都不知道工具名会不会被执行。按协议错误停止、不发终帧。
-    if !tools::tools_match(&start.tools) {
-        eprintln!("tgw-openworker：start.tools 与本进程注册的应用工具不一致：{:?}（应为 {:?}）", start.tools, tools::aliases());
-        return broken(engine, Exit("start.tools 与注册的应用工具不一致".into())).await;
+    // start.tools 必须是四个固定组合之一（契约第 3、10.1 节）：TGW 以为的可用工具与引擎实际给
+    // 模型的不一致时，任何一方都不知道工具名会不会被执行。按协议错误停止、不发终帧。
+    if tools::validate_tools(&start.tools).is_none() {
+        eprintln!(
+            "tgw-openworker：start.tools 不是固定的应用工具组合：{:?}（无资料应为 {:?}）",
+            start.tools,
+            tools::aliases()
+        );
+        return broken(engine, Exit("start.tools 不是固定的应用工具组合".into())).await;
     }
     let session = match engine.open_session(start).await {
         Ok(s) => s,

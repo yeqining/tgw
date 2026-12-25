@@ -48,9 +48,15 @@ func newManagedWorld(t *testing.T, steps map[int]scriptStep) *managedWorld {
 
 func newManagedWorldWithBinary(t *testing.T, steps map[int]scriptStep, bin string) *managedWorld {
 	t.Helper()
+	return newManagedWorldMarks(t, steps, nil, bin)
+}
+
+// newManagedWorldMarks 与 newManagedWorldWithBinary 相同，另给一组合成标记，让假上游核对资料范围（T511）。
+func newManagedWorldMarks(t *testing.T, steps map[int]scriptStep, markers []string, bin string) *managedWorld {
+	t.Helper()
 	dist := requireManagedDist(t)
 	g, dir, exe := startManagedGatewayBinary(t, dist, bin)
-	up := startScriptedUpstream(t, steps)
+	up := startScriptedUpstreamMarks(t, steps, markers)
 	create := func(path string, body any) int64 {
 		var v struct {
 			ID int64 `json:"id"`

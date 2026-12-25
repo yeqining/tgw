@@ -35,6 +35,10 @@ type scriptStep struct {
 	ECode string         `json:"ecode,omitempty"`
 	Abort string         `json:"abort,omitempty"` // "before_usage"：流中断
 	Patch map[string]any `json:"patch,omitempty"` // 追加到 delta 上的额外字段
+	// Require / Forbid（T511）：应答前核对本请求里工具结果（role=tool）的文本必须包含、不得包含的片段。
+	// 不符合时记一次违规并回 500：假上游必须先收到真实的资料结果，才给出下一步（模型调用或最终回答）。
+	Require []string `json:"require,omitempty"`
+	Forbid  []string `json:"forbid,omitempty"`
 }
 
 type scriptedCall struct {
@@ -62,6 +66,12 @@ type scriptedRequest struct {
 	Stream       bool     `json:"stream"`
 	Roles        []string `json:"roles"`       // messages 的角色序列（不含正文）
 	LastContent  string   `json:"lastContent"` // 最后一条消息的 content 前 400 字节（续作提示词要用）
+	// T511：工具结果（role=tool）的文本开头，以及合成标记在工具结果里、在其余消息（系统指令与用户输入）里出现的情形。
+	// 只记录测试给的合成标记是否出现，不保存正文。
+	LastToolContent string   `json:"lastToolContent,omitempty"`
+	Marks           []string `json:"marks,omitempty"`
+	PromptMarks     []string `json:"promptMarks,omitempty"`
+	Violation       string   `json:"violation,omitempty"` // 这一步的前置核对没通过时的说明
 }
 
 // scriptedHandler 按脚本应答。
@@ -71,6 +81,8 @@ type scriptedHandler struct {
 	mu     sync.Mutex
 	calls  []scriptedRequest
 	hold   map[int]chan struct{} // 需要卡住的调用序号（测试稍后放行）
+	// markers 是测试给的合成标记（项目甲、乙、全局与未选中资料各一个），用来核对范围，不是真实资料。
+	markers []string
 }
 
 func (h *scriptedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -117,6 +129,7 @@ func (h *scriptedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	n := len(h.calls) + 1
 	summary := summarizeChat(n, req.Model, req.Stream, req.Messages, req.Tools, r.Header.Get("X-TGW-Task-Run") != "")
+	summary.Marks, summary.PromptMarks, summary.LastToolContent = scanMarks(req.Messages, h.markers)
 	h.calls = append(h.calls, summary)
 	step, ok := h.script[n]
 	hold := h.hold[n]
@@ -126,6 +139,28 @@ func (h *scriptedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Unlock()
 	if hold != nil {
 		<-hold
+	}
+	if ok && (len(step.Require) > 0 || len(step.Forbid) > 0) {
+		// 前置核对：到这一步为止，上游必须已经收到了真实、成功的工具结果。
+		toolText := toolTextOf(req.Messages)
+		var missing, forbidden []string
+		for _, want := range step.Require {
+			if !strings.Contains(toolText, want) {
+				missing = append(missing, want)
+			}
+		}
+		for _, ban := range step.Forbid {
+			if strings.Contains(toolText, ban) {
+				forbidden = append(forbidden, ban)
+			}
+		}
+		if len(missing) > 0 || len(forbidden) > 0 {
+			h.mu.Lock()
+			h.calls[len(h.calls)-1].Violation = fmt.Sprintf("缺少 %v；不该出现 %v", missing, forbidden)
+			h.mu.Unlock()
+			writeScriptedError(w, http.StatusInternalServerError, "server_error", "context_gate", "资料结果不符：不给下一步")
+			return
+		}
 	}
 	if !ok {
 		writeScriptedError(w, http.StatusInternalServerError, "server_error", "", fmt.Sprintf("no script for call %d", n))
@@ -171,6 +206,93 @@ func summarizeChat(n int, model string, stream bool, messages []json.RawMessage,
 		}
 	}
 	return s
+}
+
+// scanMarks 报告合成标记在工具结果里与其余消息里各出现了哪些；并取最后一条工具结果的开头。只看测试给的标记。
+func scanMarks(messages []json.RawMessage, markers []string) (inTool, inPrompt []string, lastTool string) {
+	lastTool = clipContent(lastToolRaw(messages))
+	if len(markers) == 0 {
+		return nil, nil, lastTool
+	}
+	seenTool, seenPrompt := map[string]bool{}, map[string]bool{}
+	for _, m := range messages {
+		var mm struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(m, &mm) != nil {
+			continue
+		}
+		text := contentText(mm.Content)
+		for _, mk := range markers {
+			if !strings.Contains(text, mk) {
+				continue
+			}
+			if mm.Role == "tool" {
+				if !seenTool[mk] {
+					seenTool[mk] = true
+					inTool = append(inTool, mk)
+				}
+			} else if !seenPrompt[mk] {
+				seenPrompt[mk] = true
+				inPrompt = append(inPrompt, mk)
+			}
+		}
+	}
+	return inTool, inPrompt, lastTool
+}
+
+// lastToolRaw 取最后一条工具结果消息的 content（没有时为 nil）。
+func lastToolRaw(messages []json.RawMessage) json.RawMessage {
+	var last json.RawMessage
+	for _, m := range messages {
+		var mm struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(m, &mm) == nil && mm.Role == "tool" {
+			last = mm.Content
+		}
+	}
+	return last
+}
+
+// toolTextOf 拼出全部工具结果的文本（前置核对用）。
+func toolTextOf(messages []json.RawMessage) string {
+	var b strings.Builder
+	for _, m := range messages {
+		var mm struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(m, &mm) == nil && mm.Role == "tool" {
+			b.WriteString(contentText(mm.Content))
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// contentText 把 content（字符串或 text 片段数组）拼成文本。
+func contentText(raw json.RawMessage) string {
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return str
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		for _, p := range parts {
+			if p.Type == "text" {
+				b.WriteString(p.Text)
+			}
+		}
+		return b.String()
+	}
+	return ""
 }
 
 // clipContent 取一条消息的 content 的开头（字符串，或 text 片段数组拼起来），最多 400 字节；不是字符串时为空。
@@ -280,11 +402,17 @@ func writeScriptedStream(w http.ResponseWriter, model string, step scriptStep) {
 // startScriptedUpstream 在回环地址的空闲端口上起一个进程内的脚本化假上游。
 func startScriptedUpstream(t *testing.T, steps map[int]scriptStep) *scriptedUpstream {
 	t.Helper()
+	return startScriptedUpstreamMarks(t, steps, nil)
+}
+
+// startScriptedUpstreamMarks 同 startScriptedUpstream，另给一组合成标记，用来核对资料范围（T511）。
+func startScriptedUpstreamMarks(t *testing.T, steps map[int]scriptStep, markers []string) *scriptedUpstream {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("脚本化假上游监听失败：%v", err)
 	}
-	h := &scriptedHandler{script: steps, hold: map[int]chan struct{}{}}
+	h := &scriptedHandler{script: steps, hold: map[int]chan struct{}{}, markers: markers}
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
