@@ -106,6 +106,38 @@ func TestV4DrillManagedRework(t *testing.T) {
 	if bs := w.snapshot(t, id); bs.Round != 1 || bs.Session == nil || bs.Session.State != model.SessionStateProtected {
 		t.Fatalf("外部重交待验收时会感应受保护：%+v", bs)
 	}
+	// T510：1/2 待验收期间重启 TGW，轮次、交付来源、受保护会话与事件序号逐项不变，重启后的新事件接着递增。
+	beforeRestart := w.snapshot(t, id)
+	_, restartRawBefore, evBefore := w.eventsPage(t, id, "?after=0&limit=500")
+	checkEventShape(t, restartRawBefore, evBefore.Items)
+	port, dir := w.g.port, w.g.dataDir
+	stopProcess(w.g.cmd)
+	waitPortFreeDrill(port)
+	ng, err := startGatewayExe(w.exe, dir, "127.0.0.1", port)
+	if err != nil {
+		t.Fatalf("1/2 重启 TGW 失败：%v", err)
+	}
+	t.Cleanup(func() { stopProcess(ng.cmd) })
+	w.g = ng
+	restarted := w.snapshot(t, id)
+	if restarted.Round != beforeRestart.Round || restarted.PolicyDigest != beforeRestart.PolicyDigest ||
+		restarted.Budget.Used != beforeRestart.Budget.Used ||
+		restarted.LastSeq != beforeRestart.LastSeq || restarted.Version != beforeRestart.Version ||
+		restarted.Session == nil || restarted.Session.State != model.SessionStateProtected ||
+		len(restarted.Artifacts) != len(beforeRestart.Artifacts) {
+		t.Fatalf("1/2 重启后快照变化：前 %+v 后 %+v", beforeRestart, restarted)
+	}
+	for i, art := range restarted.Artifacts {
+		prev := beforeRestart.Artifacts[i]
+		if art.Source != prev.Source || art.DeliverySource != prev.DeliverySource || art.FromAcceptanceRound != prev.FromAcceptanceRound || art.FromSource != prev.FromSource || art.After != prev.After {
+			t.Fatalf("1/2 重启后交付来源变化：前 %+v 后 %+v", prev, art)
+		}
+	}
+	_, restartRawAfter, evAfter := w.eventsPage(t, id, "?after=0&limit=500")
+	checkEventShape(t, restartRawAfter, evAfter.Items)
+	if string(restartRawAfter) != string(restartRawBefore) || evAfter.NextAfter != restarted.LastSeq {
+		t.Fatalf("1/2 重启后事件序号或内容变化：前 %s 后 %s", restartRawBefore, restartRawAfter)
+	}
 	w.acceptanceAction(t, id, b, "reject", "reject", 200)
 	rejected := w.waitAcceptance(t, id, "rejected")
 	write("drift")
@@ -137,6 +169,9 @@ func TestV4DrillManagedRework(t *testing.T) {
 	}
 	// T510：2/3 快照的交付来源、跨轮回执、事件序号与基线连续，会话仍受保护。
 	cSnap := w.snapshot(t, id)
+	if cSnap.LastSeq <= restarted.LastSeq {
+		t.Fatalf("1/2 重启后的新事件应接着原序号递增：重启前 %d，2/3 时 %d", restarted.LastSeq, cSnap.LastSeq)
+	}
 	if cSnap.Round != 2 || cSnap.Session == nil || cSnap.Session.State != model.SessionStateProtected || cSnap.Session.CanClear {
 		t.Fatalf("返工待验收（2/3）快照不对：%+v", cSnap)
 	}
