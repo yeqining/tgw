@@ -10,7 +10,7 @@
 #     third_party/openworker/dist 中两个引擎文件的实际摘要、--version 与 --self-test。
 #   - 只从新的暂存目录按白名单收集包内文件，不带入开发目录、.local、.tgw、.tmp、数据、日志或密钥。
 #   - 生成软件物料清单与离线可读的 THIRD_PARTY_NOTICES.md；核对所有包内相对链接。
-#   - 输出 tgw-<版本>-windows-amd64.zip 与包外同名 .sha256；解压到新目录后再核对一次并运行版本/自检。
+#   - 输出 tgw-<版本>-windows-amd64.zip 与包外同名 .zip.sha256；解压到新目录后再核对一次并运行版本/自检。
 #   - 同一提交与同一构建产物下输出可重复（ZIP 内条目排序、固定时间戳，无生成时间与绝对路径）。
 param(
     [string]$OutDir = '',
@@ -284,7 +284,7 @@ try {
     $sbom = [System.Collections.Generic.List[string]]::new()
     $sbom.Add('# TGW {0} 软件物料清单' -f $version)
     $sbom.Add('')
-    $sbom.Add(('本文件随发行包提供，由仓库 `scripts/package.ps1` 在打包时按本次实际源码提交、锁文件、发行清单与暂存文件生成，不含时间戳或本机路径。归档本身的摘要见包外 `{0}.sha256`。' -f $name))
+    $sbom.Add(('本文件随发行包提供，由仓库 `scripts/package.ps1` 在打包时按本次实际源码提交、锁文件、发行清单与暂存文件生成，不含时间戳或本机路径。归档本身的摘要见包外 `{0}.zip.sha256`。' -f $name))
     $sbom.Add('')
     $sbom.Add(('- TGW 版本：`{0}`（`tgw.exe --version`、`GET /api/session` 的 `version` 与看板一致）' -f $version))
     $sbom.Add(('- 构建来源提交：`{0}`（打包时工作树无未提交改动）' -f $head))
