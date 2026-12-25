@@ -4,7 +4,7 @@
 
 <h1 align="center">TGW · Token &amp; Task Gateway</h1>
 
-TGW 在本机运行，把多家大模型 API 接到一个地址，也能调度 Claude Code 和 Codex 在本地项目中执行任务。你可以只用网关，也可以在同一个看板里管理任务、查看调用记录和验收交付。
+TGW 在本机运行，把多家大模型 API 接到一个地址，也能调度 Claude Code、Codex 与随包受管引擎 OpenWorker 在本地项目中执行任务。你可以只用网关，也可以在同一个看板里管理任务、查看调用记录和验收交付。
 
 [快速开始](#快速开始) · [接入客户端](#接入客户端) · [提交任务](#提交任务) · [使用指南](docs/usage.md) · [开发与验证](docs/development.md) · [Apache-2.0](LICENSE)
 
@@ -108,6 +108,15 @@ Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应
 ```
 
 `--follow` 跟踪到执行结束。上例选择了人工验收，还需在 **总览 → 任务待办** 核对文件并确认通过或退回。按 `Ctrl+C` 仅停止跟踪，任务会继续运行。
+
+## 受管引擎 OpenWorker 与发行包（v0.4）
+
+完整 v0.4 发行包在 `tgw.exe` 同目录附带受管宿主 `tgw-openworker.exe`、runner `openworker-harness.exe` 与发行清单 `openworker-manifest.json`，并随附 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/`、`软件物料清单.md` 与 `使用说明.md`。
+
+- **启用与费用**：看板「agent」页扫描/登记 `openworker` 并确认风险后启用；引擎的每次推理经本机 TGW 回环网关记账并扣执行预算，工具结果、附件文本与知识库命中会经 TGW 发往推理上游；开启知识库时查询词/候选片段可能发往已配置的嵌入或重排服务（未配置嵌入时只走本地关键词）。停用后不再启动新受管进程，旧任务不改派。
+- **资料范围**：只有项目普通任务与草稿能选择本项目未分配的文本附件（≤4 MiB UTF-8）和本项目/全局知识库；上传与授权分开，预览确认后冻结，可收紧授权（无法撤回已外发内容）；缓存清理跳过被使用的受保护附件；旧 agent 附件行为不变。
+- **发行物检查与回退**：运行 `tgw.exe --version`（0.4.0）、`tgw-openworker.exe --version` 与 `--self-test`，并核对 `openworker-manifest.json` 中两个引擎文件的 SHA-256 与包外 `.zip.sha256`。升级前停止并备份 `.tgw/`（含 `master.key`）与 `.tmp/`；迁移只向前，回退时在空目录恢复旧程序与升级前备份，勿让旧程序直接打开新库。详见[使用指南的受管引擎一节](docs/usage.md#受管引擎-openworker-v04)与[包内使用说明模板](docs/release-usage.md)。
+- **当前验证范围**：完整包已在 Windows amd64 本机用回环假上游、真实受管宿主与浏览器核对；真实付费上游与全新干净机器安装尚未验证。
 
 ## 常用文档
 
