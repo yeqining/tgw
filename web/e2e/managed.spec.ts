@@ -249,6 +249,22 @@ function stepsFixture(): Record<string, unknown> {
   };
 }
 
+// 本文件启用过受管引擎后要停用，否则后续旧 agent 用例的「默认 agent」（第一个已启用的）会变成受管引擎，
+// 草稿会按 P1 隐藏附件入口，影响原有冒烟。
+test.afterEach(async ({ request }) => {
+  const token = (await (await request.get('/api/session')).json()) as { token: string };
+  const agents = (await (await request.get('/api/agents')).json()) as AgentRow[];
+  for (const a of agents) {
+    if (a.kind === 'openworker' && a.enabled) {
+      await request.fetch(`/api/agents/${a.id}/disable`, {
+        method: 'POST',
+        headers: { 'X-TGW-Session': token.token, 'Content-Type': 'application/json' },
+        data: '{}',
+      });
+    }
+  }
+});
+
 test('OpenWorker 看板与命令行：深链、键盘、双窗口、断线恢复、清除与脱敏（T510）', async ({
   page,
   request,
