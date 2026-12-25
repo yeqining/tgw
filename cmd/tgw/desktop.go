@@ -25,7 +25,7 @@ func desktopSettings() (string, *model.ListenSettings, error) {
 	if !filepath.IsAbs(base) {
 		return "", nil, fmt.Errorf("TGW_DESKTOP_HOME 必须是绝对路径")
 	}
-	port := 8788
+	port := 8787
 	if raw := os.Getenv("TGW_DESKTOP_PORT"); raw != "" {
 		n, err := strconv.ParseUint(raw, 10, 16)
 		if err != nil || n == 0 {

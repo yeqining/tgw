@@ -16,7 +16,7 @@ func TestDesktopSettings(t *testing.T) {
 	for _, v := range []struct {
 		raw  string
 		want int
-	}{{"", 8788}, {"16789", 16789}, {"0", 0}, {"65536", 0}, {"127.0.0.1:8888", 0}, {"-2", 0}} {
+	}{{"", 8787}, {"16789", 16789}, {"0", 0}, {"65536", 0}, {"127.0.0.1:8888", 0}, {"-2", 0}} {
 		t.Setenv("TGW_DESKTOP_PORT", v.raw)
 		base, listen, err := desktopSettings()
 		if v.want == 0 {

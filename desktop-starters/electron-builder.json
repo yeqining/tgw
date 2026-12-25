@@ -11,6 +11,7 @@
     { "from": "../licenses", "to": "licenses" }
   ],
   "mac": { "target": ["dmg"], "category": "public.app-category.developer-tools", "icon": "src-tauri/icons/icon.icns" },
+  "portable": { "artifactName": "TGW Desktop.exe", "unpackDirName": true },
   "win": { "target": ["nsis"], "icon": "src-tauri/icons/icon.ico" },
   "linux": { "target": ["AppImage"], "category": "Development", "icon": "src-tauri/icons/icon.png" }
 }

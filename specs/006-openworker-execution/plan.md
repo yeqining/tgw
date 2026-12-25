@@ -162,6 +162,8 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 - [Tauri](https://github.com/tauri-apps/tauri) 2.13.1、tauri-build 2.8.1（MIT 或 Apache-2.0）复用系统 WebView 和[原生伴随程序打包](https://v2.tauri.app/develop/sidecar/)，需要 Rust 与各系统构建依赖，按目标三元组命名程序。使用独立锁文件，避免影响网关和引擎构建。`cargo-platform` 0.3.5 要求 Rust 1.97，锁定 0.3.3 后在 Rust 1.96 上编译通过。
 - 仅补充 TGW 专用的就绪与退出约定、窗口和构建接线。三端原生构建分别核对依赖许可、运行库及签名。看板只加载回环来源，继续使用已配置的上游。验证步骤见桌面契约。
 
+Windows 单文件复用 [electron-builder 的 Portable 模板](https://github.com/electron-userland/electron-builder/blob/v26.18.0/packages/app-builder-lib/templates/nsis/portable.nsi)。已核对锁定版 NsisTarget 和 portable.nsi，设置 `unpackDirName: true` 使用 NSIS 每次新建的临时目录，避免重复启动清除前一个窗口的运行库。保留原安装包目标。
+
 窗口状态复用 [electron-window-state](https://github.com/mawie81/electron-window-state) 5.0.3（MIT，依赖较旧，固定锁文件并实测恢复）及 [Tauri 官方插件](https://github.com/tauri-apps/plugins-workspace) window-state 2.5.1、single-instance 2.5.5、dialog 2.9.0（MIT 或 Apache-2.0）。复用现有 Ant Design 5 和 React Router 的导航菜单、输入与对话框，快捷入口不另建路由表。窗口状态只记录几何信息，插件只在原生侧调用。
 
 ## 7. T510 接入顺序与复用边界

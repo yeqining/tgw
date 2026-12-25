@@ -39,10 +39,14 @@ build/
 coverage/
 *.log
 
+# Windows 单文件桌面版。TEMP 在仓库内时也忽略 NSIS 临时解压目录。
+ns*.tmp/
+
 # 编译出的可执行文件
 /tgw
 tgw.exe
 *.exe
+/TGW Desktop.exe
 # 目标文件正在运行时 go build 无法覆盖，会把旧文件改名为 *.exe~ 再写新文件
 *.exe~
 

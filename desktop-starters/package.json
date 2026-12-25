@@ -11,6 +11,7 @@
     "test": "node --test tests/*.test.mjs",
     "prepare:desktop": "node scripts/prepare.mjs",
     "electron": "npm run prepare:desktop && electron .",
+    "electron:portable": "npm run prepare:desktop && electron-builder --config electron-builder.json --win portable --publish never && node scripts/copy-portable.mjs",
     "electron:package": "npm run prepare:desktop && electron-builder --config electron-builder.json --publish never",
     "tauri": "npm run prepare:desktop -- --tauri && tauri dev --no-watch",
     "tauri:package": "npm run prepare:desktop -- --tauri && tauri build",
