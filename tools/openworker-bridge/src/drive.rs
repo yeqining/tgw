@@ -399,7 +399,7 @@ async fn handle_interrupted<E: Engine>(
                         // 应用工具的 approve_once 必须带 authorizationId（回调按它向 TGW 引用这次授权，
                         // 契约第 10.5 节）。缺了就不交付：没有可引用的一次授权，回调的关联门必然拒绝，
                         // 不如在这里停下。引擎自带工具（计划审批等）的批准不带授权号。
-                        let app_tool = inters.iter().find(|i| i.id == sdk_id).is_some_and(|i| tools::aliases().contains(&i.tool));
+                        let app_tool = inters.iter().find(|i| i.id == sdk_id).is_some_and(|i| tools::is_app_alias(&i.tool));
                         if action == "approve_once" && app_tool && authorization_id.is_empty() {
                             return Some(broken(engine, Exit(format!("应用工具的 approve_once 没有带 authorizationId：{request_id}/{sdk_id}"))).await);
                         }

@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 use crate::proto::{PROGRESS, TOOL_REQUEST};
 use crate::run::Sink;
 
-use super::digest;
+use super::digest_for;
 
 /// 回调先于 `tool_started` 到达时等映射的上限；等 `tool.result` 的上限（短于 SDK 的 70 秒）。
 pub const START_WAIT: Duration = Duration::from_secs(10);
@@ -104,7 +104,7 @@ impl ToolHost {
     pub fn record_decided(&self, sdk_id: &str, tool: &str, args: &Value, authorization_id: &str) {
         let decided = Decided {
             tool: tool.to_owned(),
-            digest: digest(args),
+            digest: digest_for(tool, args),
             authorization_id: authorization_id.to_owned(),
         };
         self.state.lock().unwrap().decided.insert(sdk_id.to_owned(), decided);
@@ -126,7 +126,7 @@ impl ToolHost {
             call: call.to_owned(),
             interaction: interaction.map(str::to_owned),
             tool: tool.to_owned(),
-            digest: args.and_then(digest),
+            digest: args.and_then(|a| digest_for(tool, a)),
         };
         let mut st = self.state.lock().unwrap();
         if !st.started.contains(&item) {
@@ -193,7 +193,7 @@ impl ToolHost {
 
     /// 关联门 → `tool.request` → 等 `tool.result`。
     async fn roundtrip(&self, args: Value, key: &CallKey) -> Result<Value, Gate> {
-        let args_digest = digest(&args).ok_or_else(|| Gate::Undeclared("回调参数不是对象".into()))?;
+        let args_digest = digest_for(&key.tool, &args).ok_or_else(|| Gate::Undeclared("回调参数不是对象".into()))?;
         let started = self.await_started(&key).await?;
         let interaction = started.interaction.clone().ok_or_else(|| Gate::Undeclared("tool_started 没有交互号".into()))?;
         let decided = self.state.lock().unwrap().decided.get(&interaction).cloned();

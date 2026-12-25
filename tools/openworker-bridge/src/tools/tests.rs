@@ -8,7 +8,7 @@ use openworker_sdk::ToolFailure;
 use serde_json::{json, Value};
 
 use super::host::CallKey;
-use super::{alias, aliases, canonical, digest, registry, tools_match, ToolHost};
+use super::{alias, aliases, canonical, context_alias, digest, digest_for, registry, tools_match, validate_tools, ToolHost, ToolSet};
 use crate::proto::{Sender, PROGRESS, TOOL_REQUEST};
 use crate::run::Sink;
 
@@ -104,6 +104,39 @@ fn names_follow_the_contract_and_match_compares_the_alias_set() {
     assert!(!tools_match(&["app__read".to_owned()]), "别的名字不行");
     let more = aliases().iter().cloned().chain(["project__read".to_owned()]).collect::<Vec<_>>();
     assert!(!tools_match(&more), "重复多出来的也不行");
+
+    // T511：四种固定组合（集合比较），缺项、多项、重复、未知别名都拒绝。
+    assert_eq!(validate_tools(&aliases()), Some(ToolSet::Base));
+    let attach = ToolSet::Attachment.expected_aliases();
+    assert_eq!(validate_tools(&attach), Some(ToolSet::Attachment));
+    let search = ToolSet::Search.expected_aliases();
+    assert_eq!(validate_tools(&search), Some(ToolSet::Search));
+    let both = ToolSet::Both.expected_aliases();
+    assert_eq!(validate_tools(&both), Some(ToolSet::Both));
+    assert!(attach.contains(&context_alias("attachment")) && !both.iter().all(|a| attach.contains(a)));
+    let mut dup = both.clone();
+    dup.push(context_alias("search"));
+    assert_eq!(validate_tools(&dup), None, "重复别名拒绝");
+    let mut unknown = aliases();
+    unknown.push("context__other".to_owned());
+    assert_eq!(validate_tools(&unknown), None, "未知别名拒绝");
+    assert_ne!(ToolSet::Base.agent_id(), ToolSet::Both.agent_id(), "工具组合的 agent 标识彼此隔离");
+    assert_eq!(ToolSet::Both.agent_id(), "worker-context-both");
+    assert!(ToolSet::Both.qualified_tools().contains(&"context.search".to_owned()));
+    assert!(!ToolSet::Attachment.qualified_tools().contains(&"context.search".to_owned()));
+}
+
+#[test]
+fn digest_for_normalizes_context_tool_defaults() {
+    let a = json!({"id": 41});
+    let b = json!({"offset": 0, "id": 41, "length": 65536});
+    assert_eq!(digest_for("context__attachment", &a), digest_for("context__attachment", &b));
+    assert_ne!(digest_for("context__attachment", &a), digest_for("context__attachment", &json!({"id": 42})));
+    let q1 = json!({"query": "  交付要求  "});
+    let q2 = json!({"limit": 5, "query": "交付要求"});
+    assert_eq!(digest_for("context__search", &q1), digest_for("context__search", &q2));
+    // 非资料工具原样摘要。
+    assert_eq!(digest_for("project__read", &json!({"path": "a.txt"})), digest(&json!({"path": "a.txt"})));
 }
 
 #[test]
