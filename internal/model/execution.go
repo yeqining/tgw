@@ -187,6 +187,9 @@ type ExecutionSnapshot struct {
 	Budget        ExecutionBudget     `json:"budget"`
 	LastSeq       int64               `json:"lastSeq"`
 	MinAfter      int64               `json:"minAfter"`
+	// Context 与 ContextReceipts 是资料范围与跨轮回执（T511；旧任务为空范围与空数组）。
+	Context         *ContextPreview  `json:"context,omitempty"`
+	ContextReceipts []ContextReceipt `json:"contextReceipts"`
 }
 
 // ExecutionDecision 是对一条待办的决定请求（契约 12.2）。
@@ -202,12 +205,13 @@ type ExecutionDecision struct {
 	AcceptedActiveMs *int64 `json:"acceptedActiveMs,omitempty"`
 }
 
-// ExecutionRestrict 是收紧权限的请求（契约 12.6）。
+// ExecutionRestrict 是收紧权限的请求（契约 12.6；T511 增加顶层 attachmentIds 与显式 allowKnowledge:false）。
 type ExecutionRestrict struct {
-	Round     int              `json:"round"`
-	Version   int              `json:"version"`
-	RequestID string           `json:"requestId"`
-	Execution *ExecutionPolicy `json:"execution"`
+	Round         int              `json:"round"`
+	Version       int              `json:"version"`
+	RequestID     string           `json:"requestId"`
+	Execution     *ExecutionPolicy `json:"execution"`
+	AttachmentIDs *[]int64         `json:"attachmentIds,omitempty"`
 }
 
 // ExecutionError 是决定接口的业务拒绝：Status 是 HTTP 状态码，Code 是 error.code，Extra 随错误附带。
@@ -234,7 +238,18 @@ func DecisionHash(interactionID string, d ExecutionDecision) string {
 	return hex.EncodeToString(sha256Sum(body))
 }
 
-// RestrictHash 是收紧权限请求的摘要：只取策略里给出的字段。
+// RestrictHash 是收紧权限请求的摘要：策略里给出的字段与资料授权增量（t511 第 4.3 节）。
+// RestrictHasContext 报告收紧请求是否带 T511 的资料输入（顶层 attachmentIds 或显式 allowKnowledge）。
+func RestrictHasContext(r ExecutionRestrict) bool {
+	if r.AttachmentIDs != nil {
+		return true
+	}
+	return r.Execution != nil && (r.Execution.AllowKnowledgeSet || r.Execution.AllowKnowledge)
+}
+
+// RestrictHash 是收紧请求的内容摘要（与决定共用判重域，不含 requestId）。
+// 不带资料输入的请求沿用原有编码，升级前记下的决定重放时摘要不变；带资料输入的请求另加
+// attachmentIds 与 allowKnowledge（显式 false 也算内容，null 表示省略）。
 func RestrictHash(r ExecutionRestrict) string {
 	body := []byte("null")
 	if r.Execution != nil {
@@ -243,7 +258,20 @@ func RestrictHash(r ExecutionRestrict) string {
 			"modifyRoots": r.Execution.ModifyRoots, "requiredFiles": r.Execution.RequiredFiles, "debugCheckIds": r.Execution.DebugCheckIDs,
 		})
 	}
-	return hex.EncodeToString(sha256Sum(body))
+	if !RestrictHasContext(r) {
+		return hex.EncodeToString(sha256Sum(body))
+	}
+	var attachmentIDs, allowKnowledge any
+	// 执行策略部分沿用上面的原编码（json.RawMessage 原样嵌入）；execution 省略时是 null。
+	execution := any(json.RawMessage(body))
+	if r.AttachmentIDs != nil {
+		attachmentIDs = *r.AttachmentIDs
+	}
+	if r.Execution != nil && (r.Execution.AllowKnowledgeSet || r.Execution.AllowKnowledge) {
+		allowKnowledge = r.Execution.AllowKnowledge
+	}
+	ext, _ := json.Marshal(map[string]any{"execution": execution, "attachmentIds": attachmentIDs, "allowKnowledge": allowKnowledge})
+	return hex.EncodeToString(sha256Sum(append([]byte("context\x00"), ext...)))
 }
 
 // SessionClearHash 是显式清除会话请求的摘要（与决定共用判重域，不含 requestId）。

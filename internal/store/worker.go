@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"tgw/internal/model"
 )
@@ -111,20 +112,23 @@ const workerBindingColumns = `task_id, execution_round, agent_id, project_id, sc
 	budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms, attempt,
 	input_tokens, output_tokens, usage_unverified,
 	policy, policy_digest, policy_version, work_root, root_identity, baseline, baseline_at, debug_checks, replan_goal,
+	context_policy, context_digest, context_replan_required,
 	active_lower_bound_ms, created_at, updated_at`
 
 func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
 	var waitGen, lower sql.NullInt64
-	var hasSession int
+	var hasSession, replanRequired int
 	if err := r.Scan(&b.TaskID, &b.ExecutionRound, &b.AgentID, &b.ProjectID, &b.ScopeID, &b.StateDir,
 		&b.SessionID, &b.SubmissionID, &b.Cursor, &waitGen, &b.WaitReason, &hasSession, &b.BaseURL,
 		&b.BudgetModel, &b.BudgetTool, &b.BudgetDebug, &b.UsedModel, &b.UsedTool, &b.UsedDebug,
 		&b.BudgetVersion, &b.ActiveMs, &b.Attempt,
 		&b.InputTokens, &b.OutputTokens, &b.UsageUnverified,
 		&b.Policy, &b.PolicyDigest, &b.PolicyVersion, &b.WorkRoot, &b.RootIdentity, &b.Baseline, &b.BaselineAt,
-		&b.DebugChecks, &b.ReplanGoal, &lower, &b.CreatedAt, &b.UpdatedAt); err != nil {
+		&b.DebugChecks, &b.ReplanGoal, &b.ContextPolicy, &b.ContextDigest, &replanRequired,
+		&lower, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return err
 	}
+	b.ContextReplanRequired = replanRequired != 0
 	if waitGen.Valid {
 		g := int(waitGen.Int64)
 		b.WaitingGeneration = &g
@@ -257,9 +261,9 @@ func (s *Store) StartWorkerReworkTx(ctx context.Context, tx *sql.Tx, taskID int6
 	}
 	r, err = own.ExecContext(ctx, `INSERT INTO worker_bindings
  (task_id,execution_round,agent_id,project_id,scope_id,state_dir,session_id,cursor,has_session,base_url,
- policy,policy_digest,policy_version,work_root,root_identity,debug_checks,baseline,baseline_at,created_at,updated_at)
+ policy,policy_digest,policy_version,work_root,root_identity,debug_checks,baseline,baseline_at,context_policy,context_digest,created_at,updated_at)
  SELECT task_id,execution_round+1,agent_id,project_id,scope_id,state_dir,session_id,cursor,has_session,base_url,
- policy,policy_digest,policy_version,work_root,root_identity,debug_checks,?,?,?,?
+ policy,policy_digest,policy_version,work_root,root_identity,debug_checks,?,?,context_policy,context_digest,?,?
  FROM worker_bindings WHERE task_id=? AND execution_round=? AND baseline_at<>0 AND root_identity<>''`, baseline, now, now, now, taskID, previous)
 	if err != nil {
 		return finish(err)
@@ -267,8 +271,49 @@ func (s *Store) StartWorkerReworkTx(ctx context.Context, tx *sql.Tx, taskID int6
 	if n, _ := r.RowsAffected(); n != 1 {
 		return finish(ErrAcceptanceConflict)
 	}
+	// T511：返工新轮只继承尚有效的原授权与冻结版本（不继承项目新默认、不重新读文件）。
+	// 未撤销的逐项授权必须与资料策略一致，否则拒绝返工（数据模型 5.1 第 5 条）。
+	summary := fmt.Sprintf("确认返工：执行轮次 %d，沿用上次登记的交付基线", previous+1)
+	nb, err := s.GetWorkerBindingTx(ctx, own, taskID, previous+1)
+	if err != nil {
+		return finish(err)
+	}
+	if nb == nil {
+		return finish(ErrAcceptanceConflict)
+	}
+	if strings.TrimSpace(nb.ContextPolicy) != "" {
+		policy, perr := model.ParseContextPolicy(nb.ContextPolicy)
+		if perr != nil {
+			return finish(ErrAcceptanceConflict)
+		}
+		rows, rerr := s.GetWorkerContextAttachmentsTx(ctx, own, taskID, previous, false)
+		if rerr != nil {
+			return finish(rerr)
+		}
+		if policy == nil || len(policy.Attachments) != len(rows) {
+			return finish(ErrAcceptanceConflict)
+		}
+		byID := map[int64]ContextAttachmentRow{}
+		for _, row := range rows {
+			byID[row.AttachmentID] = row
+		}
+		for _, a := range policy.Attachments {
+			row, ok := byID[a.ID]
+			if !ok || row.Name != a.Name || row.Size != a.Size || row.Version != a.Version {
+				return finish(ErrAcceptanceConflict)
+			}
+			binding := model.ContextAttachmentBinding{ID: row.AttachmentID, Name: row.Name, Size: row.Size, Version: row.Version,
+				CacheRoot: row.CacheRoot, RelPath: row.RelPath, FileIdentity: row.FileIdentity}
+			if err := s.InsertWorkerContextAttachmentTx(ctx, own, taskID, previous+1, binding, 0); err != nil {
+				return finish(err)
+			}
+		}
+		if len(rows) > 0 {
+			summary += fmt.Sprintf("；沿用已授权的资料附件 %d 项（冻结版本不变）", len(rows))
+		}
+	}
 	_, err = s.AppendWorkerEventTx(ctx, own, &model.WorkerEvent{TaskID: taskID, ExecutionRound: previous + 1, Kind: model.WorkerEventBaseline,
-		Summary: fmt.Sprintf("确认返工：执行轮次 %d，沿用上次登记的交付基线", previous+1)})
+		Summary: summary})
 	return finish(err)
 }
 

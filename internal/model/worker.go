@@ -141,6 +141,12 @@ type WorkerBinding struct {
 	DebugChecks string
 	// ReplanGoal 是核对时使用者写的剩余目标（契约 12.7）；下一次启动取走后清空。
 	ReplanGoal string
+	// ContextPolicy 与 ContextDigest 是这一轮冻结的资料授权（T511；迁移 019）。未授权时为空串。
+	ContextPolicy string
+	ContextDigest string
+	// ContextReplanRequired 为真表示资料授权收紧后旧会话含已撤权或可能已外发的上下文（t511 第 4.3 节），
+	// 核对时不能 keep，只能重新规划至干净会话。
+	ContextReplanRequired bool
 	// ActiveLowerBoundMs 是当前待核对里未核实的活动时长下界（T510，迁移 018）：重启时进程未回收留下，
 	// 独立于可清理的事件保存；核对结清后清空。
 	ActiveLowerBoundMs *int64

@@ -105,20 +105,23 @@ type TaskDraft struct {
 	SpecGenTaskID *int64           `json:"specGenTaskId,omitempty"`
 	Acceptance    *AcceptancePlan  `json:"acceptance,omitempty"`
 	DependsOn     []int64          `json:"dependsOn,omitempty"`
-	ID            int64            `json:"id"`
-	ProjectID     int64            `json:"projectId"`
-	SpecSessionID *int64           `json:"specSessionId"`
-	SortOrder     int              `json:"sortOrder"`
-	Title         string           `json:"title"`
-	UserPrompt    string           `json:"userPrompt"`
-	Priority      TaskPriority     `json:"priority"`
-	AgentID       *int64           `json:"agentId"`
-	SpecPath      *string          `json:"specPath"`
-	NoSpec        bool             `json:"noSpec"`
-	Status        DraftStatus      `json:"status"`
-	TaskID        *int64           `json:"taskId"`
-	CreatedAt     int64            `json:"createdAt"`
-	UpdatedAt     int64            `json:"updatedAt"`
+	// AttachmentIDs 是草稿明确选择的资料附件编号（T511）。nil（JSON null）表示尚未显式选择；
+	// 空数组表示显式无附件；其他值为排序后的唯一正整数数组。
+	AttachmentIDs []int64      `json:"attachmentIds"`
+	ID            int64        `json:"id"`
+	ProjectID     int64        `json:"projectId"`
+	SpecSessionID *int64       `json:"specSessionId"`
+	SortOrder     int          `json:"sortOrder"`
+	Title         string       `json:"title"`
+	UserPrompt    string       `json:"userPrompt"`
+	Priority      TaskPriority `json:"priority"`
+	AgentID       *int64       `json:"agentId"`
+	SpecPath      *string      `json:"specPath"`
+	NoSpec        bool         `json:"noSpec"`
+	Status        DraftStatus  `json:"status"`
+	TaskID        *int64       `json:"taskId"`
+	CreatedAt     int64        `json:"createdAt"`
+	UpdatedAt     int64        `json:"updatedAt"`
 }
 
 // TaskAttachment 是任务带的大文件附件（data-model.md 2.4 节）。文件本体在 .tmp 下，这里只存元数据。

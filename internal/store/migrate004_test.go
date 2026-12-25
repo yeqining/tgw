@@ -30,6 +30,8 @@ func TestMigration004UpgradesFromV01(t *testing.T) {
 	// 外键开启时 DROP 被引用的父表会触发级联、留下半残的结构（见 006 plan.md 第 5 节的实测）。
 	// 012 的两张表排在最前：worker_reservations 引用 task_runs，必须赶在 011 的表之前处理。
 	for _, stmt := range []string{
+		// 019 的逐项附件授权引用 tasks 与 worker_bindings：赶在 011 的表之前处理。
+		"DROP TABLE worker_context_attachments",
 		"DROP TABLE worker_actions",
 		"DROP TABLE worker_interactions",
 		"DROP TABLE worker_reservations",

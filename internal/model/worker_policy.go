@@ -22,9 +22,28 @@ type ExecutionPolicy struct {
 	RequiredFiles []RequiredFile `json:"requiredFiles"`
 	// DebugCheckIDs 是逐项预授权的调试检查预设编号（契约第 11 节；T506a 开放）。
 	DebugCheckIDs []string `json:"debugCheckIds"`
-	// AllowKnowledge 是 P2 知识库开关（契约第 5 节）；P1 阶段显式请求为 true 返回 422 execution_invalid。
-	// 它不进入规范 JSON（摘要不变），只在提交校验时识别显式请求。
+	// AllowKnowledge 是 P2 知识库开关（契约第 5 节）。只有完整包（含 context_tools 能力）的项目任务可开启，
+	// 是否具备能力在提交校验里判（T511）。它不进入 v1 规范 JSON（摘要不变），资料授权另存 context_policy。
 	AllowKnowledge bool `json:"allowKnowledge,omitempty"`
+	// AllowKnowledgeSet 报告请求里是否显式给出了 allowKnowledge（收紧权限时要区分省略与显式 false）。
+	AllowKnowledgeSet bool `json:"-"`
+}
+
+// UnmarshalJSON 在解析 ExecutionPolicy 时记下请求里有没有出现 allowKnowledge。
+func (p *ExecutionPolicy) UnmarshalJSON(data []byte) error {
+	type plain ExecutionPolicy
+	var v plain
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*p = ExecutionPolicy(v)
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err == nil {
+		if _, ok := keys["allowKnowledge"]; ok {
+			p.AllowKnowledgeSet = true
+		}
+	}
+	return nil
 }
 
 // canonicalPolicy 是规范 JSON 的形状：字段顺序固定（契约 10.7），数组不为 nil（空数组写成 []）。
@@ -164,8 +183,10 @@ type WorkerAction struct {
 	ResolvedBy string
 	// Reconciled 是使用者核对（reconcile）的结论：`keep` 或 `replan`，空串未核对（契约 12.7）。
 	Reconciled string
-	CreatedAt  int64
-	UpdatedAt  int64
+	// ContextReceipt 是资料工具回执的 JSON 文本（T511；无正文、无查询词、无绝对路径）；无资料时为空。
+	ContextReceipt string
+	CreatedAt      int64
+	UpdatedAt      int64
 }
 
 // WriteAction 报告这是不是有副作用的动作（新建或修改）。

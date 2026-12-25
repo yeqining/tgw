@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -55,6 +56,19 @@ type TaskInput struct {
 	// DebugChecks 是受理时冻结的调试清单（规范 JSON 文本，契约 11.2）；由调度器校验后传入，
 	// CreateTask 在受理事务里写进第 1 轮绑定。
 	DebugChecks string
+	// T511 资料授权：AttachmentIDs 是显式选择的附件编号；ContextPolicy/ContextDigest 是解析后冻结的
+	// 资料授权（规范 JSON 与摘要，空串表示没有资料授权）；ContextBindings 是落盘所需的冻结附件事实。
+	// 新字段带 omitempty：没有资料授权时草稿批次摘要与 T510 完全相同。
+	AttachmentIDs   []int64                          `json:",omitempty"`
+	ContextPolicy   string                           `json:"contextPolicy,omitempty"`
+	ContextDigest   string                           `json:"contextDigest,omitempty"`
+	ContextEnabled  bool                             `json:"contextEnabled,omitempty"`
+	ContextPreview  json.RawMessage                  `json:"-"`
+	ContextBindings []model.ContextAttachmentBinding `json:"-"`
+	// FromDraft/DraftID 只在受管草稿受理与预览时由接口层填写（JSON 不参与草稿批次摘要）：
+	// 草稿可再选本草稿的附件，且从未显式选择的旧草稿要拒绝（T511 第 2.1、2.2 节）。
+	FromDraft bool  `json:"-"`
+	DraftID   int64 `json:"-"`
 }
 
 // CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
@@ -136,6 +150,19 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 			text, digest := in.Execution.CanonicalJSON()
 			if err := s.FreezeWorkerPolicyTx(ctx, tx, task.ID, text, digest, cwd); err != nil {
 				return err
+			}
+			if in.ContextPolicy != "" {
+				if err := s.SetWorkerContextPolicyTx(ctx, tx, task.ID, 1, in.ContextPolicy, in.ContextDigest, false); err != nil {
+					return err
+				}
+				for _, b := range in.ContextBindings {
+					if err := s.InsertWorkerContextAttachmentTx(ctx, tx, task.ID, 1, b, 0); err != nil {
+						return err
+					}
+					if err := s.ClaimAttachmentForTaskTx(ctx, tx, b.ID, task.ID, *task.ProjectID, nil); err != nil {
+						return err
+					}
+				}
 			}
 			if kind == model.TaskKindSpecGen || kind == model.TaskKindSpecRevise {
 				if err := s.bindManagedSpecTx(ctx, tx, task, in); err != nil {

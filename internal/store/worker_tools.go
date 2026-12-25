@@ -254,13 +254,13 @@ func answerAAD(taskID int64) []byte {
 // reconciled 由迁移 016 加入（T507）：使用者核对的结论（” / keep / replan）。
 const workerActionColumns = `task_id, execution_round, scope_id, session_id, turn_id, call_id, interaction_id, authorization_id,
 	run_id, generation, tool, args_digest, policy_version, target, change, status,
-	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, resolved_by, reconciled, created_at, updated_at`
+	before_identity, before_digest, expected_digest, after_digest, result_code, result_summary, diff, resolved_by, reconciled, context_receipt, created_at, updated_at`
 
 func scanWorkerAction(r rowScanner, a *model.WorkerAction) error {
 	return r.Scan(&a.TaskID, &a.ExecutionRound, &a.ScopeID, &a.SessionID, &a.TurnID, &a.CallID, &a.InteractionID,
 		&a.AuthorizationID, &a.RunID, &a.Generation, &a.Tool, &a.ArgsDigest, &a.PolicyVersion, &a.Target,
 		&a.Change, &a.Status, &a.BeforeIdentity, &a.BeforeDigest, &a.ExpectedDigest, &a.AfterDigest,
-		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.ResolvedBy, &a.Reconciled, &a.CreatedAt, &a.UpdatedAt)
+		&a.ResultCode, &a.ResultSummary, &a.Diff, &a.ResolvedBy, &a.Reconciled, &a.ContextReceipt, &a.CreatedAt, &a.UpdatedAt)
 }
 
 // ActionKey 是工具调用的业务键（契约 10.5）：scope、会话、回合与调用号。
@@ -275,11 +275,11 @@ func (s *Store) InsertWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.W
 	a.CreatedAt, a.UpdatedAt = now, now
 	_, err := s.queryer(tx).ExecContext(ctx,
 		`INSERT INTO worker_actions (`+workerActionColumns+`)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID, a.InteractionID, a.AuthorizationID,
 		a.RunID, a.Generation, a.Tool, a.ArgsDigest, a.PolicyVersion, a.Target, a.Change, a.Status,
 		a.BeforeIdentity, a.BeforeDigest, a.ExpectedDigest, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff,
-		a.ResolvedBy, a.Reconciled, a.CreatedAt, a.UpdatedAt)
+		a.ResolvedBy, a.Reconciled, a.ContextReceipt, a.CreatedAt, a.UpdatedAt)
 	return mapErr(err)
 }
 
@@ -300,9 +300,9 @@ func (s *Store) GetWorkerActionTx(ctx context.Context, tx *sql.Tx, taskID int64,
 func (s *Store) SaveWorkerActionTx(ctx context.Context, tx *sql.Tx, a *model.WorkerAction) error {
 	res, err := s.queryer(tx).ExecContext(ctx,
 		`UPDATE worker_actions SET status = ?, after_digest = ?, result_code = ?, result_summary = ?, diff = ?, resolved_by = ?,
-		        reconciled = ?, updated_at = ?
+		        reconciled = ?, context_receipt = ?, updated_at = ?
 		  WHERE task_id = ? AND execution_round = ? AND scope_id = ? AND session_id = ? AND turn_id = ? AND call_id = ?`,
-		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, a.ResolvedBy, a.Reconciled, s.Now(),
+		a.Status, a.AfterDigest, a.ResultCode, a.ResultSummary, a.Diff, a.ResolvedBy, a.Reconciled, a.ContextReceipt, s.Now(),
 		a.TaskID, a.ExecutionRound, a.ScopeID, a.SessionID, a.TurnID, a.CallID)
 	if err != nil {
 		return err
