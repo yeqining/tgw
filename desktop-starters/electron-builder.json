@@ -1,0 +1,16 @@
+{
+  "appId": "dev.tgw.desktop",
+  "productName": "TGW Desktop",
+  "directories": { "output": "dist/electron" },
+  "files": ["electron/**", "package.json"],
+  "extraResources": [
+    { "from": "runtime", "to": "gateway", "filter": ["tgw", "tgw.exe"] },
+    { "from": "src-tauri/icons/icon.png", "to": "tgw.png" },
+    { "from": "../LICENSE", "to": "LICENSE" },
+    { "from": "../THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" },
+    { "from": "../licenses", "to": "licenses" }
+  ],
+  "mac": { "target": ["dmg"], "category": "public.app-category.developer-tools", "icon": "src-tauri/icons/icon.icns" },
+  "win": { "target": ["nsis"], "icon": "src-tauri/icons/icon.ico" },
+  "linux": { "target": ["AppImage"], "category": "Development", "icon": "src-tauri/icons/icon.png" }
+}

@@ -23,6 +23,8 @@ import { api } from './api';
 import { useStreamStatus } from './api/stream';
 import tgwLogoUrl from './assets/tgw-logo.svg';
 import { useResource } from './hooks/useResource';
+import { DesktopToolbar } from './components/DesktopToolbar';
+import { isDesktopShell } from './desktop';
 import Agents from './pages/Agents';
 import Calls from './pages/Calls';
 import Events from './pages/Events';
@@ -136,7 +138,11 @@ function Shell() {
           {!desktop && (
             <Button aria-label="打开导航" type="text" icon={<MenuOutlined />} onClick={() => setOpen(true)} />
           )}
-          <span className="top-name">Token &amp; Task Gateway</span>
+          {isDesktopShell() ? (
+            <DesktopToolbar destinations={destinations} />
+          ) : (
+            <span className="top-name">Token &amp; Task Gateway</span>
+          )}
           {info && <span className="top-version">v{info.version}</span>}
           <div className="top-connection">
             {info && (

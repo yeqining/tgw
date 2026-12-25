@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -9,11 +10,24 @@ import (
 
 // StaticHandler 托管看板的单页应用。静态文件已经编进可执行文件，运行时不需要 Node。
 func StaticHandler() http.Handler {
+	return staticHandler(false)
+}
+
+// DesktopHandler 只改变看板入口的界面标识。不授予额外权限，不改变 API 会话校验。
+func DesktopHandler() http.Handler {
+	return staticHandler(true)
+}
+
+func staticHandler(desktop bool) http.Handler {
 	dist, ok := Dist()
 	if !ok {
 		return http.HandlerFunc(notBuilt)
 	}
 	fileServer := http.FileServer(http.FS(dist))
+	index, _ := fs.ReadFile(dist, "index.html")
+	if desktop {
+		index = bytes.Replace(index, []byte("<head>"), []byte(`<head><meta name="tgw-desktop" content="1">`), 1)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -23,9 +37,11 @@ func StaticHandler() http.Handler {
 		if p == "" {
 			p = "index.html"
 		}
-		if _, err := fs.Stat(dist, p); err != nil {
+		if _, err := fs.Stat(dist, p); err != nil || (desktop && p == "index.html") {
 			// 单页应用：找不到的路径回退到入口页面，由前端路由处理。
-			index, _ := fs.ReadFile(dist, "index.html")
+			if desktop {
+				w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.WriteHeader(http.StatusOK)

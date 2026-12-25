@@ -32,6 +32,7 @@ import (
 	"tgw/internal/scheduler"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
+	"tgw/internal/workspace"
 	"tgw/web"
 )
 
@@ -51,6 +52,7 @@ func run() int {
 
 	// v0.3：未指定数据目录时用默认布局（tgw.exe 同级的 .tgw 与 .tmp），见 layout.go。
 	dataDirFlag := flag.String("data-dir", "", "兼容布局的数据目录（也可用环境变量 "+config.EnvDataDir+"）；不指定时用 tgw.exe 同级的 .tgw")
+	desktop := flag.Bool("desktop", false, "桌面壳专用：仅监听本机，标准输入关闭时退出")
 	showVersion := flag.Bool("version", false, "打印版本后退出")
 	noBrowser := flag.Bool("no-browser", false, "启动后不自动打开浏览器（也可用环境变量 "+envNoBrowser+"=1）")
 	flag.Parse()
@@ -62,7 +64,31 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	layout, err := resolveLayout(*dataDirFlag, os.Getenv(config.EnvDataDir))
+	var layout *workspace.Layout
+	var ln net.Listener
+	var override *model.ListenSettings
+	var err error
+	if *desktop {
+		base, settings, e := desktopSettings()
+		if e != nil || *dataDirFlag != "" {
+			fmt.Println("TGW_DESKTOP_ERROR settings")
+			fmt.Fprintln(os.Stderr, "请核对 TGW_DESKTOP_HOME、TGW_DESKTOP_PORT，桌面模式不接受 --data-dir")
+			return 1
+		}
+		override = settings
+		ln, err = desktopListener(settings)
+		if err != nil {
+			fmt.Printf("TGW_DESKTOP_ERROR port %d\n", settings.Port)
+			fmt.Fprintln(os.Stderr, "桌面网关无法监听本机端口：", err)
+			return 1
+		}
+		defer ln.Close()
+		go monitorDesktop(os.Stdin, stop)
+		layout, err = workspace.ResolveWithBase(base, "")
+	} else {
+		override = listenOverride(os.Getenv("TGW_LISTEN"))
+		layout, err = resolveLayout(*dataDirFlag, os.Getenv(config.EnvDataDir))
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -78,6 +104,9 @@ func run() int {
 	// 同一个数据目录只允许一个实例，避免两个进程同时改阈值计数与健康状态。
 	release, err := acquireInstance(layout.TgwDir)
 	if err != nil {
+		if *desktop {
+			fmt.Println("TGW_DESKTOP_ERROR busy")
+		}
 		slog.Error("无法启动：这个数据目录已被另一个实例使用", "err", err)
 		fmt.Fprintln(os.Stderr, "无法启动：这个数据目录已被另一个 TGW 实例使用。请先关闭那个实例。")
 		return 1
@@ -109,7 +138,7 @@ func run() int {
 	api.RAG = admin.NewRAGService(st, nil, func() string { return layout.RAGDir })
 
 	// 环境变量 TGW_LISTEN（host:port）覆盖设置页里的监听地址：用于自动化演练、固定端口部署或同时运行多个实例。
-	api.ListenOverride = listenOverride(os.Getenv("TGW_LISTEN"))
+	api.ListenOverride = override
 
 	// 启动恢复：加载配置与运行状态，把上次运行时未完成的调用标记为失败。
 	if err := api.Reload(ctx); err != nil {
@@ -146,13 +175,19 @@ func run() int {
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", gw)
 	mux.Handle("/api/", api.Handler())
-	mux.Handle("/", web.StaticHandler())
+	if *desktop {
+		mux.Handle("/", web.DesktopHandler())
+	} else {
+		mux.Handle("/", web.StaticHandler())
+	}
 	api.Start(ctx)
 
 	addr, port, _ := api.Listen()
 	listen := model.ListenSettings{Address: addr, Port: port}
 	addr = net.JoinHostPort(listen.Address, strconv.Itoa(listen.Port))
-	ln, err := net.Listen("tcp", addr)
+	if ln == nil {
+		ln, err = net.Listen("tcp", addr)
+	}
 	if err != nil {
 		slog.Error("无法启动：监听失败", "addr", addr, "err", err)
 		fmt.Fprintf(os.Stderr, "无法监听 %s：%v\n请关闭占用该地址的进程，或在看板的设置页修改监听地址与端口后重启。\n", addr, err)
@@ -198,12 +233,16 @@ func run() int {
 
 	url := dashboardURL(listen.Address, listen.Port)
 	slog.Info("已就绪", "dashboard", url, "listen", addr, "loopback", model.IsLoopbackAddress(listen.Address))
-	fmt.Printf("TGW %s 已启动\n  看板：%s\n  网关：%s/v1（OpenAI Chat Completions、OpenAI Responses）、%s（Anthropic Messages）\n",
-		Version, url, url, url)
+	if *desktop {
+		fmt.Println("TGW_DESKTOP_READY", url)
+	} else {
+		fmt.Printf("TGW %s 已启动\n  看板：%s\n  网关：%s/v1（OpenAI Chat Completions、OpenAI Responses）、%s（Anthropic Messages）\n",
+			Version, url, url, url)
+	}
 	if !model.IsLoopbackAddress(listen.Address) {
 		fmt.Println("  注意：监听地址不是回环地址，本机以外的机器可能访问到网关与看板。")
 	}
-	if shouldOpenBrowser(*noBrowser, os.Getenv(envNoBrowser)) {
+	if !*desktop && shouldOpenBrowser(*noBrowser, os.Getenv(envNoBrowser)) {
 		go func() {
 			if err := openBrowser(url); err != nil {
 				slog.Warn("自动打开浏览器失败", "url", url, "err", err)

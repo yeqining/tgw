@@ -61,6 +61,15 @@ T510 完成记录已在 `0f9148e` 回填。后续沿用 [T510 接口](contracts/
 
 ## 完成记录
 
+### v0.4 可选桌面入口（2026-12-25，开发验证）
+
+按[桌面契约](contracts/desktop.md)接入 [Electron 和 Tauri](../../desktop-starters/README.md)。两者均使用随包网关和现有看板，独立于引擎任务的勾选与发行验收。
+
+- `cmd/tgw/desktop_test.go` 中的 `TestDesktopSettings`、`TestDesktopParentDisconnect` 覆盖工作区、端口与管道关闭。`go test ./cmd/tgw ./web -count=1` 通过。Go 网关另经 Linux、macOS 的 amd64 交叉编译。
+- `web/src/components/__tests__/desktop.test.tsx` 和 `web/src/pages/__tests__/settings.test.tsx` 共 15 项通过。普通浏览器定向复跑 `web/e2e/views.spec.ts` 中的“看板各入口在桌面与窄屏均可访问，窄屏可从顶栏切换页面”通过。
+- `desktop-starters/tests/gateway.test.mjs` 两项通过。Windows x64 上 `desktop-starters/tests/smoke.mjs` 实测 Electron 的端口冲突、真实看板与 SSE、快捷键和历史、导航隔离、最小化与再次聚焦、退出和两次重开。分数缩放下修复了系统调整边框导致的宽度累加。
+- `desktop-starters/src-tauri/src/main.rs` 的 `tests::accepts_only_gateway_origin` 通过。Windows x64 调试构建启动后用系统自动化接口确认看板快捷入口、会话响应 200、第二实例正常退出和原生退出后释放端口。macOS、Linux 的原生窗口和安装包仍需在对应系统上实测。未做签名、发布或全量发行验收。
+
 ### T510 · OpenWorker 看板、命令行与会话管理（2026-12-25，完成）
 
 对应 FR-501 至 FR-514、FR-516、FR-517 及 SC-503、SC-507 至 SC-509 的开发验证（看板、命令行与会话管理部分），不代签发布矩阵。基于 `cb34ef0`，本轮提交：`1745403` 服务端待办筛选、跨轮事件、会话留存与清除及 store/scheduler/admin 用例；`7dba33a` 命令行受管预览、`--require-file` 与待办提示；`3b890e6` P1 受管附件与知识库 422；`b8f24e0` 看板前端与组件用例；`16b50d1` 受控 safety 夹具、清除失败与混批摘要漂移用例；`a9f72b1` 真实宿主跨轮事件、清除与 CLI 演练；`a13344f` 修复新建审批空写前摘要被前端误判损坏；`5b11870` 任务详情关闭后恢复焦点；`d189121` 受管浏览器用例与脚本化假上游；`2077bcf` 待办分页与 1/1→1/2→2/3 跨轮断言；`16485b5` 受管浏览器用例结束后停用受管引擎；`5299055` P1 422 与旧 agent 附件回归用例；`2e1466f` 返工演练 1/2 期间重启 TGW 的断言。并行的 `b1d7539` 只改验证脚本与两处测试、未改生产代码，整轮检查在其之上运行。整轮检查时工作树为 `2077bcf` 加 `16485b5` 的 e2e 文件，此后只改测试与文档。

@@ -154,6 +154,16 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 - [003](../003-project-workspace/spec.md) FR-209、212 把规范目标变为强制写入边界。FR-230 至 232 为该引擎提供受控资料引用，保留原有项目记忆摘要及临时目录语义，禁止直接开放资料目录。草稿必须保留授权及必交物。
 - [004](../004-task-acceptance/spec.md) 增加逐文件工具回执和调试记录，独立验收仍以原交付快照为准。[005](../005-dashboard-usability/spec.md) 增加结构化进度和待办入口，原八列、深链、原始输出切换和既有 agent 行为保留。
 
+## 可选桌面入口的复用范围
+
+[桌面契约](contracts/desktop.md)参考 [OpenWorker 固定快照](https://github.com/andrewyng/openworker/tree/5cc16c23c8dd9f196f26d341b825fac956fc9e7a/harness/desktop-starters) 的两个模板及其本机程序打包方式（MIT）。原文仍在只读快照中。复用现有 Go 服务、调度器、React 看板和会话校验，省去示例的游戏预览、SDK 和模型配置。无不可信预览 iframe，Linux 端同样不给网页原生权限。
+
+- [Electron](https://github.com/electron/electron) 45.8.2、[electron-builder](https://github.com/electron-userland/electron-builder) 26.18.0（MIT）提供独立 Chromium 和跨平台打包，体积较大，保留 Electron 及 Chromium 许可。按[安全指南](https://www.electronjs.org/docs/latest/tutorial/security)隔离渲染进程并限制导航。
+- [Tauri](https://github.com/tauri-apps/tauri) 2.13.1、tauri-build 2.8.1（MIT 或 Apache-2.0）复用系统 WebView 和[原生伴随程序打包](https://v2.tauri.app/develop/sidecar/)，需要 Rust 与各系统构建依赖，按目标三元组命名程序。使用独立锁文件，避免影响网关和引擎构建。`cargo-platform` 0.3.5 要求 Rust 1.97，锁定 0.3.3 后在 Rust 1.96 上编译通过。
+- 仅补充 TGW 专用的就绪与退出约定、窗口和构建接线。三端原生构建分别核对依赖许可、运行库及签名。看板只加载回环来源，继续使用已配置的上游。验证步骤见桌面契约。
+
+窗口状态复用 [electron-window-state](https://github.com/mawie81/electron-window-state) 5.0.3（MIT，依赖较旧，固定锁文件并实测恢复）及 [Tauri 官方插件](https://github.com/tauri-apps/plugins-workspace) window-state 2.5.1、single-instance 2.5.5、dialog 2.9.0（MIT 或 Apache-2.0）。复用现有 Ant Design 5 和 React Router 的导航菜单、输入与对话框，快捷入口不另建路由表。窗口状态只记录几何信息，插件只在原生侧调用。
+
 ## 7. T510 接入顺序与复用边界
 
 先按 [T510 实施契约](contracts/t510.md)约定样例和字段，再按[任务分工](tasks.md)分别接入。沿用[已核对的看板组件、路由与事件流](../001-token-gateway/research/2026-12-24-reuse.md)，沿用 Go 标准库、现有 SQLite 事务、调度器、受管文件检查和 CLI 客户端。没有新增依赖、服务、引擎补丁或第二套审批队列。

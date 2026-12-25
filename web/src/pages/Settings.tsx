@@ -28,6 +28,7 @@ import type { HealthSettings, ScheduleSettings, Settings, SettingsView } from '.
 import { PageTitle } from '../components/PageTitle';
 import { TimeZoneSelect } from '../components/TimeZoneSelect';
 import { useResource } from '../hooks/useResource';
+import { isDesktopShell } from '../desktop';
 import SystemConfig from './SystemConfig';
 
 /** 规格里的初始默认值（contracts/dashboard-api.md 第 10 节）。 */
@@ -299,6 +300,25 @@ function ListenSection({ form, initial }: ListenProps) {
   // 启动参数（环境变量 TGW_LISTEN）覆盖了设置页里的地址：说明情况，并禁止在这里修改。
   const overridden = initial.listenOverridden;
   const editable = !overridden;
+
+  if (isDesktopShell()) {
+    return (
+      <Card size="small" title="桌面网关" style={{ marginBottom: 16 }}>
+        <Form.Item name="listenAddress" hidden>
+          <Input />
+        </Form.Item>
+        <Form.Item name="listenPort" hidden>
+          <InputNumber />
+        </Form.Item>
+        <Alert
+          type="info"
+          showIcon
+          message={`仅本机可访问 · ${effective.address}:${effective.port}`}
+          description="需要换端口时，先退出桌面应用，再设置环境变量 TGW_DESKTOP_PORT 并重新打开。"
+        />
+      </Card>
+    );
+  }
 
   return (
     <Card
@@ -667,7 +687,14 @@ export default function Settings() {
 
   return (
     <div>
-      <PageTitle title="系统设置" hint="监听地址与端口更改后需要重启。目录、缓存与知识库可在各自分区操作。" />
+      <PageTitle
+        title="系统设置"
+        hint={
+          isDesktopShell()
+            ? '桌面网关仅在本机运行。目录、缓存与知识库可在各自分区操作。'
+            : '监听地址与端口更改后需要重启。目录、缓存与知识库可在各自分区操作。'
+        }
+      />
       <nav className="settings-nav" aria-label="设置分区">
         {locations.map(([id, name]) => (
           <a key={id} href={'#' + id}>

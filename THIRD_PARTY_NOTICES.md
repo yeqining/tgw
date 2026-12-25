@@ -4,6 +4,13 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 
 分发 TGW 时，请将 `LICENSE`、本文件和完整的 `licenses/` 目录随程序一同提供。更新依赖或更换构建平台后，请重新核对版本、许可和实际打包内容。
 
+## 可选桌面入口
+
+[桌面工程](desktop-starters/README.md)独立锁定版本。Electron 45.8.2 保留运行时随附的许可与 Chromium 声明。electron-builder 26.18.0 与 Tauri CLI 2.13.1 只用于开发构建。新增的随包依赖许可见 [licenses/desktop](licenses/desktop/)。
+
+- Electron 窗口状态使用 electron-window-state 5.0.3、jsonfile 4.0.0、mkdirp 0.5.6、minimist 1.2.8（MIT）及 graceful-fs 4.2.12（Blue Oak 1.0.0）。
+- Tauri 2.13.1、tauri-build 2.8.1 和官方插件 dialog 2.9.0、single-instance 2.5.5、window-state 2.5.1 采用 MIT 许可。正式分发前还需按目标系统核对 Rust 传递依赖、系统 WebView 与签名。
+
 ## 仓库中的工具与模板
 
 [GitHub Spec Kit 1.4.0](https://github.com/github/spec-kit/blob/v1.4.0/LICENSE) 的脚本、模板及技能见 [.specify](.specify/) 和 [.claude/skills](.claude/skills/)，版本来自 [初始化记录](.specify/init-options.json)。Copyright GitHub, Inc.，采用 [MIT](licenses/spec-kit-MIT.txt)。

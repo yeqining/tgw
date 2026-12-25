@@ -1,0 +1,30 @@
+{
+  "name": "tgw-desktop",
+  "productName": "TGW Desktop",
+  "version": "0.4.0-dev.1",
+  "description": "TGW 本机网关与任务看板",
+  "author": "TGW contributors",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.mjs",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "prepare:desktop": "node scripts/prepare.mjs",
+    "electron": "npm run prepare:desktop && electron .",
+    "electron:package": "npm run prepare:desktop && electron-builder --config electron-builder.json --publish never",
+    "tauri": "npm run prepare:desktop -- --tauri && tauri dev --no-watch",
+    "tauri:package": "npm run prepare:desktop -- --tauri && tauri build",
+    "smoke": "node tests/smoke.mjs"
+  },
+  "dependencies": {
+    "electron-window-state": "5.0.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

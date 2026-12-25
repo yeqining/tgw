@@ -1,5 +1,7 @@
 # v0.4 功能规格 · 用 OpenWorker 执行 TGW 任务
 
+v0.4 增补[可选桌面入口](contracts/desktop.md)。用户可在 Windows、macOS 和 Linux 上用独立窗口运行本机看板，退出只停止本窗口启动的网关，现有服务、浏览器和命令行用法保持不变。
+
 **分支** `v0.4`　**基线** `v0.3@81a85e4`　**日期** 2026-12-18　**状态** 截至 2026-12-25，T501 至 T510 已完成开发验证。剩余 [T511 资料能力](contracts/t511.md)和 [T512 发行验收](contracts/t512.md)。[任务清单](tasks.md)记录开发进度，[发布矩阵](checklists/requirements.md)尚未签核。
 
 [源码核对](../001-token-gateway/research/openworker-2026-12-18.md) · [融合方案](plan.md) · [接口与恢复契约](contracts/execution.md) · [任务清单](tasks.md) · [验收矩阵](checklists/requirements.md)

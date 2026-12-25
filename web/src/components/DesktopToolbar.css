@@ -1,0 +1,50 @@
+.desktop-tools,
+.desktop-destination {
+  display: flex;
+  align-items: center;
+  color: #40556b;
+}
+.desktop-tools {
+  gap: 2px;
+}
+.desktop-tools .ant-btn {
+  color: inherit;
+}
+.desktop-tools .desktop-jump {
+  margin-inline: 8px 4px;
+  width: clamp(185px, 19vw, 300px);
+}
+.desktop-jump .ant-select-selector {
+  padding-inline-end: 54px !important;
+}
+.desktop-jump .ant-select-prefix {
+  color: #64778b;
+  margin-inline-end: 7px;
+}
+.desktop-jump kbd {
+  border: 1px solid #dbe4ed;
+  border-radius: 4px;
+  padding: 2px 5px;
+  background: #f5f8fb;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.15;
+  color: #52677d;
+}
+.desktop-destination {
+  gap: 10px;
+}
+@media (max-width: 1130px) {
+  .desktop-copy-label,
+  .desktop-tools + .top-version {
+    display: none;
+  }
+  .desktop-tools .ant-btn:last-child {
+    padding-inline: 8px;
+  }
+}
+@media (max-width: 790px) {
+  .desktop-tools ~ .top-connection .mono {
+    display: none;
+  }
+}
