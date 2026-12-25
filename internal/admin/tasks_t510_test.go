@@ -47,7 +47,7 @@ func newT510API(t *testing.T) (*API, *store.Store, *model.Fake, string, int64) {
 	})
 	sched.Start()
 	t.Cleanup(func() { _ = sched.Close() })
-	a := &API{Store: st, Clock: clock, Snap: &model.Holder{}, Scheduler: sched}
+	a := &API{Store: st, Clock: clock, Snap: &model.Holder{}, Scheduler: sched, hub: newHub()}
 	return a, st, clock, dir, ag.ID
 }
 

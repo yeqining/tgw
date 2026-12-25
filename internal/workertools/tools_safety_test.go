@@ -386,3 +386,27 @@ func TestCreateRacedByExternalWriteIsAConflict(t *testing.T) {
 		t.Errorf("别人的文件不应被覆盖：%q", disk(t, dir, "out/race.txt"))
 	}
 }
+
+// TestUnattendedCreateNeverOverwrites：免批新建只免除「新建」这一步的逐次批准，不能覆盖已有文件；
+// 也没有顺带授予修改权限（修改仍需逐次批准）。
+func TestUnattendedCreateNeverOverwrites(t *testing.T) {
+	e, dir := openEngine(t)
+	p := policyOf(t, func(p *model.ExecutionPolicy) { p.CreateRoots = []string{"out"} })
+	put(t, dir, "out/existing.txt", "原文件")
+	createArgs := []byte(`{"path":"out/existing.txt","content":"覆盖"}`)
+	v := e.Evaluate(p, ToolCreate, createArgs)
+	if v.Decision != Auto || v.Change != model.ChangeCreate || v.Target != "out/existing.txt" {
+		t.Fatalf("预授权新建的判定不对：%+v", v)
+	}
+	if _, f := e.Prepare(p, ToolCreate, createArgs); f == nil || f.Code != CodeConflict {
+		t.Errorf("免批新建遇到已有文件应在执行前就拒绝为 conflict：%v", f)
+	}
+	if got := disk(t, dir, "out/existing.txt"); got != "原文件" {
+		t.Errorf("免批新建不应覆盖已有文件：%q", got)
+	}
+	// 修改必须另行授予 modifyRoots：只给 createRoots 时修改要等人批准。
+	patchArgs := []byte(`{"path":"out/existing.txt","baseDigest":"` + sha("原文件") + `","oldText":"原文件","newText":"改过"}`)
+	if pv := e.Evaluate(p, ToolPatch, patchArgs); pv.Decision != Human {
+		t.Errorf("没有 modifyRoots 时修改应等人决定：%+v", pv)
+	}
+}
