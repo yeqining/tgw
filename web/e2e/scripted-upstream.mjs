@@ -69,6 +69,8 @@ function summarize(n, body, headers) {
   let lastRole = '';
   let lastToolID = '';
   let lastContent = '';
+  // T511：最后一条消息的完整文本（不截断），供 e2e 核对工具结果里带到了所选附件与授权文档的标记。
+  let lastFull = '';
   for (const m of messages) {
     if (!m || typeof m !== 'object') continue;
     const role = typeof m.role === 'string' ? m.role : '';
@@ -78,14 +80,16 @@ function summarize(n, body, headers) {
       toolCalls += 1;
       lastToolID = typeof m.tool_call_id === 'string' ? m.tool_call_id : '';
     }
-    if (typeof m.content === 'string') lastContent = clip(m.content);
-    else if (Array.isArray(m.content)) {
-      lastContent = clip(
-        m.content
-          .filter((p) => p?.type === 'text' && typeof p.text === 'string')
-          .map((p) => p.text)
-          .join(''),
-      );
+    if (typeof m.content === 'string') {
+      lastContent = clip(m.content);
+      lastFull = m.content;
+    } else if (Array.isArray(m.content)) {
+      const text = m.content
+        .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('');
+      lastContent = clip(text);
+      lastFull = text;
     }
   }
   return {
@@ -100,6 +104,7 @@ function summarize(n, body, headers) {
     stream: Boolean(body.stream),
     roles,
     lastContent,
+    lastFull,
   };
 }
 
