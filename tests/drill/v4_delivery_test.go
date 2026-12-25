@@ -45,7 +45,12 @@ func (w *managedWorld) acceptanceAction(t *testing.T, id int64, a *model.Accepta
 // 真实进程的兼容布局同样会归档。核对指定任务，不把占位任务的记忆算进来。
 func (w *managedWorld) checkReviewMemory(t *testing.T, id int64, passed bool) {
 	t.Helper()
-	dir := filepath.Join(w.g.dataDir, "memory", workspace.Unassigned)
+	w.checkProjectMemory(t, id, workspace.Unassigned, passed)
+}
+
+func (w *managedWorld) checkProjectMemory(t *testing.T, id int64, project string, passed bool) {
+	t.Helper()
+	dir := filepath.Join(w.g.dataDir, "memory", project)
 	name := fmt.Sprintf("task-%d.md", id)
 	body, fileErr := os.ReadFile(filepath.Join(dir, "tasks", name))
 	index, indexErr := os.ReadFile(filepath.Join(dir, workspace.MemoryIndexFile))

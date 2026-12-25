@@ -197,7 +197,13 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 			if ex.managed != nil {
 				delivery = ex.managed.delivery
 			}
-			evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID, delivery)
+			if ex.managed != nil && (t.TaskKind == model.TaskKindSpecGen || t.TaskKind == model.TaskKindSpecRevise) {
+				if err := s.store.FinishManagedSpecTx(ctx, tx, t, ex.sessionID); err != nil {
+					return err
+				}
+			} else {
+				evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID, delivery)
+			}
 			if e != nil {
 				return e
 			}

@@ -21,6 +21,7 @@ import (
 type Scheduler interface {
 	// 受管执行的待办与权限（006 契约第 12 节）。
 	ExecutionSnapshot(context.Context, int64) (*model.ExecutionSnapshot, error)
+	ManagedSpecFiles(context.Context, *model.ProjectSpec, *model.WorkerBinding, string) (map[string]string, error)
 	DecideExecution(context.Context, int64, string, model.ExecutionDecision) (*model.ExecutionSnapshot, error)
 	RestrictExecution(context.Context, int64, model.ExecutionRestrict) (*model.ExecutionSnapshot, error)
 	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（保留会话标识）。

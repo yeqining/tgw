@@ -140,6 +140,7 @@ func (a *API) generateProjectSpec(w http.ResponseWriter, r *http.Request, proj *
 		NoSpec:     true,
 		ProjectID:  &pid,
 		TaskKind:   model.TaskKindSpecGen,
+		SpecDir:    specDir,
 	})
 	if err != nil {
 		fail(w, err)
@@ -162,7 +163,9 @@ func (a *API) generateProjectSpec(w http.ResponseWriter, r *http.Request, proj *
 		fail(w, err)
 		return
 	}
-	_ = a.Store.BindSpecGenTask(ctx, sp.ID, task.ID)
+	if prepared.Execution == nil {
+		_ = a.Store.BindSpecGenTask(ctx, sp.ID, task.ID)
+	}
 	if latest, err := a.Store.GetSpec(ctx, sp.ID); err == nil {
 		sp = latest
 	}
@@ -209,40 +212,79 @@ func (a *API) reviseProjectSpec(w http.ResponseWriter, r *http.Request) {
 	prompt := workspace.SpecRevisePrompt(sp.SpecDir, req.Feedback)
 	pid, spID := proj.ID, sp.ID
 	prepared, err := a.Scheduler.PrepareSubmit(ctx, store.TaskInput{
-		Cwd:           proj.Cwd,
-		AgentID:       req.AgentID,
-		UserPrompt:    prompt,
-		FullPrompt:    prompt,
-		NoSpec:        true,
-		ProjectID:     &pid,
-		SpecSessionID: &spID,
-		TaskKind:      model.TaskKindSpecRevise,
-		SessionID:     sp.SessionID,
+		Cwd:                proj.Cwd,
+		AgentID:            req.AgentID,
+		UserPrompt:         prompt,
+		FullPrompt:         prompt,
+		NoSpec:             true,
+		ProjectID:          &pid,
+		SpecSessionID:      &spID,
+		TaskKind:           model.TaskKindSpecRevise,
+		SpecDir:            sp.SpecDir,
+		SpecPreviousTaskID: sp.GenTaskID,
+		SessionID:          sp.SessionID,
 	})
 	if err != nil {
 		fail(w, err)
 		return
 	}
 	sessID := ""
-	if sp.SessionID != nil {
-		sessID = *sp.SessionID
+	if prepared.Execution == nil && sp.GenTaskID != nil {
+		previous, err := a.Store.GetWorkerBindingTx(ctx, nil, *sp.GenTaskID, 1)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if previous != nil {
+			prepared.SessionID = nil
+		}
 	}
-	if err := a.Store.SetSpecRevising(ctx, sp.ID, sessID, nil); err != nil {
-		fail(w, err)
-		return
+	if prepared.SessionID != nil {
+		sessID = *prepared.SessionID
+	}
+	if prepared.Execution == nil {
+		if err := a.Store.SetSpecRevising(ctx, sp.ID, sessID, nil); err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	task, err := a.Scheduler.Submit(ctx, prepared)
 	if err != nil {
-		_ = a.Store.SetSpecFailed(ctx, sp.ID, "提交规范修订任务失败："+err.Error())
+		if prepared.Execution == nil {
+			_ = a.Store.SetSpecFailed(ctx, sp.ID, "提交规范修订任务失败："+err.Error())
+		}
 		fail(w, err)
 		return
 	}
-	_ = a.Store.BindSpecGenTask(ctx, sp.ID, task.ID)
+	if prepared.Execution == nil {
+		_ = a.Store.BindSpecGenTask(ctx, sp.ID, task.ID)
+	}
 	if latest, err := a.Store.GetSpec(ctx, sp.ID); err == nil {
 		sp = latest
 	}
 	a.NotifyProjects()
 	writeJSON(w, http.StatusAccepted, a.buildSpecDetail(ctx, proj, sp))
+}
+
+// verifiedSpecFiles 只对受管规范核对三份交付物。导入与旧 agent 沿用 003 的校验。
+func (a *API) verifiedSpecFiles(ctx context.Context, proj *model.Project, sp *model.ProjectSpec) (map[string]string, error) {
+	if sp.GenTaskID == nil {
+		return nil, nil
+	}
+	b, err := a.Store.GetWorkerBindingTx(ctx, nil, *sp.GenTaskID, 1)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	if a.Scheduler == nil {
+		return nil, errSchedulerOff()
+	}
+	if sp.Status == model.SpecReviewing || sp.Status == model.SpecConfirmed {
+		files, err := a.Scheduler.ManagedSpecFiles(ctx, sp, b, proj.Cwd)
+		if err == nil {
+			return files, nil
+		}
+	}
+	return nil, coded(http.StatusConflict, "spec_delivery_changed", "规范三文件与受管交付不符，请核对后重新修订")
 }
 
 // confirmProjectSpec 处理 POST /api/projects/{id}/specs/{specId}/confirm（200）。
@@ -253,6 +295,10 @@ func (a *API) confirmProjectSpec(w http.ResponseWriter, r *http.Request) {
 	}
 	if sp.Status.Busy() {
 		writeError(w, http.StatusConflict, "spec_busy", "该规范仍在生成或修订中，完成后才能确认")
+		return
+	}
+	if _, err := a.verifiedSpecFiles(r.Context(), proj, sp); err != nil {
+		fail(w, err)
 		return
 	}
 	absPath, err := resolveProjectSpecFile(proj.Cwd, sp.SpecPath)
@@ -266,7 +312,7 @@ func (a *API) confirmProjectSpec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if err := a.Store.SetSpecConfirmed(ctx, sp.ID, fi.ModTime().UnixNano()); err != nil {
+	if err := a.Store.ConfirmSpecVersion(ctx, sp, fi.ModTime().UnixNano()); err != nil {
 		fail(w, err)
 		return
 	}
@@ -287,20 +333,32 @@ func (a *API) generateSpecQueue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "spec_not_confirmed", "请先审阅并确认规范后，再生成待调度任务队列")
 		return
 	}
+	files, err := a.verifiedSpecFiles(r.Context(), proj, sp)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	absPath, err := resolveProjectSpecFile(proj.Cwd, sp.SpecPath)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	items, err := workspace.DraftsFromSpecDir(filepath.Dir(absPath))
-	if err != nil {
-		fail(w, model.Invalid("%s", err.Error()))
-		return
+	var items []workspace.DraftItem
+	var generation *int64
+	if files != nil {
+		generation = sp.GenTaskID
+		items = workspace.DraftsFromLockedSpec(absPath, files[sp.SpecDir+"/spec.md"], files[sp.SpecDir+"/tasks.md"])
+	} else {
+		items, err = workspace.DraftsFromSpecDir(filepath.Dir(absPath))
+		if err != nil {
+			fail(w, model.Invalid("%s", err.Error()))
+			return
+		}
 	}
 	inputs := make([]store.DraftInput, 0, len(items))
 	for _, it := range items {
 		inputs = append(inputs, store.DraftInput{
-			Title:      it.Title,
+			Title: it.Title, SpecGenTaskID: generation,
 			UserPrompt: it.UserPrompt,
 			Priority:   proj.DefaultPriority,
 			AgentID:    proj.DefaultAgentID,
@@ -309,7 +367,7 @@ func (a *API) generateSpecQueue(w http.ResponseWriter, r *http.Request) {
 			Phase:      it.Phase,
 		})
 	}
-	drafts, err := a.Store.ReplaceDrafts(r.Context(), sp.ID, inputs)
+	drafts, err := a.Store.ReplaceConfirmedDrafts(r.Context(), sp, inputs)
 	if err != nil {
 		fail(w, err)
 		return

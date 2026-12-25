@@ -27,6 +27,7 @@ func errSchedulerOff() error {
 
 // submitReq 是 POST /api/tasks 的请求体（contracts 1.1 节；v0.3 扩展 projectId 与 attachmentIds）。
 type submitReq struct {
+	DraftID           *int64                `json:"draftId"`
 	Acceptance        *model.AcceptancePlan `json:"acceptance"`
 	RequireAcceptance bool                  `json:"requireAcceptance"`
 	Cwd               string                `json:"cwd"`
@@ -51,6 +52,10 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.Scheduler == nil {
 		fail(w, errSchedulerOff())
+		return
+	}
+	if req.DraftID != nil {
+		fail(w, model.Invalid("请用项目草稿调度接口转正"))
 		return
 	}
 	ctx := r.Context()
@@ -118,7 +123,14 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		p := req.SpecPath
 		in.SpecPath = &p
 	}
-	prepared, err := a.Scheduler.PrepareSubmit(ctx, in)
+	var prepared store.TaskInput
+	var dependsOn []int64
+	var err error
+	if req.DraftID != nil {
+		prepared, dependsOn, err = a.previewDraft(ctx, req)
+	} else {
+		prepared, err = a.Scheduler.PrepareSubmit(ctx, in)
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -128,7 +140,7 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		agentID = *prepared.AgentID
 	}
 	out := map[string]any{
-		"agentId": agentID, "source": "api",
+		"agentId": agentID, "source": "api", "acceptance": prepared.Acceptance,
 		"execution": nil, "budget": map[string]any{"model": 32, "tool": 64, "debug": 3},
 		"policyDigest": "", "warnings": []string{},
 	}
@@ -148,6 +160,13 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 			warnings = append(warnings, "可写范围为空：任何写入都会被拒绝")
 		}
 		out["warnings"] = warnings
+	}
+	if req.DraftID != nil {
+		out["source"] = "draft"
+		out["dependsOn"] = dependsOn
+		if prepared.Execution != nil {
+			out["policyDigest"] = prepared.PolicyDigest
+		}
 	}
 	// 预授权的调试检查逐项展示（契约 11.2）：提交前必须让提交者看到每一项将运行什么。
 	out["debugChecks"] = []map[string]any{}

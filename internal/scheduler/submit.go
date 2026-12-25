@@ -216,6 +216,24 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 		if prof.Kind != model.KindOpenWorker {
 			return out, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
 		}
+		if out.TaskKind == model.TaskKindSpecGen || out.TaskKind == model.TaskKindSpecRevise {
+			dir, why := workertools.ValidateRelPath(out.SpecDir, false)
+			if proj == nil || !sameDirectory(cwd, proj.Cwd) || why != "" || !strings.HasPrefix(dir, "specs/") || strings.Count(dir, "/") != 1 {
+				return out, submitErr("execution_invalid", "受管规范只能写入本项目指定的 specs 子目录")
+			}
+			out.SpecDir = dir
+			// 会话由提交事务核对上一任务的归属后继承；不向其他 agent 转交 SDK 会话。
+			out.SessionID = nil
+			out.DebugChecks = ""
+			out.Execution = &model.ExecutionPolicy{WriteRoots: []string{dir}}
+			change := model.ChangeCreate
+			if out.TaskKind == model.TaskKindSpecRevise {
+				change = model.ChangeEither
+			}
+			for _, name := range []string{"spec.md", "plan.md", "tasks.md"} {
+				out.Execution.RequiredFiles = append(out.Execution.RequiredFiles, model.RequiredFile{Path: dir + "/" + name, Change: change})
+			}
+		}
 		policy, err := workertools.NormalizePolicy(out.Execution)
 		if err != nil {
 			return out, submitErr("execution_invalid", "%s", err.Error())

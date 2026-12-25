@@ -29,10 +29,11 @@ var errReadback = errors.New("写后回读到的摘要与预期不一致")
 
 // Engine 是绑定到一个工作根的工具引擎。
 type Engine struct {
-	root       *os.Root
-	rootPath   string
-	identity   string
-	excludeAbs []string
+	root         *os.Root
+	rootPath     string
+	identity     string
+	excludeAbs   []string
+	readOnlyDirs func() ([]string, error)
 	// debug 是这一次调用（引擎按调用打开）的调试检查上下文；没有调用 SetDebugContext 时为空。
 	debug DebugContext
 }
@@ -99,6 +100,22 @@ type Verdict struct {
 	Preview      string   `json:"preview,omitempty"`
 }
 
+// SetReadOnlyDirs 为受管写入提供动态只读目录。批准与执行可能相隔多代，不能沿用批准时的锁版状态。
+func (e *Engine) SetReadOnlyDirs(dirs func() ([]string, error)) { e.readOnlyDirs = dirs }
+func (e *Engine) writeBlocked(change, target string) string {
+	if change == "" || e.readOnlyDirs == nil {
+		return ""
+	}
+	dirs, err := e.readOnlyDirs()
+	if err != nil {
+		return "无法核对规范锁版状态"
+	}
+	if PathExcluded(e.rootPath, target, false, dirs) {
+		return "已确认的规范目录只读"
+	}
+	return ""
+}
+
 // Evaluate 核对一次调用并按冻结的策略判定，不执行任何写入（契约 10.2 第 2 步、10.4、10.9）。
 // 参数或路径不合规、被排除、含链接或重解析点、越界：硬拒绝。
 func (e *Engine) Evaluate(p model.ExecutionPolicy, alias string, args []byte) Verdict {
@@ -123,6 +140,10 @@ func (e *Engine) Evaluate(p model.ExecutionPolicy, alias string, args []byte) Ve
 	}
 	if reason := e.linksOnPath(c.Target); reason != "" {
 		v.Decision, v.Code, v.Reason = Hard, CodeDenied, reason
+		return v
+	}
+	if why := e.writeBlocked(c.Change, c.Target); why != "" {
+		v.Decision, v.Code, v.Reason = Hard, CodeDenied, why
 		return v
 	}
 	v.Decision, v.Reason = Classify(p, c.Kind, c.Target, c.Change)

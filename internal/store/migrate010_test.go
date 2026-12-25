@@ -96,12 +96,17 @@ ALTER TABLE agent_profiles DROP COLUMN kind_old;`
 	if err != nil {
 		t.Fatal(err)
 	}
-	withAgent := cx.ID
-	d1, err := s.CreateDraft(ctx, proj.ID, nil, DraftInput{Title: "d1", UserPrompt: "u", AgentID: &withAgent})
+	// 旧表尚无 execution 列，用升级前的列集准备数据。
+	d1 := &model.TaskDraft{}
+	res, err := db.ExecContext(ctx, `INSERT INTO task_drafts(project_id,title,user_prompt,agent_id,created_at,updated_at) VALUES (?, 'd1', 'u', ?, 1,1)`, proj.ID, cx.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateDraft(ctx, proj.ID, nil, DraftInput{Title: "d2", UserPrompt: "u"}); err != nil {
+	d1.ID, err = res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO task_drafts(project_id,title,user_prompt,sort_order,created_at,updated_at) VALUES (?, 'd2', 'u',1,1,1)`, proj.ID); err != nil {
 		t.Fatal(err)
 	}
 

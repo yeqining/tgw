@@ -21,7 +21,7 @@
 | `POST /api/projects/{id}/specs` | 创建规范会话：`mode: "generate"`（必填 `title`、`requirement`，可选 `agentId`，后台递交 `spec_gen` 任务，202 返回会话与 `genTaskId`）；或 `mode: "import"`（必填 `specPath`，直接导入已有规范进入 `reviewing`，201 返回） |
 | `GET /api/projects/{id}/specs/{specId}` | 规范详情，包含实时读取的 `files`（`spec.md`、`plan.md`、`tasks.md` 路径与正文预览）及关联生成任务状态 |
 | `POST /api/projects/{id}/specs/{specId}/revise` | 修订规范 `{ "feedback": "...", "agentId": ... }` → 续接原会话递交 `spec_revise` 任务（202），状态切为 `revising` |
-| `POST /api/projects/{id}/specs/{specId}/confirm` | 确认规范：校验 `spec.md` 存在，将状态置为 `confirmed` 并记录确认时间与文件 mtime 指纹（200） |
+| `POST /api/projects/{id}/specs/{specId}/confirm` | 确认规范：校验 `spec.md` 存在，将状态置为 `confirmed` 并记录确认时间与文件 mtime 指纹（200）。OpenWorker 生成或修订的版本另按 [006](../../006-openworker-execution/contracts/execution.md) 核对三文件，确认或拆队列时与交付不符返回 409 `spec_delivery_changed` |
 | `POST /api/projects/{id}/specs/{specId}/generate-queue` | 仅 `confirmed` 状态允许（否则 409 `spec_not_confirmed`）；按 `tasks.md` 正文的未勾选列表项拆解，无分段仍逐条保留，跳过代码、引用与注释示例（无可拆条目用 `spec.md` 兜底）生成草稿队列写入 `task_drafts`（201 返回草稿列表） |
 
 ## 3. 草稿任务队列接口（`/api/projects/{id}/drafts`）
@@ -125,4 +125,4 @@
 
 ## v0.4 的受管执行增量
 
-项目默认、规范生成和修订、草稿新增编辑和批量调度按 [006 第 5 节](../../006-openworker-execution/contracts/execution.md)解析最终 agent 与 `execution`。显式清空草稿覆盖用 `null`，目录数组 `[]` 关闭对应能力。切换 agent 不得静默丢掉授权限制。规范目标由后端生成，提交越界选项返回 422。调度时绑定过期、重复调度或锁版指纹变化返回 409，无权引用和不支持的资料类型返回 422，整批不落部分任务。
+项目默认、规范生成和修订、草稿新增编辑和批量调度按 [006 第 5 节](../../006-openworker-execution/contracts/execution.md)解析最终 agent 与 `execution`。受管规范生成的草稿用只读 `specGenTaskId` 标明确认版本，重新修订后必须按新版本再拆队列。显式清空草稿覆盖用 `null`，目录数组 `[]` 关闭对应能力。切换 agent 不得静默丢掉授权限制。规范目标由后端生成，提交越界选项返回 422。调度时绑定过期、重复调度或锁版指纹变化返回 409，无权引用和不支持的资料类型返回 422，整批不落部分任务。

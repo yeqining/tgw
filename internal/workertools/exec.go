@@ -86,6 +86,9 @@ func (e *Engine) PrepareWithApproval(p model.ExecutionPolicy, alias string, args
 	if reason := e.linksOnPath(c.Target); reason != "" {
 		return nil, fail(CodeDenied, reason)
 	}
+	if why := e.writeBlocked(c.Change, c.Target); why != "" {
+		return nil, fail(CodeDenied, why)
+	}
 	d, reason := Classify(p, c.Kind, c.Target, c.Change)
 	if d == Human {
 		if ix == nil || ix.Decision != model.InteractApproveOnce || !ix.Delivered || ix.AuthorizationID == "" || ix.ExpireReason != "" ||
@@ -219,6 +222,9 @@ func (e *Engine) Apply(ctx context.Context, plan *Plan, stop func() bool) Outcom
 	stopping := func() bool { return stop != nil && stop() }
 	if stopping() {
 		return failedOutcome(CodeInterrupted, "执行已要求停止")
+	}
+	if why := e.writeBlocked(plan.Change, plan.Target); why != "" {
+		return failedOutcome(CodeDenied, why)
 	}
 	switch plan.Kind {
 	case "read":

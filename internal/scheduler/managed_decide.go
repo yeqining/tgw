@@ -398,7 +398,7 @@ func (s *Scheduler) applyApprovalTx(ctx context.Context, tx *sql.Tx, task *model
 			return execConflict("pending_gone", "原执行记录不存在")
 		}
 		if err := s.store.InsertWorkerActionTx(ctx, tx, &model.WorkerAction{
-			TaskID: task.ID, ExecutionRound: round, ScopeID: scopeIDForTask(task.ID), SessionID: ix.SessionID, TurnID: turn,
+			TaskID: task.ID, ExecutionRound: round, ScopeID: managedScope(task), SessionID: ix.SessionID, TurnID: turn,
 			CallID: "denied:" + ix.SDKInteractionID, InteractionID: ix.InteractionID, RunID: ix.RunID, Generation: wr.Generation,
 			Tool: ix.Tool, ArgsDigest: ix.ArgsDigest, PolicyVersion: ix.PolicyVersion, Target: ix.Target, Change: changeOfTool(ix.Tool),
 			Status: model.ActionDenied, ExpectedDigest: ix.AfterDigest, ResultCode: model.ActionUserDenied, ResultSummary: "使用者拒绝",

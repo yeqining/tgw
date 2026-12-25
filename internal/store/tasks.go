@@ -39,6 +39,9 @@ type TaskInput struct {
 	ProjectID     *int64
 	SpecSessionID *int64
 	TaskKind      model.TaskKind
+	// SpecDir 仅由规范接口确定，不能从提示词或普通任务传入。
+	SpecDir            string
+	SpecPreviousTaskID *int64
 	// SessionID 可选的初始会话标识（规范修订 spec_revise 续接原会话时使用，FR-212）。
 	SessionID *string
 	// Execution 是受管任务（OpenWorker）的执行策略（契约第 5、10.7 节）。由调度器规范化后传入；
@@ -133,6 +136,11 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 			text, digest := in.Execution.CanonicalJSON()
 			if err := s.FreezeWorkerPolicyTx(ctx, tx, task.ID, text, digest, cwd); err != nil {
 				return err
+			}
+			if kind == model.TaskKindSpecGen || kind == model.TaskKindSpecRevise {
+				if err := s.bindManagedSpecTx(ctx, tx, task, in); err != nil {
+					return err
+				}
 			}
 			if in.DebugChecks != "" {
 				if err := s.SetWorkerDebugChecksTx(ctx, tx, task.ID, in.DebugChecks); err != nil {

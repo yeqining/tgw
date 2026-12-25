@@ -217,13 +217,20 @@ func DraftsFromSpecDir(specDir string) ([]DraftItem, error) {
 	if !fileExists(specPath) {
 		return nil, fmt.Errorf("规范目录 %s 下没有 spec.md", specDir)
 	}
-	var items []DraftItem
-	if raw, err := os.ReadFile(filepath.Join(specDir, "tasks.md")); err == nil {
-		items = ParseTasksMarkdown(string(raw))
-	}
+	tasks := osRead(filepath.Join(specDir, "tasks.md"))
+	return specDrafts(specPath, tasks, func() string { return osRead(specPath) }, false), nil
+}
+
+// DraftsFromLockedSpec 只解析调用方已核对的文本，已锁版的任务清单不可由普通任务勾改。
+func DraftsFromLockedSpec(specPath, spec, tasks string) []DraftItem {
+	return specDrafts(specPath, tasks, func() string { return spec }, true)
+}
+
+func specDrafts(specPath, tasks string, readSpec func() string, locked bool) []DraftItem {
+	items := ParseTasksMarkdown(tasks)
 	if len(items) == 0 {
 		title := "按 spec.md 实施"
-		if head := firstHeading(osRead(specPath)); head != "" {
+		if head := firstHeading(readSpec()); head != "" {
 			title = "实施：" + head
 		}
 		items = []DraftItem{{Title: title, UserPrompt: "请严格按照 spec.md 实施（需要时参考同目录的 plan.md），完成后自查成功标准。", Phase: "", Group: ""}}
@@ -231,13 +238,13 @@ func DraftsFromSpecDir(specDir string) ([]DraftItem, error) {
 	for i := range items {
 		p := specPath
 		items[i].SpecPath = &p
-		items[i].UserPrompt = enrichDraftPrompt(items[i])
+		items[i].UserPrompt = enrichDraftPrompt(items[i], locked)
 	}
-	return items, nil
+	return items
 }
 
 // enrichDraftPrompt 在任务行之外补上阶段与规范引用，让 agent 不看 tasks.md 也知道上下文。
-func enrichDraftPrompt(it DraftItem) string {
+func enrichDraftPrompt(it DraftItem, locked bool) string {
 	var b strings.Builder
 	b.WriteString(it.Title)
 	b.WriteString("。")
@@ -248,7 +255,11 @@ func enrichDraftPrompt(it DraftItem) string {
 		}
 		b.WriteString("）")
 	}
-	b.WriteString(" 实施前先阅读同目录的 spec.md 与 plan.md；完成后在 tasks.md 里把这一项勾选。")
+	if locked {
+		b.WriteString(" 实施前先阅读同目录的 spec.md 与 plan.md。规范已锁版，请在交付说明中报告完成情况。")
+	} else {
+		b.WriteString(" 实施前先阅读同目录的 spec.md 与 plan.md；完成后在 tasks.md 里把这一项勾选。")
+	}
 	return b.String()
 }
 

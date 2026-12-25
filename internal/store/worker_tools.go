@@ -318,8 +318,8 @@ type WorkerSessionTarget struct{ Tool, Target string }
 // WorkerSessionTargets 仅投影同一会话内已确认的工具与目标，供跨轮撤权判定使用。
 func (s *Store) WorkerSessionTargets(ctx context.Context, b *model.WorkerBinding) ([]WorkerSessionTarget, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT tool,target FROM worker_actions
- WHERE task_id=? AND scope_id=? AND session_id=? AND status=? ORDER BY target,tool`,
-		b.TaskID, b.ScopeID, b.SessionID, model.ActionConfirmed)
+ WHERE scope_id=? AND session_id=? AND status=? ORDER BY target,tool`,
+		b.ScopeID, b.SessionID, model.ActionConfirmed)
 	if err != nil {
 		return nil, err
 	}

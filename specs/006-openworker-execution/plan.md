@@ -86,6 +86,8 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 
 ## 4. 工具、文件和授权
 
+规范生成直接复用 003 的目录分配、[GitHub Spec Kit 模板和 goldmark 任务解析](../001-token-gateway/research/2026-12-24-reuse.md)。已有的提示词与按时间查找文件不能限制写入，也无法确认三份文件同属一次交付。受管任务单独传递服务端分配的目录，以该任务冻结的策略、基线和写回执核对文件。复用原规范会话的生成任务引用来定位交付版本，确认和拆队列均重新核对，避免另建一套版本库。
+
 返工沿用 004 的决定判重、历史与排队事务，以及 [OpenWorker](../../third_party/openworker/manifest.json) 的会话续作。按[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)限定适配范围。原验收退回仅推进验收轮次，执行绑定、旧回执和预算仍在首轮。由调度器在同一事务内另建绑定、记录上次交付的文件基线并切换当前执行轮次，继续沿用原有启动、授权和预扣流程。
 
 首次交付沿用 `workertools.Engine.Baseline` 对受管文本、链接与排除路径的核验，按本轮已确认的写回执比对版本。核验通过后沿用 004 的 `BeginAcceptanceTx` 和检查副本，选型见[复用评估](../001-token-gateway/research/2026-12-24-reuse.md)。

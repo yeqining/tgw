@@ -45,6 +45,7 @@ func TestMigration005KeepsV02Tasks(t *testing.T) {
 		"ALTER TABLE tasks DROP COLUMN task_kind",
 		"ALTER TABLE tasks DROP COLUMN spec_session_id",
 		"ALTER TABLE tasks DROP COLUMN project_id",
+		"DELETE FROM schema_migrations WHERE version = '017_worker_draft_version'",
 		"DELETE FROM schema_migrations WHERE version = '005_workspace'",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

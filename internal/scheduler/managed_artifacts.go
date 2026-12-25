@@ -123,6 +123,39 @@ func (s *Scheduler) verifyManagedDelivery(ctx context.Context, task *model.Task,
 
 // executionArtifacts 让快照与成功收尾使用相同的基线、写回执和受管文本读取规则。
 func (s *Scheduler) executionArtifacts(ctx context.Context, task *model.Task, b *model.WorkerBinding) ([]model.ExecutionArtifact, error) {
+	return s.readExecutionArtifacts(ctx, task, b, nil)
+}
+
+// ManagedSpecFiles 使用与收尾相同的核对逻辑，返回生成草稿所依据的确切文本。
+func (s *Scheduler) ManagedSpecFiles(ctx context.Context, sp *model.ProjectSpec, b *model.WorkerBinding, cwd string) (map[string]string, error) {
+	task, err := s.store.GetTask(ctx, b.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	if task.State != model.TaskDone || (task.TaskKind != model.TaskKindSpecGen && task.TaskKind != model.TaskKindSpecRevise) ||
+		task.SpecSessionID == nil || *task.SpecSessionID != sp.ID || task.ProjectID == nil || *task.ProjectID != sp.ProjectID ||
+		!sameDirectory(cwd, task.Cwd) || !sameDirectory(cwd, b.WorkRoot) {
+		return nil, store.ErrConflict
+	}
+	files := make(map[string]string, 3)
+	items, err := s.readExecutionArtifacts(ctx, task, b, files)
+	if err != nil || len(items) != 3 {
+		return nil, store.ErrConflict
+	}
+	for _, item := range items {
+		if item.Status != "delivered" {
+			return nil, store.ErrConflict
+		}
+	}
+	for _, name := range []string{"spec.md", "plan.md", "tasks.md"} {
+		if files[sp.SpecDir+"/"+name] == "" {
+			return nil, store.ErrConflict
+		}
+	}
+	return files, nil
+}
+
+func (s *Scheduler) readExecutionArtifacts(ctx context.Context, task *model.Task, b *model.WorkerBinding, files map[string]string) ([]model.ExecutionArtifact, error) {
 	p, err := managedPolicy(b)
 	if err != nil {
 		return nil, err
@@ -153,13 +186,23 @@ func (s *Scheduler) executionArtifacts(ctx context.Context, task *model.Task, b 
 			(b.ExecutionRound > 1 && (!f.Existed || f.FromAcceptanceRound < 1 || f.FromSource == "")) {
 			return nil, fmt.Errorf("必交文件与冻结基线不符：%s", rf.Path)
 		}
-		exists, after, err := eng.Baseline(f.Path)
-		if err == nil && !exists {
+		data, err := eng.ReadBaseline(f.Path)
+		after := ""
+		if err == nil && data == nil {
 			after = "absent"
+		} else if err == nil {
+			after = fmt.Sprintf("%x", sha256.Sum256(data))
+			if files != nil {
+				files[f.Path] = string(data)
+			}
 		}
-		out = append(out, inspectArtifact(f, actions, after))
+		item := inspectArtifact(f, actions, after)
+		if task.TaskKind == model.TaskKindSpecRevise && f.Existed && after == f.Digest && after != emptyTextDigest && item.Status == "unfulfilled" {
+			item.Status, item.Source, item.FromSource = "delivered", "carried", "spec"
+		}
+		out = append(out, item)
 	}
-	if b.ExecutionRound > 1 {
+	if b.ExecutionRound > 1 || task.TaskKind == model.TaskKindSpecRevise {
 		finishCarriedArtifacts(out)
 	}
 	return out, eng.CheckIdentity(b.RootIdentity)

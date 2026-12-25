@@ -51,6 +51,7 @@ func (m *managedRun) openToolRoot(s *Scheduler, rt *runningTask) (*workertools.E
 		_ = s.recordEventTx(m, model.WorkerEventTool, "工作根身份已变化，停止执行："+err.Error(), `{"status":"root"}`)
 		return nil, err
 	}
+	eng.SetReadOnlyDirs(func() ([]string, error) { return s.store.ConfirmedSpecDirs(s.ctx()) })
 	return eng, nil
 }
 

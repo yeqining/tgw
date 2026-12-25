@@ -104,9 +104,10 @@ T510 按[看板、命令行与会话管理实施契约](t510.md)接入。第 10.
   - 重复登记：库里已有一个受管 agent 时再登记返回 `409`，`code = managed_already_registered`（一个 TGW 只带一份引擎）。
   - 登记或启用之后、继续原会话之前，复核组与端点不能证明一致时停在待核对（FR-512）。
 - `POST /api/tasks/preview` 只读解析与提交相同的请求，返回 200 和 `agentId,source,execution,acceptance,budget,policyDigest,warnings`。无模型调用、写入、任务或授权副作用。新看板和 CLI 对受管任务先预览再提交，回送 `policyDigest`。服务端按最终策略、预设、风险范围及依赖版本重算，过期返回 409。旧客户端省略摘要时只可用逐次审批默认值，不接受预授权。草稿调度用 `policyDigests`（键为十进制草稿 ID，值为该项摘要）整批核对。草稿预览以 `projectId,draftId` 解析服务端草稿和同批依赖，可附批次统一验收方案。内部规范任务由服务端按固定策略预览和校验，不能从提示词授予权限。
+- 受管规范拆队列使用核实过的文本，草稿带只读 `specGenTaskId`，提示词不得要求勾改已锁版的清单。预览与转正按该版本复核三文件、项目与确认状态，失效返回 409。草稿预览的 `source=draft`，采用保存的策略和前置关系，摘要绑定草稿内容、前置草稿、最终 agent、检查清单与验收方案。免批目录或调试检查缺少摘要时返回 422，提交了过期摘要返回 409，整批不转正。
 
 - `POST /api/tasks` 和草稿新增可选 `execution`，含 `readRoots`、`writeRoots`、`createRoots`、`modifyRoots`、`requiredFiles`、`debugCheckIds`。目录项均为相对工作根的路径数组。读写边界缺省为工作根内的合规文件，显式空数组关闭对应能力。`createRoots` 和 `modifyRoots` 只表示写边界内免逐次批准的子目录，缺省均为空。边界之外硬拒绝。`requiredFiles` 为 `{path,change}` 数组，`change` 取 `create / modify / either`，CLI 默认 `either`。`debugCheckIds` 是提交时逐项勾选的可信检查预设，缺省为空数组，表示执行中不开放任何调试检查；列表里的预设是这项任务在执行期可被模型调用的完整白名单，执行中不为此暂停，未列入的预设一律不可用。规范任务由后端进一步收窄。引用越界、非法预设、未授权附件返回 422。项目默认值解析后回显实际策略，批量调度失败不得留下部分授权。
-- 调试预设及其可变输入见 [004](../../004-task-acceptance/contracts/dashboard-api.md)。`writeRoots` 必须覆盖所有免批子目录，免批列表禁止根目录。必交路径唯一且可读可写。规范生成及修订后端固定写根和三份交付物，关闭调试。P2 资料工具以 `attachmentIds` 逐项授权，知识库开关 `execution.allowKnowledge` 缺省 false。自由任务或能力未启用时明确请求这些资料返回 422。
+- 调试预设及其可变输入见 [004](../../004-task-acceptance/contracts/dashboard-api.md)。`writeRoots` 必须覆盖所有免批子目录，免批列表禁止根目录。必交路径唯一且可读可写。规范生成及修订后端固定写根和三份交付物，关闭调试。生成仅允许在服务端分配的 `specs/<目录>` 内写入，修订沿用已登记的目录，均不授予免批写入。生成的三份文件要求 `create`，修订按 `either` 核对，至少实质修改或补齐一份，未改的非空文件标 `source=carried`、`fromSource=spec`。同项目、同规范、同 agent 才续用上次成功的受管会话，修订使用独立任务和预算。普通任务对锁版规范的写入在审批和实际执行前均硬拒绝。P2 资料工具以 `attachmentIds` 逐项授权，知识库开关 `execution.allowKnowledge` 缺省 false。自由任务或能力未启用时明确请求这些资料返回 422。
 - `POST /api/tasks/{id}/execution/restrict` 接收 `{round,version,requestId,execution}`。只能收紧当前策略，缺省字段保持，禁止修改必交物。已有访问按原策略、当前配置和收紧结果取交集。立即使不再匹配的许可失效，停止越权的在途动作，旧会话含已撤权内容时禁止再发送该上下文，转待核对。返工续用原会话时，收紧权限和核对能否保持会话均须回查同一作用域、会话的跨轮读取记录；写入归属与费用仍按本轮计算。`DELETE /api/tasks/{id}/execution/session` 接收 `{round,version,requestId,confirm:true}`，按[留存规则](../data-model.md)检查终态和共享引用。两者成功均返回 202 与最新快照，冲突 409，越权扩大或缺确认 422。
 
 ### 详情与待办

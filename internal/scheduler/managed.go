@@ -241,7 +241,14 @@ func (m *managedRun) stopReason() string {
 	return m.stopRequested
 }
 
-// scopeIDForTask 给任务生成 scopeId：普通任务按任务隔离（plan.md 第 5 节）。规范任务在 T509 共享。
+// 同一项目的同一规范在同一 agent 下才共享 SDK 状态目录。普通任务仍按任务隔离。
+func managedScope(t *model.Task) string {
+	if (t.TaskKind == model.TaskKindSpecGen || t.TaskKind == model.TaskKindSpecRevise) && t.ProjectID != nil && t.SpecSessionID != nil && t.AgentID != nil {
+		return fmt.Sprintf("spec-%d-%d-%d", *t.ProjectID, *t.SpecSessionID, *t.AgentID)
+	}
+	return scopeIDForTask(t.ID)
+}
+
 func scopeIDForTask(taskID int64) string { return "task-" + strconv.FormatInt(taskID, 10) }
 
 // managedDir 是受管引擎所在目录：Options.ManagedDir 优先，否则 tgw.exe 所在的目录。
@@ -371,6 +378,9 @@ func (s *Scheduler) managedInputText(mode string, t *model.Task, b *model.Worker
 	if last != nil && last.EndStatus != "" {
 		why += "（" + last.EndStatus + "）"
 	}
+	if t.TaskKind == model.TaskKindSpecRevise && last == nil {
+		return t.FullPrompt, nil
+	}
 	if b.ExecutionRound > 1 && len(policy.RequiredFiles) > 0 {
 		why = fmt.Sprintf("第 %d 轮返工", b.ExecutionRound)
 		goal = "按退回意见修改已有必交文件，至少实质修改一项，未改文件须与上次交付一致。修改前重新读取当前内容和版本"
@@ -448,7 +458,7 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 	}
 	s.checkSpecModified(ctx, t)
 	wasBlocked := t.QuotaBlocked
-	scopeID := scopeIDForTask(t.ID)
+	scopeID := managedScope(t)
 	stateDir := filepath.Join(s.opts.DataDir, "agents", "openworker", strconv.FormatInt(prof.ID, 10), scopeID)
 
 	// 计时与尝试（契约 9.6）：上一代以 timeout 或 agent_failed 结束的是失败重试，这一代是新尝试——

@@ -52,6 +52,16 @@ T510 协作时先读[分工和接口样例](contracts/t510.md)，各方分别负
 
 ## 完成记录
 
+### T509 · 规范三文件与草稿分派（2026-12-25，进行中）
+
+对应 FR-502、FR-503、FR-507、FR-514、FR-518 和 SC-507 的规范与依赖部分。基于 `5fb897e` 的代码，期间合入 T510 文档 `0ad818e`。Windows Server 2022 amd64、Go 1.26.11，上游、补丁及两份发行文件的 SHA-256 已核对与 T507 相同。按[复用范围](../001-token-gateway/research/2026-12-24-reuse.md)沿用 003 的 goldmark 拆解、010 的草稿策略列、004 的依赖图和验收事务，017 只增加草稿对应的规范版本。
+
+- [TestV4DrillManagedSpecLifecycle](../../tests/drill/v4_spec_test.go) 使用真实宿主和回环假上游。首次失败时写根为工作目录且没有必交文件，补上范围后又发现锁版草稿仍要求勾改清单。修复后规范生成越界写入 0 个文件，逐次批准三份文件，确认前拆队列返回 409。修订续用会话，仅修改规格，另两份沿用，独立预算消耗 2 次模型和 1 次工具。计划或任务清单漂移均返回 409，普通任务有目录修改预授权也无法写锁版规范。
+- 同一演练从核实过的文本拆出 A、B。缺预览返回 422，修改 A 后只更新 A 的摘要时 B 的摘要过期，整批返回 409。A 首交 `first`，退回后修改为 `second`，交付清单保留初始 `create` 要求并衔接两次内容摘要。退回前后及返工待审期间 B 启动 0 次，A 通过后 B 进入验收。两项通过后项目记忆各一条，规范生成与修订均未归档。
+- [TestSpecVersionGuardsDraftBatch](../../internal/store/worker_spec_test.go) 核对修改时间相同的两次规范版本，过期确认、重新拆队列和转正全部拒绝，批内已插入的独立任务回滚。显式禁写与清除策略分别保留空数组和空策略。[TestMigration010WidensAgentKind](../../internal/store/migrate010_test.go) 使用旧列集建升级前数据。
+- `GOFLAGS="-p=1 -count=1"`，两次 `scripts/check.ps1 -WithDrill` 均退出 1，演练包均通过（1376.736 秒、1384.419 秒）。第一次集成通过，看板记忆测试在文本填入前断言，已在 `04724d2` 修正等待。第二次看板 158 项通过，[TestUS1SameUpstreamMultipleMembers](../../tests/integration/us1_test.go) 未抽中所需选路顺序。未改 Go，`go test ./tests/integration -count=1 -p=1 -timeout 9m` 退出 0（164.529 秒），随后 `scripts/check.ps1` 退出 0，集成 211.248 秒、看板 22 个文件 158 项。未使用付费上游，未作发布验收。
+- 续作先用 `go test ./tests/drill -run '^TestV4DrillManagedSpecLifecycle$' -count=1 -timeout 4m -v` 核对本轮。T509 尚需补兼容提交的未验收标识、规范回调中断恢复和 quickstart 第 5 步同一批内的调试、独立验收与仅重跑联合证据。跨轮补读与清理归 T510。
+
 ### T509 · 返工与跨轮权限（2026-12-25，进行中）
 
 对应 FR-507、FR-514、FR-518，覆盖 SC-506、SC-507、SC-508、SC-511 的部分场景。基于 `2b6929a`，沿用 T507 的 Windows amd64 环境、Go 1.26.11、上游与补丁，已核对两个发行文件摘要一致。按[复用范围](../001-token-gateway/research/2026-12-24-reuse.md)沿用 004 的验收版本与排队事务、003 的记忆归档和受管宿主的会话续作。

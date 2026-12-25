@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,25 +10,28 @@ import (
 
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 	"tgw/internal/workspace"
 )
 
 // 本文件是项目的草稿任务队列与「开始调度」接口（contracts/dashboard-api.md 第 3 节；tasks.md T216）。
 
 type createDraftReq struct {
-	Acceptance    *model.AcceptancePlan `json:"acceptance"`
-	DependsOn     []int64               `json:"dependsOn"`
-	Title         string                `json:"title"`
-	Prompt        string                `json:"prompt"`
-	UserPrompt    string                `json:"userPrompt"`
-	Priority      model.TaskPriority    `json:"priority"`
-	AgentID       *int64                `json:"agentId"`
-	SpecSessionID *int64                `json:"specSessionId"`
-	SpecPath      *string               `json:"specPath"`
-	NoSpec        bool                  `json:"noSpec"`
+	Execution     *model.ExecutionPolicy `json:"execution"`
+	Acceptance    *model.AcceptancePlan  `json:"acceptance"`
+	DependsOn     []int64                `json:"dependsOn"`
+	Title         string                 `json:"title"`
+	Prompt        string                 `json:"prompt"`
+	UserPrompt    string                 `json:"userPrompt"`
+	Priority      model.TaskPriority     `json:"priority"`
+	AgentID       *int64                 `json:"agentId"`
+	SpecSessionID *int64                 `json:"specSessionId"`
+	SpecPath      *string                `json:"specPath"`
+	NoSpec        bool                   `json:"noSpec"`
 }
 
 type patchDraftReq struct {
+	Execution  json.RawMessage    `json:"execution"`
 	Acceptance json.RawMessage    `json:"acceptance"`
 	DependsOn  []int64            `json:"dependsOn"`
 	Title      *string            `json:"title"`
@@ -42,6 +46,7 @@ type reorderDraftsReq struct {
 }
 
 type dispatchDraftsReq struct {
+	PolicyDigests     map[string]string     `json:"policyDigests"`
 	Acceptance        *model.AcceptancePlan `json:"acceptance"`
 	RequireAcceptance bool                  `json:"requireAcceptance"`
 	DraftIDs          []int64               `json:"draftIds"`
@@ -113,6 +118,7 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 	} else if *agentID <= 0 {
 		agentID = nil
 	}
+	var generation *int64
 	specSessionID := req.SpecSessionID
 	if specSessionID != nil {
 		if *specSessionID <= 0 {
@@ -127,13 +133,27 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusUnprocessableEntity, "invalid", "指定的规范会话不属于该项目")
 				return
 			}
+			files, err := a.verifiedSpecFiles(ctx, proj, sp)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if files != nil {
+				generation = sp.GenTaskID
+			}
 		}
 	}
 	if err := validateDraftOptions(req.Acceptance, req.DependsOn); err != nil {
 		fail(w, err)
 		return
 	}
-	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{Acceptance: req.Acceptance, DependsOn: req.DependsOn,
+	if req.Execution != nil {
+		if _, err := workertools.NormalizePolicy(req.Execution); err != nil {
+			fail(w, model.Invalid("%s", err))
+			return
+		}
+	}
+	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{SpecGenTaskID: generation, Execution: req.Execution, Acceptance: req.Acceptance, DependsOn: req.DependsOn,
 		Title:      req.Title,
 		UserPrompt: prompt,
 		Priority:   priority,
@@ -193,6 +213,19 @@ func (a *API) patchProjectDraft(w http.ResponseWriter, r *http.Request) {
 			agentID = nil
 		} else {
 			agentID = req.AgentID.value
+		}
+	}
+	if req.Execution != nil {
+		cur.Execution = nil
+		if err := json.Unmarshal(req.Execution, &cur.Execution); err != nil {
+			fail(w, model.Invalid("执行策略格式无效"))
+			return
+		}
+		if cur.Execution != nil {
+			if _, err := workertools.NormalizePolicy(cur.Execution); err != nil {
+				fail(w, model.Invalid("%s", err))
+				return
+			}
 		}
 	}
 	if req.Acceptance != nil {
@@ -342,33 +375,23 @@ func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 阶段 1：逐条通过 PrepareSubmit 校验与组装完整提示词，避免部分转正后失败。
-	preparedList := make([]store.TaskInput, len(targets))
-	pid := proj.ID
+	preparedList, err := a.prepareDraftBatch(ctx, proj, targets, req.Acceptance, req.RequireAcceptance)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	for i, d := range targets {
-		atts, _ := a.Store.ListAttachments(ctx, store.AttachmentFilter{DraftID: &d.ID})
-		promptWithAtts := appendAttachmentsToPrompt(d.UserPrompt, atts, a.Layout)
-		plan, source := d.Acceptance, "draft"
-		if plan == nil && req.Acceptance != nil {
-			plan = req.Acceptance
-			source = "batch"
-		}
-		prepared, err := a.Scheduler.PrepareSubmit(ctx, store.TaskInput{Acceptance: plan, AcceptanceSource: source, RequireAcceptance: req.RequireAcceptance,
-			Cwd:           proj.Cwd,
-			Priority:      d.Priority,
-			AgentID:       d.AgentID,
-			UserPrompt:    promptWithAtts,
-			SpecPath:      d.SpecPath,
-			NoSpec:        d.NoSpec,
-			ProjectID:     &pid,
-			SpecSessionID: d.SpecSessionID,
-			TaskKind:      model.TaskKindNormal,
-		})
-		if err != nil {
-			fail(w, err)
+		got := req.PolicyDigests[strconv.FormatInt(d.ID, 10)]
+		in := preparedList[i]
+		p := in.Execution
+		if p != nil && (len(p.CreateRoots)+len(p.ModifyRoots)+len(p.DebugCheckIDs) > 0) && got == "" {
+			writeError(w, http.StatusUnprocessableEntity, "policy_digest_required", fmt.Sprintf("草稿 #%d 的预授权需要先预览", d.ID))
 			return
 		}
-		preparedList[i] = prepared
+		if got != "" && (p == nil || got != in.PolicyDigest) {
+			writeError(w, http.StatusConflict, "policy_digest_mismatch", fmt.Sprintf("草稿 #%d 或前置任务已变化，请重新预览", d.ID))
+			return
+		}
 	}
 
 	// 阶段 2：整批转正和依赖关系原子提交后再通知。
@@ -385,6 +408,99 @@ func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 	a.Scheduler.Reconfigure()
 	a.NotifyProjects()
 	writeJSON(w, http.StatusAccepted, map[string]any{"items": views})
+}
+
+// prepareDraftBatch 预览和调度共用保存的草稿、最终 agent、验收方案和规范版本。
+func (a *API) prepareDraftBatch(ctx context.Context, proj *model.Project, targets []*model.TaskDraft, batch *model.AcceptancePlan, require bool) ([]store.TaskInput, error) {
+	preparedList := make([]store.TaskInput, len(targets))
+	verified := map[int64]int64{}
+	for i, d := range targets {
+		if d.ProjectID != proj.ID {
+			return nil, store.ErrNotFound
+		}
+		if d.Status != model.DraftStatusDraft {
+			return nil, store.ErrDraftDispatched
+		}
+		if d.SpecGenTaskID != nil {
+			stale := coded(http.StatusConflict, "spec_delivery_changed", "规范版本已变化，请重新生成草稿")
+			if d.SpecSessionID == nil {
+				return nil, stale
+			}
+			sid := *d.SpecSessionID
+			if verified[sid] != *d.SpecGenTaskID {
+				sp, err := a.Store.GetSpec(ctx, sid)
+				if err != nil {
+					return nil, err
+				}
+				if sp.ProjectID != proj.ID || sp.Status != model.SpecConfirmed || sp.GenTaskID == nil || *sp.GenTaskID != *d.SpecGenTaskID {
+					return nil, stale
+				}
+				files, err := a.verifiedSpecFiles(ctx, proj, sp)
+				if err != nil {
+					return nil, err
+				}
+				if files == nil {
+					return nil, stale
+				}
+				verified[sid] = *sp.GenTaskID
+			}
+		}
+		atts, err := a.Store.ListAttachments(ctx, store.AttachmentFilter{DraftID: &d.ID})
+		if err != nil {
+			return nil, err
+		}
+		plan, source := d.Acceptance, "draft"
+		if plan == nil && batch != nil {
+			plan, source = batch, "batch"
+		}
+		prepared, err := a.Scheduler.PrepareSubmit(ctx, store.TaskInput{
+			Acceptance: plan, AcceptanceSource: source, RequireAcceptance: require, Execution: d.Execution,
+			Cwd: proj.Cwd, Priority: d.Priority, AgentID: d.AgentID, UserPrompt: appendAttachmentsToPrompt(d.UserPrompt, atts, a.Layout),
+			SpecPath: d.SpecPath, NoSpec: d.NoSpec, ProjectID: &proj.ID, SpecSessionID: d.SpecSessionID, TaskKind: model.TaskKindNormal,
+		})
+		if err != nil {
+			return nil, err
+		}
+		preparedList[i] = prepared
+	}
+	return preparedList, store.ResolveDraftBatch(targets, preparedList)
+}
+
+// previewDraft 只取目标草稿及它引用的前置草稿。跨项目引用不得参与预览。
+func (a *API) previewDraft(ctx context.Context, req submitReq) (store.TaskInput, []int64, error) {
+	var zero store.TaskInput
+	if req.ProjectID == nil || *req.ProjectID <= 0 {
+		return zero, nil, model.Invalid("预览草稿必须指定项目")
+	}
+	proj, err := a.Store.GetProject(ctx, *req.ProjectID)
+	if err != nil {
+		return zero, nil, err
+	}
+	var targets []*model.TaskDraft
+	ids := []int64{*req.DraftID}
+	seen := map[int64]bool{}
+	for len(ids) > 0 {
+		id := ids[0]
+		ids = ids[1:]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		d, err := a.Store.GetDraft(ctx, id)
+		if err != nil {
+			return zero, nil, err
+		}
+		if d.ProjectID != proj.ID {
+			return zero, nil, store.ErrNotFound
+		}
+		targets = append(targets, d)
+		ids = append(ids, d.DependsOn...)
+	}
+	inputs, err := a.prepareDraftBatch(ctx, proj, targets, req.Acceptance, req.RequireAcceptance)
+	if err != nil {
+		return zero, nil, err
+	}
+	return inputs[0], targets[0].DependsOn, nil
 }
 
 // appendAttachmentsToPrompt 把存在于磁盘上的附件路径附在任务描述末尾，供 agent 读取（FR-232）。
