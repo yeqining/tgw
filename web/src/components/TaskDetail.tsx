@@ -20,7 +20,7 @@ import {
   Typography,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { TaskOutput } from './TaskOutput';
 import { AcceptancePanel } from './AcceptancePanel';
 import { ExecutionDetail } from './ExecutionDetail';
@@ -52,6 +52,44 @@ interface DrawerProps {
 }
 
 export function TaskDetailDrawer({ taskId, onClose, onChanged }: DrawerProps) {
+  // T510：用键盘从任务卡片打开详情，关闭后把焦点还给触发元素；卡片因状态变化重渲染时
+  // 退回同一任务的卡片标题按钮（找不到就不抢焦点，例如直接打开深链）。
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const lastIdRef = useRef<number | null>(null);
+  const wasOpenRef = useRef(false);
+  const needsRestoreRef = useRef(false);
+  const restoreFocus = () => {
+    if (!needsRestoreRef.current) return;
+    needsRestoreRef.current = false;
+    const target = triggerRef.current;
+    const id = lastIdRef.current;
+    triggerRef.current = null;
+    if (!id) return;
+    // 关闭动画与列表刷新可能重渲染卡片：在动画结束后再核对，目标已被替换时退回同一任务的卡片标题按钮。
+    for (const delay of [0, 120, 350, 600]) {
+      window.setTimeout(() => {
+        const fallback = document.querySelector<HTMLElement>(`.kanban-card[data-task-id="${id}"] button`);
+        const el = target && target.isConnected ? target : fallback;
+        if (el && document.activeElement !== el) el.focus();
+      }, delay);
+    }
+  };
+  useEffect(() => {
+    if (taskId !== null) {
+      lastIdRef.current = taskId;
+      if (!wasOpenRef.current) {
+        const active = document.activeElement;
+        triggerRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
+        needsRestoreRef.current = triggerRef.current !== null;
+      }
+      wasOpenRef.current = true;
+      return;
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      restoreFocus();
+    }
+  }, [taskId]);
   return (
     <Drawer
       open={taskId !== null}
@@ -59,6 +97,9 @@ export function TaskDetailDrawer({ taskId, onClose, onChanged }: DrawerProps) {
       width={760}
       title={taskId !== null ? `任务 #${taskId}` : '任务详情'}
       destroyOnHidden
+      afterOpenChange={(open) => {
+        if (!open) restoreFocus();
+      }}
     >
       {taskId !== null && <TaskDetailBody key={taskId} taskId={taskId} onChanged={onChanged} />}
     </Drawer>
