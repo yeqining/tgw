@@ -45,6 +45,44 @@ type submitReq struct {
 	PolicyDigest string                 `json:"policyDigest"`
 }
 
+// finalAgentManaged 报告一个提交解析出的最终 agent 是不是受管引擎（OpenWorker）。
+// 口径与 PrepareSubmit 一致：显式 agentId > 项目默认 agent > 第一个已启用 agent。
+func (a *API) finalAgentManaged(ctx context.Context, agentID *int64, projectID *int64) bool {
+	var id int64
+	switch {
+	case agentID != nil && *agentID > 0:
+		id = *agentID
+	case projectID != nil && *projectID > 0:
+		if p, err := a.Store.GetProject(ctx, *projectID); err == nil && p.DefaultAgentID != nil {
+			id = *p.DefaultAgentID
+		}
+	}
+	if id == 0 {
+		if list, err := a.Store.ListAgents(ctx); err == nil {
+			for _, p := range list {
+				if p.Enabled {
+					id = p.ID
+					break
+				}
+			}
+		}
+	}
+	if id == 0 {
+		return false
+	}
+	prof, err := a.Store.GetAgent(ctx, id)
+	return err == nil && prof != nil && prof.Kind == model.KindOpenWorker
+}
+
+// rejectManagedAttachments 在前端隐藏之外的兜底：P1 不给受管任务拼附件路径，显式请求返回 422（T510 契约第 1 节）。
+func (a *API) rejectManagedAttachments(ctx context.Context, managed bool, count int) error {
+	if managed && count > 0 {
+		return coded(http.StatusUnprocessableEntity, "capability_not_available",
+			"受管引擎的附件与项目资料能力将在后续版本开放；请去掉附件，或改用其他 agent")
+	}
+	return nil
+}
+
 // createTask 处理 POST /api/tasks：校验 → 组装完整提示词 → 递交调度器 → 202。
 func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	req, ok := decode[submitReq](w, r)
@@ -60,6 +98,10 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if err := a.rejectManagedAttachments(ctx, a.finalAgentManaged(ctx, req.AgentID, req.ProjectID), len(req.AttachmentIDs)); err != nil {
+		fail(w, err)
+		return
+	}
 	prompt := req.Prompt
 	var atts []*model.TaskAttachment
 	if len(req.AttachmentIDs) > 0 {
@@ -133,6 +175,10 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		prepared, err = a.Scheduler.PrepareSubmit(ctx, in)
 	}
 	if err != nil {
+		fail(w, err)
+		return
+	}
+	if err := a.rejectManagedAttachments(ctx, a.finalAgentManaged(ctx, prepared.AgentID, prepared.ProjectID), len(req.AttachmentIDs)); err != nil {
 		fail(w, err)
 		return
 	}

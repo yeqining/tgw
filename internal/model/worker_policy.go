@@ -22,6 +22,9 @@ type ExecutionPolicy struct {
 	RequiredFiles []RequiredFile `json:"requiredFiles"`
 	// DebugCheckIDs 是逐项预授权的调试检查预设编号（契约第 11 节；T506a 开放）。
 	DebugCheckIDs []string `json:"debugCheckIds"`
+	// AllowKnowledge 是 P2 知识库开关（契约第 5 节）；P1 阶段显式请求为 true 返回 422 execution_invalid。
+	// 它不进入规范 JSON（摘要不变），只在提交校验时识别显式请求。
+	AllowKnowledge bool `json:"allowKnowledge,omitempty"`
 }
 
 // canonicalPolicy 是规范 JSON 的形状：字段顺序固定（契约 10.7），数组不为 nil（空数组写成 []）。

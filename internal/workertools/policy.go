@@ -51,6 +51,9 @@ func NormalizePolicy(in *model.ExecutionPolicy) (model.ExecutionPolicy, error) {
 	if in == nil {
 		return p, nil
 	}
+	if in.AllowKnowledge {
+		return p, errors.New("受管引擎的资料与知识库能力尚未开放（P1 阶段）")
+	}
 	var err error
 	read, explicitRead := in.ReadRoots, in.ReadRoots != nil
 	write, explicitWrite := in.WriteRoots, in.WriteRoots != nil

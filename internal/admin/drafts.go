@@ -461,6 +461,9 @@ func (a *API) prepareDraftBatch(ctx context.Context, proj *model.Project, target
 		if err != nil {
 			return nil, err
 		}
+		if err := a.rejectManagedAttachments(ctx, a.finalAgentManaged(ctx, prepared.AgentID, prepared.ProjectID), len(atts)); err != nil {
+			return nil, err
+		}
 		preparedList[i] = prepared
 	}
 	return preparedList, store.ResolveDraftBatch(targets, preparedList)
