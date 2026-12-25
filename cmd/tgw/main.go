@@ -208,6 +208,8 @@ func run() int {
 		Layout:  layout,
 		BaseURL: api.GatewayBaseURL(),
 		Notify:  api.NotifyTask,
+		// T511：受管资料工具的检索由知识库服务提供（范围由服务端绑定，调度器不依赖 admin）。
+		ContextRetriever: api.RAG,
 	})
 	api.Scheduler = taskSched
 	if err := taskSched.Recover(ctx); err != nil {

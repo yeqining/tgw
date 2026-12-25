@@ -3,8 +3,10 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -18,6 +20,7 @@ import (
 
 type createDraftReq struct {
 	Execution     *model.ExecutionPolicy `json:"execution"`
+	AttachmentIDs *[]int64               `json:"attachmentIds"`
 	Acceptance    *model.AcceptancePlan  `json:"acceptance"`
 	DependsOn     []int64                `json:"dependsOn"`
 	Title         string                 `json:"title"`
@@ -31,14 +34,15 @@ type createDraftReq struct {
 }
 
 type patchDraftReq struct {
-	Execution  json.RawMessage    `json:"execution"`
-	Acceptance json.RawMessage    `json:"acceptance"`
-	DependsOn  []int64            `json:"dependsOn"`
-	Title      *string            `json:"title"`
-	Prompt     *string            `json:"prompt"`
-	UserPrompt *string            `json:"userPrompt"`
-	Priority   model.TaskPriority `json:"priority"`
-	AgentID    optInt64           `json:"agentId"`
+	Execution     json.RawMessage    `json:"execution"`
+	AttachmentIDs json.RawMessage    `json:"attachmentIds"`
+	Acceptance    json.RawMessage    `json:"acceptance"`
+	DependsOn     []int64            `json:"dependsOn"`
+	Title         *string            `json:"title"`
+	Prompt        *string            `json:"prompt"`
+	UserPrompt    *string            `json:"userPrompt"`
+	Priority      model.TaskPriority `json:"priority"`
+	AgentID       optInt64           `json:"agentId"`
 }
 
 type reorderDraftsReq struct {
@@ -153,7 +157,16 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{SpecGenTaskID: generation, Execution: req.Execution, Acceptance: req.Acceptance, DependsOn: req.DependsOn,
+	var attachmentIDs []int64
+	if req.AttachmentIDs != nil {
+		ids, err := normalizeDraftAttachmentIDs(*req.AttachmentIDs)
+		if err != nil {
+			fail(w, model.Invalid("%s", err))
+			return
+		}
+		attachmentIDs = ids
+	}
+	d, err := a.Store.CreateDraft(ctx, proj.ID, specSessionID, store.DraftInput{SpecGenTaskID: generation, Execution: req.Execution, AttachmentIDs: attachmentIDs, Acceptance: req.Acceptance, DependsOn: req.DependsOn,
 		Title:      req.Title,
 		UserPrompt: prompt,
 		Priority:   priority,
@@ -242,7 +255,31 @@ func (a *API) patchProjectDraft(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	updated, err := a.Store.UpdateDraft(ctx, draftID, title, prompt, priority, agentID, cur)
+	// T511：省略 attachmentIds 保留原选择；[] 清空选择；null 回到未显式选择。
+	attachmentsSet := false
+	var attachmentIDs []int64
+	if len(req.AttachmentIDs) > 0 {
+		raw := strings.TrimSpace(string(req.AttachmentIDs))
+		if raw != "null" {
+			if err := json.Unmarshal(req.AttachmentIDs, &attachmentIDs); err != nil {
+				fail(w, model.Invalid("attachmentIds 必须是正整数数组"))
+				return
+			}
+			ids, err := normalizeDraftAttachmentIDs(attachmentIDs)
+			if err != nil {
+				fail(w, model.Invalid("%s", err))
+				return
+			}
+			attachmentIDs = ids
+		}
+		attachmentsSet = true
+	}
+	var updated *model.TaskDraft
+	if attachmentsSet {
+		updated, err = a.Store.UpdateDraftWithAttachments(ctx, draftID, title, prompt, priority, agentID, &attachmentIDs, cur)
+	} else {
+		updated, err = a.Store.UpdateDraft(ctx, draftID, title, prompt, priority, agentID, cur)
+	}
 	if err != nil {
 		fail(w, err)
 		return
@@ -384,8 +421,9 @@ func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 		got := req.PolicyDigests[strconv.FormatInt(d.ID, 10)]
 		in := preparedList[i]
 		p := in.Execution
-		if p != nil && (len(p.CreateRoots)+len(p.ModifyRoots)+len(p.DebugCheckIDs) > 0) && got == "" {
-			writeError(w, http.StatusUnprocessableEntity, "policy_digest_required", fmt.Sprintf("草稿 #%d 的预授权需要先预览", d.ID))
+		needsDigest := p != nil && (len(p.CreateRoots)+len(p.ModifyRoots)+len(p.DebugCheckIDs) > 0 || in.ContextDigest != "")
+		if needsDigest && got == "" {
+			writeError(w, http.StatusUnprocessableEntity, "policy_digest_required", fmt.Sprintf("草稿 #%d 的预授权或资料授权需要先预览", d.ID))
 			return
 		}
 		if got != "" && (p == nil || got != in.PolicyDigest) {
@@ -397,6 +435,10 @@ func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 	// 阶段 2：整批转正和依赖关系原子提交后再通知。
 	tasks, err := a.Store.DispatchBatch(ctx, targets, preparedList)
 	if err != nil {
+		if errors.Is(err, store.ErrContextConflict) {
+			writeError(w, http.StatusConflict, "policy_digest_mismatch", "附件归属或版本已变化，请重新预览")
+			return
+		}
 		fail(w, err)
 		return
 	}
@@ -445,23 +487,28 @@ func (a *API) prepareDraftBatch(ctx context.Context, proj *model.Project, target
 				verified[sid] = *sp.GenTaskID
 			}
 		}
-		atts, err := a.Store.ListAttachments(ctx, store.AttachmentFilter{DraftID: &d.ID})
-		if err != nil {
-			return nil, err
-		}
 		plan, source := d.Acceptance, "draft"
 		if plan == nil && batch != nil {
 			plan, source = batch, "batch"
 		}
-		prepared, err := a.Scheduler.PrepareSubmit(ctx, store.TaskInput{
+		in := store.TaskInput{
 			Acceptance: plan, AcceptanceSource: source, RequireAcceptance: require, Execution: d.Execution,
-			Cwd: proj.Cwd, Priority: d.Priority, AgentID: d.AgentID, UserPrompt: appendAttachmentsToPrompt(d.UserPrompt, atts, a.Layout),
+			Cwd: proj.Cwd, Priority: d.Priority, AgentID: d.AgentID, UserPrompt: d.UserPrompt,
 			SpecPath: d.SpecPath, NoSpec: d.NoSpec, ProjectID: &proj.ID, SpecSessionID: d.SpecSessionID, TaskKind: model.TaskKindNormal,
-		})
-		if err != nil {
-			return nil, err
 		}
-		if err := a.rejectManagedAttachments(ctx, a.finalAgentManaged(ctx, prepared.AgentID, prepared.ProjectID), len(atts)); err != nil {
+		if a.finalAgentManaged(ctx, d.AgentID, &proj.ID) {
+			// 受管草稿只从服务端已保存的选择解析资料授权；路径不写进提示词（t511 第 2.2 节）。
+			in.AttachmentIDs = d.AttachmentIDs
+			in.FromDraft, in.DraftID = true, d.ID
+		} else {
+			atts, err := a.Store.ListAttachments(ctx, store.AttachmentFilter{DraftID: &d.ID})
+			if err != nil {
+				return nil, err
+			}
+			in.UserPrompt = appendAttachmentsToPrompt(d.UserPrompt, atts, a.Layout)
+		}
+		prepared, err := a.Scheduler.PrepareSubmit(ctx, in)
+		if err != nil {
 			return nil, err
 		}
 		preparedList[i] = prepared
@@ -526,4 +573,19 @@ func appendAttachmentsToPrompt(prompt string, atts []*model.TaskAttachment, l *w
 		return prompt
 	}
 	return strings.TrimRight(prompt, "\n") + "\n\n## 任务附件（位于 .tmp 缓存目录，只读参考）\n\n" + strings.Join(lines, "\n")
+}
+
+// normalizeDraftAttachmentIDs 校验草稿的资料附件选择：正整数、无重复，返回按编号升序的新数组。
+func normalizeDraftAttachmentIDs(ids []int64) ([]int64, error) {
+	out := append([]int64{}, ids...)
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	for i, id := range out {
+		if id <= 0 {
+			return nil, fmt.Errorf("attachmentIds 只能是正整数")
+		}
+		if i > 0 && id == out[i-1] {
+			return nil, fmt.Errorf("attachmentIds 不能有重复项")
+		}
+	}
+	return out, nil
 }

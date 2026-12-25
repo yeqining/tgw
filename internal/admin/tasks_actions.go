@@ -74,15 +74,6 @@ func (a *API) finalAgentManaged(ctx context.Context, agentID *int64, projectID *
 	return err == nil && prof != nil && prof.Kind == model.KindOpenWorker
 }
 
-// rejectManagedAttachments 在前端隐藏之外的兜底：P1 不给受管任务拼附件路径，显式请求返回 422（T510 契约第 1 节）。
-func (a *API) rejectManagedAttachments(ctx context.Context, managed bool, count int) error {
-	if managed && count > 0 {
-		return coded(http.StatusUnprocessableEntity, "capability_not_available",
-			"受管引擎的附件与项目资料能力将在后续版本开放；请去掉附件，或改用其他 agent")
-	}
-	return nil
-}
-
 // createTask 处理 POST /api/tasks：校验 → 组装完整提示词 → 递交调度器 → 202。
 func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	req, ok := decode[submitReq](w, r)
@@ -98,13 +89,11 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if err := a.rejectManagedAttachments(ctx, a.finalAgentManaged(ctx, req.AgentID, req.ProjectID), len(req.AttachmentIDs)); err != nil {
-		fail(w, err)
-		return
-	}
+	managed := a.finalAgentManaged(ctx, req.AgentID, req.ProjectID)
 	prompt := req.Prompt
 	var atts []*model.TaskAttachment
-	if len(req.AttachmentIDs) > 0 {
+	if !managed && len(req.AttachmentIDs) > 0 {
+		// 旧 agent 沿用 003 的附件路径注入；受管任务不把路径写进提示词，资料授权只来自逐项选择。
 		seen := map[int64]bool{}
 		for _, id := range req.AttachmentIDs {
 			if id <= 0 || seen[id] {
@@ -124,9 +113,13 @@ func (a *API) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.ProjectID != nil && *req.ProjectID > 0 {
 		projID = req.ProjectID
 	}
+	var attachmentIDs []int64
+	if managed {
+		attachmentIDs = req.AttachmentIDs
+	}
 	task, err := a.SubmitTask(ctx, store.TaskInput{
 		Acceptance: req.Acceptance, RequireAcceptance: req.RequireAcceptance, Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
-		UserPrompt: prompt, NoSpec: req.NoSpec, ProjectID: projID,
+		UserPrompt: prompt, NoSpec: req.NoSpec, ProjectID: projID, AttachmentIDs: attachmentIDs,
 		Execution: req.Execution, PolicyDigest: req.PolicyDigest,
 	}, req.SpecPath)
 	if err != nil {
@@ -161,6 +154,7 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 	in := store.TaskInput{
 		Acceptance: req.Acceptance, RequireAcceptance: req.RequireAcceptance, Cwd: req.Cwd, Priority: req.Priority, AgentID: req.AgentID,
 		UserPrompt: req.Prompt, NoSpec: req.NoSpec, ProjectID: projID, Execution: req.Execution,
+		AttachmentIDs: req.AttachmentIDs,
 	}
 	if strings.TrimSpace(req.SpecPath) != "" {
 		p := req.SpecPath
@@ -178,10 +172,6 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if err := a.rejectManagedAttachments(ctx, a.finalAgentManaged(ctx, prepared.AgentID, prepared.ProjectID), len(req.AttachmentIDs)); err != nil {
-		fail(w, err)
-		return
-	}
 	agentID := int64(0)
 	if prepared.AgentID != nil {
 		agentID = *prepared.AgentID
@@ -191,10 +181,25 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		"execution": nil, "budget": map[string]any{"model": 32, "tool": 64, "debug": 3},
 		"policyDigest": "", "warnings": []string{},
 	}
+	var contextInfo *model.ContextPreview
+	if len(prepared.ContextPreview) > 0 {
+		var cp model.ContextPreview
+		if json.Unmarshal(prepared.ContextPreview, &cp) == nil {
+			contextInfo = &cp
+		}
+	}
+	if contextInfo == nil {
+		empty := model.EmptyContextPreview()
+		contextInfo = &empty
+	}
+	out["context"] = contextInfo
 	if prepared.Execution != nil {
 		p := *prepared.Execution
 		text, digest := p.CanonicalJSON()
 		out["execution"] = json.RawMessage(text)
+		if prepared.ContextDigest != "" {
+			digest = model.ContextSubmitDigest(digest, prepared.ContextDigest)
+		}
 		out["policyDigest"] = digest
 		warnings := []string{}
 		if len(p.CreateRoots) == 0 {
@@ -205,6 +210,12 @@ func (a *API) previewTask(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(p.WriteRoots) == 0 {
 			warnings = append(warnings, "可写范围为空：任何写入都会被拒绝")
+		}
+		if contextInfo.Knowledge.Enabled {
+			if contextInfo.Knowledge.Embedding == nil {
+				warnings = append(warnings, "未配置嵌入服务：知识库检索只使用本地关键词")
+			}
+			warnings = append(warnings, "资料查询词可能发送到已配置的嵌入服务，查询词与候选片段可能发送到重排服务；工具结果会经 TGW 发送到推理上游")
 		}
 		out["warnings"] = warnings
 	}
