@@ -372,3 +372,58 @@ func itoa(v int64) string {
 	}
 	return string(buf[i:])
 }
+
+// TestWorkerEventsPurgeBoundary41：清理到 41 后，after=40 过期、after=41 从 42 开始；清空后再追加序号仍递增。
+func TestWorkerEventsPurgeBoundary41(t *testing.T) {
+	s, clock, _ := newTestStore(t)
+	ctx := context.Background()
+	task := newWorkerStoreTask(t, s, "事件清理边界")
+	if _, err := s.WorkerTaskTx(ctx, nil, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := clock.Now()
+	for i := 1; i <= 41; i++ {
+		if _, err := s.AppendWorkerEventTx(ctx, nil, &model.WorkerEvent{
+			TaskID: task.ID, Kind: model.WorkerEventProgress, Summary: "旧进度", At: now - 5000 + int64(i),
+		}); err != nil {
+			t.Fatalf("第 %d 条事件：%v", i, err)
+		}
+	}
+	for i := 42; i <= 43; i++ {
+		if _, err := s.AppendWorkerEventTx(ctx, nil, &model.WorkerEvent{
+			TaskID: task.ID, Kind: model.WorkerEventProgress, Summary: "新进度", At: now - 10 + int64(i),
+		}); err != nil {
+			t.Fatalf("第 %d 条事件：%v", i, err)
+		}
+	}
+	deleted, err := s.PurgeWorkerEvents(ctx, now, 1000)
+	if err != nil || deleted != 41 {
+		t.Fatalf("应清理连续前缀 41 条：%d %v", deleted, err)
+	}
+	wt, err := s.GetWorkerTaskTx(ctx, nil, task.ID)
+	if err != nil || wt == nil || wt.MinAfter != 41 || wt.LastSeq != 43 {
+		t.Fatalf("清理后应为 minAfter=41、lastSeq=43：%+v %v", wt, err)
+	}
+	if _, _, _, err := s.WorkerEventsPage(ctx, task.ID, 40, 100); !errors.Is(err, ErrCursorExpired) {
+		t.Fatalf("after=40 应过期：%v", err)
+	}
+	items, next, more, err := s.WorkerEventsPage(ctx, task.ID, 41, 100)
+	if err != nil || len(items) != 2 || items[0].Seq != 42 || items[1].Seq != 43 || next != 43 || more {
+		t.Fatalf("after=41 应从 42 开始：%+v next=%d more=%v err=%v", items, next, more, err)
+	}
+	seq, err := s.AppendWorkerEventTx(ctx, nil, &model.WorkerEvent{TaskID: task.ID, Kind: model.WorkerEventProgress, Summary: "继续"})
+	if err != nil || seq != 44 {
+		t.Fatalf("清理后追加应继续递增到 44：%d %v", seq, err)
+	}
+	// 清空全部（含新追加的 44）后再追加仍递增。
+	if deleted, err = s.PurgeWorkerEvents(ctx, now+10000, 1); err != nil || deleted != 3 {
+		t.Fatalf("应清空剩余 3 条：%d %v", deleted, err)
+	}
+	if items, next, more, err = s.WorkerEventsPage(ctx, task.ID, 44, 100); err != nil || len(items) != 0 || next != 44 || more {
+		t.Fatalf("清空后读 44 应为空页：%+v next=%d more=%v err=%v", items, next, more, err)
+	}
+	seq, err = s.AppendWorkerEventTx(ctx, nil, &model.WorkerEvent{TaskID: task.ID, Kind: model.WorkerEventProgress, Summary: "清空后继续"})
+	if err != nil || seq != 45 {
+		t.Fatalf("清空后追加应继续递增到 45：%d %v", seq, err)
+	}
+}

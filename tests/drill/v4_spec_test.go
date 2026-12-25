@@ -3,6 +3,7 @@ package drill
 import (
 	"crypto/sha256"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -187,6 +188,14 @@ func runSpecLifecycle(t *testing.T, withChecks bool) {
 	rs := w.snapshot(t, rid)
 	if len(rs.Artifacts) != 3 || rs.Budget.Used != (model.BudgetVec{Model: 2, Tool: 1}) {
 		t.Fatalf("修订的预算或清单错误 %+v", rs)
+	}
+	// T510：规范仍可由该会话修订，同规范共享的会话受保护，不能清除。
+	if rs.Session == nil || rs.Session.State != model.SessionStateProtected || rs.Session.CanClear || !strings.Contains(rs.Session.Reason, "可由该会话修订") {
+		t.Fatalf("规范共享会话应受保护：%+v", rs.Session)
+	}
+	if r := w.g.api(http.MethodDelete, fmt.Sprintf("/api/tasks/%d/execution/session", rid),
+		model.ExecutionSessionClear{Round: rs.Round, Version: rs.Version, RequestID: "spec-shared-clear", Confirm: true}, nil); r.status != http.StatusConflict || drillErrCode(r.body) != "session_protected" {
+		t.Fatalf("共享规范会话不能清除：%d %s", r.status, r.body)
 	}
 	for _, a := range rs.Artifacts {
 		if a.Status != "delivered" || a.Path != dir+"/spec.md" && a.Source != "carried" {
