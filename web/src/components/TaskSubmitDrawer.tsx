@@ -88,6 +88,11 @@ function TaskSubmitForm({
   const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // T511：受管任务的资料授权（只选本项目未分配的附件，知识库开关在执行范围字段里）。
+  const [projectAtts, setProjectAtts] = useState<TaskAttachment[]>([]);
+  const [selectedAttIds, setSelectedAttIds] = useState<number[]>([]);
+  const [contextUploading, setContextUploading] = useState(false);
+  const contextFileRef = useRef<HTMLInputElement | null>(null);
   const [submitErr, setSubmitErr] = useState<{
     message: string;
     code?: string;
@@ -117,6 +122,10 @@ function TaskSubmitForm({
       : (selectedProject?.defaultAgentId ?? enabledAgents[0]?.id ?? null);
   const finalAgent = finalAgentId !== null ? (agents.find((a) => a.id === finalAgentId) ?? null) : null;
   const isManaged = finalAgent?.kind === 'openworker';
+  // 引擎就绪且含 context_tools 才提供资料选择（t511 第 1 节）；最终以预览与提交校验为准。
+  const contextCapable =
+    finalAgent?.managed?.selfTest === 'ok' && (finalAgent?.managed?.capabilities ?? []).includes('context_tools');
+  const selectableContextAtts = projectAtts.filter((a) => a.taskId == null && a.draftId == null);
   const specLabel = noSpec
     ? '无规格文档'
     : watchedSpecPath.trim()
@@ -136,20 +145,22 @@ function TaskSubmitForm({
     return proj?.defaultAgentId ?? enabledAgents[0]?.id ?? null;
   };
 
-  // 切换 agent 时提示未保存的授权，并重置受管执行范围（不把受管字段转发给旧 agent）。
+  // 切换 agent 时提示未保存的授权，并重置受管执行范围与资料选择（不把受管字段转发给旧 agent）。
   const noteAgentSwitch = (prevId: number | null, nextId: number | null) => {
     if (prevId === nextId) return;
     const prevAgent = prevId !== null ? agents.find((a) => a.id === prevId) : undefined;
     const nextAgent = nextId !== null ? agents.find((a) => a.id === nextId) : undefined;
     const hadCustom = execPolicy !== null;
+    const hadContext = selectedAttIds.length > 0;
     setExecPolicy(null);
+    setSelectedAttIds([]);
     setSwitchNotice(null);
     invalidatePreview();
     setSubmitErr(null);
-    if (hadCustom) {
+    if (hadCustom || hadContext) {
       setSwitchNotice(
         nextAgent?.kind === 'openworker'
-          ? '已切换 agent：之前编辑的执行范围授权已重置，请重新编辑并预览后再提交。'
+          ? '已切换 agent：之前编辑的执行范围授权与资料选择已重置，请重新编辑并预览后再提交。'
           : '已切换为非受管 agent：之前编辑的执行范围授权不会生效，也不会转发给它。',
       );
     } else if (nextAgent?.kind === 'openworker' && prevAgent?.kind !== 'openworker') {
@@ -194,9 +205,31 @@ function TaskSubmitForm({
     };
   }, []);
 
+  // 选中项目且具备资料能力时拉取本项目附件（含可用性与归属），供受管任务勾选。
+  useEffect(() => {
+    if (!selectedProjectId || !isManaged || !contextCapable) {
+      setProjectAtts([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listProjectAttachments(selectedProjectId)
+      .then((res) => {
+        if (!cancelled) setProjectAtts(res.items ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setProjectAtts([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedProjectId, isManaged, contextCapable]);
+
   const handleProjectChange = (pid: number | undefined) => {
     resetSpec();
     setAttachments([]);
+    setSelectedAttIds([]);
+    setProjectAtts([]);
     invalidatePreview();
     form.setFieldValue('acceptance', null);
     if (!pid) {
@@ -225,6 +258,22 @@ function TaskSubmitForm({
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleUploadContextAttachment = async (file: File) => {
+    if (!selectedProjectId) return;
+    setContextUploading(true);
+    try {
+      const att = await api.uploadProjectAttachment(selectedProjectId, file);
+      setProjectAtts((prev) => [...prev, att]);
+      // 上传成功与授予工具权限分开（t511 第 2.1 节）：不自动勾选。
+      message.success(`附件「${att.fileName}」已上传；勾选后才会授权给受管任务`);
+    } catch (err) {
+      message.error(errorMessage(err));
+    } finally {
+      setContextUploading(false);
+      if (contextFileRef.current) contextFileRef.current.value = '';
     }
   };
 
@@ -257,9 +306,10 @@ function TaskSubmitForm({
     }
     if (isManaged) {
       input.execution = cleanExecutionPolicy(execPolicy ?? defaultExecutionPolicy());
+      if (contextCapable && selectedAttIds.length > 0) input.attachmentIds = selectedAttIds;
       if (policyDigest) input.policyDigest = policyDigest;
     } else if (attachments.length > 0) {
-      // P1：受管引擎不发送附件；旧 agent 保留附件流程。
+      // 旧 agent 保留 003 的附件流程（路径注入提示词）；受管任务不发送旧附件列表。
       input.attachmentIds = attachments.map((a) => a.id);
     }
     return input;
@@ -492,6 +542,7 @@ function TaskSubmitForm({
             }}
             presets={config?.presets}
             projectId={selectedProjectId}
+            showKnowledge={contextCapable && Boolean(selectedProjectId)}
           />
           {preview && (
             <div style={{ marginTop: 12 }}>
@@ -551,7 +602,7 @@ function TaskSubmitForm({
           </Space>
         </Form.Item>
       )}
-      {isManaged && (
+      {isManaged && !contextCapable && (
         <Alert
           type="info"
           showIcon
@@ -563,6 +614,68 @@ function TaskSubmitForm({
               : '附件入口已隐藏，附件不会随受管任务发送，也不会拼进提示词；需要附件时请改用旧 agent。'
           }
         />
+      )}
+      {isManaged && contextCapable && !selectedProjectId && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="资料授权（受管引擎）"
+          description="受管自由任务不能使用资料；选择所属项目后可以勾选本项目附件，并在执行范围里开启本项目与全局知识库检索。"
+        />
+      )}
+      {isManaged && contextCapable && selectedProjectId && (
+        <Form.Item
+          label="资料授权（受管引擎）"
+          extra="只列出本项目未分配给任务或草稿的附件。上传成功不等于授权：勾选并由预览确认后才会冻结进本次任务；修改选择会作废预览。受管任务只读取不含 NUL 的 UTF-8 纯文本，单个文件不超过 4 MiB。"
+          style={{ marginBottom: 16 }}
+        >
+          <input
+            ref={contextFileRef}
+            type="file"
+            style={{ display: 'none' }}
+            aria-label="上传资料附件"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleUploadContextAttachment(f);
+            }}
+          />
+          <Space direction="vertical" size={6} style={{ width: '100%' }}>
+            {selectableContextAtts.length === 0 ? (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                本项目还没有可选的附件；可以先上传文本附件。
+              </Typography.Text>
+            ) : (
+              selectableContextAtts.map((att) => {
+                const checked = selectedAttIds.includes(att.id);
+                return (
+                  <div key={att.id} style={{ fontSize: 12 }}>
+                    <Checkbox
+                      checked={checked}
+                      disabled={!att.available && !checked}
+                      onChange={(e) => {
+                        setSelectedAttIds((prev) =>
+                          e.target.checked ? [...prev, att.id] : prev.filter((x) => x !== att.id),
+                        );
+                        invalidatePreview();
+                      }}
+                    >
+                      #{att.id} {att.fileName}（{fmtBytes(att.sizeBytes)}）
+                    </Checkbox>
+                    {!att.available && (
+                      <Tag color="warning" style={{ marginLeft: 6 }}>
+                        不可用：{att.unavailableReason || '文件不符合受管文本附件要求'}
+                      </Tag>
+                    )}
+                  </div>
+                );
+              })
+            )}
+            <Button size="small" loading={contextUploading} onClick={() => contextFileRef.current?.click()}>
+              上传资料附件
+            </Button>
+          </Space>
+        </Form.Item>
       )}
 
       <Space size={12} wrap style={{ display: 'flex' }} align="start">
@@ -634,7 +747,7 @@ function TaskSubmitForm({
           type="primary"
           htmlType="submit"
           loading={submitting || previewing}
-          disabled={uploading || !enabledAgents.length || previewing || submitting}
+          disabled={uploading || contextUploading || !enabledAgents.length || previewing || submitting}
         >
           {isManaged ? (preview ? '确认并提交' : '预览执行范围') : '提交任务'}
         </Button>

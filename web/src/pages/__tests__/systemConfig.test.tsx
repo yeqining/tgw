@@ -95,6 +95,7 @@ describe('系统设置页里的系统配置部分（T221 / T222 / T229）', () =
       freedBytes: 6144,
       deletedFiles: 2,
       skippedActive: 1,
+      skippedAttachments: 2,
     });
 
     renderWith('/settings', <Settings />);
@@ -117,7 +118,9 @@ describe('系统设置页里的系统配置部分（T221 / T222 / T229）', () =
     fireEvent.click(await screen.findByRole('button', { name: '确认清理' }));
     await waitFor(() => expect(cleanSpy).toHaveBeenCalledWith({ all: true }));
     expect(
-      await screen.findByText(/一键清理全部缓存完成：删除 2 个文件，释放 [\d.]+ KB，已自动跳过 1 个运行中任务目录/),
+      await screen.findByText(
+        /一键清理全部缓存完成：删除 2 个文件，释放 [\d.]+ KB，已自动跳过 1 个运行中任务目录，保留 2 个受保护附件（仍被资料授权或任务使用，不随缓存清理删除）/,
+      ),
     ).toBeInTheDocument();
   });
 

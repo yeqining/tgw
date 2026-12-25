@@ -2,9 +2,10 @@
 // 必交物、调试检查、正式验收、预算和可能等待的操作。只展示服务端 /api/tasks/preview 的返回值。
 
 import { Alert, Descriptions, Space, Tag, Typography } from 'antd';
-import type { AgentProfile, CheckPreset, PreviewResult } from '../api/types';
+import type { AgentProfile, CheckPreset, ContextPreview, PreviewResult } from '../api/types';
 import { modeNames } from './AcceptanceFields';
-import { executionLabel, policySummary } from '../lib/execution';
+import { executionLabel, policySummary, scopeLabel } from '../lib/execution';
+import { fmtBytes } from '../lib/format';
 
 interface Props {
   preview: PreviewResult;
@@ -18,6 +19,35 @@ interface Props {
 
 function listText(items?: string[], empty = '无'): string {
   return items && items.length ? items.join('、') : empty;
+}
+
+function serviceText(svc?: { origin: string; model: string } | null): string {
+  return svc ? `${svc.origin}（${svc.model}）` : '未配置';
+}
+
+/** 预览里的资料范围（t511 第 2.4 节）：附件版本与脱敏服务地址，不含正文、路径与凭据。 */
+function ContextPreviewRow({ context }: { context?: ContextPreview | null }) {
+  const atts = context?.attachments ?? [];
+  const k = context?.knowledge;
+  if (!context || (!atts.length && !k?.enabled)) {
+    return <span style={{ fontSize: 12 }}>无资料授权（未选择附件，未开启知识库）</span>;
+  }
+  return (
+    <Space direction="vertical" size={2} style={{ fontSize: 12, wordBreak: 'break-word' }}>
+      <span>
+        附件：
+        {atts.length
+          ? atts.map((a) => `#${a.id} ${a.name}（${fmtBytes(a.size)}，版本 ${a.version.slice(0, 12)}…）`).join('、')
+          : '无'}
+      </span>
+      <span>
+        知识库检索：
+        {k?.enabled
+          ? `已开启（${(k.scopes ?? []).map(scopeLabel).join('、') || '本项目、全局'}）· 嵌入 ${serviceText(k.embedding)} · 重排 ${serviceText(k.rerank)}`
+          : '未开启'}
+      </span>
+    </Space>
+  );
 }
 
 export function ExecutionPreviewSummary({
@@ -68,6 +98,11 @@ export function ExecutionPreviewSummary({
             key: 'summary',
             label: '范围摘要',
             children: <span style={{ wordBreak: 'break-word' }}>{policySummary(p)}</span>,
+          },
+          {
+            key: 'context',
+            label: '资料授权',
+            children: <ContextPreviewRow context={preview.context} />,
           },
           {
             key: 'roots',

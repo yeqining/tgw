@@ -381,10 +381,23 @@ export function managedAgent(overrides: Partial<AgentProfile> = {}): AgentProfil
       protocol: 1,
       selfTest: 'ok',
       reason: '',
+      // P1 包（无 context_tools）：受管资料选择不可用；完整包用 contextManagedAgent。
       capabilities: ['tools', 'patch', 'debug'],
     },
     ...overrides,
   });
+}
+
+/** 完整发行包的受管引擎（声明资料能力 context_tools，T511）。 */
+export function contextManagedAgent(overrides: Partial<AgentProfile> = {}): AgentProfile {
+  const base = managedAgent(overrides);
+  return {
+    ...base,
+    managed: {
+      ...(base.managed ?? { version: '0.4.0', protocol: 1, selfTest: 'ok', reason: '', capabilities: [] }),
+      capabilities: ['application_callbacks', 'application_tools', 'context_tools'],
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +655,7 @@ export function taskAttachment(overrides: Partial<TaskAttachment> = {}): TaskAtt
     createdAt: T0,
     existsOnDisk: true,
     absPath: 'D:\\tgw\\.tmp\\11111111-2222-4333-8444-555555555555\\attachments\\abcd1234-ui-mock.png',
+    available: true,
     ...overrides,
   };
 }

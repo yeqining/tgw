@@ -38,6 +38,8 @@ interface PolicyEditorProps {
   allowInherit?: boolean;
   /** 收紧模式：以当前冻结策略为上限，必交物只读、调试检查只能取消。 */
   restrictFrom?: ExecutionPolicy | null;
+  /** 是否提供知识库检索授权（T511）：只有具备 context_tools 的受管项目任务才提供；缺省显示。 */
+  showKnowledge?: boolean;
 }
 
 export function ExecutionPolicyFields({
@@ -48,6 +50,7 @@ export function ExecutionPolicyFields({
   disabled,
   allowInherit,
   restrictFrom,
+  showKnowledge = true,
 }: PolicyEditorProps) {
   const restrict = Boolean(restrictFrom);
   if (allowInherit && (value === undefined || value === null)) {
@@ -201,6 +204,33 @@ export function ExecutionPolicyFields({
           </>
         )}
       </div>
+
+      {showKnowledge && (
+        <div>
+          <Typography.Text strong>资料授权</Typography.Text>
+          {restrict && !restrictFrom?.allowKnowledge ? (
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, margin: '2px 0 0' }}>
+              当前任务没有知识库检索授权（收紧权限不能新增授权）。
+            </Typography.Text>
+          ) : (
+            <>
+              <Checkbox
+                checked={restrict ? cur.allowKnowledge !== false : Boolean(cur.allowKnowledge)}
+                disabled={disabled}
+                onChange={(e) => update({ allowKnowledge: e.target.checked })}
+              >
+                {restrict ? '保留知识库检索授权（本项目与全局）' : '允许检索本项目与全局知识库'}
+              </Checkbox>
+              <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, margin: '2px 0 0' }}>
+                开启后模型只能经 context.search
+                检索本项目与全局知识库（查询当时可用内容）。查询词可能发送到已配置的嵌入服务，
+                查询词与候选片段可能发送到重排服务；工具结果会经 TGW
+                发送到推理上游。未配置嵌入服务时仍可用本地关键词检索。 无法撤回先前已经发送给模型的内容。
+              </Typography.Text>
+            </>
+          )}
+        </div>
+      )}
 
       <div>
         <Typography.Text strong>调试检查</Typography.Text>

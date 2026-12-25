@@ -1,6 +1,10 @@
 // 受管执行（OpenWorker）的看板辅助：策略摘要、脱敏差异解析、等待细因与动作的中文名。
 
 import type {
+  ContextAvailability,
+  ContextPreview,
+  ContextReceipt,
+  ContextSource,
   ExecutionArtifact,
   ExecutionBudget,
   ExecutionPolicy,
@@ -65,6 +69,13 @@ export const EXECUTION_KIND_LABEL: Record<string, string> = {
   stop: '已停止',
   reserve: '模型预扣',
   tool: '工具调用',
+  unconfigured: '未配置',
+  config_changed: '服务配置已变更',
+  index_unavailable: '索引不可用',
+  embedding_failed: '嵌入请求失败',
+  rerank_failed: '重排失败',
+  keyword: '关键词',
+  semantic: '语义',
 };
 
 export function executionLabel(key?: string | null): string {
@@ -88,7 +99,7 @@ export function defaultExecutionPolicy(): ExecutionPolicyInput {
 export function cleanExecutionPolicy(v?: ExecutionPolicyInput | null): ExecutionPolicyInput | undefined {
   if (!v) return undefined;
   const arr = (items?: string[]) => Array.from(new Set((items ?? []).map((s) => s.trim()).filter(Boolean)));
-  return {
+  const out: ExecutionPolicyInput = {
     readRoots: arr(v.readRoots ?? ['.']),
     writeRoots: arr(v.writeRoots ?? ['.']),
     createRoots: arr(v.createRoots),
@@ -96,6 +107,9 @@ export function cleanExecutionPolicy(v?: ExecutionPolicyInput | null): Execution
     requiredFiles: (v.requiredFiles ?? []).map((f) => ({ path: f.path.trim(), change: f.change })),
     debugCheckIds: Array.from(new Set(v.debugCheckIds ?? [])),
   };
+  // T511：allowKnowledge 显式给出时保留（收紧权限时显式 false 才能撤销知识库授权）。
+  if (v.allowKnowledge !== undefined) out.allowKnowledge = v.allowKnowledge;
+  return out;
 }
 
 /** 一项策略的简短中文摘要（列表、卡片与调度预览用）。 */
@@ -230,3 +244,101 @@ export function restrictPolicyProblem(from: ExecutionPolicy, next: ExecutionPoli
 
 /** 追加预算一次增加的份额（与服务端 store.DefaultBudgetShare 一致）。 */
 export const BUDGET_EXTEND = { model: 32, tool: 64, debug: 3 } as const;
+
+// ---------------------------------------------------------------------------
+// T511 资料授权与回执的展示辅助
+// ---------------------------------------------------------------------------
+
+const SCOPE_LABEL: Record<string, string> = { project: '本项目', global: '全局' };
+
+export function scopeLabel(scope?: string | null): string {
+  if (!scope) return '—';
+  return SCOPE_LABEL[scope] ?? scope;
+}
+
+/** 一个资料授权范围的简短中文摘要（预览、详情、收紧弹窗用）。 */
+export function contextSummary(c?: ContextPreview | null): string {
+  if (!c || (!c.attachments?.length && !c.knowledge?.enabled)) return '无资料授权';
+  const parts: string[] = [];
+  if (c.attachments?.length) {
+    parts.push(`附件 ${c.attachments.length} 项：${c.attachments.map((a) => `#${a.id} ${a.name}`).join('、')}`);
+  } else {
+    parts.push('附件 0 项');
+  }
+  if (c.knowledge?.enabled) {
+    const svc = (s?: { origin: string; model: string } | null) => (s ? `${s.origin}（${s.model}）` : '未配置');
+    const scopes = (c.knowledge.scopes ?? []).map(scopeLabel).join('、') || '本项目、全局';
+    parts.push(`知识库检索：${scopes}；嵌入 ${svc(c.knowledge.embedding)}；重排 ${svc(c.knowledge.rerank)}`);
+  } else {
+    parts.push('知识库检索：未开启');
+  }
+  return parts.join('；');
+}
+
+export const AVAILABILITY_LABEL: Record<ContextAvailability, string> = {
+  available: '当前可用',
+  changed: '内容已变化',
+  missing: '已删除或缺失',
+  revoked: '已撤销授权',
+  unknown: '无法确认',
+};
+
+export const AVAILABILITY_REASON: Record<ContextAvailability, string> = {
+  available: '版本一致，当前仍可读取',
+  changed: '内容与当时使用的版本不同，不显示旧正文',
+  missing: '来源文件或文档已不存在',
+  revoked: '当前授权已不包含这项来源',
+  unknown: '无法确认来源的当前状态',
+};
+
+export function availabilityLabel(a?: string | null): string {
+  if (!a) return '未核对';
+  return AVAILABILITY_LABEL[a as ContextAvailability] ?? a;
+}
+
+export function availabilityReason(a?: string | null): string {
+  if (!a) return '尚未核对当前状态';
+  return AVAILABILITY_REASON[a as ContextAvailability] ?? '状态未知';
+}
+
+/** 一项回执来源的定位信息（不含正文，t511 第 4.1 节）。 */
+export function contextSourceLabel(src: ContextSource): string {
+  if (src.scope || src.docId) {
+    const kinds = (src.sources ?? []).map((s) => executionLabel(s)).join('+') || '—';
+    const chunk = src.parentId || src.chunkId ? `；父块 ${src.parentId ?? '—'} / 子块 ${src.chunkId ?? '—'}` : '';
+    return `${scopeLabel(src.scope)} · 文档 #${src.docId ?? '—'}「${src.title ?? ''}」 · ${kinds}${chunk}`;
+  }
+  if (src.id) {
+    const bytes = src.bytes ? ` · 返回 ${src.bytes} 字节` : '';
+    return `附件 #${src.id} ${src.name ?? ''} · 偏移 ${src.offset ?? 0}${bytes}`;
+  }
+  return '未知来源';
+}
+
+/** 回执状态的中文与颜色：硬拒绝与未消解的失败分开显示（t511 第 4.2 节）。 */
+export function receiptStatusDisplay(status: string): { label: string; color: string } {
+  switch (status) {
+    case 'confirmed':
+      return { label: '已确认', color: 'green' };
+    case 'denied':
+      return { label: '硬拒绝（未执行）', color: 'default' };
+    case 'failed':
+      return { label: '失败（未消解）', color: 'red' };
+    case 'interrupted':
+      return { label: '已中断', color: 'orange' };
+    case 'running':
+      return { label: '执行中', color: 'processing' };
+    default:
+      return { label: executionLabel(status), color: 'default' };
+  }
+}
+
+/** 检索回执的模式、降级与截断事实（附件回执返回空数组）。 */
+export function receiptFacts(r: ContextReceipt): string[] {
+  if (!r.mode) return [];
+  const facts: string[] = [`模式：${r.mode}`];
+  facts.push(r.reranked ? '已重排' : '未重排');
+  if (r.degraded) facts.push(`已降级${r.reason ? '：' + executionLabel(r.reason) : ''}`);
+  if (r.truncated) facts.push('已截断');
+  return facts;
+}

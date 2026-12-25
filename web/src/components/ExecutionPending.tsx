@@ -20,10 +20,11 @@ import type {
   ExecutionSnapshot,
   ReconcileItem,
 } from '../api/types';
-import { fmtTime } from '../lib/format';
+import { fmtBytes, fmtTime } from '../lib/format';
 import {
   BUDGET_EXTEND,
   cleanExecutionPolicy,
+  contextSummary,
   executionLabel,
   parseReviewDiff,
   policySummary,
@@ -678,8 +679,28 @@ export function RestrictPolicyModal({
   const [problem, setProblem] = useState<string | null>(null);
   const [lost, setLost] = useState<ExecutionRestrictInput | null>(null);
   const [stale, setStale] = useState(false);
+  // T511：资料授权只能收紧——取消勾选附件或显式关闭知识库；不能新增或扩大。
+  const origAtts = execution.context?.attachments ?? [];
+  const origKnowledge = Boolean(execution.context?.knowledge?.enabled);
+  const [attachmentIds, setAttachmentIds] = useState<number[]>(() => origAtts.map((a) => a.id));
+  const [keepKnowledge, setKeepKnowledge] = useState(origKnowledge);
+  const contextTouched = origAtts.length > 0 || origKnowledge;
+  const nextContext = {
+    attachments: origAtts.filter((a) => attachmentIds.includes(a.id)),
+    knowledge: {
+      enabled: origKnowledge && keepKnowledge,
+      scopes: origKnowledge && keepKnowledge ? (execution.context?.knowledge?.scopes ?? ['project', 'global']) : [],
+      embedding: origKnowledge && keepKnowledge ? (execution.context?.knowledge?.embedding ?? null) : null,
+      rerank: origKnowledge && keepKnowledge ? (execution.context?.knowledge?.rerank ?? null) : null,
+    },
+  };
 
-  const cleaned = cleanExecutionPolicy(policy) ?? policyToInput(from);
+  const cleaned = { ...(cleanExecutionPolicy(policy) ?? policyToInput(from)) };
+  if (origKnowledge) {
+    cleaned.allowKnowledge = keepKnowledge;
+  } else {
+    delete cleaned.allowKnowledge;
+  }
   const invalid = from ? restrictPolicyProblem(from, cleaned) : '当前任务没有可收紧的执行策略';
   const blocked = sending || stale || !!lost;
 
@@ -733,7 +754,13 @@ export function RestrictPolicyModal({
 
   const confirm = () => {
     if (invalid) return;
-    void send({ round: execution.round, version: execution.version, requestId: acceptanceId(), execution: cleaned });
+    void send({
+      round: execution.round,
+      version: execution.version,
+      requestId: acceptanceId(),
+      execution: cleaned,
+      ...(origAtts.length > 0 ? { attachmentIds } : {}),
+    });
   };
 
   return (
@@ -763,7 +790,7 @@ export function RestrictPolicyModal({
           type="warning"
           showIcon
           message="收紧后的影响"
-          description="正在执行的一轮会按暂停停止，需要你决定是否继续；未消费的一次性批准和尚未投递的授权会作废。若旧会话读过已撤权的内容，任务会停在待核对，只能重新规划。只能收紧，不能扩大或修改必交物。"
+          description="正在执行的一轮会按暂停停止，需要你决定是否继续；未消费的一次性批准和尚未投递的授权会作废。若旧会话读过已撤权的内容，任务会停在待核对，只能重新规划。只能收紧，不能扩大或修改必交物；资料授权也只能取消附件或关闭知识库，无法撤回先前已经发送给模型的内容。"
         />
         {problem && (
           <Alert
@@ -794,9 +821,65 @@ export function RestrictPolicyModal({
               label: '变更后',
               children: <span style={{ wordBreak: 'break-word' }}>{policySummary(cleaned)}</span>,
             },
+            {
+              key: 'contextBefore',
+              label: '资料授权（变更前）',
+              children: <span style={{ wordBreak: 'break-word' }}>{contextSummary(execution.context)}</span>,
+            },
+            {
+              key: 'contextAfter',
+              label: '资料授权（变更后）',
+              children: <span style={{ wordBreak: 'break-word' }}>{contextSummary(nextContext)}</span>,
+            },
           ]}
         />
         {invalid && <Alert type="error" showIcon message={invalid} />}
+        <div>
+          <Typography.Text strong>资料授权（只能收紧）</Typography.Text>
+          {!contextTouched ? (
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
+              当前任务没有资料授权。
+            </Typography.Text>
+          ) : (
+            <Space direction="vertical" size={6} style={{ width: '100%', marginTop: 4 }}>
+              {origAtts.length > 0 ? (
+                origAtts.map((att) => (
+                  <Checkbox
+                    key={att.id}
+                    checked={attachmentIds.includes(att.id)}
+                    disabled={blocked}
+                    onChange={(e) =>
+                      setAttachmentIds((prev) =>
+                        e.target.checked ? [...prev, att.id] : prev.filter((x) => x !== att.id),
+                      )
+                    }
+                  >
+                    #{att.id} {att.name}（{fmtBytes(att.size)}，版本 {att.version.slice(0, 12)}…）
+                  </Checkbox>
+                ))
+              ) : (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  当前任务没有附件授权。
+                </Typography.Text>
+              )}
+              {origKnowledge && (
+                <Checkbox
+                  checked={keepKnowledge}
+                  disabled={blocked}
+                  onChange={(e) => setKeepKnowledge(e.target.checked)}
+                >
+                  保留知识库检索授权（本项目与全局）
+                </Checkbox>
+              )}
+              <Alert
+                type="warning"
+                showIcon
+                message="无法撤回先前外发"
+                description="取消附件或关闭知识库后不能恢复；撤销前已经发送给模型或服务的内容无法撤回。工具组合改变时任务会先停止并回收旧进程，进入待核对，只能重新规划到干净会话或取消；保留已发生的写入、预算与活动时间。"
+              />
+            </Space>
+          )}
+        </div>
         <ExecutionPolicyFields
           value={policy}
           onChange={(v) => {

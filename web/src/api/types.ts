@@ -924,6 +924,10 @@ export interface ExecutionSnapshot {
   lastSeq: number;
   minAfter: number;
   baseline?: unknown;
+  /** 当前资料范围（T511）；旧任务可缺省。 */
+  context?: ContextPreview | null;
+  /** 跨轮的资料工具回执（T511）；旧任务可缺省。 */
+  contextReceipts?: ContextReceipt[];
 }
 
 export interface ExecutionDecision {
@@ -943,6 +947,8 @@ export interface ExecutionRestrictInput {
   version: number;
   requestId: string;
   execution: ExecutionPolicyInput;
+  /** 资料授权收紧到当前授权内的子集（省略保持原附件选择）；T511。 */
+  attachmentIds?: number[];
 }
 
 export interface ExecutionSessionClearInput {
@@ -965,6 +971,67 @@ export interface ExecutionEventPage {
   items: ExecutionEventItem[];
   nextAfter: number;
   hasMore: boolean;
+}
+
+/** T511 资料授权预览：选中的附件与知识库范围（contracts/t511.md 第 2.4 节）。 */
+export interface ContextPreviewAttachment {
+  id: number;
+  name: string;
+  size: number;
+  version: string;
+}
+
+/** 脱敏的嵌入或重排服务标识：只有 scheme://host[:port] 与模型名，不含凭据与路径。 */
+export interface ContextService {
+  origin: string;
+  model: string;
+}
+
+export interface ContextPreviewKnowledge {
+  enabled: boolean;
+  scopes: string[];
+  embedding: ContextService | null;
+  rerank: ContextService | null;
+}
+
+export interface ContextPreview {
+  attachments: ContextPreviewAttachment[];
+  knowledge: ContextPreviewKnowledge;
+}
+
+/** 资料回执里一项来源的当前可用性（t511 第 4.1 节）。 */
+export type ContextAvailability = 'available' | 'changed' | 'missing' | 'revoked' | 'unknown';
+
+/** 资料回执的一项来源：附件来源用 id/name/offset/bytes，检索来源用 scope/docId/title/sources。 */
+export interface ContextSource {
+  id?: number;
+  name?: string;
+  offset?: number;
+  bytes?: number;
+  scope?: string;
+  docId?: number;
+  title?: string;
+  sources?: string[];
+  parentId?: number;
+  chunkId?: number;
+  version?: string;
+  availability?: ContextAvailability | string;
+}
+
+/** 详情 execution.contextReceipts[] 的一条（跨轮按动作登记顺序）。 */
+export interface ContextReceipt {
+  round: number;
+  runId: string;
+  tool: string;
+  status: string;
+  resultCode: string;
+  summary: string;
+  sources: ContextSource[];
+  mode?: string;
+  reranked?: boolean;
+  degraded?: boolean;
+  reason?: string;
+  truncated?: boolean;
 }
 
 export interface PreviewDebugCheck {
@@ -990,6 +1057,8 @@ export interface PreviewResult {
   warnings: string[];
   debugChecks: PreviewDebugCheck[];
   dependsOn?: number[];
+  /** 资料授权范围（T511）：没有资料授权时是空范围；旧响应可缺省。 */
+  context?: ContextPreview | null;
 }
 
 export interface PreviewDraftInput {
@@ -1271,6 +1340,8 @@ export interface TaskDraft {
   taskId: number | null;
   /** 受管任务的执行策略覆盖；null 表示不覆盖（T510 契约第 2 节）。 */
   execution?: ExecutionPolicy | null;
+  /** 草稿显式选择的资料附件编号（T511）；null 表示尚未显式选择（旧草稿）。 */
+  attachmentIds?: number[] | null;
   /** 锁版规范的确认版本（生成或修订任务号）；普通草稿为空。 */
   specGenTaskId?: number | null;
   createdAt: number;
@@ -1289,6 +1360,8 @@ export interface CreateDraftInput {
   specPath?: string | null;
   noSpec?: boolean;
   execution?: ExecutionPolicyInput | null;
+  /** 资料附件选择（T511）：正整数数组；缺省表示尚未显式选择。 */
+  attachmentIds?: number[] | null;
 }
 
 export interface PatchDraftInput {
@@ -1300,6 +1373,8 @@ export interface PatchDraftInput {
   priority?: TaskPriority;
   agentId?: number | null;
   execution?: ExecutionPolicyInput | null;
+  /** 资料附件选择（T511）：省略保留原选择，[] 清空，null 回到未显式选择。 */
+  attachmentIds?: number[] | null;
 }
 
 export interface TaskAttachment {
@@ -1313,6 +1388,10 @@ export interface TaskAttachment {
   createdAt: number;
   existsOnDisk: boolean;
   absPath: string;
+  /** 作为受管资料附件可选的当前状态（T511）：文件存在、普通文本、不含禁止外发内容、不超过 4 MiB。 */
+  available: boolean;
+  /** 不可用原因（available 为 false 时有值）。 */
+  unavailableReason?: string;
 }
 
 export interface MemoryFileInfo {
@@ -1529,6 +1608,8 @@ export interface CleanCacheResult {
   freedBytes: number;
   deletedFiles: number;
   skippedActive: number;
+  /** 受保护的附件文件数（仍被资料授权或任务使用，T511）；不重复计入 skippedActive。 */
+  skippedAttachments: number;
 }
 
 export interface CacheRow {

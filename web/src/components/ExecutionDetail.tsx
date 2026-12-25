@@ -10,7 +10,8 @@ import type { ExecutionEventItem, ExecutionSnapshot, TaskDetail } from '../api/t
 import { useExecutionEvents } from '../hooks/useExecutionEvents';
 import { useOnline } from '../hooks/useOnline';
 import { fmtTime } from '../lib/format';
-import { executionLabel, policySummary, waitReasonLabel } from '../lib/execution';
+import { contextSummary, executionLabel, policySummary, waitReasonLabel } from '../lib/execution';
+import { ExecutionContext } from './ExecutionContext';
 import { ExecutionFiles } from './ExecutionFiles';
 import { ExecutionPendingSection, ExecutionSessionSection, RestrictPolicyModal } from './ExecutionPending';
 import { TaskRunsTable } from './TaskRunsTable';
@@ -55,6 +56,8 @@ interface Props {
   onChanged: () => void;
   /** 202 响应直接带回最新快照。 */
   onSnapshot: (snap: ExecutionSnapshot) => void;
+  /** 按当前权限复核资料回执来源时刷新任务详情。 */
+  onRecheck?: () => void;
   /** 「验收」分区的实际内容（AcceptancePanel）。 */
   acceptance?: ReactNode;
 }
@@ -68,7 +71,7 @@ function initialTab(detail: TaskDetail): string {
   return 'steps';
 }
 
-export function ExecutionDetail({ detail, onChanged, onSnapshot, acceptance }: Props) {
+export function ExecutionDetail({ detail, onChanged, onSnapshot, onRecheck, acceptance }: Props) {
   const ex = detail.execution;
   const online = useOnline();
   const [activeKey, setActiveKey] = useState<string>(() => initialTab(detail));
@@ -94,6 +97,7 @@ export function ExecutionDetail({ detail, onChanged, onSnapshot, acceptance }: P
 
   const pendingCount = ex.pending?.length ?? 0;
   const artifactCount = ex.artifacts?.length ?? 0;
+  const contextCount = ex.contextReceipts?.length ?? 0;
   const isTerminal = TERMINAL.has(detail.state);
   const waitReason = ex.waitReason || detail.waitReason || '';
 
@@ -189,6 +193,9 @@ export function ExecutionDetail({ detail, onChanged, onSnapshot, acceptance }: P
   );
 
   const filesTab = <ExecutionFiles policy={ex.policy} artifacts={ex.artifacts} receipts={ex.receipts} />;
+  const contextTab = (
+    <ExecutionContext context={ex.context} receipts={ex.contextReceipts ?? []} onRecheck={onRecheck ?? onChanged} />
+  );
 
   const rounds = detail.acceptanceHistory ?? [];
   const acceptanceTab = (
@@ -255,7 +262,7 @@ export function ExecutionDetail({ detail, onChanged, onSnapshot, acceptance }: P
         </Space>
         <Space size={8} wrap style={{ width: '100%', marginTop: 4 }}>
           <Typography.Text type="secondary" style={{ fontSize: 12, wordBreak: 'break-word' }}>
-            当前范围：{policySummary(ex.policy)}
+            当前范围：{policySummary(ex.policy)}；资料：{contextSummary(ex.context)}
           </Typography.Text>
           {!isTerminal && ex.policy && (
             <Button size="small" disabled={!online} onClick={() => setRestrictOpen(true)}>
@@ -282,6 +289,7 @@ export function ExecutionDetail({ detail, onChanged, onSnapshot, acceptance }: P
           { key: 'steps', label: '步骤', children: stepsTab },
           { key: 'pending', label: pendingCount ? `待办（${pendingCount}）` : '待办', children: pendingTab },
           { key: 'files', label: artifactCount ? `文件（${artifactCount}）` : '文件', children: filesTab },
+          { key: 'context', label: contextCount ? `资料（${contextCount}）` : '资料', children: contextTab },
           { key: 'acceptance', label: '验收', children: acceptanceTab },
         ]}
       />

@@ -92,6 +92,10 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
     return id !== null ? (agents.find((a) => a.id === id) ?? null) : null;
   };
   const isManagedAgent = (agentId?: number | null) => finalAgentForDraft(agentId)?.kind === 'openworker';
+  const isContextCapableAgent = (agentId?: number | null) => {
+    const a = finalAgentForDraft(agentId);
+    return a?.managed?.selfTest === 'ok' && (a?.managed?.capabilities ?? []).includes('context_tools');
+  };
 
   // 选中哪条规范会话
   const [selectedSpecId, setSelectedSpecId] = useState<number | null>(() => project.specs[0]?.id ?? null);
@@ -139,6 +143,10 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const [draftForm] = Form.useForm<DraftFormValues>();
   const [draftManaged, setDraftManaged] = useState(false);
   const [draftSwitchNotice, setDraftSwitchNotice] = useState<string | null>(null);
+  // T511：受管草稿显式选择的资料附件；旧草稿（attachmentIds=null）有绑定附件时需明确保存选择。
+  const [draftAttachmentIds, setDraftAttachmentIds] = useState<number[]>([]);
+  const [draftLegacyPending, setDraftLegacyPending] = useState(false);
+  const watchedDraftAgentId = Form.useWatch('agentId', draftForm);
   const [draggingDraftId, setDraggingDraftId] = useState<number | null>(null);
   const [dragOverDraftId, setDragOverDraftId] = useState<number | null>(null);
 
@@ -161,6 +169,17 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
       attsByDraft.set(att.draftId, list);
     }
   }
+
+  // 草稿弹窗里的最终 agent 与资料能力；可选附件限本项目未分配给任务或其他草稿的（含本草稿上传的）。
+  const draftFinalAgent = draftModalOpen
+    ? finalAgentForDraft(watchedDraftAgentId ?? editingDraft?.agentId ?? null)
+    : null;
+  const draftContextCapable =
+    draftFinalAgent?.managed?.selfTest === 'ok' &&
+    (draftFinalAgent?.managed?.capabilities ?? []).includes('context_tools');
+  const draftSelectableAtts = allAttachments.filter(
+    (a) => a.taskId == null && (a.draftId == null || a.draftId === editingDraft?.id),
+  );
 
   // 计算三步进度条当前步
   let stepCurrent = 0;
@@ -239,6 +258,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
     setEditingDraft(null);
     setDraftManaged(isManagedAgent(undefined));
     setDraftSwitchNotice(null);
+    setDraftAttachmentIds([]);
+    setDraftLegacyPending(false);
     draftForm.setFieldsValue({
       title: '',
       prompt: '',
@@ -255,6 +276,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
     setEditingDraft(d);
     setDraftManaged(isManagedAgent(d.agentId));
     setDraftSwitchNotice(null);
+    setDraftAttachmentIds(d.attachmentIds ?? []);
+    setDraftLegacyPending(d.attachmentIds === null && (attsByDraft.get(d.id)?.length ?? 0) > 0);
     draftForm.setFieldsValue({
       title: d.title,
       prompt: d.userPrompt,
@@ -272,6 +295,8 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
       async () => {
         // 非受管 agent 不使用执行策略；受管草稿可以继承默认（null）或保存覆盖。
         const execution = draftManaged ? (cleanExecutionPolicy(values.execution) ?? null) : null;
+        // T511：受管草稿始终明确保存 attachmentIds（全不选保存为空数组），旧草稿的待核对状态在保存后消除。
+        const attachmentIds = draftManaged && draftContextCapable ? draftAttachmentIds : undefined;
         if (editingDraft) {
           await api.patchProjectDraft(project.id, editingDraft.id, {
             title: values.title.trim(),
@@ -281,6 +306,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             priority: values.priority,
             agentId: values.agentId ?? null,
             execution,
+            ...(attachmentIds !== undefined ? { attachmentIds } : {}),
           });
         } else {
           await api.createProjectDraft(project.id, {
@@ -294,6 +320,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             specPath: specDetail?.specPath || null,
             noSpec: !specDetail?.specPath,
             execution,
+            ...(attachmentIds !== undefined ? { attachmentIds } : {}),
           });
         }
         setDraftModalOpen(false);
@@ -373,9 +400,15 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const handleUploadAttachment = async (file: File) => {
     if (!uploadDraftId) return;
     setUploadingAtt(true);
+    const target = allDrafts.find((d) => d.id === uploadDraftId);
+    const targetManaged = isManagedAgent(target?.agentId);
     try {
       await api.uploadProjectAttachment(project.id, file, { draftId: uploadDraftId });
-      message.success(`附件「${file.name}」已存入 .tmp 缓存目录`);
+      message.success(
+        targetManaged
+          ? `附件「${file.name}」已上传；请编辑草稿勾选后才授权给受管任务`
+          : `附件「${file.name}」已存入 .tmp 缓存目录`,
+      );
       attachmentsRes.refresh();
       onProjectChanged();
     } catch (err) {
@@ -789,7 +822,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                         >
                           下移
                         </Button>
-                        {!draftIsManaged && (
+                        {(!draftIsManaged || isContextCapableAgent(d.agentId)) && (
                           <Button
                             size="small"
                             loading={uploadingAtt && uploadDraftId === d.id}
@@ -826,6 +859,17 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                       </Typography.Text>
                       {draftIsManaged && <Tag color="purple">受管引擎</Tag>}
                       {draftIsManaged && <Tag>{d.execution ? '执行范围已覆盖' : '执行范围：默认'}</Tag>}
+                      {draftIsManaged && (
+                        <Tag>{d.execution?.allowKnowledge ? '知识库检索：开启' : '知识库检索：未开启'}</Tag>
+                      )}
+                      {draftIsManaged && d.attachmentIds !== null && d.attachmentIds !== undefined && (
+                        <Tag color={d.attachmentIds.length ? 'blue' : 'default'}>
+                          资料附件 {d.attachmentIds.length} 项
+                        </Tag>
+                      )}
+                      {draftIsManaged &&
+                        (d.attachmentIds === null || d.attachmentIds === undefined) &&
+                        atts.length > 0 && <Tag color="warning">附件选择待核对</Tag>}
                       {!draftIsManaged && d.execution && <Tag>执行范围：旧 agent 不使用</Tag>}
                       {d.dependsOn?.map((id) => (
                         <Tag key={id} color="orange">
@@ -849,29 +893,72 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                     {d.userPrompt}
                   </Typography.Paragraph>
 
-                  {atts.length > 0 && (
-                    <Space size={6} wrap style={{ marginTop: 8 }}>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        附件（.tmp）：
-                      </Typography.Text>
-                      {atts.map((att) => (
-                        <Tag
-                          key={att.id}
-                          color={att.existsOnDisk ? 'default' : 'warning'}
-                          closable={isDraft}
-                          onClose={(e) => {
-                            e.preventDefault();
-                            void handleDeleteAttachment(att);
-                          }}
-                        >
-                          {att.fileName}（{fmtBytes(att.sizeBytes)}）{!att.existsOnDisk && ' · 缓存已清理'}
-                        </Tag>
-                      ))}
-                      {draftIsManaged && (
-                        <Tag color="warning">受管草稿在 P1 不能携带附件，调度会被拒绝；请移除附件或改用旧 agent</Tag>
+                  {draftIsManaged
+                    ? (() => {
+                        const selectedIds = d.attachmentIds ?? [];
+                        const selected = selectedIds.map((id) => allAttachments.find((a) => a.id === id));
+                        const ownUnselected = atts.filter((a) => !selectedIds.includes(a.id));
+                        if (selected.length === 0 && ownUnselected.length === 0) return null;
+                        return (
+                          <Space size={6} wrap style={{ marginTop: 8 }}>
+                            {selected.map((att, i) => (
+                              <Tag
+                                key={`sel-${selectedIds[i]}`}
+                                color={att && att.available ? 'blue' : 'warning'}
+                                closable={isDraft && !!att}
+                                onClose={(e) => {
+                                  e.preventDefault();
+                                  if (att) void handleDeleteAttachment(att);
+                                }}
+                              >
+                                已授权 #{selectedIds[i]} {att ? att.fileName : '（已不存在）'}
+                                {att ? `（${fmtBytes(att.sizeBytes)}）` : ''}
+                                {att && !att.available ? ` · 不可用：${att.unavailableReason || '文件不符合要求'}` : ''}
+                              </Tag>
+                            ))}
+                            {ownUnselected.map((att) => (
+                              <Tag
+                                key={`own-${att.id}`}
+                                color="warning"
+                                closable={isDraft}
+                                onClose={(e) => {
+                                  e.preventDefault();
+                                  void handleDeleteAttachment(att);
+                                }}
+                              >
+                                未授权 #{att.id} {att.fileName}（{fmtBytes(att.sizeBytes)}）
+                              </Tag>
+                            ))}
+                            {d.attachmentIds === null || d.attachmentIds === undefined ? (
+                              <Tag color="warning">
+                                旧草稿尚未显式选择：编辑草稿并保存选择（或空数组）后才能以受管方式调度
+                              </Tag>
+                            ) : ownUnselected.length > 0 ? (
+                              <Tag>未勾选的附件不会被受管任务读取；编辑草稿可勾选</Tag>
+                            ) : null}
+                          </Space>
+                        );
+                      })()
+                    : atts.length > 0 && (
+                        <Space size={6} wrap style={{ marginTop: 8 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            附件（.tmp）：
+                          </Typography.Text>
+                          {atts.map((att) => (
+                            <Tag
+                              key={att.id}
+                              color={att.existsOnDisk ? 'default' : 'warning'}
+                              closable={isDraft}
+                              onClose={(e) => {
+                                e.preventDefault();
+                                void handleDeleteAttachment(att);
+                              }}
+                            >
+                              {att.fileName}（{fmtBytes(att.sizeBytes)}）{!att.existsOnDisk && ' · 缓存已清理'}
+                            </Tag>
+                          ))}
+                        </Space>
                       )}
-                    </Space>
-                  )}
                 </div>
               );
             })}
@@ -1018,7 +1105,9 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             if ('agentId' in changed) {
               const next = isManagedAgent(changed.agentId ?? undefined);
               if (draftManaged && !next) {
-                setDraftSwitchNotice('已切换为非受管 agent：未保存的执行范围覆盖不会生效，保存时会清除。');
+                setDraftSwitchNotice(
+                  '已切换为非受管 agent：未保存的执行范围覆盖不会生效（资料选择也不生效），保存时会清除。',
+                );
               } else if (!draftManaged && next) {
                 draftForm.setFieldValue('execution', null);
                 setDraftSwitchNotice('已切换为受管引擎：执行范围恢复为继承默认，请按需编辑；调度前需要重新预览。');
@@ -1026,6 +1115,10 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                 setDraftSwitchNotice(null);
               }
               setDraftManaged(next);
+              setDraftAttachmentIds(editingDraft?.attachmentIds ?? []);
+              setDraftLegacyPending(
+                editingDraft?.attachmentIds === null && (attsByDraft.get(editingDraft.id)?.length ?? 0) > 0,
+              );
             }
           }}
         >
@@ -1061,9 +1154,14 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             <Form.Item
               name="execution"
               label="执行范围（受管引擎）"
-              extra="继承默认时沿用项目与系统默认（可读可写工作根、逐次批准）；也可以单独指定读写与免批边界、必交文件与调试检查。"
+              extra="继承默认时沿用项目与系统默认（可读可写工作根、逐次批准）；也可以单独指定读写与免批边界、必交文件、调试检查与知识库检索授权。"
             >
-              <ExecutionPolicyFields allowInherit presets={config?.presets} projectId={project.id} />
+              <ExecutionPolicyFields
+                allowInherit
+                presets={config?.presets}
+                projectId={project.id}
+                showKnowledge={draftContextCapable}
+              />
             </Form.Item>
           ) : (
             <Alert
@@ -1073,6 +1171,62 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
               message="非受管 agent 不使用执行范围"
               description="当前最终 agent 不是受管引擎（OpenWorker）；保存草稿时会清除执行范围覆盖。"
             />
+          )}
+          {draftManaged && !draftContextCapable && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message="受管引擎不具备资料能力（P1）"
+              description="当前受管引擎没有 context_tools 能力：不能为草稿选择附件或开启知识库检索，已有附件选择的草稿调度会被拒绝；请改用完整发行包或旧 agent。"
+            />
+          )}
+          {draftManaged && draftContextCapable && (
+            <Form.Item
+              label="资料附件（受管引擎）"
+              extra="保存草稿会明确记录选择（全不选保存为空数组）。上传成功不等于授权；只列出本项目未分配给任务或其他草稿的附件，且只有勾选项会被受管任务读取。受管任务只读取不含 NUL 的 UTF-8 纯文本，单个文件不超过 4 MiB。"
+            >
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                {draftLegacyPending && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message="此草稿有已关联的附件但从未显式选择"
+                    description="请勾选要授权的附件，或保持全不选（保存为空选择）后保存草稿；完成前它不能以受管方式调度。"
+                  />
+                )}
+                {draftSelectableAtts.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    本项目还没有可选的附件（可在草稿卡片上上传附件，保存草稿后回来勾选）。
+                  </Typography.Text>
+                ) : (
+                  draftSelectableAtts.map((att) => {
+                    const checked = draftAttachmentIds.includes(att.id);
+                    return (
+                      <div key={att.id} style={{ fontSize: 12 }}>
+                        <Checkbox
+                          checked={checked}
+                          disabled={!att.available && !checked}
+                          onChange={(e) =>
+                            setDraftAttachmentIds((prev) =>
+                              e.target.checked ? [...prev, att.id] : prev.filter((x) => x !== att.id),
+                            )
+                          }
+                        >
+                          #{att.id} {att.fileName}（{fmtBytes(att.sizeBytes)}）
+                          {att.draftId === editingDraft?.id && !checked ? ' · 本草稿上传（待授权）' : ''}
+                        </Checkbox>
+                        {!att.available && (
+                          <Tag color="warning" style={{ marginLeft: 6 }}>
+                            不可用：{att.unavailableReason || '文件不符合受管文本附件要求'}
+                          </Tag>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </Space>
+            </Form.Item>
           )}
           <Space size={12} style={{ display: 'flex' }}>
             <Form.Item name="priority" label="优先级" style={{ width: 130 }}>

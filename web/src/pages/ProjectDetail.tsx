@@ -663,9 +663,10 @@ function ProjectSettingsTab({
     void run(async () => {
       const res = await api.cleanSystemCache({ projectId: project.id });
       onSaved();
-      message.success(
-        `已清理 ${res.deletedFiles} 个文件，释放 ${fmtBytes(res.freedBytes)}${res.skippedActive > 0 ? `（跳过 ${res.skippedActive} 个运行中目录）` : ''}`,
-      );
+      const skipActive = res.skippedActive > 0 ? `（跳过 ${res.skippedActive} 个运行中目录）` : '';
+      const keepAtts =
+        res.skippedAttachments > 0 ? `（保留 ${res.skippedAttachments} 个受保护附件：仍被资料授权或任务使用）` : '';
+      message.success(`已清理 ${res.deletedFiles} 个文件，释放 ${fmtBytes(res.freedBytes)}${skipActive}${keepAtts}`);
     });
 
   const handleDelete = () =>

@@ -396,6 +396,7 @@ function TaskDetailContent({
           detail={detail}
           onChanged={onRefresh}
           onSnapshot={onSnapshot}
+          onRecheck={onRefresh}
           acceptance={<AcceptancePanel detail={detail} onChanged={onRefresh} />}
         />
       ) : (
