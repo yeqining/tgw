@@ -4,7 +4,11 @@
 #   pwsh -NoProfile -File scripts/openworker-build.ps1 -VerifyOnly # 只核对上游副本与清单，不构建
 #   pwsh -NoProfile -File scripts/openworker-build.ps1 -SynthesizeOnly # 只核对并合成 build/，不构建
 #   pwsh -NoProfile -File scripts/openworker-build.ps1 -SkipCheck # 已经核对过，跳过逐文件摘要（快）
+#   pwsh -NoProfile -File scripts/openworker-build.ps1 -Background # 转入后台构建，立即返回（进度写 $Log\ow-build-background.log）
 #   $env:TGW_OPENWORKER_LOWMEM='1'; …                                   # 低内存机器（见下）
+#
+# 耗时：宿主重建 20–27 分钟，runtime 有改动时 runner 另要 30–32 分钟，首次全编 42–95 分钟（测试目标首次约 30 分钟）。
+# 宿主改动攒齐后一次重建；长构建用 -Background 放后台，同时写 Go 代码；不要删除 $Target 下的缓存目录来腾磁盘。
 #
 # 仓库里只存上游原文（third_party/openworker/upstream/）与补丁（patches/）。本脚本把两者合成到
 # third_party/openworker/build/（被 .gitignore 的 build/ 忽略）再构建——禁止直接修改原始快照
@@ -23,11 +27,29 @@ param(
   [switch]$VerifyOnly,
   [switch]$SynthesizeOnly,
   [switch]$SkipCheck,
+  [switch]$Background,
   [string]$Target = 'D:\tmp\tgw-ow-build\ow-release',
   [string]$Log = 'D:\tmp\tgw-ow-build\out'
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$swTotal = [Diagnostics.Stopwatch]::StartNew()
+
+if ($Background) {
+  # 用不带 -Background 的自身重新启动，输出写到日志后立即返回；子进程继承当前环境（含 LOWMEM 等）。
+  New-Item -ItemType Directory -Force -Path $Log | Out-Null
+  $bgLog = Join-Path $Log 'ow-build-background.log'
+  $bgErr = $bgLog + '.err'
+  $fwd = @('-NoProfile', '-File', ('"{0}"' -f $PSCommandPath))
+  if ($VerifyOnly) { $fwd += '-VerifyOnly' }
+  if ($SynthesizeOnly) { $fwd += '-SynthesizeOnly' }
+  if ($SkipCheck) { $fwd += '-SkipCheck' }
+  $fwd += @('-Target', ('"{0}"' -f $Target), '-Log', ('"{0}"' -f $Log))
+  $exe = (Get-Process -Id $PID).Path
+  $p = Start-Process -FilePath $exe -ArgumentList $fwd -RedirectStandardOutput $bgLog -RedirectStandardError $bgErr -WindowStyle Hidden -PassThru
+  Write-Host ("== 已转入后台：PID {0}；标准输出 {1}；标准错误 {2}" -f $p.Id, $bgLog, $bgErr)
+  exit 0
+}
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $ow = Join-Path $repo 'third_party\openworker'
@@ -172,6 +194,11 @@ function Invoke-Cargo([string]$name, [string]$dir, [string[]]$extra, [string]$ta
 
 $runnerTarget = Join-Path $Target 'runner'
 $hostTarget = Join-Path $Target 'host'
+foreach ($d in @($runnerTarget, $hostTarget)) {
+  if (-not (Test-Path -LiteralPath $d)) {
+    Write-Host ("   注意：{0} 不存在，本次要全量编译（宿主 20–27 分钟、runner 30–32 分钟，首次约 42–95 分钟）；构建之间不要删除这些缓存目录。" -f $d)
+  }
+}
 $runner = Invoke-Cargo 'runner' $buildDir @('-p', 'openworker-sdk', '--bin', 'openworker-harness') $runnerTarget (Join-Path $runnerTarget 'release\openworker-harness.exe')
 # 宿主：SDK 版本经环境变量传入（--version 报告它）。正式发行包必须打开两个开关（quickstart：禁止把正式
 # 开关关闭的构建装入发布包）：tgw-single-attempt（同一次模型生成只尝试 1 次，补丁 0001）与
@@ -223,3 +250,5 @@ $releaseText = ($release | ConvertTo-Json -Depth 4).Replace("`r`n", "`n") + "`n"
 Write-Host ("== 发行清单：{0}" -f (Join-Path $dist 'openworker-manifest.json'))
 Write-Host ("   宿主 {0} 字节；runner {1} 字节；合计 {2:N1} MB" -f $hostBin.Size, $runner.Size, (($hostBin.Size + $runner.Size) / 1MB))
 if ($lowMem) { Write-Host '   注意：本次是低内存构建（含 codegen-units=1），产物哈希不是发行哈希。' }
+$swTotal.Stop()
+Write-Host ("== 总耗时 {0} 秒" -f [int]$swTotal.Elapsed.TotalSeconds)

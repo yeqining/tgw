@@ -125,8 +125,9 @@ OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_par
 - 秒级单测、组件测试以及新演练场景的首次运行不能推到收尾；可以推迟的只有整轮检查、全量浏览器矩阵这类昂贵门槛。
 - 原因：整轮门禁不适合当迭代工具（T509 实测 5 轮 drill 共 115.7 分钟，定向 + 收尾一轮约 35 分钟）；但把所有验证都推到末尾会让真实宿主与集成问题集中暴露，返工更贵。
 - `scripts/check.ps1` 的快速入口：`-Changed` 只跑相对 HEAD 改动涉及的 Go 包（非测试文件会带上反向依赖）与看板；`-Short` 跳过依赖真实时钟等待与计时的慢用例；`-DrillOnly -Run '<正则>'` 只跑匹配的演练（例如 `-DrillOnly -Run '^TestV4DrillManaged'`）；`-WithDrill` 在所有其他检查之后**单独**跑演练，不与重包抢 CPU（并发时 SC-009 等计时用例会误报），前面的检查未通过会跳过演练。
+- 演练默认 `-DrillParallel 4` 并行：不改用例代码，按名单把 `tests/drill` 的用例分给多个 `go test -run` 进程；计时敏感的用例（`check.ps1` 里的 `$drillSolo`）先独占串行跑完，其余按上次耗时最长优先分配；并行失败的用例自动串行复跑一次，复跑通过按并发干扰的偶发记录。`-DrillParallel 1` 改回单进程串行，日志在 `%TEMP%\tgw-drill-parallel\run-<PID>\`。实测 T510 完成后的 59 项演练整包：串行 22–24 分钟，4 路并行 638 秒（10.6 分钟）。
 - 测试金字塔：新增演练用例尽量短（单条 ≤10 秒）；预扣、决定、核对、计时等逻辑放 `internal/scheduler` 的假宿主/假时钟测试，真实进程只留给协议与宿主接线。依赖真实时钟等待或计时的演练用例登记在 `scripts/check.ps1` 的 `$shortSkip` 名单里（`-Short` 会跳过它们），完整证据仍用不带 `-Short` 的演练。
-- OpenWorker 构建：宿主改动攒齐一次重建；不在任务后段改 runtime 补丁（会连带 runner 重编 30 分钟）；不删 `ow-release` / `ow-check-gate-host` 等缓存 target（重建要 20–30 分钟）；长构建放后台，同时写 Go 代码。
+- OpenWorker 构建：宿主改动攒齐一次重建；不在任务后段改 runtime 补丁（会连带 runner 重编 30 分钟）；不删 `ow-release` / `ow-check-gate-host` 等缓存 target（重建要 20–30 分钟）；长构建用 `scripts/openworker-build.ps1 -Background` 放后台（进度写 `$Log\ow-build-background.log`），同时写 Go 代码。
 
 ## 环境
 
