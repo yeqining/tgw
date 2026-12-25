@@ -111,12 +111,18 @@ T510 完成记录已在 `0f9148e` 回填。后续沿用 [T510 接口](contracts/
 
 ### v0.4 可选桌面入口（2026-12-25，开发验证）
 
-按[桌面契约](contracts/desktop.md)接入 [Electron 和 Tauri](../../desktop-starters/README.md)。两者均使用随包网关和现有看板，独立于引擎任务的勾选与发行验收。
+按[桌面契约](contracts/desktop.md)接入 [Electron 和 Tauri](../../desktop-starters/README.md)。两者均使用随包网关和现有看板，独立于引擎任务的勾选与发行验收。Windows x64 的 Electron 包自 2026-12-26 起随包 OpenWorker 引擎，见本节末尾。
 
 - `cmd/tgw/desktop_test.go` 中的 `TestDesktopSettings`、`TestDesktopParentDisconnect` 覆盖工作区、端口与管道关闭。`go test ./cmd/tgw ./web -count=1` 通过。Go 网关另经 Linux、macOS 的 amd64 交叉编译。
 - `web/src/components/__tests__/desktop.test.tsx` 和 `web/src/pages/__tests__/settings.test.tsx` 共 15 项通过。普通浏览器定向复跑 `web/e2e/views.spec.ts` 中的“看板各入口在桌面与窄屏均可访问，窄屏可从顶栏切换页面”通过。
 - `desktop-starters/tests/gateway.test.mjs` 两项通过。Windows x64 上 `desktop-starters/tests/smoke.mjs` 实测 Electron 的端口冲突、真实看板与 SSE、快捷键和历史、导航隔离、最小化与再次聚焦、退出和两次重开。分数缩放下修复了系统调整边框导致的宽度累加。
 - `desktop-starters/src-tauri/src/main.rs` 的 `tests::accepts_only_gateway_origin` 通过。Windows x64 调试构建启动后用系统自动化接口确认看板快捷入口、会话响应 200、第二实例正常退出和原生退出后释放端口。macOS、Linux 的原生窗口和安装包仍需在对应系统上实测。未做签名、发布或全量发行验收。
+
+**Windows 单文件便携版随包引擎（2026-12-26）**：提交 `05d1213`，按桌面契约「Windows 便携版」把受管宿主、runner 和发行清单打进 Electron 包的 `resources/gateway/`。`prepare.mjs` 只从 `third_party/openworker/dist/` 复制并逐个核对引擎文件的 SHA-256 与发行清单，`electron-builder.json` 的随包过滤加入这三个文件，`smoke.mjs` 对 Windows x64 打包版断言随包引擎自检。产物 `desktop-starters/dist/electron/TGW Desktop.exe`（未签名，131,222,591 字节，SHA-256 `a897e4bd9dfdf80cc289f7548f6e71fe5d1d9d573504629bf43843c4a451c06b`）由 `npm --prefix desktop-starters run prepare:desktop` 加 `electron-builder --win portable` 生成（`electronDist` 指向本机已解压的 Electron 45.8.2，`signExecutable=false`），没有覆盖根目录的旧程序。随包网关 `tgw 0.4.0`，`vcs.revision=05d1213…`、`vcs.modified=false`；解压后 `resources/gateway/` 的四个文件与准备目录摘要一致，宿主 `455efee4…`、runner `5a104f38…`、清单 `ccf8f1c9…` 与 T512 候选包相同。
+
+验证均在本机开发环境，用回环假上游、临时工作区和空闲端口：`npm --prefix desktop-starters test` 2 项、脚本语法、`verify.py`（433 处链接）与 `git diff --check` 通过。解包目录的真实窗口冒烟 `desktop-starters/tests/smoke.mjs` 通过端口冲突、随包引擎自检、看板与实时连接、快捷跳转、导航隔离、最小化、再次启动聚焦、正常退出释放端口与两次重开。单文件便携版复制到含空格和中文的空目录后，启动到 `GET /api/session` 返回 0.4.0 用时 20.5 到 22.4 秒（三次）；网关与宿主进程都运行在临时解压目录，自检 `ok`；受管任务在批准后 `done`，交付文件内容正确，模型请求 2 次；关闭窗口并选择「退出网关」后启动器退出码 0、端口释放、解压目录被清理、工作区保留。
+
+限制：Playwright 的 `_electron.launch` 无法经 NSIS 启动器接管便携版（45 秒超时），真实窗口冒烟因此跑在解包目录上，便携版另用系统自动化接口走正常退出。macOS、Linux 与 Tauri 入口未随包引擎；包未签名、未推送、未对外发布，也不改变 T512 的勾选和各条成功标准的结论。日志与报告在本机 `.local/desktop-v04-*.log`、`.local/desktop-evidence/`。
 
 ### T510 · OpenWorker 看板、命令行与会话管理（2026-12-25，完成）
 

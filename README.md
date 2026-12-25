@@ -47,7 +47,7 @@ go build -ldflags '-s -w' -o ./tgw ./cmd/tgw
 
 ### 使用桌面窗口（v0.4 开发版）
 
-Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应用会启动本机网关，支持窗口恢复、快速跳转、复制 API 地址和最小化继续运行。桌面版使用独立工作区，默认端口也是 8787。切换前请先停止原服务，或用 `TGW_DESKTOP_PORT` 为桌面版另选端口。首次使用需在桌面工作区配置上游和项目。
+Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应用会启动本机网关，支持窗口恢复、快速跳转、复制 API 地址和最小化继续运行。桌面版使用独立工作区，默认端口也是 8787。切换前请先停止原服务，或用 `TGW_DESKTOP_PORT` 为桌面版另选端口。首次使用需在桌面工作区配置上游和项目。Windows 单文件便携版另随包 OpenWorker 引擎，可以在桌面版里启用受管任务；它未签名，不代替发行包验收。
 
 ### 打开看板
 
