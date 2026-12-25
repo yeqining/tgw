@@ -51,9 +51,9 @@ func NormalizePolicy(in *model.ExecutionPolicy) (model.ExecutionPolicy, error) {
 	if in == nil {
 		return p, nil
 	}
-	if in.AllowKnowledge {
-		return p, errors.New("受管引擎的资料与知识库能力尚未开放（P1 阶段）")
-	}
+	// 知识库开关保留在策略里（不进 v1 规范 JSON 摘要）：是否具备资料能力由提交校验按发行清单的
+	// context_tools 判定（T511 第 1、2 节）。
+	p.AllowKnowledge, p.AllowKnowledgeSet = in.AllowKnowledge, in.AllowKnowledgeSet
 	var err error
 	read, explicitRead := in.ReadRoots, in.ReadRoots != nil
 	write, explicitWrite := in.WriteRoots, in.WriteRoots != nil

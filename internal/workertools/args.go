@@ -65,20 +65,21 @@ func fail(code, summary string) *Failure { return &Failure{Code: code, Summary: 
 
 // Call 是一次调用的规范化参数。
 type Call struct {
-	Kind    string // list / search / read / create / patch
-	Target  string // 已校验的相对路径（`.` 是根）；check 是检查预设编号
-	Change  string // "" / create / modify
-	Offset  int
-	Limit   int
-	Length  int
-	Query   string
-	Version string
-	Content string
-	Base    string // patch：baseDigest
-	Old     string
-	New     string
-	Canon   []byte // 规范化 JSON（键序固定、缺省已补齐）
-	Digest  string // Canon 的 SHA-256（十六进制）
+	Kind         string // list / search / read / create / patch / check / context_attachment / context_search
+	Target       string // 已校验的相对路径（`.` 是根）；check 是检查预设编号；附件是编号；检索是 knowledge
+	Change       string // "" / create / modify
+	AttachmentID int64  // context_attachment 的附件编号
+	Offset       int
+	Limit        int
+	Length       int
+	Query        string
+	Version      string
+	Content      string
+	Base         string // patch：baseDigest
+	Old          string
+	New          string
+	Canon        []byte // 规范化 JSON（键序固定、缺省已补齐）
+	Digest       string // Canon 的 SHA-256（十六进制）
 }
 
 // changeOf 报告逻辑名对应的变更类型（读类为空串）。
@@ -138,6 +139,15 @@ func ParseArgs(alias string, raw []byte) (*Call, *Failure) {
 		return nil, fail(CodeInvalid, "参数不是合法 UTF-8")
 	}
 	c := &Call{}
+	if alias == ToolContextAttachment || alias == ToolContextSearch {
+		if f := parseContextArgs(alias, raw, c); f != nil {
+			return nil, f
+		}
+		c.Canon = c.canonical()
+		sum := sha256.Sum256(c.Canon)
+		c.Digest = hex.EncodeToString(sum[:])
+		return c, nil
+	}
 	switch alias {
 	case ToolList:
 		var a listArgs
@@ -311,6 +321,17 @@ func (c *Call) canonical() []byte {
 		v = struct {
 			ID string `json:"id"`
 		}{c.Target}
+	case "context_attachment":
+		v = struct {
+			ID     int64 `json:"id"`
+			Offset int   `json:"offset"`
+			Length int   `json:"length"`
+		}{c.AttachmentID, c.Offset, c.Length}
+	case "context_search":
+		v = struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}{c.Query, c.Limit}
 	default:
 		v = struct {
 			Path       string `json:"path"`

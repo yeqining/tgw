@@ -62,6 +62,22 @@ const (
 	SelfTestFailed SelfTest = "failed"
 )
 
+// CapabilityContextTools 是完整包宿主报告的资料能力（T511 第 3 节）。P1 包与旧的兼容宿主没有它。
+const CapabilityContextTools = "context_tools"
+
+// HasCapability 报告发行清单是否声明了某项能力。
+func (m *Manifest) HasCapability(name string) bool {
+	if m == nil {
+		return false
+	}
+	for _, c := range m.Capabilities {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Manifest 是发行清单 openworker-manifest.json（plan.md 第 2 节）。
 type Manifest struct {
 	Protocol       int               `json:"protocol"`
