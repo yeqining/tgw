@@ -263,6 +263,8 @@ type taskItem struct {
 	OutputTokens     int64             `json:"outputTokens"`
 	CreatedAt        int64             `json:"createdAt"`
 	CurrentRun       *taskRunRef       `json:"currentRun"`
+	// Execution 是受管任务的执行快照（T510 契约第 3 节）；旧任务与列表项为 null/省略。
+	Execution *executionSnapshot `json:"execution,omitempty"`
 }
 
 type taskRunDetail struct {
@@ -291,6 +293,57 @@ type taskDetail struct {
 	Runs       []taskRunDetail   `json:"runs"`
 	Events     []taskEventDetail `json:"events"`
 	OutputTail string            `json:"outputTail"`
+}
+
+// executionPending 是受管任务待办里命令行要显示的字段（T510 契约第 3 节）。
+type executionPending struct {
+	InteractionID string   `json:"interactionId"`
+	Kind          string   `json:"kind"`
+	Actions       []string `json:"actions"`
+	Summary       string   `json:"summary"`
+	Tool          string   `json:"tool"`
+	Path          string   `json:"path"`
+	Question      string   `json:"question"`
+	Options       []string `json:"options"`
+}
+
+// executionSnapshot 是任务详情里的 execution 里命令行关心的部分。
+type executionSnapshot struct {
+	Round      int                `json:"round"`
+	Version    int                `json:"version"`
+	WaitReason string             `json:"waitReason"`
+	Pending    []executionPending `json:"pending"`
+	MinAfter   int64              `json:"minAfter"`
+	LastSeq    int64              `json:"lastSeq"`
+}
+
+// previewInfo 是 POST /api/tasks/preview 的响应（T510 契约第 2 节）。
+type previewInfo struct {
+	AgentID      int64                  `json:"agentId"`
+	Source       string                 `json:"source"`
+	Execution    *model.ExecutionPolicy `json:"execution"`
+	Acceptance   *model.AcceptancePlan  `json:"acceptance"`
+	Budget       *previewBudget         `json:"budget"`
+	PolicyDigest string                 `json:"policyDigest"`
+	Warnings     []string               `json:"warnings"`
+	DebugChecks  []previewDebugCheck    `json:"debugChecks"`
+	DependsOn    []int64                `json:"dependsOn"`
+}
+
+type previewBudget struct {
+	Model int `json:"model"`
+	Tool  int `json:"tool"`
+	Debug int `json:"debug"`
+}
+
+type previewDebugCheck struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Program    string   `json:"program"`
+	Args       []string `json:"args"`
+	TimeoutSec int      `json:"timeoutSec"`
+	Protected  []string `json:"protected"`
+	Mutable    []string `json:"mutable"`
 }
 
 // ResolveAgentID 按名字（或数字编号）查找已登记的 agent，返回它的 id。

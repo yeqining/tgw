@@ -83,6 +83,10 @@ func runShow(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return writeClientError(err, o.ID, stderr)
 	}
 	if o.JSON {
+		var d taskDetail
+		if json.Unmarshal(raw, &d) == nil && d.Execution != nil && d.Execution.WaitReason != "" {
+			fmt.Fprintln(stderr, pendingHintText(&d, client.BaseURL))
+		}
 		writeJSONLine(stdout, raw)
 		return ExitOK
 	}
@@ -92,6 +96,9 @@ func runShow(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return ExitTaskFailed
 	}
 	renderTaskDetail(stdout, &d, o.Tail, time.Now().UnixMilli())
+	if d.Execution != nil && d.Execution.WaitReason != "" {
+		fmt.Fprintln(stdout, pendingHintText(&d, client.BaseURL))
+	}
 	return ExitOK
 }
 
