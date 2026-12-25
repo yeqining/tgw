@@ -26,6 +26,27 @@ type fakeManaged struct {
 	runner string
 }
 
+// setConfig 写宿主同目录的 fakemanagedhost.json，模拟自检/版本/能力异常。
+// 受管自检子进程的环境已按契约白名单过滤，测试不能再用 t.Setenv 传递状态。
+// 传 nil 或空映射表示恢复默认（全部正常）。
+func (fm *fakeManaged) setConfig(t *testing.T, kv map[string]string) {
+	t.Helper()
+	path := filepath.Join(fm.Dir, "fakemanagedhost.json")
+	if len(kv) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return
+	}
+	raw, err := json.Marshal(kv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // manifestJSON 是发行清单（plan.md 第 2 节）。
 type manifestJSON struct {
 	Protocol       int               `json:"protocol"`

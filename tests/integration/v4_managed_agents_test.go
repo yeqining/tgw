@@ -156,22 +156,22 @@ func TestV4ManagedSelfTestStates(t *testing.T) {
 
 	// incompatible：--version 报的协议与清单不同。
 	e = New(t)
-	e.useManaged(newFakeManaged(t))
-	t.Setenv("FAKE_HOST_PROTOCOL", "2")
+	fmProto := newFakeManaged(t)
+	e.useManaged(fmProto)
+	fmProto.setConfig(t, map[string]string{"FAKE_HOST_PROTOCOL": "2"})
 	r := e.scanManaged(nil)
-	t.Setenv("FAKE_HOST_PROTOCOL", "")
+	fmProto.setConfig(t, nil)
 	if r.Managed == nil || r.Managed.SelfTest != "incompatible" || !strings.Contains(r.Managed.Reason, "不一致") {
 		t.Fatalf("--version 与清单不一致应为 incompatible：%+v", r.Managed)
 	}
 
 	// failed：--self-test 没通过，原因原样带出。
 	e = New(t)
-	e.useManaged(newFakeManaged(t))
-	t.Setenv("FAKE_HOST_SELFTEST_OK", "false")
-	t.Setenv("FAKE_HOST_SELFTEST_MSG", "runner 没有响应")
+	fmSelf := newFakeManaged(t)
+	e.useManaged(fmSelf)
+	fmSelf.setConfig(t, map[string]string{"FAKE_HOST_SELFTEST_OK": "false", "FAKE_HOST_SELFTEST_MSG": "runner 没有响应"})
 	r = e.scanManaged(nil)
-	t.Setenv("FAKE_HOST_SELFTEST_OK", "")
-	t.Setenv("FAKE_HOST_SELFTEST_MSG", "")
+	fmSelf.setConfig(t, nil)
 	if r.Managed == nil || r.Managed.SelfTest != "failed" || !strings.Contains(r.Managed.Reason, "runner 没有响应") {
 		t.Fatalf("自检失败应为 failed 并带原因：%+v", r.Managed)
 	}
@@ -189,12 +189,13 @@ func TestV4ManagedSelfTestStates(t *testing.T) {
 // TestV4ManagedRegister 登记规则：路径与版本取自包内；自检不通过时拒绝；重复登记 409；不接受命令模板。
 func TestV4ManagedRegister(t *testing.T) {
 	e := New(t)
-	e.useManaged(newFakeManaged(t))
+	fm := newFakeManaged(t)
+	e.useManaged(fm)
 
 	// 自检不通过时不能登记。
-	t.Setenv("FAKE_HOST_SELFTEST_OK", "false")
+	fm.setConfig(t, map[string]string{"FAKE_HOST_SELFTEST_OK": "false"})
 	r := e.API("POST", "/api/agents", map[string]any{"kind": "openworker", "name": "ow", "exePath": `C:\whatever\x.exe`})
-	t.Setenv("FAKE_HOST_SELFTEST_OK", "")
+	fm.setConfig(t, nil)
 	if r.Status != 422 || errCode(e, r) != "managed_self_test_failed" {
 		t.Fatalf("自检不通过时应 422 managed_self_test_failed：%d %s", r.Status, r.Body)
 	}
@@ -267,7 +268,8 @@ func TestV4ManagedPatch(t *testing.T) {
 // TestV4ManagedEnable 启用规则：自检不通过 422；风险确认缺失 422；齐备时成功，只绑主组。
 func TestV4ManagedEnable(t *testing.T) {
 	e := New(t)
-	e.useManaged(newFakeManaged(t))
+	fm := newFakeManaged(t)
+	e.useManaged(fm)
 	id := e.registerManaged(t, "ow")
 	g := e.managedGroup(t)
 
@@ -278,11 +280,9 @@ func TestV4ManagedEnable(t *testing.T) {
 	}
 
 	// 自检不通过：先报自检，并给出原因。
-	t.Setenv("FAKE_HOST_SELFTEST_OK", "false")
-	t.Setenv("FAKE_HOST_SELFTEST_MSG", "runner 没有响应")
+	fm.setConfig(t, map[string]string{"FAKE_HOST_SELFTEST_OK": "false", "FAKE_HOST_SELFTEST_MSG": "runner 没有响应"})
 	r = e.API("POST", "/api/agents/"+itoa(id)+"/enable", map[string]any{"ackUnattended": true, "ackManagedRisk": true, "mainGroupId": g})
-	t.Setenv("FAKE_HOST_SELFTEST_OK", "")
-	t.Setenv("FAKE_HOST_SELFTEST_MSG", "")
+	fm.setConfig(t, nil)
 	if r.Status != 422 || errCode(e, r) != "managed_self_test_failed" || !strings.Contains(string(r.Body), "runner 没有响应") {
 		t.Fatalf("自检不通过时启用应 422 并带原因：%d %s", r.Status, r.Body)
 	}

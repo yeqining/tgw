@@ -3,7 +3,9 @@
 //
 // 用法：fakemanagedhost --version | --self-test
 //
-// 行为由环境变量决定（默认全部正常）：
+// 行为由宿主同目录的 fakemanagedhost.json（键值均为字符串）或因环境变量决定（默认全部正常）。
+// 受管自检子进程现在只继承白名单里的系统环境变量（006 契约第 8.6 节），所以集成测试把要模拟的
+// 状态写进同目录的配置文件，不再依赖环境变量透传：
 //
 //	FAKE_HOST_PROTOCOL       --version 报告的 protocol（默认 1）
 //	FAKE_HOST_ENGINE         --version 报告的 engineVersion（默认 0.1.0-beta.7）
@@ -46,7 +48,30 @@ func main() {
 	}
 }
 
+// config 读取宿主同目录的 fakemanagedhost.json（键名与下方列出的环境变量同名）。
+// 文件不存在或解析失败时当作空配置。环境变量保留作手工调试的兜底；配置文件优先。
+var config = readConfig()
+
+func readConfig() map[string]string {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "fakemanagedhost.json"))
+	if err != nil {
+		return nil
+	}
+	var m map[string]string
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	return m
+}
+
 func envOr(k, def string) string {
+	if v := config[k]; v != "" {
+		return v
+	}
 	if v := os.Getenv(k); v != "" {
 		return v
 	}
@@ -87,7 +112,10 @@ func splitCaps(s string) []string {
 
 func selfTest() {
 	ok := envOr("FAKE_HOST_SELFTEST_OK", "true") != "false"
-	runner := os.Getenv("FAKE_HOST_RUNNER_SHA")
+	runner := envOr("FAKE_HOST_RUNNER_SHA", "")
+	if runner == "" {
+		runner = os.Getenv("FAKE_HOST_RUNNER_SHA")
+	}
 	if runner == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -101,7 +129,7 @@ func selfTest() {
 		runner = sum
 	}
 	out := map[string]any{"ok": ok, "runner": runner}
-	if msg := os.Getenv("FAKE_HOST_SELFTEST_MSG"); msg != "" {
+	if msg := envOr("FAKE_HOST_SELFTEST_MSG", ""); msg != "" {
 		out["message"] = msg
 	}
 	b, _ := json.Marshal(out)
