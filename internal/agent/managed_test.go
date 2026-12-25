@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -293,23 +294,64 @@ func TestManagedNotCached(t *testing.T) {
 	}
 }
 
-// 传给自检子进程的环境里不能有 OPENWORKER_*：宿主只从同目录找 runner。
-func TestManagedEnvDropsOpenWorkerVars(t *testing.T) {
-	t.Setenv("OPENWORKER_EXECUTABLE", `C:\somewhere-else\openworker-harness.exe`)
-	t.Setenv("OPENWORKER_STATE", `C:\tmp`)
-	t.Setenv("PATH_KEEPME", "x")
-	for _, kv := range managedEnv() {
-		if strings.HasPrefix(strings.ToUpper(kv), "OPENWORKER_") {
-			t.Errorf("环境里不应再有 %s", kv)
+// 传给自检子进程的环境只用系统变量白名单（契约第 8.6 节）：外部 OPENWORKER_*、残留的
+// TGW_OPENWORKER_*、无关凭据、代理与配置目录都不继承；运行必需的系统变量保留。
+func TestManagedEnvWhitelist(t *testing.T) {
+	excluded := map[string]string{
+		"OPENWORKER_EXECUTABLE": `C:\somewhere-else\openworker-harness.exe`,
+		"OPENWORKER_STATE":      `C:\tmp`,
+		"OPENWORKER_HOME":       `C:\cfg`,
+		"TGW_OPENWORKER_STATE":  `C:\stale`,
+		"TGW_OPENWORKER_KEY":    "sk-tgw-synthetic-stale",
+		"PATH_KEEPME":           "x",
+		"ANTHROPIC_API_KEY":     "sk-ant-synthetic-credential",
+		"OPENAI_API_KEY":        "sk-openai-synthetic-credential",
+		"AWS_SECRET_ACCESS_KEY": "synthetic-aws-secret",
+		"HTTP_PROXY":            "http://127.0.0.1:9",
+		"HTTPS_PROXY":           "http://127.0.0.1:9",
+		"ALL_PROXY":             "socks5://127.0.0.1:9",
+		"APPDATA":               `C:\Users\synthetic\AppData\Roaming`,
+		"LOCALAPPDATA":          `C:\Users\synthetic\AppData\Local`,
+		"XDG_CONFIG_HOME":       "/home/synthetic/.config",
+	}
+	for k, v := range excluded {
+		t.Setenv(k, v)
+	}
+	env := managedEnv()
+	seen := map[string]int{}
+	for _, kv := range env {
+		i := strings.IndexByte(kv, '=')
+		if i <= 0 {
+			t.Fatalf("环境项格式不对：%q", kv)
+		}
+		name := strings.ToUpper(kv[:i])
+		if _, bad := excluded[strings.ToUpper(kv[:i])]; bad {
+			t.Errorf("不应继承环境变量 %s", kv[:i])
+		}
+		if strings.HasPrefix(strings.ToUpper(kv[:i]), "OPENWORKER_") || strings.HasPrefix(strings.ToUpper(kv[:i]), "TGW_OPENWORKER_") {
+			t.Errorf("不应继承 %s", kv[:i])
+		}
+		seen[name]++
+		if seen[name] > 1 {
+			t.Errorf("环境变量重复：%s", kv[:i])
 		}
 	}
-	var kept bool
-	for _, kv := range managedEnv() {
-		if kv == "PATH_KEEPME=x" {
-			kept = true
+	if got := os.Getenv("PATH"); got != "" {
+		found := false
+		for _, kv := range env {
+			if strings.EqualFold(kv, "PATH="+got) {
+				found = true
+			}
+		}
+		if !found {
+			t.Error("系统变量 PATH 应保留")
 		}
 	}
-	if !kept {
-		t.Error("其他环境变量应原样保留")
+	if runtime.GOOS == "windows" {
+		for _, name := range []string{"SystemRoot", "TEMP", "TMP", "ComSpec"} {
+			if os.Getenv(name) != "" && seen[strings.ToUpper(name)] != 1 {
+				t.Errorf("Windows 必需系统变量 %s 应保留", name)
+			}
+		}
 	}
 }

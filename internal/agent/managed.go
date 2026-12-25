@@ -353,18 +353,56 @@ func runManaged(ctx context.Context, exe string, args []string) (string, int, er
 	return buf.String(), 0, nil
 }
 
-// managedEnv 是给自检子进程的环境：原样继承，只去掉 OPENWORKER_*——
-// 受管进程只从宿主同目录找 runner，不让环境变量把它指向别处。
-func managedEnv() []string {
+// managedBaseEnvAllow 是受管子进程允许继承的系统变量（比较时统一大写）。
+//
+// 契约第 8.6 节：只保留运行所需的系统变量，排除外部 OPENWORKER_*、既有 TGW_OPENWORKER_*、无关凭据、
+// 代理与配置目录。因此这里用白名单而不是黑名单：不在名单里的一律不传。保留 Windows 启动进程、
+// 查找 runner 与临时目录所需的基础项，以及 POSIX 上的 PATH/HOME/TMPDIR。
+var managedBaseEnvAllow = map[string]bool{
+	// Windows
+	"SYSTEMROOT":             true,
+	"WINDIR":                 true,
+	"SYSTEMDRIVE":            true,
+	"COMSPEC":                true,
+	"PATHEXT":                true,
+	"PATH":                   true,
+	"TEMP":                   true,
+	"TMP":                    true,
+	"USERPROFILE":            true,
+	"HOMEDRIVE":              true,
+	"HOMEPATH":               true,
+	"NUMBER_OF_PROCESSORS":   true,
+	"PROCESSOR_ARCHITECTURE": true,
+	"OS":                     true,
+	// POSIX（非 Windows 上运行受管引擎时的最小集合）
+	"HOME":    true,
+	"TMPDIR":  true,
+	"LANG":    true,
+	"LC_ALL":  true,
+	"USER":    true,
+	"LOGNAME": true,
+}
+
+// ManagedBaseEnv 从当前进程环境筛选出受管子进程允许继承的系统变量（白名单，保持原样的大小写与顺序）。
+// 凭据、代理（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY 等）、配置目录（APPDATA、XDG_CONFIG_HOME、OPENWORKER_*）
+// 与既有 TGW_OPENWORKER_* 都不在名单里；四个 TGW_OPENWORKER_* 由调用方按次注入（契约第 8.6 节）。
+func ManagedBaseEnv() []string {
 	var out []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(strings.ToUpper(kv), "OPENWORKER_") {
+		i := strings.IndexByte(kv, '=')
+		if i <= 0 {
 			continue
 		}
-		out = append(out, kv)
+		if managedBaseEnvAllow[strings.ToUpper(kv[:i])] {
+			out = append(out, kv)
+		}
 	}
 	return out
 }
+
+// managedEnv 是给自检子进程的环境：只用白名单里的系统变量。受管进程只从宿主同目录找 runner，
+// 环境里没有任何 OPENWORKER_*、凭据、代理或配置目录。
+func managedEnv() []string { return ManagedBaseEnv() }
 
 func isRegularFile(p string) bool {
 	st, err := os.Stat(p)

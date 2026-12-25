@@ -265,26 +265,11 @@ func (s *Scheduler) managedDir() string {
 	return agent.ManagedDir()
 }
 
-// managedEnv 构造受管进程的环境：系统环境去掉 OPENWORKER_* 与上一次残留的 TGW_OPENWORKER_*，
-// 追加本次执行的四个变量（契约第 8.6 节）。
-//
-// PipeSpec.Env 是完整白名单，不继承父进程的环境。这里保留系统环境的基础项（PATH、SystemRoot、
-// TEMP 等：没有它们 Windows 上连进程都起不来，runner 也找不到系统工具），去掉的只有能改变引擎
-// 行为的 OPENWORKER_* 一族。引擎自己用 no_proxy 且禁止重定向，代理变量对它不生效。
+// managedEnv 构造受管进程的环境：只保留运行所需的系统变量白名单（agent.ManagedBaseEnv，契约第 8.6 节），
+// 再追加本次执行的四个 TGW_OPENWORKER_* 变量。父进程的凭据、代理、配置目录、外部 OPENWORKER_* 与上一次
+// 残留的 TGW_OPENWORKER_* 都不会继承。
 func managedEnv(stateDir, workspace, key, runID string) []string {
-	var out []string
-	for _, kv := range os.Environ() {
-		name := kv
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			name = kv[:i]
-		}
-		up := strings.ToUpper(name)
-		if strings.HasPrefix(up, "OPENWORKER_") || strings.HasPrefix(up, "TGW_OPENWORKER_") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out,
+	return append(agent.ManagedBaseEnv(),
 		envOWState+"="+stateDir,
 		envOWWorksp+"="+workspace,
 		envOWKey+"="+key,

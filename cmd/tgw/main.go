@@ -37,7 +37,7 @@ import (
 )
 
 // Version 是程序版本。
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 func main() { os.Exit(run()) }
 

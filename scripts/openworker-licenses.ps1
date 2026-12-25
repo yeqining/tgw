@@ -5,7 +5,8 @@
 #
 # 范围是「真正链接进两个可执行文件的 crate」，不是整份锁文件：
 #   runner = cargo tree -p openworker-sdk（build/harness，Windows 目标，normal + build 依赖边）
-#   host   = cargo tree（tools/openworker-bridge，打开 tgw-single-attempt，同上）
+#   host   = cargo tree（tools/openworker-bridge，Windows 目标，打开正式构建的两个特性
+#            tgw-single-attempt,tgw-request-gate，normal + build 依赖边；与 openworker-build.ps1 一致）
 # 锁文件里的其余包属于上游 workspace 的别的成员（桌面端、参考服务、示例），不进发行包，不列。
 # 版本以两份锁文件为准（--locked），许可字段与许可全文取自本机 cargo 缓存里已解包的源码，不联网。
 #
@@ -52,7 +53,7 @@ try {
 } finally { Pop-Location }
 Push-Location $bridge
 try {
-  & cargo tree --locked --offline --features tgw-single-attempt --edges normal,build --target $target --prefix none --format '{p}' > $treeHost
+  & cargo tree --locked --offline --features 'tgw-single-attempt,tgw-request-gate' --edges normal,build --target $target --prefix none --format '{p}' > $treeHost
   if ($LASTEXITCODE -ne 0) { throw 'cargo tree（宿主）失败' }
 } finally { Pop-Location }
 
