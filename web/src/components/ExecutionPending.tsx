@@ -312,7 +312,7 @@ function ApprovalBody({ p, blocked, sending, submitNew }: BodyProps) {
             {
               key: 'beforeDigest',
               label: '写前摘要',
-              children: <code style={{ wordBreak: 'break-all', fontSize: 12 }}>{parsed.diff.beforeDigest}</code>,
+              children: <code style={{ wordBreak: 'break-all', fontSize: 12 }}>{parsed.diff.beforeDigest || '—'}</code>,
             },
             {
               key: 'afterDigest',

@@ -54,11 +54,12 @@ async function openDrawer(detail: TaskDetail) {
     nextAfter: after,
     hasMore: false,
   }));
-  renderWith('/tasks/9', <TaskDetailDrawer taskId={9} onClose={vi.fn()} />);
+  const rendered = renderWith('/tasks/9', <TaskDetailDrawer taskId={9} onClose={vi.fn()} />);
   const dialog = await screen.findByRole('dialog');
   await within(dialog).findByText(/受管执行/);
   return {
     dialog,
+    unmount: rendered.unmount,
     setServer: (next: TaskDetail) => {
       server = next;
     },
@@ -454,5 +455,38 @@ describe('受管执行详情与待办（T510 契约第 3 至 5 节）', () => {
     expect(await within(dialog).findByText('执行轮次与验收轮次')).toBeInTheDocument();
     expect(within(dialog).getByText(/当前第 2 轮/)).toBeInTheDocument();
     expect(within(dialog).getAllByText('无验收方案').length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('新建审批的脱敏差异摘要（真实宿主格式）', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('create 允许空的写前摘要并可以批准；modify 缺写前摘要仍禁止盲批', async () => {
+    const createDiff = JSON.stringify({
+      kind: 'create',
+      added: 1,
+      removed: 0,
+      beforeBytes: 0,
+      afterBytes: 37,
+      beforeDigest: '',
+      afterDigest: 'c'.repeat(64),
+    });
+    const { dialog, unmount } = await openDrawer(
+      managedDetail(
+        {},
+        { pending: [approvalPending({ tool: 'project__create', path: 'reports/a.md', diff: createDiff })] },
+      ),
+    );
+    expect(within(dialog).getByText('差异摘要（脱敏，不含原文）')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '批准一次' })).toBeEnabled();
+    expect(within(dialog).getByText('写前摘要').closest('tr')).toHaveTextContent('—');
+    unmount();
+
+    const badModify = JSON.stringify({ ...JSON.parse(GOOD_DIFF), beforeDigest: '' });
+    const second = await openDrawer(managedDetail({}, { pending: [approvalPending({ diff: badModify })] }));
+    expect(within(second.dialog).getByText('无法安全审阅：差异摘要字段不全或已损坏，无法安全审阅')).toBeInTheDocument();
+    expect(within(second.dialog).getByRole('button', { name: '批准一次' })).toBeDisabled();
   });
 });

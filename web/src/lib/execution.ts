@@ -134,13 +134,15 @@ export function parseReviewDiff(raw?: string | null): DiffParseResult {
   const d = v as Record<string, unknown>;
   const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
   const str = (x: unknown) => typeof x === 'string' && x.length > 0;
+  // 新建没有写前版本：服务端的差异摘要把 beforeDigest 记为空串；修改则前后摘要都必须有。
+  const beforeDigestOk = d.kind === 'create' ? typeof d.beforeDigest === 'string' : str(d.beforeDigest);
   if (
     (d.kind !== 'create' && d.kind !== 'modify') ||
     !num(d.added) ||
     !num(d.removed) ||
     !num(d.beforeBytes) ||
     !num(d.afterBytes) ||
-    !str(d.beforeDigest) ||
+    !beforeDigestOk ||
     !str(d.afterDigest)
   ) {
     return { ok: false, reason: '差异摘要字段不全或已损坏，无法安全审阅' };
