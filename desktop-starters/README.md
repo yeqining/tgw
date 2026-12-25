@@ -6,7 +6,9 @@
 
 在仓库根目录执行 `npm --prefix desktop-starters run electron:portable`，会构建并更新根目录的 `TGW Desktop.exe`。首次构建前先按下文安装依赖。只需复制这一个 EXE，双击即可启动，不用安装 Node、Go 或 Electron。
 
-启动器把运行库和网关临时解压到系统临时目录，正常退出后自动清理。请预留解压空间。用户配置和任务仍保存在下方的工作区，不随 EXE 移动。仓库忽略根目录的便携程序及 NSIS 临时目录，解包版目录中的同名 EXE 仍需其配套资源。
+根目录的程序正在运行时，最后一步复制会失败。这时分两步执行：先 `npm --prefix desktop-starters run prepare:desktop`，再在 `desktop-starters` 目录运行 `npx electron-builder --config electron-builder.json --win portable --publish never`，产物留在 `desktop-starters/dist/electron/`。
+
+启动器把运行库、网关和随包引擎临时解压到系统临时目录，正常退出后自动清理。请预留解压空间。用户配置和任务仍保存在下方的工作区，不随 EXE 移动。仓库忽略根目录的便携程序及 NSIS 临时目录，解包版目录中的同名 EXE 仍需其配套资源。
 
 ## 日常操作
 
@@ -44,7 +46,7 @@ Tauri 还需 Rust、Cargo 及[官方平台依赖](https://v2.tauri.app/start/pre
 npm --prefix desktop-starters run tauri
 ```
 
-两个命令都会先构建看板，生成图标并把网关编到 `desktop-starters/runtime/`，保留仓库根目录原有的网关程序。Tauri 使用 `externalBin`，按 Rust 目标三元组准备 `tgw-desktop-gateway`。桌面壳只通过管道判断网关就绪和关停，网页不需要 Node 或 Tauri 命令权限。
+两个命令都会先构建看板，生成图标并把网关编到 `desktop-starters/runtime/`，保留仓库根目录原有的网关程序。Windows x64 上还会把 `third_party/openworker/dist/` 里经发行清单核对的 OpenWorker 引擎（宿主、runner 与清单）复制进去；缺少引擎或摘要不符时准备步骤失败，先运行 `scripts/openworker-build.ps1`。Tauri 使用 `externalBin`，按 Rust 目标三元组准备 `tgw-desktop-gateway`。桌面壳只通过管道判断网关就绪和关停，网页不需要 Node 或 Tauri 命令权限。
 
 ## 本机打包与检查
 
@@ -61,4 +63,6 @@ npm --prefix desktop-starters run tauri
 
 Electron 产物在 `desktop-starters/dist/electron/`，Windows、macOS、Linux 分别配置了 NSIS、DMG、AppImage。解包版本应保留整个目录。Tauri 默认在 `desktop-starters/src-tauri/target/release/bundle/` 生成目标系统的安装包。只测 Electron 时，准备命令可省去 `-- --tauri`。真实窗口测试使用临时数据和空闲端口，需要图形桌面，设置 `TGW_SMOKE_APP` 为已打包 Electron 程序的绝对路径可检查解包版。
 
-这里提供桌面开发入口和打包模板。默认随包提供 TGW 网关，看板顶栏版本来自网关本身。OpenWorker 的受管宿主、runner 和发行清单按 [T512](../specs/006-openworker-execution/contracts/t512.md) 单独验收，未随此开发版打入。正式分发前须在目标平台核验依赖许可、安装和卸载、系统运行库、签名和公证。参考[实现选型](../specs/006-openworker-execution/plan.md)与[桌面契约](../specs/006-openworker-execution/contracts/desktop.md)。
+不能联网下载 Electron 运行时时，给 electron-builder 加 `--config.electronDist=<已解压的 Electron 目录>`，版本须与 `package.json` 的 electron 一致；本机不签名时加 `--config.win.signExecutable=false`。
+
+这里提供桌面开发入口和打包模板。默认随包提供 TGW 网关，看板顶栏版本来自网关本身。Windows 的 Electron 包另随包 OpenWorker 受管宿主、runner 和发行清单，与 [T512](../specs/006-openworker-execution/contracts/t512.md) 发行包是同一组文件，可以在桌面版里启用受管任务；Tauri、macOS 和 Linux 暂不随包引擎，agent 页会说明未随包提供。桌面版打入引擎不等于 T512 的发行签核，包未签名。正式分发前须在目标平台核验依赖许可、安装和卸载、系统运行库、签名和公证。参考[实现选型](../specs/006-openworker-execution/plan.md)与[桌面契约](../specs/006-openworker-execution/contracts/desktop.md)。

@@ -78,6 +78,21 @@ try {
   ]);
   assert.ok(existsSync(join(env.TGW_DESKTOP_HOME, '.tgw')));
   assert.equal(existsSync(env.TGW_DATA_DIR), false);
+  // Windows x64 的打包版随包 OpenWorker 引擎：用看板自己的会话核对自检，桌面壳不另找引擎。
+  if (packaged && process.platform === 'win32' && process.arch === 'x64') {
+    const managed = await page.evaluate(async () => {
+      const { token } = await (await fetch('/api/session')).json();
+      const response = await fetch('/api/agents/scan', {
+        method: 'POST',
+        headers: { 'X-TGW-Session': token, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      return { status: response.status, managed: (await response.json()).managed };
+    });
+    assert.equal(managed.status, 200);
+    assert.equal(managed.managed?.selfTest, 'ok');
+    console.log('已验证随包 OpenWorker 引擎自检');
+  }
   // 检查权限状态，不读取或覆盖用户的系统剪贴板。
   const permissions = await page.evaluate(async () => {
     const write = await navigator.permissions.query({ name: 'clipboard-write', allowWithoutGesture: false });

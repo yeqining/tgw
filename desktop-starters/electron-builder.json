@@ -4,7 +4,7 @@
   "directories": { "output": "dist/electron" },
   "files": ["electron/**", "package.json"],
   "extraResources": [
-    { "from": "runtime", "to": "gateway", "filter": ["tgw", "tgw.exe"] },
+    { "from": "runtime", "to": "gateway", "filter": ["tgw", "tgw.exe", "tgw-openworker.exe", "openworker-harness.exe", "openworker-manifest.json"] },
     { "from": "src-tauri/icons/icon.png", "to": "tgw.png" },
     { "from": "../LICENSE", "to": "LICENSE" },
     { "from": "../THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" },
