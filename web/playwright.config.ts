@@ -18,6 +18,16 @@ function processEnv(): Record<string, string | undefined> {
   return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
 }
 
+// 把当前进程的环境变量完整传给 serve.mjs（含 TGW_BIN 等），保证受管 e2e 用同一个独立目录里的可执行文件。
+function serveEnv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(processEnv())) {
+    if (value !== undefined) out[key] = value;
+  }
+  out.TGW_E2E_PORT = String(port);
+  return out;
+}
+
 function envNumber(name: string, fallback: number): number {
   const raw = processEnv()[name];
   const value = raw === undefined || raw === '' ? NaN : Number(raw);
@@ -45,11 +55,17 @@ export default defineConfig({
       timeout: 20_000,
     },
     {
+      command: 'node e2e/scripted-upstream.mjs 18903',
+      url: 'http://127.0.0.1:18903/__stats',
+      reuseExistingServer: false,
+      timeout: 20_000,
+    },
+    {
       command: 'node e2e/serve.mjs',
       url: `${baseURL}/api/health`,
       reuseExistingServer: false,
       timeout: 60_000,
-      env: { TGW_E2E_PORT: String(port) },
+      env: serveEnv(),
     },
   ],
 });

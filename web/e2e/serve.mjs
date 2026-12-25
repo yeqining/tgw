@@ -5,7 +5,7 @@
 // 监听端口由环境变量 TGW_E2E_PORT 指定（默认 18787），通过 TGW_LISTEN 交给网关，
 // 不会占用使用者正在运行的实例的 8787。
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -88,8 +88,19 @@ childEnv.TGW_LISTEN = `127.0.0.1:${port}`;
 childEnv.TGW_NO_BROWSER = '1';
 
 const child = spawn(binary, ['--data-dir', dataDir], {
-  stdio: 'inherit',
+  stdio: ['ignore', 'pipe', 'pipe'],
   env: childEnv,
+});
+
+// 把网关的输出同时写到控制台与 .e2e-data/tgw.log，供受管 e2e 核对日志里没有合成脱敏标记。
+const logPath = resolve(e2eRoot, 'tgw.log');
+child.stdout.on('data', (chunk) => {
+  process.stdout.write(chunk);
+  appendFileSync(logPath, chunk);
+});
+child.stderr.on('data', (chunk) => {
+  process.stderr.write(chunk);
+  appendFileSync(logPath, chunk);
 });
 
 const cleanup = () => {
