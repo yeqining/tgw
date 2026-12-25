@@ -140,6 +140,11 @@ func (s *Store) GetAgent(ctx context.Context, id int64) (*model.AgentProfile, er
 	return getAgentTx(ctx, s.db, id)
 }
 
+// GetAgentTx 在调用方的事务里读 agent 定义。
+func (s *Store) GetAgentTx(ctx context.Context, tx *sql.Tx, id int64) (*model.AgentProfile, error) {
+	return getAgentTx(ctx, s.queryer(tx), id)
+}
+
 // ListAgents 返回全部已登记的 agent。
 func (s *Store) ListAgents(ctx context.Context) ([]*model.AgentProfile, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+agentColumns+" FROM agent_profiles ORDER BY id")

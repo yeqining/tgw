@@ -23,6 +23,18 @@ const (
 	DecisionAnswer      = "answer"
 	DecisionReconcile   = "reconcile"
 	DecisionRestrict    = "restrict"
+	// DecisionClearSession 是显式清除私有会话（T510 契约第 5 节），与决定共用 (task_id, request_id) 判重域。
+	DecisionClearSession = "clear_session"
+)
+
+// 私有会话在详情快照里的状态（T510 契约第 5 节）。
+const (
+	SessionStateNone      = "none"
+	SessionStateProtected = "protected"
+	SessionStateRetained  = "retained"
+	SessionStateClearing  = "clearing"
+	SessionStateFailed    = "failed"
+	SessionStateCleared   = "cleared"
 )
 
 // 核对的两种结论（契约 12.7）。
@@ -102,12 +114,61 @@ type ExecutionBudget struct {
 type ExecutionArtifact struct {
 	FromAcceptanceRound int    `json:"fromAcceptanceRound,omitempty"`
 	FromSource          string `json:"fromSource,omitempty"`
+	DeliverySource      string `json:"deliverySource,omitempty"`
 	Path                string `json:"path"`
 	Change              string `json:"change"`
 	Before              string `json:"before"`
 	After               string `json:"after"`
 	Source              string `json:"source"`
 	Status              string `json:"status"`
+}
+
+// ExecutionReceipt 是一条跨轮写入或调试回执（T510 契约第 3 节）：含非必交写入与拒绝、未知、失败。
+type ExecutionReceipt struct {
+	Round      int    `json:"round"`
+	RunID      string `json:"runId"`
+	Tool       string `json:"tool"`
+	Target     string `json:"target"`
+	Status     string `json:"status"`
+	ResultCode string `json:"resultCode"`
+	Summary    string `json:"summary"`
+	Change     string `json:"change,omitempty"`
+	Before     string `json:"before,omitempty"`
+	After      string `json:"after,omitempty"`
+	Diff       string `json:"diff,omitempty"`
+}
+
+// ExecutionSession 是私有会话的留存与清除状态（T510 契约第 5 节）。到期时刻不适用时为 null。
+type ExecutionSession struct {
+	State     string `json:"state"`
+	CanClear  bool   `json:"canClear"`
+	ExpiresAt *int64 `json:"expiresAt"`
+	Reason    string `json:"reason"`
+}
+
+// ExecutionSessionClear 是 DELETE /api/tasks/{id}/execution/session 的请求体（T510 契约第 5 节）。
+type ExecutionSessionClear struct {
+	Round     int    `json:"round"`
+	Version   int    `json:"version"`
+	RequestID string `json:"requestId"`
+	Confirm   bool   `json:"confirm"`
+}
+
+// ExecutionEventItem 是跨轮事件页里的一条（T510 契约第 4 节）：只含六个字段，不透传 refs。
+type ExecutionEventItem struct {
+	Seq     int64   `json:"seq"`
+	Round   int     `json:"round"`
+	RunID   *string `json:"runId"`
+	At      int64   `json:"at"`
+	Kind    string  `json:"kind"`
+	Summary string  `json:"summary"`
+}
+
+// ExecutionEventsPage 是 GET /api/tasks/{id}/execution/events 的响应。
+type ExecutionEventsPage struct {
+	Items     []ExecutionEventItem `json:"items"`
+	NextAfter int64                `json:"nextAfter"`
+	HasMore   bool                 `json:"hasMore"`
 }
 
 // ExecutionSnapshot 是任务详情里的 execution（契约 12.1）；决定接口返回的最新快照也是它。
@@ -121,8 +182,11 @@ type ExecutionSnapshot struct {
 	WaitReason    string              `json:"waitReason"`
 	Pending       []ExecutionPending  `json:"pending"`
 	Artifacts     []ExecutionArtifact `json:"artifacts"`
+	Receipts      []ExecutionReceipt  `json:"receipts"`
+	Session       *ExecutionSession   `json:"session"`
 	Budget        ExecutionBudget     `json:"budget"`
 	LastSeq       int64               `json:"lastSeq"`
+	MinAfter      int64               `json:"minAfter"`
 }
 
 // ExecutionDecision 是对一条待办的决定请求（契约 12.2）。
@@ -179,6 +243,14 @@ func RestrictHash(r ExecutionRestrict) string {
 			"modifyRoots": r.Execution.ModifyRoots, "requiredFiles": r.Execution.RequiredFiles, "debugCheckIds": r.Execution.DebugCheckIDs,
 		})
 	}
+	return hex.EncodeToString(sha256Sum(body))
+}
+
+// SessionClearHash 是显式清除会话请求的摘要（与决定共用判重域，不含 requestId）。
+func SessionClearHash(r ExecutionSessionClear) string {
+	body, _ := json.Marshal(map[string]any{
+		"action": DecisionClearSession, "confirm": r.Confirm, "round": r.Round, "version": r.Version,
+	})
 	return hex.EncodeToString(sha256Sum(body))
 }
 

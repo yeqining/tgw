@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"tgw/internal/model"
@@ -367,6 +368,66 @@ func (a *API) executionDecision(w http.ResponseWriter, r *http.Request) {
 		}
 		snap, err = a.Scheduler.RestrictExecution(r.Context(), id, req)
 	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, snap)
+}
+
+// executionEvents 处理 GET /api/tasks/{id}/execution/events（T510 契约第 4 节）：
+// after 为非负十进制整数（默认 0，排除本号），limit 默认 100、范围 1 至 500；非法参数 422。
+func (a *API) executionEvents(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	q := r.URL.Query()
+	after := int64(0)
+	if raw := q.Get("after"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusUnprocessableEntity, "invalid", "after 必须是非负十进制整数")
+			return
+		}
+		after = v
+	}
+	limit := 100
+	if raw := q.Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 500 {
+			writeError(w, http.StatusUnprocessableEntity, "invalid", "limit 必须是 1 至 500 的整数")
+			return
+		}
+		limit = v
+	}
+	page, err := a.Scheduler.ExecutionEvents(r.Context(), id, after, limit)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+// executionSessionClear 处理 DELETE /api/tasks/{id}/execution/session（T510 契约第 5 节）。
+func (a *API) executionSessionClear(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r, "id")
+	if !ok {
+		return
+	}
+	if a.Scheduler == nil {
+		fail(w, errSchedulerOff())
+		return
+	}
+	req, ok := decode[model.ExecutionSessionClear](w, r)
+	if !ok {
+		return
+	}
+	snap, err := a.Scheduler.ClearExecutionSession(r.Context(), id, req)
 	if err != nil {
 		fail(w, err)
 		return

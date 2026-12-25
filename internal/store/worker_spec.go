@@ -35,10 +35,16 @@ func (s *Store) bindManagedSpecTx(ctx context.Context, tx *sql.Tx, t *model.Task
 				return err
 			}
 			if prev != nil && prev.AgentID != nil && *prev.AgentID == *t.AgentID && prev.HasSession && prev.SessionID != "" && prev.SessionID == *sp.SessionID && prev.WorkRoot == t.Cwd {
-				if _, err = s.UpdateWorkerBindingTx(ctx, tx, t.ID, 1, WorkerBindingPatch{ScopeID: &prev.ScopeID, SessionID: &prev.SessionID, Cursor: &prev.Cursor, HasSession: &prev.HasSession, BaseURL: &prev.BaseURL}); err != nil {
+				usable, err := s.workerSessionUsableTx(ctx, tx, *prev.AgentID, prev.ScopeID)
+				if err != nil {
 					return err
 				}
-				session = prev.SessionID
+				if usable {
+					if _, err = s.UpdateWorkerBindingTx(ctx, tx, t.ID, 1, WorkerBindingPatch{ScopeID: &prev.ScopeID, SessionID: &prev.SessionID, Cursor: &prev.Cursor, HasSession: &prev.HasSession, BaseURL: &prev.BaseURL}); err != nil {
+						return err
+					}
+					session = prev.SessionID
+				}
 			}
 		}
 	}

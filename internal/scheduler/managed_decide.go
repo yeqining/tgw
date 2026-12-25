@@ -867,33 +867,32 @@ func (s *Scheduler) revokedSessionRead(ctx context.Context, b *model.WorkerBindi
 	return "", nil
 }
 
-// voidDecisionsOnCancel 在任务被取消时作废未消费的许可与未投递的决定（契约 12.9）：expire_reason = cancelled。
-func (s *Scheduler) voidDecisionsOnCancel(ctx context.Context, taskID int64) {
-	wt, err := s.store.GetWorkerTaskTx(ctx, nil, taskID)
+// voidDecisionsOnCancelTx 在任务被取消的同一事务里作废未消费的许可与未投递的决定（契约 12.9），
+// 并解除等待连接、清掉待处理标志（T510 数据模型 3.1）。
+func (s *Scheduler) voidDecisionsOnCancelTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	wt, err := s.store.GetWorkerTaskTx(ctx, tx, taskID)
 	if err != nil || wt == nil {
-		return
+		return err
 	}
-	_ = s.store.InTx(ctx, func(tx *sql.Tx) error {
-		ixs, err := s.store.ListWorkerInteractionsTx(ctx, tx, taskID, wt.ExecutionRound)
-		if err != nil {
+	ixs, err := s.store.ListWorkerInteractionsTx(ctx, tx, taskID, wt.ExecutionRound)
+	if err != nil {
+		return err
+	}
+	for _, ix := range ixs {
+		if ix.Consumed || ix.ExpireReason != "" {
+			continue
+		}
+		switch ix.Decision {
+		case model.InteractSuspend, model.InteractApproveOnce, model.InteractDeny, model.InteractAnswer:
+		default:
+			continue
+		}
+		ix.ExpireReason, ix.AuthorizationID, ix.Answer, ix.AnswerEnc = model.ExpireCancelled, "", "", ""
+		if err := s.store.SaveWorkerInteractionTx(ctx, tx, ix); err != nil {
 			return err
 		}
-		for _, ix := range ixs {
-			if ix.Consumed || ix.ExpireReason != "" {
-				continue
-			}
-			switch ix.Decision {
-			case model.InteractSuspend, model.InteractApproveOnce, model.InteractDeny, model.InteractAnswer:
-			default:
-				continue
-			}
-			ix.ExpireReason, ix.AuthorizationID, ix.Answer, ix.AnswerEnc = model.ExpireCancelled, "", "", ""
-			if err := s.store.SaveWorkerInteractionTx(ctx, tx, ix); err != nil {
-				return err
-			}
-		}
-		return s.store.SetWorkerWaitTx(ctx, tx, taskID, nil, "")
-	})
+	}
+	return s.store.SetWorkerWaitTx(ctx, tx, taskID, nil, "")
 }
 
 // ---- 现场与快照（契约 12.1） ----
@@ -971,8 +970,13 @@ func reconcileActions(all []*model.WorkerAction) []*model.WorkerAction {
 	return out
 }
 
-// lowerBound 是当前核对里活动时长未核实的下界（重启时进程还活着留下的下界；没有则 nil）。
-func (s *Scheduler) activeLowerBound(ctx context.Context, taskID int64) *int64 {
+// activeLowerBound 是当前核对里活动时长未核实的下界（重启时进程还活着留下的下界；没有则 nil）。
+// 新库从绑定列读（迁移 018，独立于可清理的事件）；旧库没有列值时回退扫描 stop 事件。
+func (s *Scheduler) activeLowerBound(ctx context.Context, taskID int64, binding *model.WorkerBinding) *int64 {
+	if binding != nil && binding.ActiveLowerBoundMs != nil {
+		ms := *binding.ActiveLowerBoundMs
+		return &ms
+	}
 	evs, err := s.store.ListWorkerEventsTx(ctx, nil, taskID, 0, 2000)
 	if err != nil {
 		return nil
@@ -1015,7 +1019,7 @@ func (s *Scheduler) reconcileState(ctx context.Context, task *model.Task, prof *
 		})
 	}
 	if binding.WaitingGeneration != nil {
-		scene.lower = s.activeLowerBound(ctx, task.ID)
+		scene.lower = s.activeLowerBound(ctx, task.ID, binding)
 	}
 	gen := 0
 	if binding.WaitingGeneration != nil {
@@ -1039,6 +1043,8 @@ func (s *Scheduler) reconcileState(ctx context.Context, task *model.Task, prof *
 	switch {
 	case binding.SessionID == "":
 		scene.keepWhy = "没有可以续接的会话"
+	case s.sessionStateProblem(ctx, binding) != "":
+		scene.keepWhy = s.sessionStateProblem(ctx, binding)
 	case s.endpointChanged(prof, binding):
 		scene.keepWhy = "网关接入地址已变化，旧会话不可续接"
 	default:
@@ -1063,114 +1069,9 @@ func (s *Scheduler) endpointChanged(prof *model.AgentProfile, binding *model.Wor
 	return binding.BaseURL != in.baseURL
 }
 
-// ExecutionSnapshot 读出任务此刻的执行快照（契约 12.1；详情接口与决定接口共用）。只读库与文件。
+// ExecutionSnapshot 读出任务此刻的执行快照（契约 12.1；详情接口与决定接口共用）。实现见 managed_t510.go。
 func (s *Scheduler) ExecutionSnapshot(ctx context.Context, taskID int64) (*model.ExecutionSnapshot, error) {
 	return s.executionSnapshot(ctx, taskID)
-}
-
-func (s *Scheduler) executionSnapshot(ctx context.Context, taskID int64) (*model.ExecutionSnapshot, error) {
-	task, err := s.store.GetTask(ctx, taskID)
-	if err != nil {
-		return nil, err
-	}
-	wt, err := s.store.GetWorkerTaskTx(ctx, nil, taskID)
-	if err != nil {
-		return nil, err
-	}
-	if wt == nil {
-		wt = &model.WorkerTask{ExecutionRound: 1, Version: 1}
-	}
-	round := wt.ExecutionRound
-	binding, err := s.store.GetWorkerBindingTx(ctx, nil, taskID, round)
-	if err != nil || binding == nil {
-		return nil, err
-	}
-	snap := &model.ExecutionSnapshot{
-		Round: round, Version: wt.Version, PolicyDigest: binding.PolicyDigest, PolicyVersion: binding.PolicyVersion,
-		WaitReason: binding.WaitReason, Pending: []model.ExecutionPending{}, Artifacts: []model.ExecutionArtifact{}, LastSeq: wt.LastSeq,
-		Budget: model.ExecutionBudget{
-			Limit:     model.BudgetVec{Model: binding.BudgetModel, Tool: binding.BudgetTool, Debug: binding.BudgetDebug},
-			Used:      model.BudgetVec{Model: binding.UsedModel, Tool: binding.UsedTool, Debug: binding.UsedDebug},
-			Remaining: binding.BudgetLeft(), Attempt: binding.Attempt, ActiveMs: binding.ActiveMs,
-		},
-	}
-	if json.Valid([]byte(binding.Baseline)) {
-		snap.Baseline = json.RawMessage(binding.Baseline)
-	}
-	if p, err := workertools.ParsePolicy(binding.Policy); err == nil {
-		snap.Policy = &p
-	}
-	var prof *model.AgentProfile
-	if task.AgentID != nil {
-		if pr, err := s.store.GetAgent(ctx, *task.AgentID); err == nil {
-			prof = pr
-			snap.Budget.MaxRunMs = prof.MaxRunMS
-		}
-	}
-	if binding.BaselineAt != 0 {
-		snap.Artifacts, err = s.executionArtifacts(ctx, task, binding)
-		if err != nil {
-			// 证据损坏仍须能取回待核对的操作入口，不能让快照整体不可读。
-			snap.Artifacts = []model.ExecutionArtifact{}
-			if snap.Policy != nil {
-				for _, rf := range snap.Policy.RequiredFiles {
-					snap.Artifacts = append(snap.Artifacts, model.ExecutionArtifact{Path: rf.Path, Change: rf.Change, Source: "none", Status: "changed"})
-				}
-			}
-		}
-	}
-	if task.State != model.TaskPaused || !binding.Waiting() {
-		return snap, nil
-	}
-	ixs, err := s.store.ListWorkerInteractionsTx(ctx, nil, taskID, round, model.InteractSuspend)
-	if err != nil {
-		return nil, err
-	}
-	switch binding.WaitReason {
-	case model.WaitApproval, model.WaitQuestion:
-		for _, ix := range ixs {
-			if ix.ExpireReason == "" && (ix.Kind == workerproto.InteractionApproval || ix.Kind == workerproto.InteractionQuestion) {
-				snap.Pending = append(snap.Pending, pendingOf(ix, binding))
-			}
-		}
-	case model.WaitBudget:
-		left := binding.BudgetLeft()
-		b := snap.Budget
-		snap.Pending = append(snap.Pending, model.ExecutionPending{
-			InteractionID: model.PendingIDBudget, Kind: model.PendingIDBudget, Actions: []string{model.DecisionExtendBudget},
-			Budget: &b, Summary: fmt.Sprintf("预算已用完（还剩 模型 %d、工具 %d、调试 %d）：追加一份可继续", left.Model, left.Tool, left.Debug),
-		})
-	case model.WaitReconcile:
-		if prof != nil {
-			scene, err := s.reconcileState(ctx, task, prof, binding, round)
-			if err != nil {
-				return nil, err
-			}
-			p := model.ExecutionPending{
-				InteractionID: model.PendingIDReconcile, Kind: model.PendingIDReconcile, Actions: []string{model.DecisionReconcile},
-				ExpectedDigest: scene.digest, Items: scene.items, ActiveLowerBound: scene.lower,
-				Resolutions: []string{model.ResolutionReplan}, Summary: fmt.Sprintf("有 %d 项动作需要核对", len(scene.items)),
-			}
-			if scene.keepOK {
-				p.Resolutions = []string{model.ResolutionKeep, model.ResolutionReplan}
-			} else {
-				p.Summary += "（" + scene.keepWhy + "）"
-			}
-			snap.Pending = append(snap.Pending, p)
-		}
-	case model.WaitSafety:
-		code := ""
-		for _, ix := range ixs {
-			if ix.Kind == workerproto.InteractionSafety {
-				code = ix.Preview
-			}
-		}
-		snap.Pending = append(snap.Pending, model.ExecutionPending{
-			InteractionID: model.PendingIDSafety, Kind: model.PendingIDSafety, Actions: []string{model.DecisionReconcile},
-			ExpectedDigest: model.SafetyDigest(code), Code: code, Summary: "引擎的安全检查不可用（" + code + "）",
-		})
-	}
-	return snap, nil
 }
 
 func canApprove(ix *model.WorkerInteraction, b *model.WorkerBinding) bool {

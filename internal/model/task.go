@@ -259,6 +259,10 @@ type TaskRun struct {
 	InputTokens  *int64       `json:"inputTokens"`
 	OutputTokens *int64       `json:"outputTokens"`
 	OutputTail   string       `json:"-"`
+	// 受管运行（OpenWorker）补执行轮次、代次与尝试（T510 契约第 3 节）；旧 agent 的运行省略这三项。
+	ExecutionRound int `json:"executionRound,omitempty"`
+	Generation     int `json:"generation,omitempty"`
+	Attempt        int `json:"attempt,omitempty"`
 }
 
 // TaskEvent 是一条任务状态变更记录（data-model.md 2.5 节）。

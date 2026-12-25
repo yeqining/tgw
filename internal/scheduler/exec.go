@@ -242,6 +242,13 @@ func (s *Scheduler) parkRecoveredRunTx(ctx context.Context, tx *sql.Tx, run *mod
 	if err := s.store.SetWorkerWaitTx(ctx, tx, run.TaskID, &wr.Generation, model.WaitReconcile); err != nil {
 		return err
 	}
+	// 下界独立于可清理的事件保存（迁移 018）：未回收的进程留下未核实的活动时长下界。
+	if wr.ReapedAt == nil {
+		ms := wr.ActiveMs
+		if err := s.store.SetWorkerActiveLowerBoundTx(ctx, tx, run.TaskID, wr.ExecutionRound, &ms); err != nil {
+			return err
+		}
+	}
 	b, err := s.store.GetWorkerBindingTx(ctx, tx, run.TaskID, wr.ExecutionRound)
 	if err != nil {
 		return err

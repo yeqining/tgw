@@ -24,6 +24,8 @@ type Scheduler interface {
 	ManagedSpecFiles(context.Context, *model.ProjectSpec, *model.WorkerBinding, string) (map[string]string, error)
 	DecideExecution(context.Context, int64, string, model.ExecutionDecision) (*model.ExecutionSnapshot, error)
 	RestrictExecution(context.Context, int64, model.ExecutionRestrict) (*model.ExecutionSnapshot, error)
+	ExecutionEvents(context.Context, int64, int64, int) (*model.ExecutionEventsPage, error)
+	ClearExecutionSession(context.Context, int64, model.ExecutionSessionClear) (*model.ExecutionSnapshot, error)
 	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（保留会话标识）。
 	PauseAgentFor(ctx context.Context, agentID int64) error
 	// PrepareSubmit 校验一个待受理的任务并组装完整提示词，不写库。

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
@@ -41,6 +42,9 @@ func (s *Scheduler) handle(ev event) {
 		ev.reply <- reply{snapshot: snap, err: err}
 	case evExecutionRestrict:
 		snap, err := s.restrictExecution(ev.taskID, ev.arg.(model.ExecutionRestrict))
+		ev.reply <- reply{snapshot: snap, err: err}
+	case evExecutionClear:
+		snap, err := s.clearExecutionSession(ev.taskID, ev.arg.(model.ExecutionSessionClear))
 		ev.reply <- reply{snapshot: snap, err: err}
 	case evShutdown:
 		// 正常关闭：终止全部执行，running 清空后循环退出（见 beginShutdown / maybeFinishShutdown）
@@ -111,10 +115,21 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 			s.requestStop(rt, stopCancel)
 			return s.store.GetTask(ctx, id)
 		}
-		task, err := s.transition(id, model.TaskCancelled, "使用者取消")
-		// 受管任务取消后，未消费的许可与未投递的决定失效，等待连接解除（契约 12.9）。
-		s.voidDecisionsOnCancel(ctx, id)
-		return task, err
+		// 取消与作废未消费的许可、解除等待连接、清掉待处理标志在同一事务（T510 数据模型 3.1）。
+		var task *model.Task
+		err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+			t, err := s.store.TransitionTx(ctx, tx, id, model.TaskCancelled, "使用者取消", model.SourceUser)
+			if err != nil {
+				return err
+			}
+			task = t
+			return s.voidDecisionsOnCancelTx(ctx, tx, id)
+		})
+		if err != nil {
+			return nil, mapTaskErr(err)
+		}
+		s.notify(id)
+		return task, nil
 
 	case evPause:
 		// 合同 1.5 节：排队中、等待额度、让路中的任务也可以暂停（没有进程可终止）。

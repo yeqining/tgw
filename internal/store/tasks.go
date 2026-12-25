@@ -219,6 +219,15 @@ func (s *Store) GetTask(ctx context.Context, id int64) (*model.Task, error) {
 	return t, nil
 }
 
+// GetTaskTx 在调用方的事务里读任务（T510 快照的一致读事务用）。
+func (s *Store) GetTaskTx(ctx context.Context, tx *sql.Tx, id int64) (*model.Task, error) {
+	t := &model.Task{}
+	if err := scanTask(s.queryer(tx).QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id), t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
 // nullStr 把可空字符串转成 SQL 参数。
 func nullStr(p *string) any {
 	if p == nil {

@@ -141,8 +141,11 @@ type WorkerBinding struct {
 	DebugChecks string
 	// ReplanGoal 是核对时使用者写的剩余目标（契约 12.7）；下一次启动取走后清空。
 	ReplanGoal string
-	CreatedAt  int64
-	UpdatedAt  int64
+	// ActiveLowerBoundMs 是当前待核对里未核实的活动时长下界（T510，迁移 018）：重启时进程未回收留下，
+	// 独立于可清理的事件保存；核对结清后清空。
+	ActiveLowerBoundMs *int64
+	CreatedAt          int64
+	UpdatedAt          int64
 }
 
 // BudgetVec 是预算的三元组（模型、工具、调试）。
@@ -260,3 +263,25 @@ const (
 	// 基线：必交物与工作根身份在首次启动之前冻结（T506）。
 	WorkerEventBaseline = "baseline"
 )
+
+// 私有会话的留存状态（worker_sessions.state，T510 契约第 5 节）。
+const (
+	WorkerSessionActive   = "active"
+	WorkerSessionRetained = "retained"
+	WorkerSessionClearing = "clearing"
+	WorkerSessionFailed   = "failed"
+	WorkerSessionCleared  = "cleared"
+)
+
+// WorkerSession 是按 (agent_id, scope_id) 归并的私有会话留存与清除状态（迁移 018）。
+type WorkerSession struct {
+	AgentID          int64
+	ScopeID          string
+	State            string
+	ReleasedAt       int64
+	FailReason       string
+	ClearRequestedAt int64
+	ClearedAt        int64
+	RequestID        string
+	UpdatedAt        int64
+}

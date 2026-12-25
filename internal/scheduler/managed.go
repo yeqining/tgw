@@ -429,6 +429,11 @@ func (s *Scheduler) launchManaged(t *model.Task, prof *model.AgentProfile) error
 			fmt.Sprintf("网关接入地址已从 %s 变为 %s：续接必须使用创建会话时的同一地址，旧会话不可续接", binding.BaseURL, in.baseURL))
 		return nil
 	}
+	// 已登记清除、已清除或清除失败的会话都不能续接（T510 数据模型 3.2）：停在待核对，由使用者重新规划或取消。
+	if why := s.sessionStateProblem(ctx, binding); why != "" {
+		s.parkReconcile(t, nil, why)
+		return nil
+	}
 	// 返工确认到取得执行位之间可能排队很久。只在本轮尚无运行时核对原基线，续接时保留本轮写入。
 	if binding != nil && binding.ExecutionRound > 1 && last == nil {
 		items, err := s.executionArtifacts(ctx, t, binding)

@@ -128,6 +128,10 @@ type Scheduler struct {
 	// s.running 只属于循环 goroutine，接口线程不能碰，所以另记一份带锁的。
 	runDirMu sync.Mutex
 	runDirs  map[string]int64
+
+	// clearing 记正在本进程里执行文件删除的显式清除（agentID+scope），留存扫描不碰它们（T510）。
+	clearingMu sync.Mutex
+	clearing   map[string]bool
 }
 
 // ActiveRunDirs 返回此刻执行中的任务所占用的运行目录（.tmp/<uuid>/runs/<runId>/）。
@@ -242,6 +246,8 @@ const (
 	// evExecutionDecision / evExecutionRestrict 是对受管任务待办的决定与收紧权限（T507，契约第 12 节）。
 	evExecutionDecision
 	evExecutionRestrict
+	// evExecutionClear 是显式清除私有会话（T510 契约第 5 节）。
+	evExecutionClear
 )
 
 // New 创建调度器（不启动）。调用 Start 启动事件循环。
@@ -277,6 +283,7 @@ func New(o Options) *Scheduler {
 		quotaEntered: make(map[int64]time.Duration),
 		specModTime:  make(map[int64]time.Time),
 		runDirs:      make(map[string]int64),
+		clearing:     make(map[string]bool),
 	}
 }
 

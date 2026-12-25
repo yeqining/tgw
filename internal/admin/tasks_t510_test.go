@@ -1,0 +1,232 @@
+package admin
+
+// T510 的看板接口用例：待我处理筛选、跨轮事件参数与游标、显式清除会话。
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"tgw/internal/crypto"
+	"tgw/internal/model"
+	"tgw/internal/scheduler"
+	"tgw/internal/store"
+	"tgw/internal/taskexec"
+)
+
+func newT510API(t *testing.T) (*API, *store.Store, *model.Fake, string, int64) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	key, err := crypto.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := model.NewFake(time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC))
+	st, err := store.Open(ctx, dir, clock, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ag, err := st.CreateAgent(ctx, store.AgentInput{Kind: model.KindOpenWorker, Name: "ow", ExePath: "host.exe", Version: "0.1.0-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sched := scheduler.New(scheduler.Options{
+		Store: st, Clock: clock, DataDir: dir, BaseURL: "http://127.0.0.1:8787",
+		StartPipe: func(context.Context, taskexec.PipeSpec) (taskexec.PipeProcess, error) {
+			return nil, fmt.Errorf("测试不启动宿主")
+		},
+	})
+	sched.Start()
+	t.Cleanup(func() { _ = sched.Close() })
+	a := &API{Store: st, Clock: clock, Snap: &model.Holder{}, Scheduler: sched}
+	return a, st, clock, dir, ag.ID
+}
+
+func t510SubmitManaged(t *testing.T, a *API, agentID int64) *model.Task {
+	t.Helper()
+	ctx := context.Background()
+	wd := t.TempDir()
+	task, err := a.Store.CreateTask(ctx, &store.TaskInput{
+		Cwd: wd, AgentID: &agentID, UserPrompt: "看板 T510", FullPrompt: "看板 T510", NoSpec: true,
+		Execution: &model.ExecutionPolicy{ReadRoots: []string{"."}, WriteRoots: []string{"."}, CreateRoots: []string{}, ModifyRoots: []string{}, RequiredFiles: []model.RequiredFile{}, DebugCheckIDs: []string{}},
+	})
+	if err != nil {
+		t.Fatalf("建受管任务失败：%v", err)
+	}
+	return task
+}
+
+func TestTaskListNeedsActionFilter(t *testing.T) {
+	a, st, _, _, agentID := newT510API(t)
+	ctx := context.Background()
+	t1 := t510SubmitManaged(t, a, agentID)
+	t2 := t510SubmitManaged(t, a, agentID)
+	for _, id := range []int64{t1.ID, t2.ID} {
+		if _, err := st.TransitionTx(ctx, nil, id, model.TaskPaused, "手动暂停", model.SourceUser); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetWorkerWaitTx(ctx, nil, t1.ID, nil, model.WaitApproval); err != nil {
+		t.Fatal(err)
+	}
+	get := func(query string) (int, []map[string]any, float64) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.listTasks(rec, httptest.NewRequest(http.MethodGet, "/api/tasks?"+query, nil))
+		var out struct {
+			Items []map[string]any `json:"items"`
+			Total float64          `json:"total"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("列表不是 JSON：%s", rec.Body.String())
+		}
+		return rec.Code, out.Items, out.Total
+	}
+	code, items, total := get("needsAction=true")
+	if code != 200 || total != 1 || len(items) != 1 || int64(items[0]["id"].(float64)) != t1.ID {
+		t.Fatalf("needsAction=true 应只返回待批准的任务：%d total=%v items=%v", code, total, items)
+	}
+	if items[0]["needsAction"] != true || items[0]["waitReason"] != "approval" {
+		t.Errorf("列表项应带 needsAction 与 waitReason：%v", items[0])
+	}
+	code, items, total = get("waitReason=approval&waitReason=reconcile")
+	if code != 200 || total != 1 || len(items) != 1 || int64(items[0]["id"].(float64)) != t1.ID {
+		t.Fatalf("waitReason 并集不对：%d total=%v", code, total)
+	}
+	if code, _, total = get("needsAction=true&waitReason=question"); code != 200 || total != 0 {
+		t.Fatalf("waitReason=question 应为空：%d total=%v", code, total)
+	}
+	if code, items, total = get(""); code != 200 || total != 2 || len(items) != 2 {
+		t.Fatalf("不带筛选应返回全部两个任务：%d total=%v", code, total)
+	}
+	for _, it := range items {
+		if int64(it["id"].(float64)) == t2.ID && it["needsAction"] == true {
+			t.Errorf("普通暂停不应标 needsAction：%v", it)
+		}
+	}
+}
+
+func TestExecutionEventsEndpoint(t *testing.T) {
+	a, st, clock, _, agentID := newT510API(t)
+	ctx := context.Background()
+	task := t510SubmitManaged(t, a, agentID)
+	for i := 1; i <= 3; i++ {
+		if _, err := st.AppendWorkerEventTx(ctx, nil, &model.WorkerEvent{
+			TaskID: task.ID, Kind: model.WorkerEventProgress, Summary: fmt.Sprintf("进度 %d", i), At: clock.Now() + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(id, query string) (int, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+id+"/execution/events"+query, nil)
+		req.SetPathValue("id", id)
+		a.executionEvents(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	code, out := get(fmt.Sprint(task.ID), "?after=0&limit=2")
+	if code != 200 {
+		t.Fatalf("事件页应回 200：%d %v", code, out)
+	}
+	items := out["items"].([]any)
+	if len(items) != 2 || out["nextAfter"].(float64) != 2 || out["hasMore"] != true {
+		t.Fatalf("分页不对：%v", out)
+	}
+	if code, out = get(fmt.Sprint(task.ID), "?after=2&limit=10"); code != 200 || len(out["items"].([]any)) != 1 || out["nextAfter"].(float64) != 3 || out["hasMore"] != false {
+		t.Fatalf("第二页不对：%d %v", code, out)
+	}
+	if code, out = get(fmt.Sprint(task.ID), "?after=3"); code != 200 || len(out["items"].([]any)) != 0 || out["nextAfter"].(float64) != 3 {
+		t.Fatalf("空页不对：%d %v", code, out)
+	}
+	for _, q := range []string{"?after=-1", "?after=x", "?limit=0", "?limit=501", "?limit=x"} {
+		if code, out = get(fmt.Sprint(task.ID), q); code != http.StatusUnprocessableEntity {
+			t.Errorf("%s 应是 422：%d %v", q, code, out)
+		}
+	}
+	if code, out = get(fmt.Sprint(task.ID), "?after=4"); code != http.StatusConflict {
+		t.Errorf("after 超过 lastSeq 应是 409：%d %v", code, out)
+	}
+	if code, _ = get("999999", ""); code != http.StatusNotFound {
+		t.Errorf("不存在的任务应 404：%d", code)
+	}
+	// 非受管任务没有受管记录：404。
+	other, err := st.CreateAgent(ctx, store.AgentInput{Kind: model.KindClaudeCode, Name: "cc", ExePath: "claude.exe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := t.TempDir()
+	plain, err := st.CreateTask(ctx, &store.TaskInput{Cwd: wd, AgentID: &other.ID, UserPrompt: "普通", FullPrompt: "普通", NoSpec: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _ = get(fmt.Sprint(plain.ID), ""); code != http.StatusNotFound {
+		t.Errorf("非受管任务应 404：%d", code)
+	}
+}
+
+func TestExecutionSessionClearEndpoint(t *testing.T) {
+	a, st, _, dir, agentID := newT510API(t)
+	ctx := context.Background()
+	task := t510SubmitManaged(t, a, agentID)
+	has := true
+	sid := "sess-admin"
+	scope := fmt.Sprintf("task-%d", task.ID)
+	if _, err := st.UpdateWorkerBindingTx(ctx, nil, task.ID, 1, store.WorkerBindingPatch{
+		AgentID: &agentID, ScopeID: &scope, SessionID: &sid, HasSession: &has,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WorkerTaskTx(ctx, nil, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE tasks SET state = 'done' WHERE id = ?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	scopeDir := filepath.Join(dir, "agents", "openworker", fmt.Sprint(agentID), scope)
+	if err := os.MkdirAll(scopeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := a.Scheduler.ExecutionSnapshot(ctx, task.ID)
+	if err != nil || snap == nil || snap.Session == nil || !snap.Session.CanClear {
+		t.Fatalf("快照应显示可清除：%+v %v", snap, err)
+	}
+	del := func(body string) (int, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/tasks/%d/execution/session", task.ID), strings.NewReader(body))
+		req.SetPathValue("id", fmt.Sprint(task.ID))
+		a.executionSessionClear(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	if code, _ := del(fmt.Sprintf(`{"round":%d,"version":%d,"requestId":"s-1","confirm":false}`, snap.Round, snap.Version)); code != http.StatusUnprocessableEntity {
+		t.Errorf("缺确认应 422：%d", code)
+	}
+	if code, _ := del(fmt.Sprintf(`{"round":%d,"version":999,"requestId":"s-2","confirm":true}`, snap.Round)); code != http.StatusConflict {
+		t.Errorf("旧版本应 409：%d", code)
+	}
+	code, out := del(fmt.Sprintf(`{"round":%d,"version":%d,"requestId":"s-3","confirm":true}`, snap.Round, snap.Version))
+	if code != http.StatusAccepted {
+		t.Fatalf("清除应 202：%d %v", code, out)
+	}
+	sess, _ := out["session"].(map[string]any)
+	if sess == nil || sess["state"] != "cleared" || sess["canClear"] != false {
+		t.Fatalf("清除后快照不对：%v", out["session"])
+	}
+	if _, err := os.Stat(scopeDir); !os.IsNotExist(err) {
+		t.Errorf("会话目录应被删除：%v", err)
+	}
+}

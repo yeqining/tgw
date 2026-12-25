@@ -180,6 +180,8 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "启动恢复失败：", err)
 		return 1
 	}
+	// 重启先恢复已登记的私有会话清除（T510 数据模型 3.2）：覆盖「登记后未删」与「已删未记完成」两种窗口。
+	taskSched.SweepWorkerSessions(ctx)
 
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
 	serveErr := make(chan error, 1)
@@ -189,7 +191,7 @@ func run() int {
 		}
 	}()
 	taskSched.Start()
-	go retentionLoop(ctx, st, clock)
+	go retentionLoop(ctx, st, clock, taskSched)
 	// 每秒推进到期的健康状态迁移（限流退避结束、冷却结束、配额或阈值下架到期），
 	// 没有流量时看板与选路也能按时反映出来（规格 FR-049）。
 	go hm.RunRefreshLoop(ctx, time.Second)
@@ -232,8 +234,8 @@ func run() int {
 	return 0
 }
 
-// retentionLoop 定期删除超过保留期的调用记录、事件与扣减记录。
-func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock) {
+// retentionLoop 定期删除超过保留期的调用记录、事件与扣减记录，并维护受管私有会话的留存（T510）。
+func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock, taskSched *scheduler.Scheduler) {
 	run := func() {
 		retentionMS, err := st.RetentionMS(ctx)
 		if err != nil {
@@ -245,6 +247,8 @@ func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock) {
 		} else if n > 0 {
 			slog.Info("已清理超过保留期的调用记录", "count", n)
 		}
+		// 自动清理沿用日志清理周期：每次重新检查引用（数据模型 3.2）。
+		taskSched.SweepWorkerSessions(ctx)
 	}
 	select {
 	case <-time.After(10 * time.Second):

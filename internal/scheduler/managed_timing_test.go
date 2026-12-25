@@ -413,7 +413,7 @@ func TestManagedRecoverCompletedBeforeSettlement(t *testing.T) {
 			}
 			recoverAfterCrash(t, f)
 			b := bindingAt(t, f, id)
-			if f.task(id).State != model.TaskPaused || b.WaitReason != model.WaitReconcile || b.UsageUnverified != want || f.sched.activeLowerBound(ctx, id) != nil || f.hostCount() != 1 {
+			if f.task(id).State != model.TaskPaused || b.WaitReason != model.WaitReconcile || b.UsageUnverified != want || f.sched.activeLowerBound(ctx, id, b) != nil || f.hostCount() != 1 {
 				t.Fatalf("已回收的完成帧应停在核对，未核实代数应为 %d：%+v", want, b)
 			}
 		})

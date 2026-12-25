@@ -38,3 +38,16 @@ func statIdentity(path string) (id string, links int, reparse bool, err error) {
 func atomicReplace(root *os.Root, tmp, target string) error {
 	return root.Rename(tmp, target)
 }
+
+// IsReparse 报告路径本身是不是链接或 Windows 重解析点（不跟随链接目标）。会话目录核对用（T510）。
+func IsReparse(path string) (bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return true, nil
+	}
+	_, _, reparse, err := statIdentity(path)
+	return reparse, err
+}

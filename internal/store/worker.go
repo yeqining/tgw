@@ -111,10 +111,10 @@ const workerBindingColumns = `task_id, execution_round, agent_id, project_id, sc
 	budget_model, budget_tool, budget_debug, used_model, used_tool, used_debug, budget_version, active_ms, attempt,
 	input_tokens, output_tokens, usage_unverified,
 	policy, policy_digest, policy_version, work_root, root_identity, baseline, baseline_at, debug_checks, replan_goal,
-	created_at, updated_at`
+	active_lower_bound_ms, created_at, updated_at`
 
 func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
-	var waitGen sql.NullInt64
+	var waitGen, lower sql.NullInt64
 	var hasSession int
 	if err := r.Scan(&b.TaskID, &b.ExecutionRound, &b.AgentID, &b.ProjectID, &b.ScopeID, &b.StateDir,
 		&b.SessionID, &b.SubmissionID, &b.Cursor, &waitGen, &b.WaitReason, &hasSession, &b.BaseURL,
@@ -122,12 +122,16 @@ func scanWorkerBinding(r rowScanner, b *model.WorkerBinding) error {
 		&b.BudgetVersion, &b.ActiveMs, &b.Attempt,
 		&b.InputTokens, &b.OutputTokens, &b.UsageUnverified,
 		&b.Policy, &b.PolicyDigest, &b.PolicyVersion, &b.WorkRoot, &b.RootIdentity, &b.Baseline, &b.BaselineAt,
-		&b.DebugChecks, &b.ReplanGoal, &b.CreatedAt, &b.UpdatedAt); err != nil {
+		&b.DebugChecks, &b.ReplanGoal, &lower, &b.CreatedAt, &b.UpdatedAt); err != nil {
 		return err
 	}
 	if waitGen.Valid {
 		g := int(waitGen.Int64)
 		b.WaitingGeneration = &g
+	}
+	if lower.Valid {
+		v := lower.Int64
+		b.ActiveLowerBoundMs = &v
 	}
 	b.HasSession = hasSession == 1
 	return nil
@@ -595,6 +599,7 @@ func (s *Store) ListWorkerEventsTx(ctx context.Context, tx *sql.Tx, taskID, afte
 }
 
 // SetWorkerWaitTx 设置任务的等待连接：哪一代进程、在等什么（细因）。并同时更新 worker_bindings。
+// 离开待核对时一并清掉独立保存的活动时长下界（迁移 018）：下界只属于当前这一次待核对。
 func (s *Store) SetWorkerWaitTx(ctx context.Context, tx *sql.Tx, taskID int64, generation *int, reason string) error {
 	own, finish, err := s.beginOrReuse(ctx, tx)
 	if err != nil {
@@ -618,7 +623,28 @@ func (s *Store) SetWorkerWaitTx(ctx context.Context, tx *sql.Tx, taskID int64, g
 		SetWaiting: true, WaitingGeneration: generation, WaitReason: reason}); err != nil {
 		return finish(err)
 	}
+	if reason != model.WaitReconcile {
+		if _, err := own.ExecContext(ctx, `UPDATE worker_bindings SET active_lower_bound_ms = NULL
+			  WHERE task_id = ? AND execution_round = ? AND active_lower_bound_ms IS NOT NULL`, taskID, wt.ExecutionRound); err != nil {
+			return finish(err)
+		}
+	}
 	return finish(nil)
+}
+
+// SetWorkerActiveLowerBoundTx 保存或清除当前待核对的活动时长下界（nil 清除，迁移 018）。
+func (s *Store) SetWorkerActiveLowerBoundTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, ms *int64) error {
+	own, finish, err := s.beginOrReuse(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var v any
+	if ms != nil {
+		v = *ms
+	}
+	_, err = own.ExecContext(ctx, `UPDATE worker_bindings SET active_lower_bound_ms = ?, updated_at = ?
+		  WHERE task_id = ? AND execution_round = ?`, v, s.Now(), taskID, round)
+	return finish(err)
 }
 
 func nullIfEmpty(s string) any {

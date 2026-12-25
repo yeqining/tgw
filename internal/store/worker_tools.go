@@ -335,6 +335,25 @@ func (s *Store) WorkerSessionTargets(ctx context.Context, b *model.WorkerBinding
 	return out, rows.Err()
 }
 
+// ListWorkerTaskActionsTx 列出任务所有执行轮次的动作（按轮次与登记顺序）：详情快照的 receipts 用。
+func (s *Store) ListWorkerTaskActionsTx(ctx context.Context, tx *sql.Tx, taskID int64) ([]*model.WorkerAction, error) {
+	rows, err := s.queryer(tx).QueryContext(ctx,
+		`SELECT `+workerActionColumns+` FROM worker_actions WHERE task_id = ? ORDER BY execution_round, rowid`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*model.WorkerAction
+	for rows.Next() {
+		a := &model.WorkerAction{}
+		if err := scanWorkerAction(rows, a); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // ListWorkerActionsTx 列出这一轮里的动作（按登记顺序）。给出 statuses 时只要状态在其中的；不给时全列。
 func (s *Store) ListWorkerActionsTx(ctx context.Context, tx *sql.Tx, taskID int64, round int, statuses ...string) ([]*model.WorkerAction, error) {
 	args := []any{taskID, round}
