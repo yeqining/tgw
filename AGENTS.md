@@ -117,6 +117,17 @@ OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_par
 写文档或清单时引用的测试名、用例标题、文件路径，提交前用 `grep` 对照仓库核对该名字真实存在——
 通配写法（`TestXxx*`）与「某某方向的用例」这类模糊指代不算证据，尤其不要引用一个 `t.Skip` 的测试。
 
+### 验证节奏：先定向自检，最后集中整轮
+
+- 开发期每个模块收尾时**只做轻量自检，不跑整轮**：只跑与改动相关的定向单测/组件测试、新演练场景的单项 `-run`、必要的冒烟；通过就提交检查点、更新 `.local/NOTES.md`，保持工作树干净。
+- 等**所有开发完成后**，再做一次集中验证：整轮 `scripts/check.ps1 -WithDrill`、全量 `npm --prefix web run test:e2e` 及其他昂贵门槛，只跑一次。
+- 集中验证失败时，先单独、串行复跑失败的用例确认原因（区分真实缺陷与偶发失败），定向修复后只重跑受影响部分；不要每次修改都重跑整轮。
+- 秒级单测、组件测试以及新演练场景的首次运行不能推到收尾；可以推迟的只有整轮检查、全量浏览器矩阵这类昂贵门槛。
+- 原因：整轮门禁不适合当迭代工具（T509 实测 5 轮 drill 共 115.7 分钟，定向 + 收尾一轮约 35 分钟）；但把所有验证都推到末尾会让真实宿主与集成问题集中暴露，返工更贵。
+- `scripts/check.ps1` 的快速入口：`-Changed` 只跑相对 HEAD 改动涉及的 Go 包（非测试文件会带上反向依赖）与看板；`-Short` 跳过依赖真实时钟等待与计时的慢用例；`-DrillOnly -Run '<正则>'` 只跑匹配的演练（例如 `-DrillOnly -Run '^TestV4DrillManaged'`）；`-WithDrill` 在所有其他检查之后**单独**跑演练，不与重包抢 CPU（并发时 SC-009 等计时用例会误报），前面的检查未通过会跳过演练。
+- 测试金字塔：新增演练用例尽量短（单条 ≤10 秒）；预扣、决定、核对、计时等逻辑放 `internal/scheduler` 的假宿主/假时钟测试，真实进程只留给协议与宿主接线。依赖真实时钟等待或计时的演练用例登记在 `scripts/check.ps1` 的 `$shortSkip` 名单里（`-Short` 会跳过它们），完整证据仍用不带 `-Short` 的演练。
+- OpenWorker 构建：宿主改动攒齐一次重建；不在任务后段改 runtime 补丁（会连带 runner 重编 30 分钟）；不删 `ow-release` / `ow-check-gate-host` 等缓存 target（重建要 20–30 分钟）；长构建放后台，同时写 Go 代码。
+
 ## 环境
 
 ### 与机器无关的做法
@@ -125,7 +136,7 @@ OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_par
 - v0.4 的 Rust 工具链不在 PATH 上时，`.local/rust-env.sh` / `.local/rust-env.ps1`（随 `.local/env.*` 一起加载，模板在 `.local.example/`）读 `TGW_RUST_TOOLCHAIN`、`TGW_RUST_LINKER_DIR`、`TGW_CARGO_JOBS`。上游 `harness/rust-toolchain.toml` 的 channel 不带三元组，所以工具链名必须写完整的；用 MinGW 链接时 release 构建用 `-j 1`，并行会撞 `dlltool`。
 - `go test ./...` 会钻进 `web/node_modules`（里面有 Go 源码）而失败。始终用显式的包列表，`scripts/check.ps1` 里有一份（新加的包只要在 `cmd`、`internal`、`tools` 之下就会被通配符带到）。
 - 端到端演练与看板的 e2e 用环境变量 `TGW_LISTEN` 让网关监听别的端口，不占用默认的 8787。给测试或工具启动网关时也这样做。
-- 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。Playwright 自带的浏览器没有下载时改用系统里已装的浏览器：`web` 下设 `TGW_E2E_CHANNEL`（`msedge` 或 `chrome`）再 `npm run test:e2e`。
+- 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。Playwright 自带的浏览器没有下载时改用系统里已装的浏览器：`web` 下设 `TGW_E2E_CHANNEL`（`msedge` 或 `chrome`）再 `npm run test:e2e`。只改 Go 时 `scripts/build.ps1 -SkipWeb -Output tgw-e2e.exe` 可以省看板构建且不覆盖根目录的 `tgw.exe`；e2e 失败先用 `scripts/e2e-report.ps1 -List` 看摘要。
 - 在 Git Bash 里通过 heredoc 把内容传给 python 或 shell 时会少一层反斜杠。改动里含反斜杠（正则、换行转义、转义的反引号）时用编辑工具直接写文件，写完用 `gofmt -l` 或 `tsc` 确认。
 - 在 Git Bash 里用 `grep -r` 或 `find` 从仓库根目录扫整个仓库会钻进 `node_modules` 与 `.research-scratch/`，慢到超时。带上 `--include`、限定目录，或者用 `git ls-files` 拿到跟踪的文件再处理。
 - PowerShell 里跑 `go test` 输出中文之前先 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否则乱码。

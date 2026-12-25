@@ -333,6 +333,15 @@ func TestUS1SameUpstreamMultipleMembers(t *testing.T) {
 	}
 	_, key := e.AddKey("k", g)
 
+	// 把 spare 的权重压到很小：选路仍是随机的，但 bad 先失败后改投 good 的排列几乎首次就会出现，
+	// 不会在 bad 连续失败 3 次下架之前一直没轮到 good（原来等权时约 1/8 的概率等不到）。
+	r = e.API(http.MethodPatch, idPath("/api/groups/", g, ""), map[string]any{"members": []map[string]any{
+		{"upstreamId": uv, "upstreamModel": good, "weight": 1000},
+		{"upstreamId": uv, "upstreamModel": bad, "weight": 1000},
+		{"upstreamId": ub, "upstreamModel": modelFake, "weight": 1},
+	}})
+	e.wants(r, http.StatusOK, "调整成员权重")
+
 	// 选路以成员为单位：一次调用先选中 bad（500），改投的成员可以是同一个上游的 good，调用成功。
 	// 这两次尝试都记在同一个上游上——这正是「排除的单位是成员而不是上游」的证据。
 	// bad 这个模型连续失败 3 次就会下架，所以这种排列只在它下架之前出现；选路是随机的，用 until 等它出现。
