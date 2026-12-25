@@ -26,7 +26,8 @@ if ($LASTEXITCODE -ne 0) { throw '任务依赖、覆盖或引用需核对' }
 | T504a | [002 让路状态机](../002-task-scheduler/data-model.md)、[让路判断](../../internal/scheduler/yield.go)、[任务存储](../../internal/store/tasks.go) | 先加阻塞任务重试运行中保持让路的断言，再改标志、重启与释放，核对两份 002 清单。 |
 | T504 至 T505b | [迁移、构建](plan.md)、[事务](data-model.md)、[协议第 1 至 3 节](contracts/execution.md) | store 和 scheduler 负责业务一致性，taskexec 只处理进程及管道。正式包核验两个引擎文件。 |
 | T506 至 T507 | [工具表](plan.md)、[审批规则](contracts/execution.md)、[检查边界](../004-task-acceptance/evidence.md) | 授权失败时工具零执行，检查只在可信副本运行，默认无预授权。 |
-| T508 至 T510 | [恢复与接口](contracts/execution.md)、[工作区](../003-project-workspace/spec.md)、[验收](../004-task-acceptance/spec.md)、[看板](../005-dashboard-usability/spec.md) | 用真实 TGW、正式桥接、回环假上游和独立目录，核验跨重启与跨轮结果。 |
+| T508 至 T509 | [恢复与接口](contracts/execution.md)、[工作区](../003-project-workspace/spec.md)、[验收](../004-task-acceptance/spec.md) | 用真实 TGW、正式桥接、回环假上游和独立目录，核验跨重启与跨轮结果。 |
+| T510 | [协作分工、请求与验收](contracts/t510.md)、[看板](../005-dashboard-usability/spec.md)、[CLI](../002-task-scheduler/contracts/cli.md) | 复核 T509 基线，按第 2 节构建独立发行目录，按 T510 第 7 节汇总真实浏览器、命令行与会话清理证据。 |
 | T511、T512 | [验收矩阵](checklists/requirements.md)、[第三方声明](../../THIRD_PARTY_NOTICES.md) | 先确认发行范围，再记录所有必测原始结果、缺口与回退证据。 |
 
 ## 2. 验证顺序

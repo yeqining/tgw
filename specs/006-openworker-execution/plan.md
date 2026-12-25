@@ -149,3 +149,14 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
 - [002](../002-task-scheduler/spec.md) FR-106、107、128、146 采用固定受管启动、单主组和明确授权范围，提示词改为「授权内自主完成，越界停止，必要时申请决定」。FR-117 的继续不能越过待办。FR-123、144 的自动重来仅适用于可证明安全的情形。FR-139 的输出保留与恢复所需私有状态分开管理。
 - [003](../003-project-workspace/spec.md) FR-209、212 把规范目标变为强制写入边界。FR-230 至 232 为该引擎提供受控资料引用，保留原有项目记忆摘要及临时目录语义，禁止直接开放资料目录。草稿必须保留授权及必交物。
 - [004](../004-task-acceptance/spec.md) 增加逐文件工具回执和调试记录，独立验收仍以原交付快照为准。[005](../005-dashboard-usability/spec.md) 增加结构化进度和待办入口，原八列、深链、原始输出切换和既有 agent 行为保留。
+
+## 7. T510 接入顺序与复用边界
+
+先按 [T510 实施契约](contracts/t510.md)约定样例和字段，再按[任务分工](tasks.md)分别接入。沿用[已核对的看板组件、路由与事件流](../001-token-gateway/research/2026-12-24-reuse.md)，沿用 Go 标准库、现有 SQLite 事务、调度器、受管文件检查和 CLI 客户端。没有新增依赖、服务、引擎补丁或第二套审批队列。
+
+| 先验证的缺口 | 实施边界 |
+| --- | --- |
+| 只过滤当前页会漏掉下一页的待办。详情分次读库可能把旧轮待办与新轮游标拼在一起 | 在 [store](../../internal/store/tasks.go) 按同一条件计数和分页。[详情](../../internal/admin/tasks_views.go)与[执行快照](../../internal/scheduler/managed_decide.go)读取同一版本的业务事实。文件核验放在事务外，提交决定时仍由调度器复核 |
+| 任务状态没变也会产生步骤。连接重建不能补回漏掉的步骤 | 沿用 [worker_events](../../internal/store/worker.go) 和 [tasks.changed](../../web/src/api/stream.ts)，提交后合并通知。客户端按任务补读，保留期清理与待核对证据分开 |
+| 仅校验策略中的预设 ID 无法识别同名检查被换掉。把草稿摘要当作策略摘要会误报冲突 | 普通任务复用 [PrepareSubmit](../../internal/scheduler/submit.go)，草稿复用 [ResolveDraftBatch](../../internal/store/drafts.go)。分别校验用户看到的预览和实际受理的内容。冻结策略仍按契约 10.7 保存 |
+| 规范任务结束后其他修订可能共用私有目录。单看一行任务就删除会破坏续接 | 复用 [保留期](../../internal/store/retention.go)和[调度器的作用域归属](../../internal/scheduler/managed.go)。统一登记、阻止续接、删除、核实与重启恢复，见[数据模型](data-model.md) |
