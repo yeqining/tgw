@@ -85,6 +85,10 @@ func TestV4DrillManagedRework(t *testing.T) {
 	id := w.submitPlan(t, cwd, 0, "写两份报告", execution, reportReview())
 	a := w.waitAcceptance(t, id, "reviewing")
 	old := w.snapshot(t, id)
+	// T510：待验收（1/1）会感受到保护，之后外部重交、返工都不丢交付来源与跨轮事件。
+	if old.Session == nil || old.Session.State != model.SessionStateProtected || old.Session.CanClear {
+		t.Fatalf("首轮待验收会感应受保护：%+v", old.Session)
+	}
 	w.checkReviewMemory(t, id, false)
 	file := filepath.Join(cwd, path)
 	write := func(content string) {
@@ -96,6 +100,12 @@ func TestV4DrillManagedRework(t *testing.T) {
 	write("B")
 	w.acceptanceAction(t, id, a, "redeliver", "external", 200)
 	b := w.waitAcceptance(t, id, "reviewing")
+	if len(b.Artifacts) != 2 || b.Artifacts[0].Source != "external" || b.Round != 2 || b.ExecutionRound != 1 {
+		t.Fatalf("外部重交（1/2）的交付来源或轮次不对：%+v", b)
+	}
+	if bs := w.snapshot(t, id); bs.Round != 1 || bs.Session == nil || bs.Session.State != model.SessionStateProtected {
+		t.Fatalf("外部重交待验收时会感应受保护：%+v", bs)
+	}
 	w.acceptanceAction(t, id, b, "reject", "reject", 200)
 	rejected := w.waitAcceptance(t, id, "rejected")
 	write("drift")
@@ -110,6 +120,9 @@ func TestV4DrillManagedRework(t *testing.T) {
 	if snap.Round != 2 || snap.WaitReason != "approval" || len(snap.Pending) != 1 || snap.PolicyDigest != old.PolicyDigest || snap.Budget.Used != (model.BudgetVec{Model: 1}) || snap.Budget.Attempt != 1 || snap.LastSeq <= old.LastSeq {
 		t.Fatalf("返工审批或新轮预算不符 %+v", snap)
 	}
+	if snap.Session == nil || snap.Session.State != model.SessionStateProtected || snap.Session.CanClear {
+		t.Fatalf("返工审批期间会话应受保护：%+v", snap.Session)
+	}
 	pending := snap.Pending[0]
 	if data, err := os.ReadFile(file); err != nil || string(data) != "B" || pending.Before != hash("B") || pending.After != hash("C") {
 		t.Fatalf("审批前内容或版本不符 %v %+v", err, pending)
@@ -122,6 +135,40 @@ func TestV4DrillManagedRework(t *testing.T) {
 	if c.Round != 3 || c.ExecutionRound != 2 || c.RunID == "" || c.RunID == a.RunID || c.DeliverySource != "engine" || len(c.Artifacts) != 2 || c.Artifacts[0].Before != hash("B") || c.Artifacts[0].After != hash("C") || c.Artifacts[1].Source != "carried" || c.Artifacts[1].FromSource != "external" || c.Artifacts[1].FromAcceptanceRound != 2 || c.Artifacts[1].After != hash("K") {
 		t.Fatalf("返工验收不符 %+v", c)
 	}
+	// T510：2/3 快照的交付来源、跨轮回执、事件序号与基线连续，会话仍受保护。
+	cSnap := w.snapshot(t, id)
+	if cSnap.Round != 2 || cSnap.Session == nil || cSnap.Session.State != model.SessionStateProtected || cSnap.Session.CanClear {
+		t.Fatalf("返工待验收（2/3）快照不对：%+v", cSnap)
+	}
+	if len(cSnap.Artifacts) != 2 || cSnap.Artifacts[0].Source != "engine" || cSnap.Artifacts[0].DeliverySource != "engine" ||
+		cSnap.Artifacts[1].Source != "carried" || cSnap.Artifacts[1].DeliverySource != "external" {
+		t.Fatalf("快照的交付来源不对：%+v", cSnap.Artifacts)
+	}
+	receiptRounds := map[int]bool{}
+	for _, r := range cSnap.Receipts {
+		receiptRounds[r.Round] = true
+	}
+	if !receiptRounds[1] || !receiptRounds[2] {
+		t.Fatalf("跨轮写回执应覆盖两轮：%+v", cSnap.Receipts)
+	}
+	status, raw, evPage := w.eventsPage(t, id, "?after=0&limit=500")
+	if status != 200 || len(evPage.Items) == 0 {
+		t.Fatalf("读取跨轮事件失败：%d %s", status, raw)
+	}
+	checkEventShape(t, raw, evPage.Items)
+	sawBase2 := false
+	for i, it := range evPage.Items {
+		if it.Seq != int64(i+1) {
+			t.Fatalf("跨轮事件序号应连续：第 %d 条是 #%d", i+1, it.Seq)
+		}
+		if it.Round == 2 && it.Kind == model.WorkerEventBaseline && it.RunID == nil {
+			sawBase2 = true
+		}
+	}
+	if !sawBase2 || evPage.Items[len(evPage.Items)-1].Seq != cSnap.LastSeq {
+		t.Fatalf("返工基线或高水位不对：base=%v last=%d snap=%d", sawBase2, evPage.Items[len(evPage.Items)-1].Seq, cSnap.LastSeq)
+	}
+	t.Logf("外部重交（1/2）→ 返工（2/3）：交付来源与跨轮事件 %d 条、回执 %d 条核对通过", len(evPage.Items), len(cSnap.Receipts))
 	w.checkReviewMemory(t, id, false)
 	w.acceptanceAction(t, id, c, "approve", "done", 200)
 	w.acceptanceAction(t, id, c, "approve", "done", 200)
@@ -129,6 +176,9 @@ func TestV4DrillManagedRework(t *testing.T) {
 	w.waitAcceptance(t, id, "passed")
 	facts := w.workerFacts(t, id)
 	final := w.snapshot(t, id)
+	if final.Session == nil || final.Session.State != model.SessionStateRetained || !final.Session.CanClear || final.Session.ExpiresAt == nil {
+		t.Fatalf("验收通过后会话应为可清除的 retained：%+v", final.Session)
+	}
 	if len(facts.runs) != 3 || facts.runs[1].Mode != "continue" || facts.runs[2].Mode != "resume" || facts.runs[2].Generation != 3 || len(facts.actions) != 3 || len(w.up.calls()) != 5 || final.Budget.Used != (model.BudgetVec{Model: 2, Tool: 1}) {
 		t.Fatalf("代次、用量或回执错误 %+v %+v %v", facts.runs, final.Budget, facts.actions)
 	}

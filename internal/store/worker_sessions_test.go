@@ -84,6 +84,9 @@ func TestTaskFilterNeedsAction(t *testing.T) {
 	}
 	approval := mk("等待批准", model.WaitApproval, true)
 	question := mk("等待回答", model.WaitQuestion, true)
+	reconcile := mk("等待核对", model.WaitReconcile, true)
+	safety := mk("等待安全", model.WaitSafety, true)
+	budgetPaused := mk("等待追加预算", model.WaitBudget, true)
 	plainPaused := mk("普通暂停", "", true)
 	budgetQueued := mk("排队中的预算等待", model.WaitBudget, false)
 	_ = mk("无等待", "", false)
@@ -104,36 +107,46 @@ func TestTaskFilterNeedsAction(t *testing.T) {
 		return out
 	}
 	tasks, total := list(TaskFilter{NeedsAction: true})
-	if total != 2 || len(ids(tasks)) != 2 || (ids(tasks)[0] != approval.ID && ids(tasks)[1] != approval.ID) ||
-		(ids(tasks)[0] != question.ID && ids(tasks)[1] != question.ID) {
-		t.Fatalf("needsAction 应只返回待批准与待回答两项：%v total=%d", ids(tasks), total)
+	wantAction := map[int64]bool{approval.ID: true, question.ID: true, reconcile.ID: true, safety.ID: true, budgetPaused.ID: true}
+	if total != 5 || len(ids(tasks)) != 5 {
+		t.Fatalf("needsAction 应只返回五种细因的暂停任务：%v total=%d", ids(tasks), total)
+	}
+	for _, id := range ids(tasks) {
+		if !wantAction[id] {
+			t.Fatalf("needsAction 混入了非待办任务 #%d：%v", id, ids(tasks))
+		}
 	}
 	tasks, total = list(TaskFilter{NeedsAction: true, WaitReasons: []string{model.WaitApproval}})
 	if total != 1 || tasks[0].ID != approval.ID {
 		t.Fatalf("waitReason=approval 应只返回待批准：%v total=%d", ids(tasks), total)
 	}
 	tasks, total = list(TaskFilter{NeedsAction: true, WaitReasons: []string{model.WaitQuestion, model.WaitReconcile}})
-	if total != 1 || tasks[0].ID != question.ID {
+	if total != 2 || len(tasks) != 2 {
 		t.Fatalf("多个 waitReason 取并集：%v total=%d", ids(tasks), total)
+	}
+	tasks, total = list(TaskFilter{NeedsAction: true, WaitReasons: []string{model.WaitReconcile, model.WaitSafety, model.WaitBudget}})
+	if total != 3 || len(tasks) != 3 {
+		t.Fatalf("待核对三因并集不对：%v total=%d", ids(tasks), total)
 	}
 	// 与状态、分页取交集：总数是筛选后的数，页内正确。
 	tasks, total = list(TaskFilter{NeedsAction: true, States: []model.TaskState{model.TaskPaused}, Page: 2, PageSize: 1})
-	if total != 2 || len(tasks) != 1 {
+	if total != 5 || len(tasks) != 1 {
 		t.Fatalf("筛选后分页不对：%v total=%d", ids(tasks), total)
 	}
-	if _, total = list(TaskFilter{WaitReasons: []string{model.WaitBudget}}); total != 0 {
-		t.Fatalf("排队的任务不计入待办：%d", total)
+	if tasks, total = list(TaskFilter{WaitReasons: []string{model.WaitBudget}}); total != 1 || tasks[0].ID != budgetPaused.ID {
+		t.Fatalf("waitReason=budget 应只返回暂停的预算待办（排队中的不算）：%v total=%d", ids(tasks), total)
 	}
-	// 普通暂停、无等待的都不算；needsAction=false 不限制。
-	if tasks, total = list(TaskFilter{NeedsAction: false}); total != 5 || len(tasks) != 5 {
+	// 普通暂停、无等待的都不算；needsAction=false 不限制全部 8 条。
+	if tasks, total = list(TaskFilter{NeedsAction: false}); total != 8 || len(tasks) != 8 {
 		t.Fatalf("needsAction=false 不筛选：%d %d", len(tasks), total)
 	}
-	if p := plainPaused.ID; p == 0 || budgetQueued.ID == 0 {
+	if plainPaused.ID == 0 || budgetQueued.ID == 0 {
 		t.Fatal("夹具异常")
 	}
 	// WorkerActionState / States 与筛选一致。
-	states, err := s.WorkerActionStates(ctx, []int64{approval.ID, question.ID, plainPaused.ID, budgetQueued.ID})
-	if err != nil || len(states) != 2 || states[approval.ID] != model.WaitApproval || states[question.ID] != model.WaitQuestion {
+	states, err := s.WorkerActionStates(ctx, []int64{approval.ID, question.ID, reconcile.ID, safety.ID, budgetPaused.ID, plainPaused.ID, budgetQueued.ID})
+	if err != nil || len(states) != 5 || states[approval.ID] != model.WaitApproval || states[question.ID] != model.WaitQuestion ||
+		states[reconcile.ID] != model.WaitReconcile || states[safety.ID] != model.WaitSafety || states[budgetPaused.ID] != model.WaitBudget {
 		t.Fatalf("批量待办细因不对：%v %v", states, err)
 	}
 	if reason, err := s.WorkerActionState(ctx, plainPaused.ID); err != nil || reason != "" {

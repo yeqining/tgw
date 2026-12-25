@@ -230,3 +230,71 @@ func TestExecutionSessionClearEndpoint(t *testing.T) {
 		t.Errorf("会话目录应被删除：%v", err)
 	}
 }
+
+// TestTaskListNeedsActionOnSecondPage：待办位于未筛选列表第 2 页时，needsAction 与 waitReason 在数据库
+// 计数、排序与分页之前过滤，总数与首屏都是待办本身。
+func TestTaskListNeedsActionOnSecondPage(t *testing.T) {
+	a, st, _, _, agentID := newT510API(t)
+	ctx := context.Background()
+	wd := t.TempDir()
+	for i := 1; i <= 55; i++ {
+		if _, err := st.CreateTask(ctx, &store.TaskInput{
+			Cwd: wd, UserPrompt: fmt.Sprintf("较早任务 %d", i), FullPrompt: "full", NoSpec: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pending := t510SubmitManaged(t, a, agentID)
+	if _, err := st.TransitionTx(ctx, nil, pending.ID, model.TaskPaused, "手动暂停", model.SourceUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetWorkerWaitTx(ctx, nil, pending.ID, nil, model.WaitApproval); err != nil {
+		t.Fatal(err)
+	}
+	list := func(query string) (int, []map[string]any, float64) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		a.listTasks(rec, httptest.NewRequest(http.MethodGet, "/api/tasks?"+query, nil))
+		var out struct {
+			Items []map[string]any `json:"items"`
+			Total float64          `json:"total"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("列表不是 JSON：%s", rec.Body.String())
+		}
+		return rec.Code, out.Items, out.Total
+	}
+	code, first, total := list("page=1&pageSize=50")
+	if code != 200 || total != 56 || len(first) != 50 {
+		t.Fatalf("未筛选第一页应 50 条、总数 56：%d total=%v len=%d", code, total, len(first))
+	}
+	for _, it := range first {
+		if int64(it["id"].(float64)) == pending.ID {
+			t.Fatalf("夹具不对：待办任务不应在未筛选第一页")
+		}
+	}
+	_, second, _ := list("page=2&pageSize=50")
+	if len(second) != 6 {
+		t.Fatalf("未筛选第二页应 6 条：%d", len(second))
+	}
+	onSecond := false
+	for _, it := range second {
+		if int64(it["id"].(float64)) == pending.ID {
+			onSecond = true
+		}
+	}
+	if !onSecond {
+		t.Fatalf("待办任务应位于未筛选列表第 2 页：第 2 页 %v", second)
+	}
+	code, items, total := list("needsAction=true&page=1&pageSize=50")
+	if code != 200 || total != 1 || len(items) != 1 || int64(items[0]["id"].(float64)) != pending.ID ||
+		items[0]["needsAction"] != true || items[0]["waitReason"] != "approval" {
+		t.Fatalf("筛选后总数与首屏应只有待办：%d total=%v items=%v", code, total, items)
+	}
+	if code, items, total = list("waitReason=approval"); code != 200 || total != 1 || len(items) != 1 || int64(items[0]["id"].(float64)) != pending.ID {
+		t.Fatalf("waitReason=approval 应只返回该待办：%d total=%v items=%v", code, total, items)
+	}
+	if code, items, total = list("waitReason=question"); code != 200 || total != 0 || len(items) != 0 {
+		t.Fatalf("waitReason=question 应为空：%d total=%v items=%v", code, total, items)
+	}
+}
