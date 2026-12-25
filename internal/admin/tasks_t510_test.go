@@ -19,6 +19,7 @@ import (
 	"tgw/internal/scheduler"
 	"tgw/internal/store"
 	"tgw/internal/taskexec"
+	"tgw/internal/workspace"
 )
 
 func newT510API(t *testing.T) (*API, *store.Store, *model.Fake, string, int64) {
@@ -296,5 +297,95 @@ func TestTaskListNeedsActionOnSecondPage(t *testing.T) {
 	}
 	if code, items, total = list("waitReason=question"); code != 200 || total != 0 || len(items) != 0 {
 		t.Fatalf("waitReason=question 应为空：%d total=%v items=%v", code, total, items)
+	}
+}
+
+// TestP1ManagedAttachmentsAndKnowledgeRejected：P1 阶段受管任务带附件提交或预览、显式请求知识库都返回 422，
+// 不拼附件路径、不落任务；旧 agent 的附件提交仍按原流程受理并挂到任务上（T510 契约第 1 节）。
+func TestP1ManagedAttachmentsAndKnowledgeRejected(t *testing.T) {
+	a, st, _, dir, managedID := newT510API(t)
+	ctx := context.Background()
+	layout := &workspace.Layout{TgwDir: dir, TmpDir: filepath.Join(dir, ".tmp"), DBDir: dir, LogsDir: dir}
+	a.Layout = layout
+	rel, size, err := workspace.SaveAttachment(layout, "", "a.txt", strings.NewReader("hello"))
+	if err != nil {
+		t.Fatalf("写附件失败：%v", err)
+	}
+	att, err := st.AddAttachment(ctx, store.AttachmentInput{FileName: "a.txt", RelPath: rel, MimeType: "text/plain", SizeBytes: size})
+	if err != nil {
+		t.Fatalf("登记附件失败：%v", err)
+	}
+	grp, err := st.CreateGroup(ctx, store.GroupInput{ModelName: "ow-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.EnableAgent(ctx, managedID, store.EnableAgentInput{
+		AckUnattended: true, MainGroupID: grp.ID, BaseURL: "http://127.0.0.1:8787",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := st.CreateAgent(ctx, store.AgentInput{Kind: model.KindClaudeCode, Name: "cc", ExePath: "claude.exe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.EnableAgent(ctx, old.ID, store.EnableAgentInput{
+		AckUnattended: true, MainGroupID: grp.ID, BaseURL: "http://127.0.0.1:8787",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	post := func(h func(http.ResponseWriter, *http.Request), path, body string) (int, map[string]any) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s 的响应不是 JSON：%s", path, rec.Body.String())
+		}
+		return rec.Code, out
+	}
+	errCode := func(out map[string]any) string {
+		e, _ := out["error"].(map[string]any)
+		code, _ := e["code"].(string)
+		return code
+	}
+	wd := t.TempDir()
+	base := fmt.Sprintf(`{"cwd":%q,"prompt":"读附件","noSpec":true`, wd)
+	withAtt := base + fmt.Sprintf(`,"agentId":%d,"attachmentIds":[%d]}`, managedID, att.ID)
+	code, out := post(a.previewTask, "/api/tasks/preview", withAtt)
+	if code != http.StatusUnprocessableEntity || errCode(out) != "capability_not_available" {
+		t.Errorf("受管预览带附件应是 422 capability_not_available：%d %v", code, out)
+	}
+	code, out = post(a.createTask, "/api/tasks", withAtt)
+	if code != http.StatusUnprocessableEntity || errCode(out) != "capability_not_available" {
+		t.Errorf("受管提交带附件应是 422 capability_not_available：%d %v", code, out)
+	}
+	if tasks, _, err := st.ListTasks(ctx, store.TaskFilter{}); err != nil || len(tasks) != 0 {
+		t.Errorf("受管带附件不应落任务：%d 条（%v）", len(tasks), err)
+	}
+	code, out = post(a.previewTask, "/api/tasks/preview", base+fmt.Sprintf(`,"agentId":%d,"execution":{"allowKnowledge":true}}`, managedID))
+	if code != http.StatusUnprocessableEntity || errCode(out) != "execution_invalid" {
+		t.Errorf("显式请求知识库应是 422 execution_invalid：%d %v", code, out)
+	}
+
+	// 旧 agent 的附件流程不变。
+	oldBody := base + fmt.Sprintf(`,"agentId":%d,"attachmentIds":[%d]}`, old.ID, att.ID)
+	if code, out = post(a.previewTask, "/api/tasks/preview", oldBody); code != http.StatusOK {
+		t.Fatalf("旧 agent 预览带附件应仍为 200：%d %v", code, out)
+	}
+	code, out = post(a.createTask, "/api/tasks", oldBody)
+	if code != http.StatusAccepted {
+		t.Fatalf("旧 agent 提交带附件应受理（202）：%d %v", code, out)
+	}
+	id := int64(out["id"].(float64))
+	task, err := st.GetTask(ctx, id)
+	if err != nil {
+		t.Fatalf("读任务失败：%v", err)
+	}
+	if !strings.Contains(task.UserPrompt, "任务附件（位于 .tmp 缓存目录，只读参考）") || !strings.Contains(task.UserPrompt, "a.txt") {
+		t.Errorf("旧 agent 的提示词应带附件说明：%q", task.UserPrompt)
+	}
+	list, err := st.ListAttachments(ctx, store.AttachmentFilter{TaskID: &id})
+	if err != nil || len(list) != 1 || list[0].ID != att.ID {
+		t.Errorf("附件应挂到旧 agent 任务上：%v（%v）", list, err)
 	}
 }
