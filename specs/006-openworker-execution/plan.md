@@ -55,13 +55,13 @@ Phase 1 实测（[记录](research/2026-12-18-engine-probe.md)）确认：注册
     "tgw-openworker.exe": "<64 位小写十六进制的 SHA-256>",
     "openworker-harness.exe": "<64 位小写十六进制的 SHA-256>"
   },
-  "capabilities": ["application_callbacks", "application_tools"]
+  "capabilities": ["application_callbacks", "application_tools", "context_tools"]
 }
 ```
 
 - `protocol` 是受管进程协议的版本，必须等于 TGW 实现的版本（1），否则按 `incompatible` 处理。
 - `files` 列出包里每个可执行文件的大小写规范化的 SHA-256。少一个文件、摘要对不上、清单读不了或字段不合法，都按 `missing` 处理，不启动任何程序。
-- `capabilities` 是宿主在 `ready` 帧里报告的能力，清单与 `--self-test` 的输出必须一致。上例为 T510 的 P1 能力。T511 完整包另加 `context_tools`，每个任务实际注册的工具仍由本轮授权决定。
+- `capabilities` 是宿主在 `ready` 帧里报告的能力，清单与 `--self-test` 的输出必须一致。上例为 T511 完整包的能力（含 `context_tools`）；P1 包只有 `application_callbacks` 与 `application_tools`。每个任务实际注册的工具仍由本轮授权决定（固定四种组合之一）。
 - 清单本身的可信度来自**它与 `tgw.exe` 在同一个发行包里**：TGW 不联网校验，也不接受包外路径。清单的格式与字段由 T505a 的构建脚本生成并随包验证。
 
 **实测确认的构建事实**（2026-12-18，详见[记录](research/2026-12-18-engine-probe.md)第 2 到 4 节）：

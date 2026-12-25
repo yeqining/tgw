@@ -45,7 +45,7 @@ T510 完成记录已在 `0f9148e` 回填。后续沿用 [T510 接口](contracts/
 
 ## Phase 4 · US5 与发行验证
 
-- [ ] T511 依赖 T510。按 [T511 资料契约](contracts/t511.md)接入项目任务与草稿的逐项只读附件、项目和全局检索。实现预览冻结、授权收紧、工具注册、预扣、跨轮来源、降级和清理保护。按第 5 节定向验证同名隔离、外发范围、失效、重启和 P1 兼容，回填开发证据。
+- [x] T511 依赖 T510。按 [T511 资料契约](contracts/t511.md)接入项目任务与草稿的逐项只读附件、项目和全局检索。实现预览冻结、授权收紧、工具注册、预扣、跨轮来源、降级和清理保护。按第 5 节定向验证同名隔离、外发范围、失效、重启和 P1 兼容，回填开发证据。
 - [ ] T512 依赖 T510，完整范围另依赖 T511。按 [T512 发行契约](contracts/t512.md)核对版本、执行环境、物料与许可，构建本地 Windows amd64 发行包。集中完成全套回归、干净机交付、迁移、停用与旧版恢复，按[取证表](checklists/release.md)逐项记录 SC-501 至 SC-511 的结果和适用范围。
 
 **交接顺序**　默认按完整范围先做 T511，再验 T512。批量派发时明确设置 T512 依赖 T511。可先独立准备旧版样本、干净机和打包工装，不提前签核候选。
@@ -60,6 +60,28 @@ T510 完成记录已在 `0f9148e` 回填。后续沿用 [T510 接口](contracts/
 首版必须通过 SC-501 至 SC-509，含 SC-505 的独立分项 SC-511。只交 P1 时明确关闭 P2 入口并保留 SC-510 未通过。之后增加 P2 需要重跑 T512。打包验证不包含对外发布。
 
 ## 完成记录
+
+### T511 · 受管任务的文本附件与知识库（2026-12-25，完成）
+
+对应 FR-503、FR-513 至 FR-516、FR-518、FR-519 及 SC-510 的开发验证；完整候选包的 SC-510 与发布矩阵留到 T512 独立核对（发布勾选不变）。本轮提交（从旧到新）：`bd89846` 迁移 019 与资料模型、`05e9536` 资料工具参数与附件安全读取、`eb81a60` 存储细节与用例、`13b6505` 调度器资料工具接入、`3583929` 看板后端与检索实现、`1e45ad7` 宿主四种固定组合与 context_tools 能力、`2421e23` 看板前端与组件用例、`043d1f1` 修复宿主协议循环 start.tools 校验并重建宿主 + 三个真实宿主演练、`b96ffcb` 浏览器 e2e、`4f52acf` 旧 agent 与受管混批草稿用例；本记录随文档回填提交。
+
+环境：2026-12-25，Windows Server 2022 Standard build 20348 amd64，Go 1.26.11 windows/amd64，Node v24.18.0、npm 11.16.0，Playwright 1.65.2 加系统 Edge（`TGW_E2E_CHANNEL=msedge`）。宿主按 `scripts/openworker-build.ps1 -Background -SkipCheck` 重建（1345 秒）：上游提交 `5cc16c23c8dd9f196f26d341b825fac956fc9e7a`，补丁 `0001-tgw-single-attempt`、`0002-tgw-request-gate`、`0003-tgw-tool-start-id`，正式特性两项；`tgw-openworker.exe` 33,411,584 字节 SHA-256 `455efee46c17810b9b3c9bde0bd2d2a911b9545c920024b553dbd9653c5f2af8`；runner 未变，`openworker-harness.exe` `5a104f3854026049f2147bc32be900407e05e2d05f5724622996251b0fd36bb5`；`openworker-manifest.json` capabilities 为 `application_callbacks`、`application_tools`、`context_tools`，`--version` 与 `--self-test` 输出一致且自检 `ok`。独立候选 `D:\tmp\tgw-t511-e2e\tgw.exe`（31,403,008 字节，未改版本号，仍是 0.3.0，T512 统一切到 0.4.0）与上述三个发行文件同目录，未覆盖根目录 `tgw.exe`、未动 8787。
+
+- 集中检查首轮 `scripts/check.ps1 -WithDrill`（日志 `.local/check-t511-final.log`，604.2 秒）：gofmt、go vet 通过；Go 各包通过，例外是 `internal/ragvec` 的 `TestVectorFileConcurrentSearchDuringWrite` 在临时目录清理时因 Windows 文件占用失败一次（与本次改动无关）；`go test ./internal/ragvec -run '^TestVectorFileConcurrentSearchDuringWrite$' -count=5 -v` 串行 5/5 通过（1.423 秒），`go test ./internal/ragvec -count=1` 通过（1.47 秒）；看板 lint 与 Prettier 通过，30 个文件 203 项通过（116.4 秒）；因前面有失败，该轮跳过了演练。
+- 重跑 `scripts/check.ps1 -DrillOnly`（日志 `.local/check-t511-drill-only.log`，627.1 秒）：62 项演练全部通过，计时敏感 8 项独占串行 274 秒，4 路并行退出码 0（324、304、302、324 秒），无失败；其中新增三个 T511 演练单独运行为 `TestV4DrillManagedT511ContextDelivery` 8.30 秒、`TestV4DrillManagedT511SemanticSearch` 10.51 秒、`TestV4DrillManagedT511RestrictDuringRun` 10.25 秒。
+- 看板组件：`web/src/components/__tests__/context.test.tsx` 5 项通过（普通任务选择/预览/提交与上传与授权分开、P1 隐藏、旧草稿待核对与显式保存、详情回执/复核/收紧请求、草稿调度预览）；相关既有 `taskSubmitManaged`、`taskSubmitDrawer`、`execution`、`systemConfig`、`projectManagedDispatch` 共 33 项通过。
+- 全量浏览器 e2e：`cd web && TGW_E2E_CHANNEL=msedge TGW_BIN='D:/tmp/tgw-t511-e2e/tgw.exe' npx playwright test` 9 passed（2.8 分钟，日志 `/d/tmp/gw-go-temp/e2e-t511-full.log`），新增 `t511-context.spec.ts` 18.8 秒：真实主机 + 脚本假上游 + 完整发行包，看板选择附件与知识库、预览摘要、提交、按轮回执、390/1440 键盘 Tab/方向键切换资料页签、无横向溢出、点击来源按当前权限复核、刷新后回执仍在，页面/截图/上游请求里未选附件与乙项目标记 0 次、合成凭据 0 次。
+- 静态核对：`python -B specs/006-openworker-execution/checklists/verify.py` 退出 0；探针自测 7 项通过；`git diff --check` 退出 0。
+
+**服务端、迁移与摘要**　迁移 `019_worker_context.sql` 建 `task_drafts.attachment_ids`、`worker_bindings.context_policy/context_digest`、`worker_context_attachments` 与 `worker_actions.context_receipt`。`TestMigration019WorkerContext` 核对 003/018/空库升级两次、旧策略摘要不变、重开不重跑；`TestWorkerContextPolicyRestrictAndRevoke`、`TestWorkerContextClaimConflictAndRollback`、`TestWorkerContextProtectionDeleteAndNoReuse`、`TestWorkerReworkInheritsOnlyValidContext` 覆盖摘要/收紧闭环、同 ID 争用与回滚、保护与删除后不复用、返工只继承仍有效授权。`TestTaskPreviewContextServicesAndDigestFlow` 覆盖预览只给脱敏 `{origin,model}` 与提示、缺摘要 422 `policy_digest_required`、预览后服务配置变化 409 `policy_digest_mismatch`、失败提交不落任务、回送摘要后任务/附件归属/绑定/逐项授权一起落库；`TestDraftAttachmentSelectionAndLegacyDraft` 覆盖显式选择、省略保留、`[]` 清空、`null` 回到未选择、非法与跨项目 422、旧草稿有绑定附件却未显式选择拒绝、同一附件分给两任务整批 409 且任务 0 授权 0；`TestMixedOldAndManagedDraftAttachments` 覆盖旧 agent 与受管草稿混批（旧 agent 仍按原绑定与路径注入，受管只授权显式选择、提示词不含路径、旧任务无受管绑定）；`TestAttachmentAvailabilityProtectionAndCacheClean` 覆盖附件列表可用性与原因、被占用附件 `DELETE` 409 `attachment_in_use`、缓存清理保留受保护文件并报告 `skippedAttachments`。
+
+**工具与调度**　`internal/workertools/context_test.go`：`TestParseContextArgsStrict`、`TestReadContextAttachmentSlicesAndErrors`、`TestReadContextAttachmentVersionIdentityAndSensitive`、`TestReadContextAttachmentShrinksEscapedContent`、`TestPackContextSearchCapsAndKeepsSources`、`TestReadContextAttachmentRejectsReplacementTraversalAndLinks` 覆盖封闭参数、重复键、分段边界与转义、跨段敏感检查、版本/身份/替换/穿越/链接拒绝。`internal/scheduler/context_test.go`：`TestManagedContextToolSetsFollowAuthorization`（四种固定工具组合随授权变化）、`TestManagedContextAttachmentReadAndDeny`、`TestManagedContextSearchRecordsSourcesAndSemanticFailure`、`TestManagedContextSearchFailureResolvedByLaterSuccess`、`TestManagedContextReplayDoesNotRefetchOrRecharge`、`TestManagedContextReplaySourceChangedStopsForReconcile`、`TestManagedContextRestrictDuringSearchRevokesResult`、`TestManagedContextLaunchWithoutCapabilityStops`、`TestManagedContextSubmitRequiresDigestAndRejectsForeign`、`TestManagedContextToolBudgetDeniedSendsNothing` 覆盖预扣 `(0,1,0)`、重放不重扣、来源变化停核对、收紧撤销在途结果、缺 `context_tools` 停止、提交摘要与跨项目/未知编号 422、预算拒绝不外发。`internal/admin/context_search_test.go`：`TestContextSearchUnconfiguredAndShortQuery`、`TestContextSearchHybridRerankAndDegrade`、`TestContextSearchNoHitsKeepsEmpty`、`TestContextSearchFailuresAndSensitive` 覆盖无向量、关键词+混合+重排、重排失败降级、服务切换、无命中保模式、失败与敏感查询，核对假嵌入/重排服务实际收到的查询与候选只含授权范围。
+
+**真实宿主**　三个演练使用真实宿主与回环假上游（标记式步骤门控）。`TestV4DrillManagedT511ContextDelivery`：系统指令与用户输入不含资料正文，模型先收到所选附件片段与甲、全局各 1 份检索结果才写出报告；独立读报告引用三处来源，未选附件与乙项目标记 0 次；详情快照 `context`（附件 1 项、知识库开启）与 2 条 `contextReceipts`（附件 confirmed `available`、检索 `keyword` + `degraded:true` + `reason:unconfigured`）逐项相符，所选附件归到任务、未选保持未分配。`TestV4DrillManagedT511SemanticSearch`：假嵌入/重排服务实际收到的输入只含授权查询与甲/全局候选，乙与未选附件标记 0 次；三种情形分别为 `hybrid+rerank`、重排失败降级 `hybrid` + `rerank_failed`、运行中服务配置变化降级 `keyword` + `config_changed`，6 次请求无门控违规、系统指令无标记。`TestV4DrillManagedT511RestrictDuringRun`：在途清理缓存跳过 1 个受保护附件；收紧到无附件并显式 `allowKnowledge:false` 后旧进程停止进入待核对，来源全部 `revoked`，清理不再跳过（0）；重启 TGW 后版本/事件/回执不变，`keep` 返回 422，`replan` 202 后新一代工具集只剩六个 project 别名且无旧资料标记。
+
+**看板与兼容**　组件与 e2e 核对 390/1440 下键盘操作、刷新不丢回执、来源点击按当前权限复核并解释失效原因（不回显正文）、硬拒绝与未消解失败分开显示、收紧弹窗提醒无法撤回先前外发并回送 `attachmentIds` 与显式 `allowKnowledge:false`、缓存清理提示保留的受保护附件；上传与授权分开、P1 不提供资料选择、旧草稿有绑定附件时显示待核对并保存显式选择。`TestP1ManagedAttachmentsAndKnowledgeRejected` 与全量 e2e（含 `managed.spec.ts` 与旧 agent 的 `tasks.spec.ts`/`projects.spec.ts`）确认 P1 拒绝与旧 agent 附件流程不变。
+
+剩余限制：真实付费模型/上游用例（`v2_real_test.go`）按设计跳过，不作通过依据；本记录只覆盖 T511 开发断言，SC-510 的完整候选包、干净机与发布矩阵证据留到 T512 独立核对。
 
 ### v0.4 可选桌面入口（2026-12-25，开发验证）
 
