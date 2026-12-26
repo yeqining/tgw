@@ -66,6 +66,8 @@ type Manager struct {
 	gen      uint64 // 每次启动与每次停止各加一；启动流程据此发现「启动过程中被停止」
 	logs     *logTail
 	tickets  map[string]ticket // 已签发、还没用的工作台连接票据（ws.go）
+	// internalToken 是本次启动给侧车的内部令牌（TGW_WORKBENCH_INTERNAL_TOKEN）；内部服务只认它。
+	internalToken string
 }
 
 func New(opt Options) *Manager {
@@ -179,7 +181,7 @@ func (m *Manager) stoppedIn(gen uint64) bool {
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	proc := m.proc
-	m.proc, m.state, m.err, m.gen = nil, StateStopped, nil, m.gen+1
+	m.proc, m.state, m.err, m.gen, m.internalToken = nil, StateStopped, nil, m.gen+1, ""
 	m.mu.Unlock()
 	if proc != nil {
 		proc.Terminate()
@@ -191,7 +193,7 @@ func (m *Manager) Stop() {
 func (m *Manager) fail(proc taskexec.PipeProcess, err error) error {
 	m.mu.Lock()
 	if m.proc == proc {
-		m.proc = nil
+		m.proc, m.internalToken = nil, ""
 		m.state, m.err = StateError, err
 	}
 	m.mu.Unlock()
@@ -206,7 +208,7 @@ func (m *Manager) watch(proc taskexec.PipeProcess) {
 		m.mu.Unlock()
 		return
 	}
-	m.proc = nil
+	m.proc, m.internalToken = nil, ""
 	m.state = StateError
 	m.err = coded(CodeSidecarExited, "工作台进程已退出（退出码 %d）", code)
 	st := Status{State: m.state, Code: CodeSidecarExited, Message: m.err.Error()}

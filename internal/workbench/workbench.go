@@ -31,6 +31,17 @@ const (
 	CodeDisabled         = "workbench_disabled"
 	CodeUpstream         = "upstream_unavailable"
 	CodeBypassForbidden  = "bypass_forbidden"
+	// 内部服务与连接入口用的错误码。
+	CodeInvalidRequest   = "invalid_request"
+	CodeUnauthorized     = "unauthorized"
+	CodeForbidden        = "forbidden"
+	CodeMethodNotAllowed = "method_not_allowed"
+	CodeNotFound         = "not_found"
+	CodeNotWired         = "not_wired"
+	CodeInternal         = "internal_error"
+	CodeCrossOrigin      = "cross_origin"
+	CodeTicketInvalid    = "ws_ticket_invalid"
+	CodeUpgradeRequired  = "websocket_required"
 )
 
 // 同源入口的路径前缀：界面在 /workbench/，接口代理在 /workbench/api/，连接代理在 /workbench/ws/。

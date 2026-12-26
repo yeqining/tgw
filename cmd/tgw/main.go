@@ -189,6 +189,8 @@ func run() int {
 	mux.Handle("/v1/", gw)
 	mux.Handle("/api/", api.Handler())
 	mux.Handle("/workbench/", api.WorkbenchHandler())
+	// 侧车回调 TGW 的无状态服务（排序与让路建议、网关调用记录等证据）：只认本机回环上带本次启动令牌的请求。
+	mux.Handle("/internal/workbench/", wb.InternalHandler(workbench.Service{Calls: st.CallsForRun}))
 	if *desktop {
 		mux.Handle("/", web.DesktopHandler())
 	} else {

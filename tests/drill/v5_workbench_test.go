@@ -93,4 +93,19 @@ func TestV5DrillWorkbenchEntryDisabled(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "workbench")); !os.IsNotExist(err) {
 		t.Errorf("未启用时不应创建工作台状态目录（err=%v）", err)
 	}
+
+	// 侧车回调 TGW 的内部服务（T706）在真实进程里挂上了，但工作台没有运行：没有有效令牌，一律 401，读不到任何东西。
+	for _, c := range []struct{ method, path, body, token string }{
+		{http.MethodPost, "/internal/workbench/evaluate", `{"version":1,"tasks":[]}`, "guess"},
+		{http.MethodPost, "/internal/workbench/evaluate", `{"version":1,"tasks":[]}`, ""},
+		{http.MethodPost, "/internal/workbench/evidence", `{"kind":"calls","action":"a1","execution":"ow-1/1"}`, "guess"},
+	} {
+		headers := map[string]string{}
+		if c.token != "" {
+			headers["X-TGW-Workbench-Token"] = c.token
+		}
+		if r := page(c.method, c.path, c.body, headers); r.status != http.StatusUnauthorized || workbenchErrorCode(t, r.body) != "unauthorized" {
+			t.Errorf("工作台没有运行时 %s 应 401 unauthorized，实际 %d：%s", c.path, r.status, r.body)
+		}
+	}
 }

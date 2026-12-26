@@ -108,7 +108,7 @@ func validWSTarget(target string) bool {
 func (m *Manager) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
-		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "工作台连接只接受 GET")
+		writeJSONError(w, http.StatusMethodNotAllowed, CodeMethodNotAllowed, "工作台连接只接受 GET")
 		return
 	}
 	base, token, reason := m.endpoint()
@@ -123,17 +123,17 @@ func (m *Manager) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	origin := r.Header.Get("Origin")
 	if r.Header.Get("Sec-Fetch-Site") == "cross-site" || (origin != "" && origin != "http://"+r.Host && origin != "https://"+r.Host) {
-		writeJSONError(w, http.StatusForbidden, "cross_origin", "连接来源与看板不同源")
+		writeJSONError(w, http.StatusForbidden, CodeCrossOrigin, "连接来源与看板不同源")
 		return
 	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !headerLists(r.Header.Get("Connection"), "upgrade") ||
 		r.Header.Get("Sec-WebSocket-Key") == "" || r.Header.Get("Sec-WebSocket-Version") != "13" {
-		writeJSONError(w, http.StatusUpgradeRequired, "websocket_required", "需要 WebSocket 升级请求")
+		writeJSONError(w, http.StatusUpgradeRequired, CodeUpgradeRequired, "需要 WebSocket 升级请求")
 		return
 	}
 	id := wsTicket(r.Header.Values("Sec-WebSocket-Protocol"))
 	if id == "" || !m.consumeTicket(id, target) {
-		writeJSONError(w, http.StatusForbidden, "ws_ticket_invalid", "连接票据无效或已使用，请重新取票")
+		writeJSONError(w, http.StatusForbidden, CodeTicketInvalid, "连接票据无效或已使用，请重新取票")
 		return
 	}
 	hj, ok := w.(http.Hijacker)

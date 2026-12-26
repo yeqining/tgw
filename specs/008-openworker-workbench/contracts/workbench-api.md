@@ -62,8 +62,42 @@
 
 仅回环、每次启动的 `X-TGW-Workbench-Token`、禁止浏览器代理访问。`POST /internal/workbench/evaluate` 接收脱敏候选快照与版本，返回同版本排序或让路建议。`POST /internal/workbench/evidence` 按当前授权和动作号请求调用结果、项目资料或冻结检查证据，仅返回对应类型的脱敏结果。检查结果不明时由工作台停在待核对，禁止自动重跑。项目归档按当前项目和交付版本去重。上述请求均不传输完整任务快照用于存储。服务失联时保留侧车原状态，不据网关日志重建任务。
 
+**调用方式**　两个路径都只接受本机回环地址发来的 `POST`（按连接的对端地址判断，不看转发头），`Content-Type: application/json`，正文不超过 1 MiB，并带本次启动的令牌。带 `Origin` 或 `Sec-Fetch-*` 的请求（浏览器才会带）一律拒绝。不挂看板守卫，也不经 `/workbench/api/` 代理；令牌只注入侧车进程的环境，工作台没有运行时没有有效令牌。错误体沿用 `{error:{code,message}}`：`unauthorized`（401：没有令牌或令牌不对，包括工作台没有运行）、`forbidden`（403：不是回环地址，或像浏览器发出的请求）、`invalid_request`（400：正文不是合法的 JSON、超过上限或字段不合法）、`not_found`（404：执行标识不是本工作台的）、`not_wired`（501：这类证据还没有接通）。服务只做计算与读取：不写库、不排队、不回调、不保存请求里的任务快照；日志只记操作名、类型与耗时。请求里的 `version` 原样带回，侧车拿到应答后自己核对版本，过期就丢弃。
+
+**evaluate**　请求：
+
+```json
+{"version": 12, "now": 1735000000000,
+ "limits": {"global": 3, "paused": false, "workdirExclusive": true, "lowMaxWaitMs": 3600000,
+            "executors": {"openworker": 3}, "projects": {"<项目号>": 1}},
+ "tasks": [{"id": "ow-…", "state": "queued", "priority": "high", "queuedAt": 1734999999000, "waitMs": 3600001, "since": 1734999999000,
+            "executor": "openworker", "project": "<项目号>", "cwd": "<目录>", "quotaBlocked": false}]}
+```
+
+- `tasks` 是全部未收尾的任务，只有编号与调度字段（没有指令、正文或文件）。`state` 取 `queued`、`running`、`waiting_quota`、`yielded`、`paused`、`waiting_dep`、`waiting_pending`、`waiting_review`；`since` 是进入当前状态的时刻；`queuedAt` 是进入排队的时刻（同级先到先执行的依据）；`waitMs` 是连续排队的时长，不含让路（低档提升的依据）。
+- `limits`：`global` 全局并发上限（缺省 3），`executors` 各执行器的上限（没列的只受全局上限约束），`projects` 各项目的上限（没列的不受限），`workdirExclusive` 同一目录是否互斥，`paused` 全局暂停，`lowMaxWaitMs` 低档连续排队多久后按中档计。
+
+应答：
+
+```json
+{"version": 12,
+ "start": ["ow-3", "ow-1"],
+ "waiting": {"ow-5": "workdir_busy", "ow-7": "no_slot"},
+ "yield": [{"id": "ow-2", "to": "ow-9", "action": "yield"}, {"id": "ow-4", "action": "release"}]}
+```
+
+- `start`：此刻可以启动的任务，按启动顺序——有效优先级降序，同级先到先执行。只有 `queued` 参与启动；待前置、待人工、等额度与让路中的任务不占执行位，也不被启动。只决定启动谁，从不终止谁（运行中的任务不因高优先级任务排队而被终止）。
+- `waiting`：排队中此刻不能启动的任务与原因：`paused`、`no_slot`、`executor_limit`、`project_limit`、`workdir_busy`。
+- `yield`：应当让路、保持让路或解除让路的任务。阻塞集合是 `quotaBlocked` 且状态为 `queued`、`running`、`waiting_quota` 的任务；优先级严格更高的阻塞任务存在时才让路（同优先级互不让路），`to` 是其中优先级最高、最早进入等额度的那个。
+- 这是纯计算：结果只是建议，侧车复核版本后在本地事务里决定是否启动。TGW 不挑选、不启动、不暂停任何任务，也不记住两次请求之间的关系。
+
+**evidence**　请求带 `kind` 与动作号 `action`（必填，只用于与侧车的动作记录对照，不参与判断）：
+
+- `calls`：`{"kind":"calls","execution":"<执行标识>","action":"…"}`。返回网关调用记录里执行标识与之相同的那一组模型调用（执行标识由侧车放进请求头，见 FR-704 与 T714，形如 `ow-<任务号>/<轮次>`），每条只含时间、模型、入站协议、结果、错误码与提示、每次尝试的结果与状态码、Token 用量，不含请求与响应内容；并给出 `quota`：取开始时间最晚的一条模型调用，结果是 Key 阈值拒绝、暂无可用上游，或失败且每次尝试都是限流或配额用完时，`exhausted` 为真并带 `kind`（`key_threshold`、`no_upstream`、`upstream_quota`）。执行标识不是 `ow-` 开头时 404 `not_found`——旧任务的标识不查询。
+- `project`（项目资料）与 `check`（冻结检查证据）：字段与授权在 T733、T735 接通时补在这里；接通之前回答 501 `not_wired`。
+
 ## 4. 幂等与错误码
 
 - 侧车按操作与 `requestId` 返回原结果，异内容 409。发生超时必须沿用同一请求号核对，不允许在 TGW 另行受理。旧任务路由与数字编号返回 404 `not_found`，CLI 退出 4，不触碰业务库。旧页面链接仅显示退役说明。
-- 统一错误码：`workbench_disabled`、`component_missing`、`version_conflict`、`decision_superseded`、`digest_mismatch`、`budget_exhausted`、`dependency_blocked`、`bypass_forbidden`、`not_found`、`upstream_unavailable`。
+- 统一错误码：`workbench_disabled`、`component_missing`、`version_conflict`、`decision_superseded`、`digest_mismatch`、`budget_exhausted`、`dependency_blocked`、`bypass_forbidden`、`not_found`、`upstream_unavailable`、`not_ready`、`invalid_request`；内部服务另有 `unauthorized`、`forbidden`、`not_wired`。
 - 停用或组件不可用时任务查询与写操作均返回 503，不伪装成空列表。组件状态、启用、修复及网关功能仍可用。恢复后由侧车处理 v0.5 本地未决动作。
