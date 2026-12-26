@@ -54,6 +54,10 @@ tgw.exe
 !web/dist/
 web/dist/*
 !web/dist/.keep
+# 工作台界面的构建产物同样只留占位文件：scripts/workbench-build.ps1 把上游 GUI 的 Vite 产物写到这里，由 go:embed 嵌入
+!internal/workbench/ui/dist/
+internal/workbench/ui/dist/*
+!internal/workbench/ui/dist/.keep
 # 测试输出（Playwright 的截图、跟踪与报告；任意层级）
 test-results/
 playwright-report/

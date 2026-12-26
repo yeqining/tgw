@@ -1366,5 +1366,6 @@
   "tests/test_worker_connectors.py": "b7e90c58c8cb3b1008113b15dda7cc881f798afa0fc8897c2a6d5a21610f4c14",
   "tests/test_worktrees.py": "1dde14366bc6c3dbc280ea0870cc12373162c7f4a7913094f602eee47dbfb8c2",
   "tests/test_ws_guard.py": "0e93409bcbe3ac4320eea92377af95003c167ad2e60275c19c340d038c0d0c0c"
- }
+ },
+ "afterPatch": {}
 }

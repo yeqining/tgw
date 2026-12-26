@@ -1,6 +1,7 @@
 # 提交前的检查：格式、静态检查、全部测试、看板的 lint 与测试。
 #   .\scripts\check.ps1              全部检查（不含端到端演练）
 #   .\scripts\check.ps1 -GoOnly      只检查 Go 代码
+#   另外核对工作台的上游副本、来源清单与补丁重放（third_party/openworker/app，需要 Python；-GoOnly 时不跑）。
 #   .\scripts\check.ps1 -Changed     只检查相对 HEAD 改动涉及的范围：
 #                                    Go 包（非测试文件改动会带上依赖它的包）/ 看板有改动时跑看板检查
 #   .\scripts\check.ps1 -Short       给 go test 传 -short，跳过依赖真实时钟等待与计时的慢用例
@@ -322,6 +323,24 @@ try {
             if ($unformatted) { $failed = $true; Write-Output "    这些文件需要格式化：$unformatted" }
             Step 'go vet' { go vet @goPkgs }
             Step 'go test' { go test @testArgs @goPkgs }
+        }
+
+        # v0.5：工作台的上游副本、来源清单与补丁重放（specs/008 T702、T708）。几秒钟；
+        # 改动了 third_party/openworker/app 或清单脚本时也跑。没有 Python 的机器上跳过并提示。
+        $wbChanged = (-not $Changed) -or (@($files | Where-Object {
+            $_ -match '^(third_party/openworker/app/|scripts/workbench-manifest\.py$)' -and $_ -notmatch '/build/'
+        }).Count -gt 0)
+        if (-not $GoOnly -and $wbChanged) {
+            if (Get-Command python -ErrorAction SilentlyContinue) {
+                Step '工作台清单与补丁重放' {
+                    python -I scripts/workbench-manifest.py verify
+                    if ($LASTEXITCODE -ne 0) { throw '上游副本与来源清单不符（python -I scripts/workbench-manifest.py verify）' }
+                    python -I scripts/workbench-manifest.py synthesize
+                    if ($LASTEXITCODE -ne 0) { throw '补丁重放后与来源清单不符（python -I scripts/workbench-manifest.py synthesize）' }
+                }
+            } else {
+                Write-Output '==> 跳过工作台清单检查（找不到 python；构建工作台需要 Python 3.12）'
+            }
         }
 
         if ($runWeb) {
