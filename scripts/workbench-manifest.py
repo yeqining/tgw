@@ -200,14 +200,27 @@ def under(root, *rels):
     return os.path.join(root, *"/".join(rels).split("/"))
 
 
-def run_git(cwd, *args):
+def run_git(cwd, *args, env=None):
     """在给定目录里运行 git；失败时带着 stderr 退出。关闭 autocrlf，按字节读写。"""
+    full_env = None
+    if env:
+        full_env = dict(os.environ)
+        full_env.update(env)
     r = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.quotepath=false", *args],
-                       cwd=cwd, capture_output=True)
+                       cwd=cwd, capture_output=True, env=full_env)
     if r.returncode != 0:
         raise SystemExit("git %s 失败（%s）：%s" % (
             " ".join(args), cwd, r.stderr.decode("utf-8", "replace")[:600]))
     return r.stdout
+
+
+def apply_env(cwd):
+    """补丁重放的 git 环境：把仓库查找截在 cwd 的上一层。
+
+    合成副本 build/src 在仓库的 .gitignore 之下（build/）。不截断时 git apply 把它当成仓库里的
+    忽略路径，逐条「Skipped patch」却退出 0，补丁实际没打上（2026-12-26 发现，T709）。
+    """
+    return {"GIT_CEILING_DIRECTORIES": os.path.dirname(os.path.abspath(cwd))}
 
 
 def _force_writable(func, path, _exc):
@@ -255,10 +268,13 @@ def cmd_synthesize(args):
         for rel, digest in mf.get("afterPatch", {}).items():
             if rel not in mf["files"] and os.path.isfile(under(src, rel)):
                 os.remove(under(src, rel))
+        env = apply_env(src)
         for p, _data in patches:
             path = under(repo, APP, p["file"])
-            run_git(src, "apply", "--check", "--whitespace=nowarn", "-p1", path)
-            run_git(src, "apply", "--whitespace=nowarn", "-p1", path)
+            run_git(src, "apply", "--check", "--whitespace=nowarn", "-p1", path, env=env)
+            run_git(src, "apply", "--whitespace=nowarn", "-p1", path, env=env)
+            # 反向核对：补丁确实打上了（打完能反向应用）。被忽略而静默跳过的补丁在这里失败。
+            run_git(src, "apply", "--reverse", "--check", "--whitespace=nowarn", "-p1", path, env=env)
         write_bytes(stamp, json.dumps({"patches": key}, ensure_ascii=False).encode("utf-8") + b"\n")
     paths = set()
     for _p, data in patches:

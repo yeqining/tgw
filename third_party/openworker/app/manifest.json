@@ -16,7 +16,13 @@
  "licenseFile": "LICENSE",
  "fileCount": 1348,
  "treeDigest": "978876e00081be5ddc4782bc4dac566a2c3dae3b0685e05c799053d03f63af70",
- "patches": [],
+ "patches": [
+  {
+   "file": "patches/0005-tgw-model.patch",
+   "sha256": "02aed0d9e58cbc46300fa45356e376f4cef42ec19abe1b1c7047d0e95a6ebd8c",
+   "purpose": "侧车的模型请求只经 TGW 网关：默认提供方指向网关、专属 Key 只从环境读取，SDK 不自动重试也不读系统代理，请求带执行标识头，模型清单与默认模型取 TGW，改写提供方 Key 的接口一律拒绝"
+  }
+ ],
  "files": {
   "LICENSE": "b874c49d0408b72b87638e9cab1349c12d9525e924d2e625525095430b88f449",
   "coworker/__init__.py": "3575345d72f7d5e66cf2c0ccc409deda1559ce478b5403e7527ba75c77936a08",
@@ -1367,5 +1373,14 @@
   "tests/test_worktrees.py": "1dde14366bc6c3dbc280ea0870cc12373162c7f4a7913094f602eee47dbfb8c2",
   "tests/test_ws_guard.py": "0e93409bcbe3ac4320eea92377af95003c167ad2e60275c19c340d038c0d0c0c"
  },
- "afterPatch": {}
+ "afterPatch": {
+  "coworker/observability/engine_hooks.py": "5f5bcc229bf2547e75516f6a02085c6d97e8de4c3c5b831bb244c62659249cdb",
+  "coworker/observability/provider_view.py": "c2c0c3d6a34d8e78bf3934e8fe277c4a6f64388dbb69bfd58ebf4d18aa2db9e9",
+  "coworker/providers/openai_provider.py": "3218ad2eb39a327675389fec80861c587275418f5e86840febd963bcb00a2ee9",
+  "coworker/providers/registry.py": "d0dbaf4e709f203577ffc73d29ff6875ba4459cd000f9b26ba0f059d42cf6e08",
+  "coworker/providers/router.py": "8c24f178afd9e542417bf5f68a5bdb3bcaeecb074fac1f0cd7f0fb1c906c9b65",
+  "coworker/server/manager.py": "5c92113499715faea1d961f1c7e226d7f83a25f787b02ef3df754f0e410d3210",
+  "coworker/tgw.py": "30aa27b6c96b0bded04a4b58616431d2074e8616fbb7b0125b64cd759f18babd",
+  "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f"
+ }
 }

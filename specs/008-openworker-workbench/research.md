@@ -87,7 +87,7 @@
 | 进程模型 | `internal/workbench` 启动并守护 `openworker-server.exe` 侧车，回环端口 + 每次启动随机令牌（只存内存，不落盘）；状态在 `<数据目录>/.tgw/workbench/` | 上游桌面壳正是该模型（`lib.rs` 启侧车并注入令牌）；令牌不落盘，浏览器不接触 | 复用上游 Tauri 壳（TGW 桌面是 Electron，两套壳并存）；让侧车直接服务界面（增加鉴权面） |
 | 界面托管 | 上游界面以 Vite 构建为静态资源，由 TGW 在 `/workbench/` 同源托管；`/workbench/api/*` 与 `/workbench/ws*` 由 TGW 反向代理到侧车，代理层注入侧车令牌并套用看板访问保护 | 单一来源、复用 TGW 会话与 Host/Origin 校验；上游 hash 路由与 TGW 路径路由互不干扰 | 让浏览器直连侧车端口（暴露令牌或另做鉴权）；iframe 嵌入（路由与样式冲突更多） |
 | 任务主体与放行 | OpenWorker 持久化和调度。TGW 只提供规则计算、授权、网关调用与检查证据 | 只沿用网关数据，取消两边任务交接与镜像；侧车在同库判重、占位、预扣与收尾 | TGW 另建任务库再与侧车对账会形成两个状态来源 |
-| 模型统一 | 侧车只配一个 OpenAI 兼容自定义端点指向 `http://127.0.0.1:<端口>/v1` 与 TGW 专属 Key；请求带执行标识头；关闭 SDK 自动重试与修参重发 | 上游自定义端点允许 localhost HTTP（`manager.py:137-156`）；Anthropic 无自定义端点，经网关转换；避免输出后重放 | 给上游加 Anthropic base URL 补丁（改动提供方客户端，收益小） |
+| 模型统一 | 侧车只配一个 OpenAI 兼容自定义端点指向 `http://127.0.0.1:<端口>/v1` 与 TGW 专属 Key；请求带执行标识头；关闭 SDK 自动重试与修参重发（2026-12-26 实施时细化为只对被 4xx 拒绝的参数改发一次，并发现 httpx 在 Windows 上把回环请求也交给系统代理，细则见 `contracts/patches.md` 的 `0005`） | 上游自定义端点允许 localhost HTTP（`manager.py:137-156`）；Anthropic 无自定义端点，经网关转换；避免输出后重放 | 给上游加 Anthropic base URL 补丁（改动提供方客户端，收益小） |
 | 扩展接缝 | 全部走对上游源码的补丁（`contracts/patches.md` 列挂点），配合同机回环内部接口；不 fork 上游 | 沿用 006 的补丁 + 清单规则，可重放、可升级 | fork 后直接改（无法复核、升级断档） |
 | 打包 | PyInstaller onedir 冻结侧车（Python 3.12），界面静态嵌入 `tgw.exe`，侧车放 `resources/gateway/workbench/` 或 `tgw.exe` 旁；构建期需要 Node 与 Python，运行期离线 | 上游 `openworker-server.spec` 已验证收集清单；Electron 便携版已有随包资源模式 | 要求用户自装 Python（违反便携要求）；单文件 onefile（每次启动解压慢） |
 | 退役 | 阶段四删除旧任务系统的包、页面、测试与发行文件；`tgw task` 改写为工作台客户端 | 规格 FR-721、SC-714 的单一任务主体要求 | 保留旧调度并行（两套状态机） |
