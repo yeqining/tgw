@@ -175,6 +175,7 @@ func t163Workdir(t *testing.T, body string) string {
 
 // TestV2DrillRealScan 对应 T163 (a)：扫描准确（SC-107）。不消耗额度，但需要真实 agent，同样由环境变量开启。
 func TestV2DrillRealScan(t *testing.T) {
+	skipLegacyScheduler(t)
 	if _, ok := loadRealUpstream(); !ok {
 		t.Skip("未设置 TGW_T163_BASE_URL / TGW_T163_KEY / TGW_T163_MODEL，跳过真实环境验证（T163）")
 	}
@@ -241,6 +242,7 @@ func TestV2DrillRealScan(t *testing.T) {
 
 // TestV2DrillRealClaudeCode 对应 T163 (b)：真实 Claude Code 冒烟。消耗少量真实额度。
 func TestV2DrillRealClaudeCode(t *testing.T) {
+	skipLegacyScheduler(t)
 	u, ok := loadRealUpstream()
 	if !ok {
 		t.Skip("未设置 TGW_T163_BASE_URL / TGW_T163_KEY / TGW_T163_MODEL，跳过真实环境验证（T163）")
@@ -346,6 +348,7 @@ func countCreatedFiles(t *testing.T, dir string) int {
 
 // TestV2DrillRealCodex 对应 T163 (c)：真实 Codex 打真实上游，两种协议各重复 3 次（SC-117）。消耗少量真实额度。
 func TestV2DrillRealCodex(t *testing.T) {
+	skipLegacyScheduler(t)
 	u, ok := loadRealUpstream()
 	if !ok {
 		t.Skip("未设置 TGW_T163_BASE_URL / TGW_T163_KEY / TGW_T163_MODEL，跳过真实环境验证（T163）")

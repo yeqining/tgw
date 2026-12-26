@@ -31,11 +31,13 @@ func (w *managedWorld) approveSpecWrite(t *testing.T, id int64, path string) {
 }
 
 func TestV4DrillManagedSpecLifecycle(t *testing.T) {
+	skipLegacyScheduler(t)
 	runSpecLifecycle(t, false)
 }
 
 // 从规范提交事务后的中断恢复，一直走到同一批草稿的调试、仅重跑、返工和放行。
 func TestV4DrillManagedSpecRecoveryAndAcceptance(t *testing.T) {
+	skipLegacyScheduler(t)
 	if runtime.GOOS != "windows" {
 		t.Skip("调试预设使用 Windows 的 cmd.exe")
 	}

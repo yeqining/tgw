@@ -83,6 +83,7 @@ func (w *managedWorld) clearSession(t *testing.T, id int64, req model.ExecutionS
 // 六字段、返工基线、写回执与验收历史；核对待验收/可返工/运行中的会话保护，以及完成后的显式清除、
 // 重复请求、作用域外哨兵不变和临时目录清理的独立性。
 func TestV4DrillManagedT510EventsAndSession(t *testing.T) {
+	skipLegacyScheduler(t)
 	const rel = "reports/r.md"
 	const first = "T510-SYNTHETIC-PAYLOAD-ONE"
 	const second = "T510-SYNTHETIC-PAYLOAD-TWO"
@@ -478,6 +479,7 @@ func (w *managedWorld) approvePending(t *testing.T, id int64, requestID string) 
 // 与摘要、stdout 两行输出与看板链接、--require-file 校验与回显、show/show --follow/submit --json --follow
 // 的待办提示与链接、--json 分流，以及强制断开后任务状态不变。
 func TestV4DrillManagedT510CLI(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "create-a", Name: "project__create", Args: map[string]any{"path": "reports/a.md", "content": "cli-a"}}}},
 		2: {Kind: "text", Text: "CLI-A 完成。"},

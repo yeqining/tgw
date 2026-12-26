@@ -187,6 +187,7 @@ func waitTaskSession(t *testing.T, id int64, timeout time.Duration) string {
 // 强杀正在执行任务的 tgw.exe，在同一数据目录重启，确认 Recover 补写 restart 执行记录、
 // 任务自动续接原会话并完成，且不消耗自动重试机会。
 func TestV2DrillCrashRecover(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{

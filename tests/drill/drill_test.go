@@ -698,3 +698,10 @@ func percentile(samples []time.Duration, p float64) time.Duration {
 	}
 	return sorted[idx]
 }
+
+// skipLegacyScheduler 用在依赖旧任务调度器的用例开头。v0.5 起主程序不再装配旧调度器（008 T703、FR-719）：
+// 旧任务零启动、零写入，这些用例失去了被测对象，随 008 阶段四（T739）与旧调度器一起删除。被跳过的用例不算证据。
+func skipLegacyScheduler(t *testing.T) {
+	t.Helper()
+	t.Skip("旧任务调度器自 v0.5 起不再由主程序启动（008 T703）；用例随阶段四删除")
+}

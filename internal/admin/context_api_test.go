@@ -493,13 +493,20 @@ func TestAttachmentAvailabilityProtectionAndCacheClean(t *testing.T) {
 		t.Errorf("已清理的附件应不可用并提示重新上传：%v", byID[float64(gone.ID)])
 	}
 	// 受管任务占用 good 之后：显式删除 409，缓存清理跳过它并保留文件，未受保护的照常清理。
+	// 这个夹具的宿主是文本占位：调度循环一转起来，启动就失败、任务被判为 failed，未要求验收的任务随即
+	// 不再占用附件。这里让任务要求人工验收——验收未结的任务即使执行失败，资料授权仍然受保护
+	// （判定见 protectedContextAttachmentsSQL），用例于是不取决于调度循环与断言谁先执行。
 	digestBody := e.submitBody([]int64{good.ID}, false, "")
+	digestBody["acceptance"] = map[string]any{"mode": "manual", "criteria": []string{"交付说明齐全"}}
+	digestBody["requireAcceptance"] = true
 	_, out = e.call(e.a.previewTask, http.MethodPost, "/api/tasks/preview", nil, digestBody)
 	digestBody["policyDigest"] = out["policyDigest"]
 	code, out = e.call(e.a.createTask, http.MethodPost, "/api/tasks", nil, digestBody)
 	if code != http.StatusAccepted {
 		t.Fatalf("受理带附件的受管任务应 202：%d %v", code, out)
 	}
+	// 等调度循环把这次受理之后的那一轮跑完：此后任务已经 failed，下面的保护断言针对的是「验收未结」。
+	e.a.Scheduler.(interface{ Tick() }).Tick()
 	delVals := map[string]string{"id": fmt.Sprint(e.proj.ID), "attId": fmt.Sprint(good.ID)}
 	code, out = e.call(e.a.deleteProjectAttachment, http.MethodDelete, "/api/projects/{id}/attachments/{attId}", delVals, nil)
 	if code != http.StatusConflict || errCodeOf(out) != "attachment_in_use" {

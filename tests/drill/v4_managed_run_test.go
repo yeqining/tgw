@@ -352,6 +352,7 @@ func (w *managedWorld) workerFacts(t *testing.T, taskID int64) workerFacts {
 //   - 假上游收到的请求里带着六个应用工具（T506 注册五个读写工具，T506a 注册调试检查；契约 10.1、11.3）；
 //   - worker_* 表记下代次、模式、终帧、退出码与收尾状态；会话标识落到任务上。
 func TestV4DrillManagedRunCompleted(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "text", Text: "已读取两份输入并生成汇总，任务完成。"},
 	})
@@ -465,6 +466,7 @@ func TestV4DrillManagedRunCompleted(t *testing.T) {
 // 都回 suspend：宿主发 end{interrupted} 并以 0 退出，任务转 paused（细因 question），执行位释放。
 // 这段对应 Phase 1 的「等批准」一处。
 func TestV4DrillManagedSuspendOnQuestion(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-1", Name: "ask_user",
 			Args: map[string]any{"question": "用哪种汇总方式？", "options": []any{"表格", "列表"}}}}},
@@ -516,6 +518,7 @@ func TestV4DrillManagedSuspendOnQuestion(t *testing.T) {
 // TestV4DrillManagedUnknownToolName：假上游让模型输出一个不在工具列表里的调用名。
 // 契约第 8.4 节把这一条留给 T505 的完成记录，以实测为准。
 func TestV4DrillManagedUnknownToolName(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-9", Name: "app__write",
 			Args: map[string]any{"path": "out.txt", "content": "x"}}}},
@@ -554,6 +557,7 @@ func (w *managedWorld) act(t *testing.T, id int64, action string) (int, string) 
 // TestV4DrillManagedPlainResumeRejected：挂起后有未处理的待办时，普通的「继续」不能跳过它（409）。
 // T507 接通回答之前，这条路径一律关闭：任务保持 paused，执行位没有被重新占用。
 func TestV4DrillManagedPlainResumeRejected(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-1", Name: "ask_user",
 			Args: map[string]any{"question": "用哪种汇总方式？", "options": []any{"表格", "列表"}}}}},
@@ -582,6 +586,7 @@ func TestV4DrillManagedPlainResumeRejected(t *testing.T) {
 // （没有待办，会话保留），TGW 换端口重启后「继续」：续接必须用创建会话时的同一地址，所以不启动宿主，
 // 任务停在待核对，事件里写明新旧地址。
 func TestV4DrillManagedEndpointChanged(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "text", Text: "这一步不会被执行到。"},
 	})
@@ -653,6 +658,7 @@ func TestV4DrillManagedEndpointChanged(t *testing.T) {
 // 429 经网关会被改写并下架该上游（见 tasks.md 的 T501「同一组注入经 TGW」），所以单独给落点：
 // 按 002 的额度规则转 waiting_quota，不起第 2 代。
 func TestV4DrillManagedProviderFailure(t *testing.T) {
+	skipLegacyScheduler(t)
 	cases := []struct {
 		name   string
 		step   scriptStep
@@ -742,6 +748,7 @@ func TestV4DrillManagedProviderFailure(t *testing.T) {
 //   - worker_events 有 baseline、4 条 decision、4 条 tool；待办 4 条都已消费；动作 4 条 confirmed（3 读 1 建）；
 //   - 预扣 9 条（5 次模型请求 + 4 次工具调用），预算已用 5 / 4 / 0；网关的 5 条调用都归到这次执行。
 func TestV4DrillManagedToolRoundtrip(t *testing.T) {
+	skipLegacyScheduler(t)
 	const aText, bText, report = "A\nB\n", "A\n", "A=2\nB=1\n"
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-read-a", Name: "project__read",
@@ -882,6 +889,7 @@ func TestV4DrillManagedToolRoundtrip(t *testing.T) {
 // 真实宿主收到 suspend 后持久化待办、发终帧 interrupted 并以 0 退出；任务转 paused、细因 approval，
 // 文件没有落盘，也没有动作行。解除在 T507。
 func TestV4DrillManagedWriteSuspendsWithoutPreAuth(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
 			Args: map[string]any{"path": "out/x.txt", "content": "x"}}}},
@@ -921,6 +929,7 @@ func TestV4DrillManagedWriteSuspendsWithoutPreAuth(t *testing.T) {
 // TestV4DrillManagedToolHardDenied：可写范围之外的写入是硬拒绝（契约 10.4）。真实宿主把 deny 交还给引擎，
 // 模型在下一轮如实说明后结束；文件没有落盘，动作行记 denied，工具预算不扣。
 func TestV4DrillManagedToolHardDenied(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "call-create", Name: "project__create",
 			Args: map[string]any{"path": "other/x.txt", "content": "x"}}}},
@@ -1019,6 +1028,7 @@ func (w *managedWorld) configureManagedChecks(t *testing.T, cwd string, projectI
 //   - 事件里两次检查的决定都是已授权，工具事件的引用带 checkId；
 //   - 预扣 9 条（5 次模型请求 + 2 次读写调用 + 2 条调试检查），预算已用 5 / 4 / 2（两条调试各同时扣工具与调试）。
 func TestV4DrillManagedDebugCheckRepairAndRetest(t *testing.T) {
+	skipLegacyScheduler(t)
 	if runtime.GOOS != "windows" {
 		t.Skip("检查程序是 cmd.exe 与批处理脚本，只在 Windows 上运行")
 	}

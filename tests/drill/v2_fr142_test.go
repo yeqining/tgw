@@ -69,6 +69,7 @@ func fr142NoiseScript(t *testing.T) string {
 //  3. H 被暂停（等人工）后退出有效阻塞集合，B 被解除让路并启动。
 //  4. 收尾：H 继续后完成；A 解除让路后续接原会话完成，恰好两次执行。
 func TestV2DrillFR142YieldPersistsDuringRetry(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{
@@ -221,6 +222,7 @@ func TestV2DrillFR142YieldPersistsDuringRetry(t *testing.T) {
 //	旧实现在 H 启动（queued → running）时清掉 quota_blocked；Recover 只按 state = running 把任务放回
 //	queued 并保留标记，而标记在启动那一刻就没了，所以重启后 H 是普通排队任务，B 会被放行。
 func TestV2DrillFR142YieldPersistsAcrossRestart(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{

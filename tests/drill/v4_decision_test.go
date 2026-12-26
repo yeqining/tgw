@@ -23,6 +23,7 @@ func (w *managedWorld) snapshot(t *testing.T, id int64) *model.ExecutionSnapshot
 
 // 模型预算用尽后只追加一份，旧请求重放不能重置用量或重复启动。
 func TestV4DrillManagedExtendBudget(t *testing.T) {
+	skipLegacyScheduler(t)
 	steps := map[int]scriptStep{}
 	cwd := t.TempDir()
 	for i := 1; i <= 32; i++ {
@@ -82,6 +83,7 @@ func (w *managedWorld) setSchedule(t *testing.T, slots int) {
 }
 
 func TestV4DrillManagedRestrictPending(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "create", Name: "project__create", Args: map[string]any{"path": "out/x", "content": "x"}}}},
 		2: {Kind: "text", Text: "第二项任务已完成。"},
@@ -125,6 +127,7 @@ func TestV4DrillManagedRestrictPending(t *testing.T) {
 
 // 通过公开接口解除挂起，真实宿主必须恢复旧中断，不能靠重发任务指令生成另一次写入。
 func TestV4DrillManagedDecisions(t *testing.T) {
+	skipLegacyScheduler(t)
 	for _, action := range []string{model.DecisionApproveOnce, model.DecisionDeny, model.DecisionAnswer} {
 		t.Run(action, func(t *testing.T) {
 			call := scriptedCall{ID: "call-create", Name: "project__create", Args: map[string]any{"path": "out/x.txt", "content": "x"}}

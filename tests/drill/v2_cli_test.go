@@ -79,6 +79,7 @@ func withSchedule(t *testing.T, fn func(s map[string]any)) {
 
 // TestV2DrillCLI 逐条核对 contracts/cli.md 的真实子进程行为。
 func TestV2DrillCLI(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 	ctx := context.Background()
 
@@ -208,6 +209,7 @@ func TestV2DrillCLI(t *testing.T) {
 // 1) 空闲时连续提交 30 次，P95 ≤ 2 秒；
 // 2) 队列先压 100 个任务且调度器并发占满执行位时再测 10 次，P95 ≤ 2 秒且不显著上升。
 func TestV2DrillCLISubmitLatency(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 	ctx := context.Background()
 

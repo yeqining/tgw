@@ -119,6 +119,7 @@ func waitPortFreeDrill(port int) {
 
 // TestV4DrillManagedRealPackage 用真实发行包验证受管 kind 的发现、登记、启用与自检失败禁用。
 func TestV4DrillManagedRealPackage(t *testing.T) {
+	skipLegacyScheduler(t)
 	dist := requireManagedDist(t)
 	g, dir, exe := startManagedGateway(t, dist)
 

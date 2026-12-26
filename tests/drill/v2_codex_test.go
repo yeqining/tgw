@@ -351,6 +351,7 @@ func waitCodexState(t *testing.T, id int64, want string, timeout time.Duration) 
 
 // TestV2DrillCodex 对应 tasks.md T176：真实 Codex CLI 经 TGW /v1/responses 对接本地假上游。
 func TestV2DrillCodex(t *testing.T) {
+	skipLegacyScheduler(t)
 	foundList := agent.Scan(context.Background(), agent.ScanOptions{
 		IncludePATH: true,
 		OnlyKinds:   []agent.Kind{model.KindCodex},

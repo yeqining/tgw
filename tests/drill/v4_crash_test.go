@@ -146,6 +146,7 @@ func (w *managedWorld) checkCrashSettlement(t *testing.T, id int64, paused, succ
 
 // 重启只使用普通构建。第二次重启核实等待、执行次数和累计用量均稳定。
 func TestV4DrillManagedCrashWindows(t *testing.T) {
+	skipLegacyScheduler(t)
 	requireManagedDist(t)
 	bin := buildCrashGateway(t)
 	for _, window := range []string{"before_write", "after_write", "end", "reaped"} {

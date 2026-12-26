@@ -20,6 +20,7 @@ func (w *managedWorld) submitPriority(t *testing.T, agent int64, priority string
 
 // SC-505：留出空执行位，排除因并发上限未启动的假阳性。
 func TestV4DrillManagedMixedYield(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "status", Code: 429, ECode: "rate_limit_exceeded"},
 		2: {Kind: "tool", Calls: []scriptedCall{{ID: "q", Name: "ask_user", Args: map[string]any{"question": "如何汇总？", "options": []any{"表格", "列表"}}}}},
@@ -72,6 +73,7 @@ func TestV4DrillManagedMixedYield(t *testing.T) {
 }
 
 func TestV4DrillManagedStopInFlight(t *testing.T) {
+	skipLegacyScheduler(t)
 	for _, action := range []string{"pause", "disable", "cancel", "timeout"} {
 		t.Run(action, func(t *testing.T) {
 			step := scriptStep{Kind: "tool", Calls: []scriptedCall{{ID: "late", Name: "project__create", Args: map[string]any{"path": "out/late", "content": "x"}}}}

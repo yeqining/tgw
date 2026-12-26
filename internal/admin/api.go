@@ -64,6 +64,9 @@ type API struct {
 	Version        string
 	// Scheduler 是调度器的钩子（停用 agent 前暂停它的任务）；为 nil 时调度器未运行。
 	Scheduler Scheduler
+	// LegacyTasksRetired 为真时旧任务、验收与 agent 接口整体停用（008 T703、FR-719）：v0.5 起主程序不再
+	// 装配旧调度器，不读、不写、不展示旧任务。进程内测试默认为假，仍可注入调度器走旧路径；阶段四删除这些接口。
+	LegacyTasksRetired bool
 	// Layout 是 v0.3 的工作区目录布局（.tgw 与 .tmp）；兼容模式或测试未设时为 nil。
 	Layout *workspace.Layout
 	// RAG 是知识库语义索引与混合检索服务（v0.3 FR-238 到 FR-248）。为 nil 时按需惰性创建；
@@ -141,33 +144,43 @@ func (a *API) Handler() http.Handler {
 	// 所以 GET /api/tasks/cwds 不会被 GET /api/tasks/{id} 接走。
 	mux.HandleFunc("GET /api/projects/{id}/acceptance", a.acceptanceConfig)
 	mux.HandleFunc("PUT /api/projects/{id}/acceptance", a.acceptanceConfig)
-	mux.HandleFunc("POST /api/tasks/{id}/acceptance/{action}", a.decideAcceptance)
-	mux.HandleFunc("GET /api/tasks", a.listTasks)
-	mux.HandleFunc("POST /api/tasks", a.createTask)
-	mux.HandleFunc("POST /api/tasks/preview", a.previewTask)
-	mux.HandleFunc("POST /api/tasks/{id}/execution/interactions/{interactionId}", a.executionDecision)
-	mux.HandleFunc("POST /api/tasks/{id}/execution/restrict", a.executionDecision)
-	mux.HandleFunc("GET /api/tasks/{id}/execution/events", a.executionEvents)
-	mux.HandleFunc("DELETE /api/tasks/{id}/execution/session", a.executionSessionClear)
-	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
-	mux.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
-	mux.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)
-	mux.HandleFunc("GET /api/tasks/{id}", a.getTask)
-	mux.HandleFunc("GET /api/tasks/{id}/prompt", a.getTaskPrompt)
-	mux.HandleFunc("PATCH /api/tasks/{id}", a.patchTask)
-	mux.HandleFunc("POST /api/tasks/{id}/{action}", a.taskAction)
+	// v0.5（008 T703、FR-719）：旧任务、验收与 agent 接口挂在 legacy 上。主程序不再装配旧调度器，
+	// 这些接口整体停用（LegacyTasksRetired，见 legacyTasks）：不读、不写、不展示旧任务。
+	// 进程内测试仍可注入调度器走旧路径；阶段四（T739）连同实现一起删除。
+	legacy := http.NewServeMux()
+	legacy.HandleFunc("POST /api/tasks/{id}/acceptance/{action}", a.decideAcceptance)
+	legacy.HandleFunc("GET /api/tasks", a.listTasks)
+	legacy.HandleFunc("POST /api/tasks", a.createTask)
+	legacy.HandleFunc("POST /api/tasks/preview", a.previewTask)
+	legacy.HandleFunc("POST /api/tasks/{id}/execution/interactions/{interactionId}", a.executionDecision)
+	legacy.HandleFunc("POST /api/tasks/{id}/execution/restrict", a.executionDecision)
+	legacy.HandleFunc("GET /api/tasks/{id}/execution/events", a.executionEvents)
+	legacy.HandleFunc("DELETE /api/tasks/{id}/execution/session", a.executionSessionClear)
+	legacy.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
+	legacy.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
+	legacy.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)
+	legacy.HandleFunc("GET /api/tasks/{id}", a.getTask)
+	legacy.HandleFunc("GET /api/tasks/{id}/prompt", a.getTaskPrompt)
+	legacy.HandleFunc("PATCH /api/tasks/{id}", a.patchTask)
+	legacy.HandleFunc("POST /api/tasks/{id}/{action}", a.taskAction)
 
-	mux.HandleFunc("POST /api/agents/scan", a.scanAgents)
-	mux.HandleFunc("GET /api/agents", a.listAgents)
-	mux.HandleFunc("POST /api/agents", a.createAgent)
-	mux.HandleFunc("GET /api/agents/{id}", a.getAgent)
-	mux.HandleFunc("PATCH /api/agents/{id}", a.patchAgent)
-	mux.HandleFunc("POST /api/agents/{id}/enable", a.enableAgent)
-	mux.HandleFunc("POST /api/agents/{id}/disable", a.disableAgent)
-	mux.HandleFunc("PUT /api/agents/{id}/subagent", a.putSubagent)
-	mux.HandleFunc("DELETE /api/agents/{id}/subagent", a.deleteSubagent)
-	mux.HandleFunc("PUT /api/agents/{id}/main-group", a.putMainGroup)
-	mux.HandleFunc("DELETE /api/agents/{id}", a.deleteAgent)
+	legacy.HandleFunc("POST /api/agents/scan", a.scanAgents)
+	legacy.HandleFunc("GET /api/agents", a.listAgents)
+	legacy.HandleFunc("POST /api/agents", a.createAgent)
+	legacy.HandleFunc("GET /api/agents/{id}", a.getAgent)
+	legacy.HandleFunc("PATCH /api/agents/{id}", a.patchAgent)
+	legacy.HandleFunc("POST /api/agents/{id}/enable", a.enableAgent)
+	legacy.HandleFunc("POST /api/agents/{id}/disable", a.disableAgent)
+	legacy.HandleFunc("PUT /api/agents/{id}/subagent", a.putSubagent)
+	legacy.HandleFunc("DELETE /api/agents/{id}/subagent", a.deleteSubagent)
+	legacy.HandleFunc("PUT /api/agents/{id}/main-group", a.putMainGroup)
+	legacy.HandleFunc("DELETE /api/agents/{id}", a.deleteAgent)
+
+	retired := a.legacyTasks(legacy)
+	mux.Handle("/api/tasks", retired)
+	mux.Handle("/api/tasks/", retired)
+	mux.Handle("/api/agents", retired)
+	mux.Handle("/api/agents/", retired)
 
 	// v0.3 项目工作区、Spec Kit 闭环与草稿队列（contracts/dashboard-api.md 第 1–3 节）
 	mux.HandleFunc("POST /api/projects/inspect", a.inspectProject)
@@ -217,6 +230,19 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/system/storage", a.putSystemStorage)
 	mux.HandleFunc("POST /api/system/cache/clean", a.cleanSystemCache)
 	return a.guard.wrap(mux)
+}
+
+// legacyTasks 包住旧任务与 agent 的接口。主程序不再装配旧调度器，并把 LegacyTasksRetired 置真（008 T703、FR-719），
+// 这些接口整体停用：不读、不写、不展示旧任务，旧记录原样留在库里，不因升级被清空。
+func (a *API) legacyTasks(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if a.LegacyTasksRetired {
+			writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable",
+				"旧任务系统已停用：v0.5 起任务由 OpenWorker 任务工作台受理")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Start 启动推送中心的后台协程，并校验知识库向量索引（文件损坏时自动重建）。

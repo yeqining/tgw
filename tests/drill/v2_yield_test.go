@@ -120,6 +120,7 @@ func yieldScript(t *testing.T, secret string) string {
 // 分别落到组 A 与组 B，都记在同一个 key_id 下；agent 接口的 main.usage.requests 与 subagent.usage.requests 各自准确。
 // 这一项验证的是网关按模型名分流与按组归集用量（真实 Claude Code 的子 agent 是否换模型由 T101 (e) 实测过）。
 func TestV2DrillSC116DualTierRouting(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	modelA := uniqueName("drill-tier-main")
@@ -236,6 +237,7 @@ func TestV2DrillSC116DualTierRouting(t *testing.T) {
 // TestV2DrillSC112NoYieldWithoutPressure 对应 SC-112（让路不影响无额度压力时的运行）：
 // 没有任何任务因额度不足在等待时，同时提交高、中、低优先级各 10 个（共 30 个），运行期间没有任何任务进入「让路中」。
 func TestV2DrillSC112NoYieldWithoutPressure(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{
@@ -295,6 +297,7 @@ func TestV2DrillSC112NoYieldWithoutPressure(t *testing.T) {
 // 5 对独立的（高优先级、低优先级、小额度 Key）同时运行，均使用校验允许的 1 分钟演练重试间隔，
 // 全程不调用任何任务人工操作接口。
 func TestV2DrillSC111HighPriorityYieldsLowFiveRounds(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{
@@ -405,6 +408,7 @@ func TestV2DrillSC111HighPriorityYieldsLowFiveRounds(t *testing.T) {
 // 低优先级任务让路 13 小时（超过 12 小时的等待上限）后解除让路，并再经历一次等待额度以触发
 // expireQuotaWait（12 小时上限检查）；断言不被判为额度不足失败，且最终自动续接完成。
 func TestV2DrillSC113YieldTimeNotCountedAsQuotaWait(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{
@@ -493,6 +497,7 @@ func TestV2DrillSC113YieldTimeNotCountedAsQuotaWait(t *testing.T) {
 // 提交一个要调用两次模型的任务，中途额度耗尽；没有任何人工介入，任务最终到达「已完成」。
 // 用的都是校验允许的取值：重试间隔 1 分钟，Key 的滑动窗口 1 分钟内最多 1 次。
 func TestV2DrillSC110WaitAndFinishUnattended(t *testing.T) {
+	skipLegacyScheduler(t)
 	reset(t)
 
 	groupID := mustCreate("/api/groups", map[string]any{

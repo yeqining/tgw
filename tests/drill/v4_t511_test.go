@@ -197,6 +197,7 @@ func t511ReportExecution() map[string]any {
 // 假上游核对已收到真实的资料结果（有所选附件片段与甲、全局文档，没有乙与未选中附件），才给出写请求。
 // 交付的独立检查：报告正文含三处合成标记，回执与可用性、工具组合、附件占用逐项核对。
 func TestV4DrillManagedT511ContextDelivery(t *testing.T) {
+	skipLegacyScheduler(t)
 	const report = "reports/summary.md"
 	gate := []string{t511AttSelected, t511DocJia, t511DocGlobal}
 	ban := []string{t511AttUnselected, t511DocYi}
@@ -307,6 +308,7 @@ func TestV4DrillManagedT511ContextDelivery(t *testing.T) {
 // 任务停在待核对，之前的来源变成 revoked，缓存清理不再保护已撤销的附件；只能重新规划，新一代不再带资料工具。
 // 待核对期间重启 TGW，快照与「不能 keep」的约束不变。
 func TestV4DrillManagedT511RestrictDuringRun(t *testing.T) {
+	skipLegacyScheduler(t)
 	steps := map[int]scriptStep{}
 	w := newManagedWorldMarks(t, steps, t511Markers, tgwBin)
 	jia := w.createProject(t, "甲")

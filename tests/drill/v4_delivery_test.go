@@ -69,6 +69,7 @@ func (w *managedWorld) checkProjectMemory(t *testing.T, id int64, project string
 }
 
 func TestV4DrillManagedRework(t *testing.T) {
+	skipLegacyScheduler(t)
 	const path = "reports/a.txt"
 	const keep = "reports/k.txt"
 	hash := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
@@ -232,6 +233,7 @@ func TestV4DrillManagedRework(t *testing.T) {
 
 // 返工重用会话，撤权时仍须检查首轮的读取记录。
 func TestV4DrillManagedReworkRestrict(t *testing.T) {
+	skipLegacyScheduler(t)
 	w := newManagedWorld(t, map[int]scriptStep{
 		1: {Kind: "tool", Calls: []scriptedCall{{ID: "read", Name: "project__read", Args: map[string]any{"path": "seed.txt"}}}},
 		2: {Kind: "text", Text: "已读取。"},
@@ -268,6 +270,7 @@ func TestV4DrillManagedReworkRestrict(t *testing.T) {
 }
 
 func TestV4DrillManagedReworkGuard(t *testing.T) {
+	skipLegacyScheduler(t)
 	const path = "reports/a.txt"
 	for _, drift := range []bool{false, true} {
 		name := "未实质修改"
@@ -329,6 +332,7 @@ func TestV4DrillManagedReworkGuard(t *testing.T) {
 }
 
 func TestV4DrillManagedRequiredDelivery(t *testing.T) {
+	skipLegacyScheduler(t)
 	const path = "reports/a.txt"
 	execution := map[string]any{"readRoots": []string{"reports"}, "writeRoots": []string{"reports"}, "createRoots": []string{"reports"}, "requiredFiles": []model.RequiredFile{{Path: path, Change: model.ChangeCreate}}}
 	t.Run("缺交不启动验收", func(t *testing.T) {

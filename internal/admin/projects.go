@@ -156,7 +156,11 @@ func (a *API) buildProjectView(ctx context.Context, p *model.Project,
 func (a *API) loadProjectStats(ctx context.Context) (
 	map[int64]store.ProjectCounts, map[int64]int, map[int64]int, map[string]int64,
 ) {
-	taskCounts, _ := a.Store.ProjectTaskCounts(ctx)
+	// 旧任务计数随旧调度器一起停用（008 T703）：退役后不再统计旧任务。
+	taskCounts := map[int64]store.ProjectCounts{}
+	if !a.LegacyTasksRetired {
+		taskCounts, _ = a.Store.ProjectTaskCounts(ctx)
+	}
 	draftCounts, _ := a.Store.DraftCountsByProject(ctx)
 	ragCounts, _ := a.Store.RAGCountsByProject(ctx)
 	tmpUsage := map[string]int64{}

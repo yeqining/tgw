@@ -12,6 +12,7 @@ import (
 
 // 复用任务自身的等待状态和唯一执行位卡住两处窗口。只结束本演练创建的 TGW。
 func TestV4DrillManagedPendingRestart(t *testing.T) {
+	skipLegacyScheduler(t)
 	for _, decided := range []bool{false, true} {
 		window := "pending"
 		if decided {

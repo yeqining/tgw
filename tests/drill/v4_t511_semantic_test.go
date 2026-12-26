@@ -13,6 +13,7 @@ import (
 )
 
 func TestV4DrillManagedT511SemanticSearch(t *testing.T) {
+	skipLegacyScheduler(t)
 	steps := map[int]scriptStep{}
 	w := newManagedWorldMarks(t, steps, t511Markers, tgwBin)
 	fake := newT511RAGFake(t)
