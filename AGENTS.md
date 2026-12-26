@@ -79,6 +79,7 @@ OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配
 | 用户故事、功能要求（FR-701 至 FR-723）、成功标准（SC-701 至 SC-717）、边角案例 | `specs/008-openworker-workbench/spec.md` |
 | 上游 OpenWorker 现状、TGW 能力对照与证据行号、未核实项、方案取舍 | `specs/008-openworker-workbench/research.md`；前序调研 `specs/001-token-gateway/research/openworker-workbench-2026-12-26.md` |
 | 某条 v0.5 需求要验证什么、必交什么证据 | `specs/008-openworker-workbench/checklists/requirements.md` |
+| 某条 v0.5 任务做到哪、依赖与完成判据 | `specs/008-openworker-workbench/tasks.md`（T701 至 T750，按四阶段）；方案见 `plan.md`，数据与接口见 `data-model.md`、`contracts/` |
 | 首次使用引导（网关侧客户端接入、P2 后台提醒） | `specs/007-desktop-continuity/spec.md` 与 `specs/007-desktop-continuity/checklists/requirements.md` |
 
 项目原则与流程约束在 `.specify/memory/constitution.md`，修改流程前先读它。
