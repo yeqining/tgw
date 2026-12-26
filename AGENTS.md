@@ -1,7 +1,7 @@
 # TGW：给代理的工作说明
 
 TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关与任务网关（Go + React）——既是词元网关，更是任务网关。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
-目前有六个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，进行中）。
+目前有八个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，进行中）、`specs/007-desktop-continuity/`（v0.5 配套·首次使用引导）、`specs/008-openworker-workbench/`（v0.5 主规格·OpenWorker 任务工作台，评审草案）。
 
 ## 先查 GitHub，再决定是否自研
 
@@ -70,6 +70,16 @@ OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_par
 | TGW 与引擎之间的帧、四种编号、状态裁决顺序、崩溃窗口、看板与命令行增量、引擎侧的实测约束 | `specs/006-openworker-execution/contracts/execution.md` |
 | 上游源码事实与每个结论的行号 | `specs/001-token-gateway/research/openworker-2026-12-18.md`；Phase 1 在真实引擎上的实测数字与证据位置在 `specs/006-openworker-execution/research/2026-12-18-engine-probe.md` |
 | 单次尝试补丁、假上游与核对脚本 | `specs/006-openworker-execution/research/probe/` |
+
+OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配套，旧任务系统在阶段四退役）：
+
+| 要改的东西 | 先读 |
+| --- | --- |
+| 产品定位、用户决定、范围、四个阶段与完成门槛 | `specs/008-openworker-workbench/spec.md`「版本决定与用户场景」 |
+| 用户故事、功能要求（FR-701 至 FR-723）、成功标准（SC-701 至 SC-717）、边角案例 | `specs/008-openworker-workbench/spec.md` |
+| 上游 OpenWorker 现状、TGW 能力对照与证据行号、未核实项、方案取舍 | `specs/008-openworker-workbench/research.md`；前序调研 `specs/001-token-gateway/research/openworker-workbench-2026-12-26.md` |
+| 某条 v0.5 需求要验证什么、必交什么证据 | `specs/008-openworker-workbench/checklists/requirements.md` |
+| 首次使用引导（网关侧客户端接入、P2 后台提醒） | `specs/007-desktop-continuity/spec.md` 与 `specs/007-desktop-continuity/checklists/requirements.md` |
 
 项目原则与流程约束在 `.specify/memory/constitution.md`，修改流程前先读它。
 
