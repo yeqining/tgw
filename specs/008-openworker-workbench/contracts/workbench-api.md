@@ -13,6 +13,8 @@
 
 未启用工作台时：`/workbench/` 静态仍可打开但提示「工作台未启用」并跳回 TGW 入口；`/workbench/api/*` 返回 503 `workbench_disabled`。看板顶栏与导航始终可达。
 
+**页面集成（2026-12-26 确认）**：`/workbench/` 是上游 GUI 的独立文档，与 TGW 看板同源、同窗口整页切换；看板左侧导航加「任务工作台」入口，工作台加「网关管理」入口返回 `/`。上游 hash 路由原样保留（`#/s/<sessionId>`、`#/settings/<page>?m=<id>`、`#/activity/<log|usage>`、`#/approve/<code>`），另加 `#/task/<taskId>`（补丁 `0009-gui-extensions`）读取 `GET /api/workbench/tasks/{taskId}` 展示 TGW 扩展面板。项目、规范、草稿、验收、记忆、知识库页面留在 TGW 看板；`wb_tasks` 记 `task_id ↔ wb_session_id` 供深链互跳。
+
 ## 2. 管理接口（TGW `internal/admin`，JSON）
 
 沿用看板错误体 `{error:{code,message}}`。写操作要求 `X-TGW-Session`。

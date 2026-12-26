@@ -16,6 +16,7 @@
 | `0006-budget-hooks` | 工具执行前向 TGW 预扣（含调试检查双扣）；活动时间开始/暂停/恢复/结束上报；请求预扣由网关按执行标识完成 | `coworker/engine.py` 工具派发与审批处、`coworker/tools/*`、`server/manager.py` 运行入口 | FR-713、SC-709、SC-711 |
 | `0007-gui-tgw-shell` | API 基址与令牌同源（`/workbench/api`、`/workbench/ws`，令牌由代理注入）；品牌与窗口文案改 TGW、默认中文；隐藏云/远程/连接器/语音/更新入口；加返回网关与项目/验收扩展入口；外联项设置开关（FR-723） | `surfaces/gui/src/api.ts:17-35,64-103`、`i18n.ts:14-31`、`locales/*.json`、`surfaces/gui/index.html`、`routes.ts`、`UpdateBanner.tsx` | FR-701、FR-723、SC-716、SC-717 |
 | `0008-outbound-off`（服务端部分） | 自动更新、遥测、云账户、连接器、远程机器、联网搜索、语音默认关闭并可配置开关；默认不发起任何外部请求 | `coworker/config.py:117-138`、`cloud.py:329-377`、`web/providers.py:59`、`connectors/*`、`remote/*` | FR-723、SC-716 |
+| `0009-gui-extensions`（阶段三） | 任务详情 TGW 扩展面板（任务号、优先级、依赖、预算、验收、项目链接）；计划表单 TGW 字段（优先级、预算、验收、项目）；收件箱决定走 TGW 校验；`/workbench/#/task/<taskId>` 深链路由 | `surfaces/gui/src/routes.ts:1-16,52-64`、会话与计划视图（`App.tsx`、`Automations` 组件） | FR-712、FR-715、FR-716、FR-717；SC-708、SC-710、SC-711 |
 
 ## 规则
 
