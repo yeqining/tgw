@@ -4,7 +4,8 @@ import { Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Link } from 'react-router-dom';
 import type { TaskRun } from '../api/types';
-import { fmtNumber, fmtTime } from '../lib/format';
+import { fmtTime } from '../lib/format';
+import { TokenPair } from './TokenCount';
 import { TASK_QUOTA_KIND_LABEL, TASK_RUN_END_COLOR, TASK_RUN_END_LABEL } from '../lib/labels';
 
 const runColumns: ColumnsType<TaskRun> = [
@@ -65,10 +66,7 @@ const runColumns: ColumnsType<TaskRun> = [
     title: 'Token（输入 / 输出）',
     key: 'tokens',
     width: 150,
-    render: (_, r) =>
-      r.inputTokens === null && r.outputTokens === null
-        ? '—'
-        : `${fmtNumber(r.inputTokens ?? 0)} / ${fmtNumber(r.outputTokens ?? 0)}`,
+    render: (_, r) => (r.inputTokens === null && r.outputTokens === null ? '—' : <TokenPair usage={r} />),
   },
 ];
 

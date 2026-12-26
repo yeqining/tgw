@@ -5,6 +5,7 @@
 import { Alert, Button, Card, Descriptions, Popconfirm, Space, Tag, Typography } from 'antd';
 import type { AgentProfile, AgentTier } from '../api/types';
 import { fmtNumber } from '../lib/format';
+import { TokenCount } from './TokenCount';
 
 export const AGENT_KIND_LABEL: Record<AgentProfile['kind'], string> = {
   'claude-code': 'Claude Code',
@@ -332,8 +333,8 @@ function TierBox({
             模型名：<code>{tier.modelName}</code>
           </span>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            累计 {fmtNumber(tier.usage.requests)} 次 · 输入 {fmtNumber(tier.usage.inputTokens)} · 输出{' '}
-            {fmtNumber(tier.usage.outputTokens)} tokens
+            累计 {fmtNumber(tier.usage.requests)} 次 · 输入 <TokenCount value={tier.usage.inputTokens} /> · 输出{' '}
+            <TokenCount value={tier.usage.outputTokens} /> Token
           </Typography.Text>
         </Space>
       )}

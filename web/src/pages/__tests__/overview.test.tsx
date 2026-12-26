@@ -1,6 +1,7 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '../../api';
+import { CacheAnalysis } from '../../components/CacheAnalysis';
 import { group, issuedKey, overview, upstream } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Overview from '../Overview';
@@ -244,5 +245,71 @@ it('缓存分析仅按报告量汇总并区分未报告的写入量', async () =
   expect(await screen.findByText('model-a')).toBeInTheDocument();
   expect(screen.getByText('70.0%')).toBeInTheDocument();
   expect(screen.getByText('75.0%')).toBeInTheDocument();
-  expect(screen.getByText(/1.1K \/ —/)).toBeInTheDocument();
+  expect(screen.getByText('1.1K')).toBeInTheDocument();
+  expect(screen.getByText('450', { selector: '.ant-statistic-content-value' })).toBeInTheDocument();
+  expect(screen.getAllByText('未上报')).toHaveLength(3);
+  expect(screen.getByText(/共 4 次，3 次上报读取量，0 次上报写入量/)).toBeInTheDocument();
+  expect(within(screen.getByRole('row', { name: /model-a/ })).getByText('400')).toBeInTheDocument();
+  expect(within(screen.getByRole('row', { name: /model-b/ })).getByText('50')).toBeInTheDocument();
+});
+
+it('缓存统计保留已上报的零，未报告读取的请求不参与未命中量', async () => {
+  const row = {
+    upstreamId: 1,
+    upstreamName: '测试上游',
+    upstreamModel: 'partial',
+    requests: 2,
+    covered: 1,
+    hits: 1,
+    coveredInput: 2_500_000,
+    read: 2_000_000,
+    written: 0,
+    writesReported: 1,
+    bound: 0,
+    reused: 0,
+    changed: 0,
+  };
+  vi.spyOn(api, 'cacheStats').mockResolvedValue([
+    row,
+    { ...row, upstreamModel: 'unknown', requests: 1, covered: 0, hits: 0, coveredInput: 0, read: 0, writesReported: 0 },
+  ]);
+  renderWith('/', <CacheAnalysis groups={[]} rangeOf={() => ({ from: 1, to: 2 })} queryKey="test" />);
+  const partial = within(await screen.findByRole('row', { name: /partial/ }));
+  expect(partial.getByText('2.00M')).toBeInTheDocument();
+  expect(partial.getByText('500K')).toBeInTheDocument();
+  expect(partial.queryByText('未上报')).not.toBeInTheDocument();
+  expect(screen.getAllByText('500K')).toHaveLength(2);
+  expect(screen.getByText('0', { selector: '.ant-statistic-content-value' })).toBeInTheDocument();
+  expect(within(screen.getByRole('row', { name: /unknown/ })).getAllByText('未上报')).toHaveLength(3);
+  fireEvent.focus(partial.getByText('2.00M'));
+  expect(await screen.findByRole('tooltip')).toHaveTextContent('2,000,000 Token');
+});
+
+it('读取量大于输入时，不显示负的未命中量，也不用其他成员抵消异常', async () => {
+  const row = {
+    upstreamId: 1,
+    upstreamName: '测试上游',
+    upstreamModel: 'invalid',
+    requests: 1,
+    covered: 1,
+    hits: 1,
+    coveredInput: 100,
+    read: 120,
+    written: 1_234_567,
+    writesReported: 1,
+    bound: 0,
+    reused: 0,
+    changed: 0,
+  };
+  vi.spyOn(api, 'cacheStats').mockResolvedValue([
+    row,
+    { ...row, upstreamModel: 'other', coveredInput: 200, read: 0, hits: 0, written: 0 },
+  ]);
+  renderWith('/', <CacheAnalysis groups={[]} rangeOf={() => ({ from: 1, to: 2 })} queryKey="invalid" />);
+  expect(await screen.findByText('invalid')).toBeInTheDocument();
+  expect(screen.queryByText('120.0%')).not.toBeInTheDocument();
+  expect(screen.queryByText('-20')).not.toBeInTheDocument();
+  expect(screen.queryByText('180')).not.toBeInTheDocument();
+  expect(within(screen.getByRole('row', { name: /other/ })).getByText('200')).toBeInTheDocument();
+  expect(screen.getAllByText('1.23M')).toHaveLength(2);
 });

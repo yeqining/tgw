@@ -35,9 +35,10 @@ import { RagManager } from '../components/RagManager';
 import { AcceptanceSettings } from '../components/AcceptanceSettings';
 import { AcceptanceBadge } from '../components/AcceptancePanel';
 import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
+import { TokenPair } from '../components/TokenCount';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
-import { fmtBytes, fmtTime, fmtTokens } from '../lib/format';
+import { fmtBytes, fmtTime } from '../lib/format';
 import {
   TASK_KIND_LABEL,
   TASK_PRIORITY_COLOR,
@@ -263,7 +264,7 @@ function ProjectTasksTab({
       title: 'Token（入/出）',
       key: 'tokens',
       width: 130,
-      render: (_, t) => `${fmtTokens(t.inputTokens)} / ${fmtTokens(t.outputTokens)}`,
+      render: (_, t) => <TokenPair usage={t} />,
     },
     {
       title: '创建时间',

@@ -154,6 +154,12 @@ scripts/              build / dev / check / go-env
 11. **一次检测全部模型**（规格 FR-025）：探测本来就是按模型发的请求，改为对模型列表里的每个模型各发一次、每个模型各记一条调用记录与事件。
     模型多时一次检测的消耗按模型数成倍增加，所以巡检仍然默认关闭，并且只探测等待试探的成员。
 
+### 2026-12-26 缓存分析与 Token 用量显示（FR-066）
+
+- 复用 `GET /api/stats/cache` 的 `coveredInput`、`read`、`covered`、`written`、`writesReported`。按原值求差后再格式化。写入和读取各自判断有没有报告。调用详情按同一次尝试的输入和读取计算，不改协议、存储或接口。
+- 复用 `web/src/lib/format.ts` 的 `fmtTokens` 和 `fmtNumber`，接入已锁定的 [Ant Design 5.29.3](https://github.com/ant-design/ant-design/releases/tag/5.29.3)（MIT）。核对了 [Statistic 的 formatter](https://github.com/ant-design/ant-design/blob/5.29.3/components/statistic/Number.tsx) 与本地发行文件，可直接渲染带 Tooltip 的数值，与现有表格共用。通过组件和浏览器用例验证显示与完整值。
+- 对照 [d3-format 3.1.3](https://github.com/d3/d3-format/releases/tag/v3.1.3)（ISC，图表的传递依赖）及其 [SI 前缀规则](https://github.com/d3/d3-format/blob/v3.1.3/src/formatPrefixAuto.js)。本机 Node 实测，`format('.3s')` 把 1,234 和十亿显示为 1.23k 和 1.00G，`Intl.NumberFormat('zh-CN', { notation: 'compact' })` 则用万、亿。保留产品的 K/M 约定，复用标准库处理小数舍入。沿用既有浏览器与桌面运行环境，无新增依赖、许可分发项或外部请求。
+
 ## Complexity Tracking
 
 无。宪章检查没有违规项。

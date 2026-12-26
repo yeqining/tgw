@@ -28,10 +28,11 @@ import type { Task, AcceptanceFilter, TaskPriority, TaskState, WaitReason } from
 import { PageTitle } from '../components/PageTitle';
 import { TaskDetailDrawer } from '../components/TaskDetail';
 import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
+import { TokenPair } from '../components/TokenCount';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { waitReasonLabel } from '../lib/execution';
-import { fmtClock, fmtTokens, taskDurationSummary, truncate } from '../lib/format';
+import { fmtClock, taskDurationSummary, truncate } from '../lib/format';
 import {
   TASK_KIND_LABEL,
   TASK_PRIORITY_COLOR,
@@ -623,7 +624,7 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
       <div style={{ fontSize: 12, color: '#595959', display: 'flex', flexDirection: 'column', gap: 2 }}>
         <div>{duration ? duration.text : `结束于 ${fmtClock(task.stateSince)}`}</div>
         <div>
-          Token {fmtTokens(task.inputTokens)} / {fmtTokens(task.outputTokens)}
+          Token <TokenPair usage={task} />
         </div>
         <div>
           重试：自动 {task.autoRetryCount} · 手动 {task.manualRetryCount}

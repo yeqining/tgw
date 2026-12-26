@@ -35,6 +35,7 @@ import type {
 import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { ThresholdBar } from '../components/ThresholdBar';
+import { TokenCount } from '../components/TokenCount';
 import { TimeZoneSelect } from '../components/TimeZoneSelect';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
@@ -489,7 +490,13 @@ export default function Thresholds() {
       align: 'right',
       render: (_, row) => (
         <span style={{ whiteSpace: 'nowrap' }}>
-          {fmtNumber(row.limitCount)} {row.unit === 'tokens' ? 'tokens' : '次'}
+          {row.unit === 'tokens' ? (
+            <>
+              <TokenCount value={row.limitCount} /> Token
+            </>
+          ) : (
+            `${fmtNumber(row.limitCount)} 次`
+          )}
         </span>
       ),
     },

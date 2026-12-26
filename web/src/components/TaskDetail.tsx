@@ -29,7 +29,8 @@ import { api } from '../api';
 import type { ExecutionSnapshot, Task, TaskDetail, TaskEvent, TaskPriority } from '../api/types';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
-import { fmtElapsed, fmtNumber, fmtTime, fmtUntil } from '../lib/format';
+import { fmtElapsed, fmtTime, fmtUntil } from '../lib/format';
+import { TokenCount } from './TokenCount';
 import { waitReasonLabel } from '../lib/execution';
 import {
   SOURCE_LABEL,
@@ -464,7 +465,11 @@ function TaskDetailContent({
           {
             key: 'tokens',
             label: '累计 Token',
-            children: `输入 ${fmtNumber(detail.inputTokens)} / 输出 ${fmtNumber(detail.outputTokens)}`,
+            children: (
+              <span>
+                输入 <TokenCount value={detail.inputTokens} /> / 输出 <TokenCount value={detail.outputTokens} />
+              </span>
+            ),
           },
           {
             key: 'createdAt',

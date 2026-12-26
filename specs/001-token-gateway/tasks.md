@@ -517,3 +517,9 @@ Task: "T018 假上游 in tools/fakeupstream/"
 - 组级策略和会话识别见 `TestSessionSourcesAndIndexOrdering`、`TestCacheRoutingRebindAndStats`、`TestUS9SessionAffinity`。进程级演练 `TestSC013CacheRouting` 通过看板接口读取每次成功的成员。
 - `TestCacheCounters` 验证流式累计量、零值、OpenAI、DeepSeek 和 Anthropic 口径。`TestStableToolPrefix` 核对工具定义顺序和数值精度。`TestCacheProjectPreference` 验证同项目偏好、项目隔离和任务执行与 Key 的归属关系。
 - `web/src/pages/__tests__/overview.test.tsx` 中「缓存分析仅按报告量汇总并区分未报告的写入量」核对加权比率。`web/e2e/dashboard.spec.ts` 在浏览器里检查调度策略保存、调用明细和总览入口。
+
+### 2026-12-26 看板用量显示（FR-066）
+
+- [x] 复用 Token 格式化和提示组件，统一看板统计与明细，保留完整数值和阈值编辑精度。见 `web/src/lib/__tests__/format.test.ts` 的「千用 K，百万及以上用 M，保留零与未知的区别」及 `web/src/pages/__tests__/thresholds.test.tsx` 的「修改已有的流量阈值时，按数值回填数量级，不改上限也能原样保存」。
+- [x] 接入已有缓存统计，区分读取、未命中、写入、零与未上报。见 `web/src/pages/__tests__/overview.test.tsx` 的「缓存统计保留已上报的零，未报告读取的请求不参与未命中量」「读取量大于输入时，不显示负的未命中量，也不用其他成员抵消异常」和 `web/src/pages/__tests__/calls.test.tsx` 的「调用与每次尝试分别计算缓存未命中量，写入零和未上报分开显示」。
+- [ ] 定向测试通过后运行看板完整检查与真实浏览器回归。

@@ -7,9 +7,10 @@ import { Link } from 'react-router-dom';
 import { api } from '../api';
 import type { EventItem, GroupMember, TokenGroup } from '../api/types';
 import { StateTag } from '../components/StateTag';
+import { TokenPair } from '../components/TokenCount';
 import { TrendChart } from '../components/TrendChart';
 import { useResource } from '../hooks/useResource';
-import { DAY_MS, fmtDuration, fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
+import { DAY_MS, fmtDuration, fmtNumber, fmtPercent, fmtTime } from '../lib/format';
 import { EVENT_TYPE_COLOR, EVENT_TYPE_LABEL, reasonLabel } from '../lib/labels';
 
 const MEMBER_COLUMNS: ColumnsType<GroupMember> = [
@@ -118,10 +119,7 @@ export function GroupDetail({ group, onEdit, onDelete }: Props) {
         <Statistic title="切换次数" value={stats?.switched ?? 0} />
         <Statistic title="平均耗时" value={duration(stats?.avgDurationMs)} />
         <Statistic title="P95 耗时" value={duration(stats?.p95DurationMs)} />
-        <Statistic
-          title="token 用量"
-          value={stats ? `${fmtTokens(stats.inputTokens)} / ${fmtTokens(stats.outputTokens)}` : '—'}
-        />
+        <Statistic title="Token 用量" formatter={() => (stats ? <TokenPair usage={stats} /> : '—')} />
       </div>
       {series.error ? (
         <Typography.Text type="danger">无法读取调用趋势：{series.error}</Typography.Text>

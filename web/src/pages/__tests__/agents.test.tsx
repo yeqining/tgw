@@ -214,8 +214,8 @@ describe('agent 配置页', () => {
     expect(screen.getAllByText('coding-standard')).toHaveLength(2);
     expect(screen.queryByText(/未配置，子 agent 与父 agent 用同一个组/)).not.toBeInTheDocument();
     // 两档各自的用量
-    expect(screen.getByText(/累计 120 次 · 输入 4,521 · 输出 987 tokens/)).toBeInTheDocument();
-    expect(screen.getByText(/累计 830 次 · 输入 90,210 · 输出 12,345 tokens/)).toBeInTheDocument();
+    expect(screen.getByText(/累计 120 次/)).toHaveTextContent('累计 120 次 · 输入 4.5K · 输出 987 Token');
+    expect(screen.getByText(/累计 830 次/)).toHaveTextContent('累计 830 次 · 输入 90.2K · 输出 12.3K Token');
     // Key 没有换：掩码不变
     expect(screen.getByText('sk-tgw-…a1b2')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(PLAIN);

@@ -186,6 +186,16 @@ body {
 .ant-table-wrapper .ant-table {
   font-variant-numeric: tabular-nums;
 }
+.token-value {
+  cursor: help;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+}
+.cache-unreported {
+  color: var(--muted);
+  font-size: 0.9em;
+  white-space: nowrap;
+}
 .ant-table-wrapper .ant-table thead th {
   font-weight: 600;
   white-space: nowrap;
