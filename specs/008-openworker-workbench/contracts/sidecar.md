@@ -24,6 +24,8 @@
 - 浏览器只访问 TGW 同源：`/workbench/api/*` → `http://127.0.0.1:<port>/v1/*`；`/workbench/ws/*` → `ws://127.0.0.1:<port>/ws/*`（WebSocket 升级按工作台接口校验同源与会话授权，超时与帧大小沿用侧车限制）。
 - 代理层总是覆盖 `X-OpenWorker-Token: <COWORKER_API_TOKEN>`；WS 子协议把浏览器发来的 `openworker` 替换为 `openworker, <token>`。浏览器与页面脚本不接触令牌。
 - 响应剥离 `Set-Cookie` 与侧车内部头；静态资源 `Cache-Control: no-store`（避免升级后旧壳）。
+- 可代理的连接只有 `/ws/session/{session_id}` 与 `/ws/events`，其余（机器通道、云机器通道）不开放；不向侧车转交扩展协商。界面经 `/workbench/` 提供：`Cache-Control: no-store`，hash 路由下找不到的路径回退到入口页面。
+- 浏览器带来的 `X-OpenWorker-*`、`X-OCW-*`、`X-Forwarded-*`、`Forwarded`、`Cookie`、看板会话凭证、`Origin` 与 `Referer` 不转给侧车；侧车进程没有应答时代理回答 503 `upstream_unavailable`。
 - 不代理：`/v1/health` 仅内部探活；原生 OAuth、云与连接器直通路径关闭。启用的能力仅能走 TGW 授权入口，未通过授权仍拒绝。
 
 ## 4. 出站限制与开关

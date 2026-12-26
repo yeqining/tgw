@@ -11,13 +11,15 @@
 | `/workbench/ws/<rest>` | WS 代理到侧车 `/ws/<rest>` | 升级前单独校验来源与短时会话授权，代理注入内部子协议令牌。受管运行只订阅，不通过帧批准、改模式或重新触发 |
 | 侧车端口 | 只监听 `127.0.0.1`，不向浏览器暴露 | 无直接访问路径 |
 
-未启用工作台时：`/workbench/` 静态仍可打开但提示「工作台未启用」并跳回 TGW 入口；`/workbench/api/*` 返回 503 `workbench_disabled`。看板顶栏与导航始终可达。
+未启用工作台时：`/workbench/` 可打开，返回 TGW 的「工作台未启用」说明页并链接回看板的工作台入口（`/workbench`，看板的路由）；`/workbench/api/*` 与 `/workbench/ws/*` 返回 503，不伪装成空结果。错误码按原因区分（FR-702）：未启用 `workbench_disabled`，启动中 `not_ready`（带 `Retry-After`），组件缺失、版本不符、摘要不符、启动失败、状态目录被占、进程已退出各用[侧车契约](sidecar.md)第 1 节对应的码。看板顶栏与导航始终可达。
 
 **页面集成（2026-12-26 确认）**：`/workbench/` 是上游 GUI 的独立文档，与 TGW 看板同源、同窗口整页切换；看板左侧导航加「任务工作台」入口，工作台加「网关管理」入口返回 `/`。上游 hash 路由原样保留（`#/s/<sessionId>`、`#/settings/<page>?m=<id>`、`#/activity/<log|usage>`、`#/approve/<code>`），另加 `#/task/<taskId>`（补丁 `0009-gui-extensions`）读取 `GET /api/workbench/tasks/{taskId}` 展示 TGW 扩展面板。项目、规范、草稿、验收、记忆、知识库页面留在 TGW 看板；侧车维护任务号与会话号的对应关系 供深链互跳。
 
-**代理拒绝清单（封死绕过）**：`/workbench/api/*` 只透传会话类与只读读取；上游的计划/自动化写入（`/v1/automations` 的创建、修改、删除、立即运行、finalize 等）、模型与提供方凭据写入、云端/连接器/远程/语音/更新相关路径一律 403 `bypass_forbidden`。计划与任务的创建、修改只能经 `/api/workbench/*`（由 TGW 校验后调用侧车）。上游提供方设置只保留指向网关的端点，不可从界面修改。实际路径清单在实现时按上游路由表逐条核对（`coworker/server/app.py` 的 8 个 automation 路由与设置类路由）。
+**代理拒绝清单（封死绕过）**　`/workbench/api/*` 默认拒绝，分三层，被拦下的一律 403 `bypass_forbidden`：① 关闭的能力任何方法都不转发——计划与自动化（`/v1/automations` 的 8 条路由：创建、修改、删除、立即运行、finalize、已读等）、提供方与凭据（`/v1/providers*`，设置里的 `model-key`、`default-model`、`models`、`model-config`，`/v1/llamacpp*`）、云账户与 OAuth broker 与遥测（`/v1/cloud*`、`/v1/wallet`）、连接器、远程与机器、消息通道与订阅、MCP、浏览器自动化、联网搜索、团队看板、可观测性导出、侧车自己的 `/v1/chat/completions` 与 `_debug`、权限类设置（`auto-approve*`、`sandbox`、`worktrees`、`scratch-base`、`onboarded`、`experimental-connectors`）、收件箱路由与探活；② 读取（GET、HEAD）只放行对话要用的路径族：会话、收件箱、记忆、偏好设置、角色、技能、最近目录、活动、审计、系统信息；③ 写操作只放行普通对话需要的：会话的改名、置顶、归档与删除，思考与推理力度，问题已读，反馈，PDF 附件的本地检查，偏好记忆与界面偏好。放行的路由按上游路由表（`coworker/server/app.py` 与 `remote/acceptor.py`）逐条核对后固定在 `internal/workbench/testdata/allowed_routes.txt`，由 `TestProxyRouteTableCoversUpstream` 比对——上游新增一条读取默认是拒绝的，核对后才登记。计划与任务的创建、修改只能经 `/api/workbench/*`（由 TGW 校验后调用侧车）；上游提供方只指向网关，不可从界面修改。
 
-**会话授权**　导航先读同源 `GET /api/session`。业务请求带 `X-TGW-Session`。浏览器以受保护的 `POST /api/workbench/ws-ticket` 获取绑定目标、短时单次有效的票据，经 WS 子协议交给 TGW，代理消费后替换为内部令牌。重连重新取票。受管任务禁止通过原生会话帧批准、重试、改模式或切模型，普通对话只开放授权的消息、停止和订阅。
+**收件箱决定**　`POST /v1/inbox/{id}/resolve` 只放行拒绝与回答：`resolution` 是 `allow`、`once`、`always*`、`always_task`、`this_run`、`readonly_session` 时 403——普通对话没有项目访问权，写入与检查要先创建任务（规格 FR-703）；「以后都允许」一类的持久授权任何情况下都不开放（规格 FR-711）。没有正文或没有 `resolution` 时上游按拒绝处理，照常放行。
+
+**会话授权**　导航先读同源 `GET /api/session`。业务请求带 `X-TGW-Session`。浏览器以受保护的 `POST /api/workbench/ws-ticket {target}` 取得票据（`201 {ticket, expiresInSeconds:30}`）：绑定一个连接地址，30 秒内用一次；经 WS 子协议（`openworker, <票据>`）交给 TGW，代理消费后换成 `openworker, <侧车令牌>`。重连重新取票。可代理的连接只有 `/workbench/ws/session/<会话号>` 与 `/workbench/ws/events`（上游的机器通道不开放）；升级前核对来源（Origin 与 Host 同源，或没有；`Sec-Fetch-Site` 不是 cross-site）。帧权限在代理上执行：浏览器发给侧车的每条消息先检查，普通对话只放行发消息、停止、回答提问、切换模型与拒绝（模型由网关的组授权，切换不会绕过网关）；批准、各类应答、目录授予、模式切换、「仍然允许」与重新触发一律不转发——丢弃并回一条 `input_rejected` 提示（上游界面显示为一条警告），连接保持。事件流只读。单条消息的上限沿用侧车的 16 MiB（超出以 1009 关闭），不符合协议的帧以 1002 关闭。受管任务只订阅，不通过帧批准、重试、改模式或切模型：计划写入打开之前（T721）在连接入口补上按会话的判定。
 
 **设置**　`GET/PATCH /api/workbench/settings` 读写侧车的调度、预算和逐项外联偏好，修改须带版本，开启前须确认具体能力和外发范围。原生直通路径始终关闭。授权后仅经 `POST /api/workbench/features/{feature}/{action}` 分发，逐项校验开关、动作与固定服务范围，禁止自由转发地址，关闭即阻止后续调用。自动更新项仅由 TGW 管理，模型选择不能绕过网关。
 

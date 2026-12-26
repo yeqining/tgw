@@ -10,6 +10,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
+	"tgw/internal/workbench"
 	"tgw/internal/workspace"
 )
 
@@ -67,6 +68,9 @@ type API struct {
 	// LegacyTasksRetired 为真时旧任务、验收与 agent 接口整体停用（008 T703、FR-719）：v0.5 起主程序不再
 	// 装配旧调度器，不读、不写、不展示旧任务。进程内测试默认为假，仍可注入调度器走旧路径；阶段四删除这些接口。
 	LegacyTasksRetired bool
+	// Workbench 是 v0.5 任务工作台的侧车托管（internal/workbench，008 T704）。/workbench/ 的界面与代理、
+	// 连接票据都经它；为 nil 时这些入口一律回答「工作台未启用」。
+	Workbench *workbench.Manager
 	// Layout 是 v0.3 的工作区目录布局（.tgw 与 .tmp）；兼容模式或测试未设时为 nil。
 	Layout *workspace.Layout
 	// RAG 是知识库语义索引与混合检索服务（v0.3 FR-238 到 FR-248）。为 nil 时按需惰性创建；
@@ -96,6 +100,8 @@ func (a *API) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/session", a.session)
+	// v0.5（008 T705）：工作台连接用的短时单次票据。/workbench/ 本身由 WorkbenchHandler 单独挂载。
+	mux.HandleFunc("POST /api/workbench/ws-ticket", a.wsTicket)
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)
 	mux.HandleFunc("GET /api/stats/series", a.series)

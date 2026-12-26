@@ -28,6 +28,16 @@ const (
 	CodeAlreadyRunning   = "already_running"
 	CodeSidecarExited    = "sidecar_exited"
 	CodeNotReady         = "not_ready"
+	CodeDisabled         = "workbench_disabled"
+	CodeUpstream         = "upstream_unavailable"
+	CodeBypassForbidden  = "bypass_forbidden"
+)
+
+// 同源入口的路径前缀：界面在 /workbench/，接口代理在 /workbench/api/，连接代理在 /workbench/ws/。
+const (
+	prefix    = "/workbench"
+	apiPrefix = prefix + "/api/"
+	wsPrefix  = prefix + "/ws/"
 )
 
 // Error 是带错误码的工作台错误。接口层把 Code 原样放进 {error:{code,message}}。

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +32,7 @@ import (
 	"tgw/internal/probe"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
+	"tgw/internal/workbench"
 	"tgw/internal/workspace"
 	"tgw/web"
 )
@@ -171,9 +173,22 @@ func run() int {
 	}
 	probeSched := probe.NewScheduler(prober, holder, hm, clock)
 
+	// v0.5（008 T704、T705）：OpenWorker 任务工作台。侧车随包放在 tgw.exe 旁的 workbench/，状态根在数据根的 workbench/；
+	// 浏览器只经同源入口 /workbench/ 访问，侧车令牌只留在 TGW 与侧车之间。启用与停用的接口在 T712。
+	var listen model.ListenSettings
+	wb := workbench.New(workbench.Options{
+		Version:    Version,
+		PackageDir: filepath.Join(layout.ExeDir, "workbench"),
+		StateDir:   filepath.Join(layout.TgwDir, workbench.StateDirName),
+		BaseURL:    func() string { return dashboardURL(listen.Address, listen.Port) },
+	})
+	defer wb.Stop()
+	api.Workbench = wb
+
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", gw)
 	mux.Handle("/api/", api.Handler())
+	mux.Handle("/workbench/", api.WorkbenchHandler())
 	if *desktop {
 		mux.Handle("/", web.DesktopHandler())
 	} else {
@@ -182,7 +197,7 @@ func run() int {
 	api.Start(ctx)
 
 	addr, port, _ := api.Listen()
-	listen := model.ListenSettings{Address: addr, Port: port}
+	listen = model.ListenSettings{Address: addr, Port: port}
 	addr = net.JoinHostPort(listen.Address, strconv.Itoa(listen.Port))
 	if ln == nil {
 		ln, err = net.Listen("tcp", addr)
@@ -240,6 +255,7 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
+	wb.Stop() // 先停受理，再结束侧车进程树（contracts/sidecar.md 第 5 节）
 	hm.Drain()
 	if err := api.CloseRAG(); err != nil {
 		slog.Warn("释放知识库向量文件映射失败", "err", err)

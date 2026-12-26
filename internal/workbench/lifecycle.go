@@ -65,6 +65,7 @@ type Manager struct {
 	starting bool
 	gen      uint64 // 每次启动与每次停止各加一；启动流程据此发现「启动过程中被停止」
 	logs     *logTail
+	tickets  map[string]ticket // 已签发、还没用的工作台连接票据（ws.go）
 }
 
 func New(opt Options) *Manager {
@@ -113,19 +114,33 @@ func (m *Manager) Logs() string {
 	return m.logs.redact(m.logs.String() + "\n" + proc.StderrTail())
 }
 
-// endpoint 返回侧车的接入地址与本次启动的令牌；未就绪时返回带原因的错误。
-func (m *Manager) endpoint() (base, token string, err error) {
+// endpoint 返回侧车的接入地址与本次启动的令牌；未就绪时返回原因。
+func (m *Manager) endpoint() (base, token string, err *Error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state != StateReady || m.proc == nil {
-		var e *Error
-		code, msg := CodeNotReady, "工作台没有就绪"
-		if errors.As(m.err, &e) {
-			code, msg = e.Code, e.Message
-		}
-		return "", "", coded(code, "%s", msg)
+		return "", "", m.reasonLocked()
 	}
 	return "http://127.0.0.1:" + itoa(m.port), m.token, nil
+}
+
+// reasonLocked 返回工作台当前不能用的原因，调用方持有 m.mu。未启用、启动中与各种失败分别给出不同的错误码，
+// 看板据此区分「去启用」「稍等重试」与「修复组件」（规格 FR-702）。
+func (m *Manager) reasonLocked() *Error {
+	switch m.state {
+	case StateStopped:
+		return coded(CodeDisabled, "工作台未启用")
+	case StateStarting:
+		return coded(CodeNotReady, "工作台正在启动")
+	}
+	var e *Error
+	if errors.As(m.err, &e) {
+		return coded(e.Code, "%s", e.Message)
+	}
+	if m.err != nil {
+		return coded(CodeStartFailed, "%s", m.err.Error())
+	}
+	return coded(CodeNotReady, "工作台没有就绪")
 }
 
 // Start 核对组件、回收遗留侧车、拉起侧车并等到就绪。已就绪时直接返回。

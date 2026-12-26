@@ -39,6 +39,9 @@ func (m *Manager) launch(ctx context.Context, gen uint64) error {
 	if err := m.reapLeftover(); err != nil {
 		return m.fail(nil, err)
 	}
+	if m.opt.Key == nil { // 没有装配专属 Key 的读取（T712 之前）：不能启动
+		return m.fail(nil, coded(CodeDisabled, "工作台未启用：没有装配专属 Key"))
+	}
 	key, err := m.opt.Key()
 	if err != nil {
 		return m.fail(nil, coded(CodeStartFailed, "读不到工作台专属 Key：%v", err))

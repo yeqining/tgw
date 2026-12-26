@@ -1,0 +1,96 @@
+package drill
+
+// T705（008）：真实进程里的工作台入口。没有启用时 /workbench/ 是「未启用」的说明页，/workbench/api/ 与连接入口
+// 一律 503 workbench_disabled，连接票据不签发；看板与网关照常；不创建工作台状态目录，也不拉起侧车。
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func workbenchErrorCode(t *testing.T, body []byte) string {
+	t.Helper()
+	var out struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil || out.Error.Code == "" {
+		t.Fatalf("响应不是看板错误体：%v（%s）", err, body)
+	}
+	return out.Error.Code
+}
+
+func TestV5DrillWorkbenchEntryDisabled(t *testing.T) {
+	dir := t.TempDir()
+	port := freePort()
+	g, err := startGateway(dir, "127.0.0.1", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopProcess(g.cmd)
+	page := func(method, path, body string, headers map[string]string) resp {
+		return send(g.client, method, g.base+path, []byte(body), headers)
+	}
+	html := map[string]string{"Accept": "text/html,application/xhtml+xml"}
+	session := map[string]string{"X-TGW-Session": g.token}
+
+	// 看板照常。
+	if r := page(http.MethodGet, "/", "", html); r.status != http.StatusOK {
+		t.Fatalf("看板首页实际 %d：%s", r.status, r.body)
+	}
+
+	// /workbench/ 是说明页：说明未启用、网关不受影响，并链接回看板的工作台入口；不缓存。
+	for _, path := range []string{"/workbench/", "/workbench/s/s1"} {
+		r := page(http.MethodGet, path, "", html)
+		body := string(r.body)
+		if r.status != http.StatusServiceUnavailable || !strings.Contains(body, "任务工作台未启用") ||
+			!strings.Contains(body, `href="/workbench"`) || !strings.Contains(body, `href="/"`) ||
+			!strings.HasPrefix(r.header.Get("Content-Type"), "text/html") || r.header.Get("Cache-Control") != "no-store" {
+			t.Errorf("未启用时 %s 应是说明页，实际 %d：%s（头 %v）", path, r.status, body, r.header)
+		}
+	}
+
+	// 接口与连接入口：503 workbench_disabled，不伪装成空结果。
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, "/workbench/api/sessions"}, {http.MethodGet, "/workbench/api/automations"},
+		{http.MethodPost, "/workbench/api/sessions/s1"}, {http.MethodGet, "/workbench/ws/session/s1"},
+	} {
+		r := page(c.method, c.path, `{}`, session)
+		if r.status != http.StatusServiceUnavailable || workbenchErrorCode(t, r.body) != "workbench_disabled" {
+			t.Errorf("未启用时 %s %s 应 503 workbench_disabled，实际 %d：%s", c.method, c.path, r.status, r.body)
+		}
+	}
+
+	// 连接票据：没有会话凭证不签发；有凭证但未启用时说明原因。
+	const good = `{"target":"/workbench/ws/session/s1"}`
+	if r := page(http.MethodPost, "/api/workbench/ws-ticket", good, nil); r.status != http.StatusUnauthorized || workbenchErrorCode(t, r.body) != "missing_session" {
+		t.Errorf("没有会话凭证不应签发票据，实际 %d：%s", r.status, r.body)
+	}
+	if r := page(http.MethodPost, "/api/workbench/ws-ticket", good, session); r.status != http.StatusServiceUnavailable || workbenchErrorCode(t, r.body) != "workbench_disabled" {
+		t.Errorf("未启用时不应签发票据，实际 %d：%s", r.status, r.body)
+	}
+
+	// Host 不是本机地址：拒绝。
+	req, _ := http.NewRequest(http.MethodGet, g.base+"/workbench/", nil)
+	req.Host = "evil.example"
+	res, err := g.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, 512)
+	n, _ := res.Body.Read(raw)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden || workbenchErrorCode(t, raw[:n]) != "forbidden_host" {
+		t.Errorf("Host 不是本机地址应 403 forbidden_host，实际 %d：%s", res.StatusCode, raw[:n])
+	}
+
+	// 没有启用就没有工作台状态目录。
+	if _, err := os.Stat(filepath.Join(dir, "workbench")); !os.IsNotExist(err) {
+		t.Errorf("未启用时不应创建工作台状态目录（err=%v）", err)
+	}
+}
