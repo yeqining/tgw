@@ -12,19 +12,19 @@
   - `COWORKER_STATE_LOCK=strict`（第二个实例拒绝启动）
   - `TGW_WORKBENCH_INTERNAL_URL=http://127.0.0.1:<tgw端口>`、`TGW_WORKBENCH_INTERNAL_TOKEN=<每次启动随机>`
   - `TGW_GATEWAY_BASE_URL=http://127.0.0.1:<网关端口>/v1`、`TGW_WORKBENCH_KEY=<TGW 专属对外 Key 明文>`（只在环境里，补丁后的提供方从环境读取，不写入 `secrets.json`）
-- 就绪：`GET /v1/health` 返回 200 且版本字段与组件清单一致；超时（默认 20 秒）记为启动失败，可重试。就绪前 `/workbench/` 显示启动中。
+- 就绪先核对清单摘要。上游 `GET /v1/health` 只有存活状态可供探测，不提供版本号。补丁 0008 增设仅内部可用的 `GET /internal/ready`，校验本次启动令牌后返回构建版本、协议版本和本次进程标识，TGW 与清单及子进程核对。默认 20 秒超时，失败可重试。下游工具和检查进程从最小环境启动，不传递侧车令牌、内部令牌或专属 Key。
 - 单实例：状态目录锁 + 进程核对；发现遗留侧车（上次异常退出）先回收再启动。
 
 ## 2. 状态目录
 
-`<数据目录>/.tgw/workbench/`：`coworker.db`、`automation.db`、`inbox.json`、`secrets.json`（不应含上游凭据，只有空集或开关偏好）、`conversations/`、日志（写入 TGW 日志轮转，脱敏）。目录创建、权限与清理由 TGW 负责；停用保留数据，清除会话与缓存沿用 003 的保留策略。
+`<TGW 数据根>/workbench/` 保存 `coworker.db`、`automation.db`、`inbox.json`、`conversations/` 与工作台偏好。`secrets.json` 不含任何 Key。TGW 提供目录权限、组件管理与日志脱敏，任务持久化与保留由侧车管理。已有应用升级只沿用网关数据，不读取旧任务目录。停用保留 v0.5 工作台。
 
 ## 3. 反向代理与令牌
 
-- 浏览器只访问 TGW 同源：`/workbench/api/*` → `http://127.0.0.1:<port>/v1/*`；`/workbench/ws/*` → `ws://127.0.0.1:<port>/ws/*`（WebSocket 升级原样转发，超时与帧大小沿用侧车限制）。
+- 浏览器只访问 TGW 同源：`/workbench/api/*` → `http://127.0.0.1:<port>/v1/*`；`/workbench/ws/*` → `ws://127.0.0.1:<port>/ws/*`（WebSocket 升级按工作台接口校验同源与会话授权，超时与帧大小沿用侧车限制）。
 - 代理层总是覆盖 `X-OpenWorker-Token: <COWORKER_API_TOKEN>`；WS 子协议把浏览器发来的 `openworker` 替换为 `openworker, <token>`。浏览器与页面脚本不接触令牌。
 - 响应剥离 `Set-Cookie` 与侧车内部头；静态资源 `Cache-Control: no-store`（避免升级后旧壳）。
-- 不代理：`/v1/health` 仅内部探活；侧车 OAuth/云/连接器相关路径在补丁中关闭。
+- 不代理：`/v1/health` 仅内部探活；原生 OAuth、云与连接器直通路径关闭。启用的能力仅能走 TGW 授权入口，未通过授权仍拒绝。
 
 ## 4. 出站限制与开关
 
@@ -35,5 +35,5 @@
 
 - 停用（`POST /api/workbench/disable`）：停止受理新任务；在途运行按暂停处理（等待人工或等待核对）；结束进程树；保留状态目录；看板显示「工作台未启用」。
 - 退出：TGW 退出或收到停止信号时先停受理，再终止侧车进程树（Windows job object），确认端口释放。
-- 崩溃恢复：TGW 启动时若 `enabled`，重新拉起侧车并把遗留 `running` 的运行标为待核对（`waiting_pending`，原因「服务重启」），不自动续跑、不重放；会话续接走 006 的回执与核对规则。
+- 崩溃恢复只适用于已有 v0.5 工作台。侧车按[数据模型](../data-model.md)核对动作回执和未收尾运行。TGW 不重放任务。已有存储损坏或缺失时报告修复提示，禁止自动初始化空库。
 - 组件核对：`manifest.json` 记录侧车与界面文件的版本与 SHA-256；启动前核对，缺失、替换或版本不符时停用并给出修复步骤。

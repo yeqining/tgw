@@ -32,7 +32,7 @@
 
 最后修改日期（`git log -1 --format=%cd`）：`coworker/automation/scheduler.py` 2026-07-31；`automation/models.py` 2026-10-25；`coworker/server/app.py`、`manager.py`、`surfaces/gui/src/App.tsx`、`api.ts`、`zh.json` 2026-11-25；`inbox.py` 2026-11-02；`engine.py` 2026-12-04；`packaging/build_windows.ps1` 2026-07-25；`release.yml` 2026-10-05。
 
-近一个月上游把提交集中在 Rust harness（185/363），Python 桌面应用的提交降到近 90 天前段的约二十分之一，并且自 v0.3.4 起 11 周没有新发行版。本规格按用户决定仍引入 Python 桌面应用；风险与重新评估条件记在规格「待评审事项」第 3 条。
+近一个月上游把提交集中在 Rust harness（185/363），Python 桌面应用的提交降到近 90 天前段的约二十分之一，并且自 v0.3.4 起 11 周没有新发行版。本规格按用户决定仍引入 Python 桌面应用；风险与重新评估条件记在规格「实施与发布时核对」第 1 条。
 
 ## 4. 能力对照（TGW 现有能力 → 上游现状 → 结论）
 
@@ -44,7 +44,7 @@
 | 4 | 优先级、提权、额度让路、自动重试 | 未找到（搜索 `quota`、`rate.?limit`、`too many requests`、`429`、`pause`、`backoff`、`yield`、`priority`）。最接近的是 headless CLI 的重试退避（`headless/runner.py:248-334`），只被 `cli.py:83` 调用，定时任务不走它 | 全部为 TGW 扩展（FR-709、FR-710） |
 | 5 | 全局/项目并发上限、目录互斥、全局暂停 | `coworker/automation/` 内未找到；团队唤醒的每小时上限（`manager.py:3049`）与模型额度无关 | TGW 扩展（FR-709） |
 | 6 | 多前置依赖门控 | `teams/model.py:64-68` 有 `parent/blocks/verifies` 链接，但 `teams/store.py:1070-1089` 只对 parent 查环，`:872-893` 的状态迁移不读 links，`claim()` 只要求 open 且无负责人；blocks 仅用于团队唤醒（`manager.py:3862-3866,3892-3893`）与看板显示；`automation` 不引用 teams | TGW 扩展（FR-716） |
-| 7 | 权限、审批与收件箱 | `inbox.py:32-48` 七类待办、`inbox.json` 持久化、首个决定生效（`:410-419`）；权限模式与硬底线在 `permissions.py`（自保护文件、延迟执行文件、疑似密钥外发等 `human_only`）；会话授权持久在 `sessions.py:27-30`；**定时运行自动放行写工具与名字白名单**（`manager.py:8755-8756`，`risk.py:27` 的 `WRITE_TOOLS`），审查者在已到场或「代答」时才启用（`engine.py:296-308,2131-2148`） | 复用收件箱单据与界面；决定权收归 TGW：定时写入逐次批准，关闭审查者与代答（FR-711、FR-712） |
+| 7 | 权限、审批与收件箱 | `inbox.py:32-48` 七类待办、`inbox.json` 持久化、首个决定生效（`:410-419`）；权限模式与硬底线在 `permissions.py`（自保护文件、延迟执行文件、疑似密钥外发等 `human_only`）；会话授权持久在 `sessions.py:27-30`；**定时运行自动放行写工具与名字白名单**（`manager.py:8755-8756`，`risk.py:27` 的 `WRITE_TOOLS`），审查者在已到场或「代答」时才启用（`engine.py:296-308,2131-2148`） | 复用收件箱单据与界面；经 TGW 核权，在工作台决定一次：定时写入逐次批准，关闭审查者与代答（FR-711、FR-712） |
 | 8 | 预算与时限 | `config.py:42` 每回合 `max_iterations = 150`；单条命令超时 120 秒、上限 600 秒（`sandbox/runner/executor.py:43-46`）；headless 另有 `--max-iterations`、`--timeout-seconds`（默认 1800，`headless/runner.py:120-174`）；未找到最大工具调用数、整轮超时或费用上限（`sessions.py:50-53` 注释「No dollars anywhere; budgets are a later pass」）；用量按会话与回合账本记录（`conversations.py:410`、`observability/store.py:76-89`） | 预扣、时限与追加整份为 TGW 扩展（FR-713） |
 | 9 | 中断恢复 | 收件箱持久、在线唤醒 / 重建引擎 `resume`（`manager.py:2091-2146`）；resume 跳过已有结果的调用，不重复执行（`engine.py:1261-1343`）；工具结果未知时插入错误提示让模型决定是否重发，不自动重放（`engine.py:1283-1317`）；定时运行崩溃后遗留的 running 记录无启动清理（`manager.py:9986-9987` 只扫手动运行） | 沿用收件箱恢复；回执与待核对按 006 补齐（FR-714） |
 | 10 | 模型接入 | `providers/registry.py:491-1162` 共 41 个提供方描述；OpenAI 兼容自定义端点必填 `api_key` 与 `base_url`，端点限 HTTPS 或 localhost/私网（`manager.py:137-156`、`registry.py:458-464,503-509`）；**Anthropic 无自定义 `base_url`**（`anthropic_provider.py` 全文无 `base_url`，`registry.py:565-567` 只有 API key）；按提供方前缀路由（`providers/router.py:22-112`）；无通用重试，只有参数修正重发（`openai_provider.py:129-169,293-302` 等） | 工作台只配置一个指向本机网关的 OpenAI 兼容端点 + TGW 专属 Key；Anthropic 系模型经网关接口转换（FR-704、FR-705、FR-723） |
@@ -79,12 +79,14 @@
 
 ## 8. 计划期取舍（Phase 0）
 
+**2026-12-26 用户修订**　只沿用 Token 网关数据。下表所称 TGW 扩展包含运行在 OpenWorker 内的补丁。按第 4 节的 TaskStore、运行记录和原生收件箱复用现成存储，不在网关库建任务表。旧 TGW 的 [草稿和附件](../../internal/store/migrations/005_workspace.sql) 绑定旧 tasks 外键，不能直接填写工作台新号。取消跨库交接与旧任务查询，使用独立新项目空间及侧车本地引用。[数据模型](data-model.md) 为准。
+
 | 议题 | 决定 | 理由 | 考虑过的替代 |
 | --- | --- | --- | --- |
 | 上游导入范围 | 只导入桌面应用的最小集（`coworker/`、`surfaces/gui/`、`tests/`、打包 spec 与 `server_entry.py`、`LICENSE`、`pyproject.toml`），到 `third_party/openworker/app/` | 不引入不用的 `harness/`（52 MB）等目录；保留上游测试作回归基线 | 全仓库导入（体积大、含已退役的 Rust 线）；只导入 `coworker/`（失去上游界面与测试） |
 | 进程模型 | `internal/workbench` 启动并守护 `openworker-server.exe` 侧车，回环端口 + 每次启动随机令牌（只存内存，不落盘）；状态在 `<数据目录>/.tgw/workbench/` | 上游桌面壳正是该模型（`lib.rs` 启侧车并注入令牌）；令牌不落盘，浏览器不接触 | 复用上游 Tauri 壳（TGW 桌面是 Electron，两套壳并存）；让侧车直接服务界面（增加鉴权面） |
 | 界面托管 | 上游界面以 Vite 构建为静态资源，由 TGW 在 `/workbench/` 同源托管；`/workbench/api/*` 与 `/workbench/ws*` 由 TGW 反向代理到侧车，代理层注入侧车令牌并套用看板访问保护 | 单一来源、复用 TGW 会话与 Host/Origin 校验；上游 hash 路由与 TGW 路径路由互不干扰 | 让浏览器直连侧车端口（暴露令牌或另做鉴权）；iframe 嵌入（路由与样式冲突更多） |
-| 任务主体与放行 | 侧车负责受理、持久化领取、运行、收尾；TGW「受理门」决定是否放行（优先级、提权、并发、上限、互斥、暂停、依赖、额度与让路） | 符合 FR-706 的单一任务主体；把 002 的调度规则与网关额度状态留在 TGW 一侧 | 在侧车里再实现一遍优先级与让路（与网关额度状态割裂）；TGW 自建队列驱动侧车（变成第二套调度） |
+| 任务主体与放行 | OpenWorker 持久化和调度。TGW 只提供规则计算、授权、网关调用与检查证据 | 只沿用网关数据，取消两边任务交接与镜像；侧车在同库判重、占位、预扣与收尾 | TGW 另建任务库再与侧车对账会形成两个状态来源 |
 | 模型统一 | 侧车只配一个 OpenAI 兼容自定义端点指向 `http://127.0.0.1:<端口>/v1` 与 TGW 专属 Key；请求带执行标识头；关闭 SDK 自动重试与修参重发 | 上游自定义端点允许 localhost HTTP（`manager.py:137-156`）；Anthropic 无自定义端点，经网关转换；避免输出后重放 | 给上游加 Anthropic base URL 补丁（改动提供方客户端，收益小） |
 | 扩展接缝 | 全部走对上游源码的补丁（`contracts/patches.md` 列挂点），配合同机回环内部接口；不 fork 上游 | 沿用 006 的补丁 + 清单规则，可重放、可升级 | fork 后直接改（无法复核、升级断档） |
 | 打包 | PyInstaller onedir 冻结侧车（Python 3.12），界面静态嵌入 `tgw.exe`，侧车放 `resources/gateway/workbench/` 或 `tgw.exe` 旁；构建期需要 Node 与 Python，运行期离线 | 上游 `openworker-server.spec` 已验证收集清单；Electron 便携版已有随包资源模式 | 要求用户自装 Python（违反便携要求）；单文件 onefile（每次启动解压慢） |

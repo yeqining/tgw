@@ -1,50 +1,38 @@
-# v0.5 数据模型 · 迁移 020 与工作台状态
+# v0.5 数据边界与工作台状态
 
-**状态**　计划草案，2026-12-26　｜　[规格](spec.md) · [计划](plan.md) · [契约](contracts/workbench-api.md)
+[规格 FR-706、FR-719](spec.md) · [计划](plan.md) · [API](contracts/workbench-api.md) · [上游调研](research.md)
 
-迁移文件 `internal/store/migrations/020_workbench.sql`（现有最新为 019）。TGW `tgw.db` 是网关与扩展数据的唯一真源；侧车状态在 `<数据目录>/.tgw/workbench/`，由侧车管理、TGW 只经接口读写与清理。
+**2026-12-26 修订**　用户只要求沿用 Token 网关数据，取消旧任务查询和交接。新任务由 OpenWorker 持久化。取消原拟在 `tgw.db` 新增九张工作台表的方案，不实施原 `020_workbench.sql`。下文定义数据归属与必要约束，不要求合并数据库。
 
-## 1. 表（迁移 020）
+## 1. 已有工作区首次使用
 
-| 表 | 主键 / 唯一 | 列与约束 |
+| 对象 | 做法 | 核对 |
 | --- | --- | --- |
-| `workbench_config` | `id = 1` | `enabled`、`group_id`（主组）、`key_id`（TGW 专属对外 Key，仅存引用）、`component_version`、`manifest_digest`、`enabled_at`、`disabled_at` |
-| `wb_plans` | `wb_plan_id`（侧车计划 id） | `project_id`、`spec_id`、`kind`（instant/once/cron）、`priority`、`acceptance_mode`、`acceptance_json`、时间戳。cron、时区、`next_run`、启用状态以侧车 `automation.db` 为准，本表只读镜像扩展字段 |
-| `wb_tasks` | `task_id`（自增，起点 = 旧 `tasks` 最大号 + 1，不复用旧号）、`wb_run_id` 唯一 | `wb_plan_id`、`wb_session_id`、`project_id`、`spec_id`、`draft_id`、`kind`（task/spec_gen/spec_revise/draft_item）、`title`、`instruction`、`priority`、`state`、`round`（默认 1）、`attempt`（默认 0）、`origin`（workbench/plan/cli/draft/spec）、`wait_reason`、`active_ms`、`active_ms_limit`、`blocked_by_json`、`created_at`、`updated_at`、`finished_at` |
-| `wb_task_deps` | `(task_id, depends_on)` | 同项目同批次；提交时校验自依赖、循环与部分选链（整批拒绝） |
-| `wb_round_budget` | `(task_id, round)` | `requests_limit/used`、`tools_limit/used`、`checks_limit/used`、`active_ms_limit/used`、`appended`（默认 0）。首轮基线沿用 006 评审值 32 / 64 / 3；`used ≤ limit` |
-| `wb_decisions` | `wb_inbox_item_id` 唯一；`(task_id, round, version)` | `kind`（approval/question/confirm/reconcile）、`payload_digest`、`state`（pending/resolved/expired/superseded）、`decision`、`answer_enc`（回答密文，交付后清除）、`decided_at`、`delivered_at` |
-| `wb_actions` | `id` | `task_id`、`round`、`tool_call_id`、`tool`、`target`、`before_digest`、`after_digest`、`result_code`、`reconciled`、`created_at`（工具回执与核对，脱敏，不含原文） |
-| `wb_events` | `seq` 自增 | `task_id`、`wb_run_id`、`kind`、`payload_json`（脱敏投影）、`created_at`；按 `after=seq` 分页 |
-| `wb_acceptance` | `(task_id, round)` | `mode`（auto/manual/both）、`criteria_json`（人工清单与冻结预设版本）、`verdict`（pending/passed/failed/rework/rerun）、`evidence_json`、`decided_at`、`reason`。旧 `task_acceptance*` 表不动、只读 |
+| TGW 网关 | 原位使用已有数据库与配套凭据保护材料。按 [001 数据模型](../001-token-gateway/data-model.md) 保留监听与网关设置、上游、模型、组、成员、路由规则、Key 与授权、阈值、窗口、扣减、健康状态、调用、尝试、统计依据和事件。继续执行原保留策略 | 不重新签发存量 Key、不复制明文、不重建空库覆盖原库。窗口未到期时用量不能归零。读库或解密失败明确报错，不当作新安装 |
+| v0.4 任务及项目数据 | 旧任务表与网关表可物理共存。应用不加载、转换、展示、清理或恢复旧任务、会话、审批、旧执行配置、草稿、附件、验收、项目记忆或知识库。历史迁移记录仍可供现有数据库正常打开 | 不运行旧任务恢复、会话清扫和调度循环。不查旧任务最大号，不建历史查询服务。不因升级删表、删库或删项目文件 |
+| 历史调用 | 原 `calls.task_run_id` 等旧标识保持原义，只作为网关历史的一部分；不据此补任务、生成链接或继承执行权 | 历史统计不因任务系统退役而变化。网关 Key 的存在不构成工作台授权 |
+| v0.5 工作台 | 独立状态根 `<TGW 数据根>/workbench/`，正常布局为 `.tgw/workbench/`。首次显式启用创建新工作区与专属 Key 绑定。启停设置及加密的专属凭据归 TGW 管理，不含任务内容 | 初次无任务、计划或待办。以后停用、重启、应用更新都重新打开已有新工作区。已有状态损坏或目录失联须报错，禁止静默重建、扫描个人 OpenWorker 目录或从网关回填 |
 
-**沿用不改的表**：`projects`、`project_specs`、草稿队列表、`rag_*` 与向量文件、记忆归档目录（`internal/workspace`）。**只读遗留**：旧 `tasks`、`task_runs`、`task_events`、`worker_*`（阶段四删除读写代码，保留按原号只读查询）。
+## 2. 新数据只写一次
 
-## 2. 状态（TGW 可见）
+| 主体 | 权威数据 | 其他组件怎样使用 |
+| --- | --- | --- |
+| TGW 网关 | 网关请求、Key 阈值扣减、用量及网关级结果 | 工作台经受保护接口查询本次调用结果。调用可带新工作区范围内的不透明执行标识，不能包含指令、文件、决定或任务快照。标识不作为授权依据 |
+| OpenWorker `automation.db` | 沿用上游 `scheduled_tasks` 与 `task_runs`。同库扩展保存任务、批次与依赖、调度设置、占位、执行轮次和尝试、预算、动作、决定、交付、验收版本与事件。由侧车迁移并独占写入 | TGW 工作台路由只做鉴权、校验与请求转发。CLI、项目页、待办、统计均从侧车读取，禁用时明确显示不可用。无网关侧任务镜像、双写、交接队列或跨库事务 |
+| OpenWorker 会话与收件箱 | 沿用 `coworker.db`、`conversations/` 和 `inbox.json` 展示消息与待办。受管决定以同一任务事务的版本和结果为准 | 会话断线可重取。卡片重新出现不得再次授权或释放执行位。原生会话和任务同属工作台，TGW 不复制正文 |
+| v0.5 项目扩展 | 保留 TGW 的项目、规范、草稿编辑、附件、记忆与 RAG 能力。新资料置于工作台专用的独立项目空间，按当前工作区授权。Go 复用资料读写、检索与检查逻辑 | 只传项目引用、版本、授权内容与必要检查证据。任务归属、草稿派发结果、验收历史由侧车独占，项目视图实时读取。不得向原 `task_drafts.task_id`、`task_attachments.task_id` 写新号，或向旧 `tasks` 插入占位行 |
 
-`wb_tasks.state`：`queued` → `running` →（`waiting_pending` 待批准/回答/核对 | `waiting_review` 待验收 | `waiting_quota` | `yielded` | `waiting_dep` | `paused` | `reworking` | `done` | `failed` | `cancelled`）。
+## 3. 工作台内的事务与标识
 
-- **准入门**（`running` 的唯一入口）：优先级与低档提权（排队满 1 小时提中档）、全局并发 3、项目与执行器上限、目录互斥、全局暂停、前置依赖全部通过。返回 `admit` / `defer`（原因写入 `wait_reason`）/ `reject`。
-- **额度与让路**：额度判定只读网关调用记录（沿用 002 FR-119）；两阶段让路状态写回 `waiting_quota` / `yielded`，解除后恢复原状态与等待时刻。
-- **等人**：`waiting_pending` 不占执行位、不计时限；决定后回队列重新过准入。
-- **交付与验收**：侧车报告完成 ≠ 成功。TGW 核对必交物与回执后进入 `waiting_review` 或 `done`；返工开 `round + 1`；终态宣布前先归档记忆与回填规范状态。
-- **重启**：TGW 启动先把遗留 `running` 置为待核对（`waiting_pending`，原因「服务重启」），禁止静默续跑或重放。
+1. **任务身份**　公开任务号采用带 `ow-` 前缀的新标识，工作区内稳定唯一。区分计划、任务、会话、运行、执行轮次、尝试、子 agent 和动作。返工保留任务号，开新执行轮次。原数字编号和 `/tasks/<id>` 不能解析为新任务。旧标识不参与新编号分配。
+2. **受理**　手动请求按工作区、操作、`requestId` 唯一，记录内容摘要和原应答。同键同内容重返原结果，异内容拒绝。计划以计划号和预定时刻唯一。领取、未收尾占位、运行登记、下一次时间推进在同一侧车事务内提交。到期重叠记跳过，手动重叠返回当前任务，删除计划只停止未来触发。批量提交先核对授权与草稿版本，再一次写入批次、所有新任务、依赖与草稿引用，失败全部回滚。
+3. **调度**　由 OpenWorker 在领取前核对同库状态。只有前置全部通过、未暂停、满足优先级、全局/执行器/项目并发和目录互斥才可由 `queued` 进入 `running`。持久化排队起点、下次重试、累计额度等待、让路前状态与阻塞原因；按 002 判定 `waiting_quota`、`yielded`、`paused`、`waiting_dep`。额度判定读网关调用证据，网关不挑选任务。
+4. **预算和时限**　每轮默认 32 请求、64 工具、3 检查，沿用 006。按任务、轮次、尝试、主体与动作号去重，预扣和动作登记同事务。发送模型请求前由工作台预扣一次任务预算，网关独立执行原有 Key 阈值，不二次扣任务预算。父子共享余额，调试检查双扣要么全成要么全不扣。追加按请求判重。活动时长按尝试累计，等人、等额度、停机与正式验收不计。
+5. **决定与恢复**　`waiting_pending` 等待决定或核对，释放执行位，保留计划占位。决定绑定轮次、主体、请求、目标摘要与版本，首个有效决定生效，重回队列后复核权限。工具执行前登记意图，完成后写回执。重启只核对本工作台的运行，已确认结果复用，证明未执行才可重做，不确定时停在待核对。不得为找回任务反查旧库。文件操作和模型请求均不持有数据库事务。
+6. **交付与验收**　无未决动作且所有子 agent 收尾后核实交付。冻结交付摘要、要求和检查版本。`waiting_review` 不占执行位，仍阻止同计划新运行。每次重检保留独立验收版本与结果，不增加执行轮次。确认返工递增轮次。只有验收通过才解除后继依赖。按 004、006 完成项目归档及规范回填后再发终态通知。执行失败和取消不得自动转成通过。
 
-## 3. 不变量
+## 4. 可独立验证的不变量
 
-1. 同一计划同时最多一项未收尾任务（含等人、等额度、返工、验收）；到期重叠记跳过；手动运行共享该约束。侧车事务与 TGW 准入两侧都校验。
-2. 预算扣减在一个事务内完成：`UPDATE wb_round_budget SET used = used + 1 WHERE ... AND used < limit`，0 行即不足，两项资源都不扣；跨重启累计。
-3. 决定一次生效：`wb_decisions` 的唯一键 + 版本字段，先到先得，后到 409 或 no-op；目标、摘要或撤权变化即作废。
-4. 依赖只在直接前置全部验收通过时解除；取消或返工前置不级联取消后续。
-5. 编号连续且不复用；旧任务号只读。
-6. 脱敏：`wb_*` 表、事件、日志与记忆中不出现对外 Key、上游凭据或未脱敏文件原文。
-
-## 4. 与侧车存储的对应
-
-| 侧车（`.tgw/workbench/`） | TGW 侧 |
-| --- | --- |
-| `coworker.db`：会话索引、记忆、审计 | `wb_tasks` 扩展字段、`wb_events`、`wb_actions` |
-| `automation.db`：计划、运行记录 | `wb_plans` 扩展字段、`wb_tasks` |
-| `inbox.json`：待办 | `wb_decisions` |
-| 会话文件 `conversations/*.jsonl` | 清理时与 TGW 会话保留策略联动；不复制正文 |
-| `secrets.json` | 只不应有凭据；专属 Key 经环境注入不落盘 |
+- 停用或损坏工作台，TGW 仍可独立鉴权、切换、计量和查询网关历史。不可用时不返回伪造的空列表。
+- 工作台首次打开、提交、审批、返工和重启前后，网关库中旧任务行保持不变，无新增任务状态表。用合成标记证明任务指令、决定和文件正文没有作为任务数据写入网关库。
+- 网络响应丢失后按同一请求查询原结果。普通模型调用、策略校验和证据返回不承担任务交接；禁止从一次网关请求成功推断任务完成。
