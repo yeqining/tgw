@@ -28,7 +28,7 @@
 
 目标：跑通上游原生前后端与 Windows x64 运行环境，中文化与品牌适配，模型统一经 TGW。独立验收：空目录、回环假上游、浏览器完成启用、提问、停止、追问、回看、返回网关。
 
-- [ ] T709 [US1] 补丁 `0005-tgw-model`：默认提供方指向 TGW 的 OpenAI 兼容端点（base URL 与专属 Key 只从环境读取，不落 `secrets.json`）；请求附加 `X-TGW-Workbench-Task` / `X-TGW-Workbench-Round`；关闭 SDK 自动重试与修参重发；隐藏厂商 Key 与登录入口。依赖 T708。完成判据：补丁可重放；上游测试子集与新增用例通过（请求头、无重试、无密钥落盘）。
+- [ ] T709 [US1] 补丁 `0005-tgw-model`：默认提供方指向 TGW 的 OpenAI 兼容端点（base URL 与专属 Key 只从环境读取，不落 `secrets.json`）；请求附加 `X-TGW-Workbench-Task` / `X-TGW-Workbench-Round`；关闭 SDK 自动重试与修参重发；隐藏厂商 Key 与登录入口；子 agent 子引擎（explore、spawn_agent）的请求同样经此端点并带父任务执行标识。依赖 T708。完成判据：补丁可重放；上游测试子集与新增用例通过（请求头、无重试、无密钥落盘、子 agent 请求归属）。
 - [ ] T710 [US1] 补丁 `0007-gui-tgw-shell`：API 基址与令牌改同源（`/workbench/api`、`/workbench/ws`，令牌由代理注入）；产品名、窗口标题、关于信息显示 TGW；默认中文；隐藏云/远程/连接器/语音/更新入口；加返回网关入口；术语统一（执行者 = OpenWorker、角色/助手 = coworker、模型组 = Token 组）；模型选择器由 TGW 组生成（组名 + 对外模型名，组变更即时反映）。依赖 T708、T705。完成判据：上游 GUI 的 Vitest/Playwright 子集与新增用例通过；SC-717 的键集与品牌扫描有记录。
 - [ ] T711 [US1] 补丁 `0008-outbound-off`：自动更新、遥测、云账户与 OAuth broker、托管连接器、远程机器、云端机器、模型与工具下载、联网搜索、语音默认关闭；工作台设置逐项显式开关并说明外发范围（FR-723）；自动更新由 TGW 升级流程负责。依赖 T708。完成判据：默认配置下无外部出站（抓包或日志审计）；逐项开关用例通过。
 - [ ] T712 [US1] 启用/停用接口与专属 Key：`internal/admin/workbench.go` 实现 `GET /api/workbench`、`POST /api/workbench/enable`（校验确认、主组与专属对外 Key 创建绑定、拉起侧车）、`disable`（停止新受理、在途安全暂停、回收侧车）、`retry`；错误码按 [workbench-api.md](contracts/workbench-api.md) §2。依赖 T703、T704、T705。完成判据：接口用例通过（含未确认、缺组件、组为空、重复启用幂等）。
@@ -57,9 +57,9 @@
 
 - [ ] T726 [US2] 受理门完整规则（`internal/workbench/admission.go`）：高/中/低优先级、同级先到先执行、低档连续排队超 1 小时提中档、默认全局并发 3、项目与执行器上限、目录互斥、全局暂停；待前置与待人工不占执行位；普通高优先级不抢占；可查看原因、调优先级、暂停、继续、取消、安全重试。依赖 T722。完成判据：SC-706 矩阵（高中低各 10 项、两执行位、重复 5 轮；默认 3、改为 2；违规启动 0 次）。
 - [ ] T727 [US2] 额度判定与两阶段让路（`internal/workbench/quota.go`，只读网关调用记录）：首次耗尽阻止低档排队与等待，重试仍耗尽才安全暂停低档运行；重排与重启保持阻塞关系；解除后恢复会话与等待时刻；默认间隔 30 分钟、累计上限 12 小时，让路不计入；普通可安全恢复失败最多自动重试一次，已输出中断、取消、拒绝、结果不明不走自动重试。依赖 T726。完成判据：SC-707 五轮让路与恢复（含重启、再次耗尽、13 小时让路、无压力对照）。
-- [ ] T728 [US3] 补丁 `0004-approval-policy`：定时运行不再自动放行 `WRITE_TOOLS` 与名字白名单；关闭 auto-approve reviewer、attendance `auto` 与 `auto-answer`；审批/提问/目录申请入收件箱并登记 TGW（带任务、轮次、写前版本、差异摘要）。依赖 T708。完成判据：上游测试由失败转通过的新用例与补丁证据；默认逐步审批下写既有文件停顿等人工。
+- [ ] T728 [US3] 补丁 `0004-approval-policy`：定时运行不再自动放行 `WRITE_TOOLS` 与名字白名单；关闭 auto-approve reviewer、attendance `auto` 与 `auto-answer`；审批/提问/目录申请入收件箱并登记 TGW（带任务、轮次、写前版本、差异摘要）；子 agent 不绕行（explore 只读 plan 模式免审批；spawn_agent read_only 不写不执行 shell，inherit 继承父权限与审批流、进 TGW 收件箱，传超时则到期拒绝、绝不自动批准；异步子 agent 未收尾不算执行结束）。依赖 T708。完成判据：上游测试由失败转通过的新用例与补丁证据；默认逐步审批下写既有文件停顿等人工；子 agent 用例（explore 免审批、inherit 写文件进 TGW 收件箱、拒绝后文件不变）。
 - [ ] T729 [US3] 决定接口与记录（`internal/admin/workbench.go` + `wb_decisions`）：`POST /api/workbench/tasks/{taskId}/decisions` 校验版本、摘要、撤权、过期与目标变化；同一待办只生效一次，双窗口相反决定一个 409；决定由 TGW 转发侧车收件箱 resolve；回答密文交付后清除；`GET /api/workbench/tasks?needsAction=1` 返回批准、回答、核对、待验收、预算不足、依赖阻塞（统一待办的唯一来源，看板总览与待办卡片读同一接口）。依赖 T728、T703。完成判据：SC-708（即时与定时分别覆盖拒绝、两窗口反向决定、旧版本、撤权、越界、回答和重启）；待办列表与收件箱待办一致。
-- [ ] T730 [US3] 补丁 `0006-budget-hooks`：工具执行前调用 `/internal/workbench/budget/consume` 预扣（调试检查同时扣工具与检查）；活动时间开始/暂停/恢复/结束上报；请求预扣由网关按执行标识完成。依赖 T706、T709。完成判据：补丁可重放；预扣不足时两项都不扣、停在待核对。
+- [ ] T730 [US3] 补丁 `0006-budget-hooks`：工具执行前调用 `/internal/workbench/budget/consume` 预扣（调试检查同时扣工具与检查）；活动时间开始/暂停/恢复/结束上报；请求预扣由网关按执行标识完成；子 agent 子引擎（explore、spawn_agent）的请求与工具调用计入父任务轮次。依赖 T706、T709。完成判据：补丁可重放；预扣不足时两项都不扣、停在待核对；子 agent 调用计入同一轮次余额，异步子 agent 未收尾时不判执行结束。
 - [ ] T731 [US3] 预算与时限（`internal/workbench/budget.go`、`wb_round_budget`）：请求/工具/检查原子预扣（`UPDATE … WHERE used < limit`）、跨重启累计、追加整份只加一次、重检不扣请求；`active_ms` 按限计时（暂停、等人、排队、停机、独立验收不计入，超时按安全失败并沿用一次自动重试）；余量、耗时与停止原因可查。依赖 T730、T714。完成判据：SC-709 与 SC-711 的预算/计时分项（恰好用完可交付、越界停待核对、重复追加无效、假时钟场景）。
 - [ ] T732 [US3] 恢复与回执（`internal/workbench/recovery.go`、`wb_actions`）：关闭页面不取消；退出停止派发并回收；优先恢复同一会话，有可靠回执则复用，证明未执行才可再次执行；不确定时展示最后可信步骤、文件与原因，核对前禁止新副作用；不能安全续接时只允许取消或另建任务。依赖 T719、T720、T731。完成判据：在扣减、写入、回执前后与取消时分别中止的演练通过（SC-709）。
 - [ ] T733 [US4] 项目与规范接线：`spec_gen` / `spec_revise` 经工作台受理与回调；规范交付限定目录和必交文件，确认及拆分复核版本；未确认不能拆队列（沿用 `internal/store`、`internal/workspace`、`internal/admin` 既有行为，仅换接线）。依赖 T724、T726。完成判据：规范生成、修订、确认、拆分与非法批次整批拒绝用例通过（SC-710 前半）。
