@@ -21,6 +21,11 @@
    "file": "patches/0005-tgw-model.patch",
    "sha256": "02aed0d9e58cbc46300fa45356e376f4cef42ec19abe1b1c7047d0e95a6ebd8c",
    "purpose": "侧车的模型请求只经 TGW 网关：默认提供方指向网关、专属 Key 只从环境读取，SDK 不自动重试也不读系统代理，请求带执行标识头，模型清单与默认模型取 TGW，改写提供方 Key 的接口一律拒绝"
+  },
+  {
+   "file": "patches/0007-gui-tgw-shell.patch",
+   "sha256": "06cf8cacea2418548658efad6bccff30fa5d6cdfa8f29e8f08892567afa4c367",
+   "purpose": "TGW 工作台外壳：同源基址与会话、连接票据、品牌与中文、隐藏入口、术语与模型组选择器（GUI）"
   }
  ],
  "files": {
@@ -1381,6 +1386,21 @@
   "coworker/providers/router.py": "8c24f178afd9e542417bf5f68a5bdb3bcaeecb074fac1f0cd7f0fb1c906c9b65",
   "coworker/server/manager.py": "5c92113499715faea1d961f1c7e226d7f83a25f787b02ef3df754f0e410d3210",
   "coworker/tgw.py": "30aa27b6c96b0bded04a4b58616431d2074e8616fbb7b0125b64cd759f18babd",
+  "surfaces/gui/e2e/boot.spec.ts": "10385efcd32a0157d1a72fcefd1e95853e56fe695bb0bffdd7c133c42362672b",
+  "surfaces/gui/e2e/skills-settings.spec.ts": "b791d625723d3bd6ca02072df61d76dce9886dc8e3cd0f64101dd72f7d1ecbef",
+  "surfaces/gui/e2e/tgw-shell.spec.ts": "9ac544c2107a7d88d67212fbf4fe8f356cafab0bb71c977fc9d45ec406862d8c",
+  "surfaces/gui/e2e/toolreq.spec.ts": "5e192c5c2a8b0b1a149ad012e0429dfbbb8dc3e6387c1857fd56001c8b6fb833",
+  "surfaces/gui/index.html": "002d95877268145ffd8e892fd65555b9f9beea146a23744c0ce30ce56acc663e",
+  "surfaces/gui/src/App.tsx": "fef5e1a94c594ec2be8a470ce388206d8ae2a7cca022b459f0c3edb8cc33f830",
+  "surfaces/gui/src/api.ts": "5c3a21652ace7c58551c306d2bb69187356844c962d022dc60d49c29b154f81e",
+  "surfaces/gui/src/components/SettingsView.tsx": "b1ab31afc13421ad1e6597d7939dea1fe17acb2e7634016f7df881d130cbe97d",
+  "surfaces/gui/src/components/Sidebar.tsx": "126c5d5c06c2aec8ce1c1d654dfeda05699cf6d0afc1bd0c8f3d6d6739a66ef5",
+  "surfaces/gui/src/components/TgwAbout.tsx": "d5c85b340f86b60801fec8f35fbe10211ec69bfc5d5a5d00ada766a467d8ed79",
+  "surfaces/gui/src/i18n.ts": "6e2643b11af0b88b06dfa5d19be0e121438bd4f21187cf37ae3314ece202111f",
+  "surfaces/gui/src/locales/en.json": "a52234b5b06e779fa148a2ca74987d6ed2e47de2698772a1f32775c381af4444",
+  "surfaces/gui/src/locales/zh.json": "ae77364333eb941d93d818386f689b3d77481aabf07d525f2eb7a9d5e6c6c34f",
+  "surfaces/gui/src/tgw.ts": "01bab4d255adff5578c5a4d9875d3506425621a05bd42ab9949836d1928bc0e7",
+  "surfaces/gui/src/tgwShell.test.tsx": "67a558feacaf663768be07fd557f4540fa61bd9589774d489f7086a8abfdf3ee",
   "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f"
  }
 }

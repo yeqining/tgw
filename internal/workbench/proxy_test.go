@@ -465,6 +465,8 @@ func TestWebSocketTicket(t *testing.T) {
 		"/workbench/ws/session/../s1", "/workbench/ws/session/..", "/workbench/ws/session/", "/ws/session/s1",
 		"http://evil.example/workbench/ws/session/s1", "/workbench/ws/session/s1#x", "/workbench/ws/session/s1\r\nInjected: 1",
 		"/workbench/ws/session/" + strings.Repeat("a", 200), "/workbench/ws/session/s1%2Fextra", "/workbench/api/sessions", "",
+		// 超过 4096 字节的连接地址。
+		"/workbench/ws/session/s1?workspace=" + strings.Repeat("a", 4100),
 	} {
 		if id, err := m.NewTicket(bad); err == nil || id != "" {
 			t.Errorf("%q 不该签发票据，实际 %q err=%v", bad, id, err)
@@ -475,7 +477,12 @@ func TestWebSocketTicket(t *testing.T) {
 			}
 		}
 	}
-	for _, ok := range []string{target, "/workbench/ws/events", "/workbench/ws/session/abc_DEF-1.2", "/workbench/ws/events?since=9"} {
+	// 工作目录编在查询串里：中文与长路径编出来可以超过 512 字节（T710 前这里是 512，真实目录会被拒）。
+	longWorkdir := "/workbench/ws/session/s1?workspace=" + strings.Repeat("%E9%A1%B9%E7%9B%AE", 100) + "&agent=code"
+	if len(longWorkdir) <= 512 {
+		t.Fatalf("长目录样例太短：%d", len(longWorkdir))
+	}
+	for _, ok := range []string{target, "/workbench/ws/events", "/workbench/ws/session/abc_DEF-1.2", "/workbench/ws/events?since=9", longWorkdir} {
 		if id, err := m.NewTicket(ok); err != nil || len(id) != 64 {
 			t.Errorf("%q 应签发票据，实际 %q err=%v", ok, id, err)
 		}

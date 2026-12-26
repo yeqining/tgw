@@ -1,0 +1,2552 @@
+diff --git a/surfaces/gui/e2e/boot.spec.ts b/surfaces/gui/e2e/boot.spec.ts
+index 620bc05303a77bd52f69b3c426f3ccdf7bfac1cd..a733fb0f5b794cf5c52a13b14d25f78bdcb1767f 100644
+--- a/surfaces/gui/e2e/boot.spec.ts
++++ b/surfaces/gui/e2e/boot.spec.ts
+@@ -16,7 +16,7 @@ test("boot splash shows the OpenWorker star, not the sparkle glyph", async ({ pa
+   await expect(mark).toBeVisible();
+   await expect(mark.locator("svg")).toBeVisible(); // the Icon logo, not a text glyph
+   await expect(mark).not.toContainText("✦");
+-  await expect(page.getByText(/Starting OpenWorker|Restoring your session/)).toBeVisible();
++  await expect(page.getByText(/Starting TGW Workbench|Restoring your session/)).toBeVisible();
+ });
+ 
+ test("model picker recovers when settings fetches die during sidecar boot", async ({ page }) => {
+diff --git a/surfaces/gui/e2e/skills-settings.spec.ts b/surfaces/gui/e2e/skills-settings.spec.ts
+index e17311d02471a3b44ca602ea886b450f107e0a04..89d0e4ae61d6c4cb9120522002154944304315c2 100644
+--- a/surfaces/gui/e2e/skills-settings.spec.ts
++++ b/surfaces/gui/e2e/skills-settings.spec.ts
+@@ -24,7 +24,7 @@ test("skills-settings: create via the menu → name-first banner; edit persists"
+   // Add skill ▾ → the three doors, then Write it myself.
+   await page.getByRole("button", { name: /Add skill/ }).click();
+   await expect(page.getByText("Import a file")).toBeVisible();
+-  await expect(page.getByText("Create with OpenWorker")).toBeVisible();
++  await expect(page.getByText("Create with TGW")).toBeVisible();
+   await page.getByText("Write it myself").click();
+ 
+   await page.getByLabel("Name").fill("greet-warmly");
+diff --git a/surfaces/gui/e2e/tgw-shell.spec.ts b/surfaces/gui/e2e/tgw-shell.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbb523b6a44542588ddee74f92d8f8a8fb1052bd
+--- /dev/null
++++ b/surfaces/gui/e2e/tgw-shell.spec.ts
+@@ -0,0 +1,201 @@
++// TGW workbench shell (patch 0007-gui-tgw-shell, FR-701 / SC-717) in a real browser.
++//
++// TGW serves the production build (base "./") under /workbench/ behind its same-origin proxy,
++// which Vite's dev server cannot imitate for a sub-path — so this spec builds the bundle into a
++// temp directory and serves it the way TGW does: /workbench/ hosts the page and its assets, the
++// dashboard guard answers /api/session, and the sidecar API is reached only through
++// /workbench/api/*. The WebSocket relay is TGW's (tests/drill covers it); the handshake fails here
++// on purpose and the shell keeps working, which is itself the offline behaviour users see.
++import { expect, test, type Page } from "@playwright/test";
++import { execFileSync } from "node:child_process";
++import fs from "node:fs";
++import http from "node:http";
++import os from "node:os";
++import path from "node:path";
++import { fileURLToPath } from "node:url";
++
++const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
++const SESSION = { token: "tok-1", version: "0.9.9" };
++const GROUPS = [
++  { id: 1, name: "主组", models: ["gw-a", "gw-b"] },
++  { id: 2, name: "备用组", models: ["gw-b", "gw-c"] },
++];
++
++const TYPES: Record<string, string> = {
++  ".html": "text/html; charset=utf-8",
++  ".js": "text/javascript; charset=utf-8",
++  ".css": "text/css; charset=utf-8",
++  ".json": "application/json; charset=utf-8",
++  ".svg": "image/svg+xml",
++  ".png": "image/png",
++  ".woff2": "font/woff2",
++  ".mjs": "text/javascript; charset=utf-8",
++};
++
++let dist = "";
++let server: http.Server;
++let base = "";
++
++test.describe.configure({ mode: "serial" });
++test.setTimeout(180_000);
++
++test.beforeAll(async ({}, testInfo) => {
++  testInfo.setTimeout(180_000);
++  dist = fs.mkdtempSync(path.join(os.tmpdir(), "tgw-gui-shell-"));
++  const vite = path.join(ROOT, "node_modules", "vite", "bin", "vite.js");
++  execFileSync(process.execPath, [vite, "build", "--outDir", dist, "--emptyOutDir", "--logLevel", "error"], {
++    cwd: ROOT,
++    stdio: "pipe",
++  });
++  server = http.createServer((req, res) => {
++    const u = new URL(req.url || "/", "http://127.0.0.1");
++    if (!u.pathname.startsWith("/workbench")) {
++      res.writeHead(404);
++      res.end();
++      return;
++    }
++    const rel = decodeURIComponent(u.pathname.slice("/workbench".length)) || "/";
++    const wanted = path.resolve(dist, "." + (rel === "/" ? "/index.html" : rel));
++    const inside = wanted === dist || wanted.startsWith(dist + path.sep);
++    if (inside && fs.existsSync(wanted) && fs.statSync(wanted).isFile()) {
++      res.writeHead(200, { "Content-Type": TYPES[path.extname(wanted)] || "application/octet-stream", "Cache-Control": "no-store" });
++      fs.createReadStream(wanted).pipe(res);
++    } else if (inside && !path.extname(rel)) {
++      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
++      fs.createReadStream(path.join(dist, "index.html")).pipe(res);
++    } else {
++      res.writeHead(404);
++      res.end();
++    }
++  });
++  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
++  const addr = server.address();
++  base = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
++});
++
++test.afterAll(async () => {
++  if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
++  if (dist) fs.rmSync(dist, { recursive: true, force: true });
++});
++
++type Seen = { method: string; url: string; headers: Record<string, string>; body: string };
++
++/** Mocks TGW's dashboard session, its proxy and the sidecar behind it, and records every request. */
++async function mockTgw(page: Page, seen: Seen[]) {
++  page.on("request", (r) =>
++    seen.push({ method: r.method(), url: r.url(), headers: r.headers(), body: r.postData() || "" }),
++  );
++  await page.route("**/api/session", (route) => route.fulfill({ json: SESSION }));
++  await page.route("**/api/workbench/models", (route) => route.fulfill({ json: { groups: GROUPS } }));
++  await page.route("**/api/workbench/ws-ticket", (route) =>
++    route.fulfill({ status: 201, json: { ticket: "t-1", expiresInSeconds: 30 } }),
++  );
++  await page.route("**/workbench/api/**", (route) => {
++    const u = route.request().url();
++    if (u.includes("/v1/health")) return route.fulfill({ json: { status: "ok", default_workspace: null, model: "gw-a" } });
++    if (u.includes("/v1/settings"))
++      return route.fulfill({
++        json: { models: ["gw-a", "gw-b"], model: "gw-a", model_labels: {}, model_ready: true, personas_enabled: true },
++      });
++    if (u.includes("/v1/sessions") && !u.includes("/v1/sessions/")) return route.fulfill({ json: { sessions: [] } });
++    if (u.includes("/v1/personas")) return route.fulfill({ json: [] });
++    return route.fulfill({ json: {} });
++  });
++}
++
++const openShell = async (page: Page, hash = "") => {
++  await page.goto(`${base}/workbench/${hash}`);
++  await expect(page.getByTestId("tgw-brand")).toBeVisible();
++};
++
++test("the shell is TGW's: Chinese by default, TGW's name, and the model picker follows the groups", async ({ page }) => {
++  const seen: Seen[] = [];
++  await mockTgw(page, seen);
++  await openShell(page);
++
++  await expect(page).toHaveTitle("TGW 任务工作台");
++  await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
++  await expect(page.getByTestId("tgw-brand")).toContainText("TGW");
++  await expect(page.getByRole("button", { name: "新建会话" }).first()).toBeVisible();
++  await expect(page.locator("body")).not.toContainText("OpenWorker");
++
++  // The composer's picker lists the models TGW grants the workbench key, each with its group.
++  await page.locator(".dd button.pill").first().click();
++  const menu = page.getByTestId("model-picker-menu");
++  await expect(menu).toBeVisible();
++  await expect(page.getByTestId("model-picker-option-gw-a")).toContainText("主组");
++  await expect(page.getByTestId("model-picker-option-gw-b")).toContainText("主组"); // first group wins
++  await expect(page.getByTestId("model-picker-option-gw-c")).toContainText("备用组");
++});
++
++test("the sidebar offers the gateway, projects and about — no sign-in, connectors or automations", async ({ page }) => {
++  const seen: Seen[] = [];
++  await mockTgw(page, seen);
++  await openShell(page);
++
++  await expect(page.getByTestId("nav-automations")).toHaveCount(0);
++  await page.getByTestId("account-row").click();
++  const menu = page.getByTestId("account-menu");
++  await expect(menu).toBeVisible();
++  await expect(page.getByTestId("account-sign-in")).toHaveCount(0);
++  await expect(menu).toContainText("TGW 网关");
++  await expect(menu.getByText("返回网关管理")).toBeVisible();
++  await expect(menu.getByText("项目", { exact: true })).toBeVisible();
++  await expect(menu.getByText("关于 TGW")).toBeVisible();
++  await expect(menu).not.toContainText("连接器");
++  await expect(menu).not.toContainText("登录");
++
++  await menu.getByText("关于 TGW").click();
++  const about = page.getByTestId("tgw-about");
++  await expect(about).toBeVisible();
++  await expect(about).toContainText("TGW 任务工作台");
++  await expect(page.getByTestId("tgw-about-version")).toHaveText("TGW 0.9.9");
++  await expect(about).not.toContainText("OpenWorker");
++  await about.getByRole("button", { name: "关闭" }).click();
++  await expect(about).toHaveCount(0);
++});
++
++test("every call stays same-origin on TGW's proxy, carries the dashboard session and a bound ticket", async ({ page }) => {
++  const seen: Seen[] = [];
++  await mockTgw(page, seen);
++  await openShell(page);
++  await expect.poll(() => seen.some((r) => r.url.includes("/workbench/api/v1/settings"))).toBe(true);
++  await expect.poll(() => seen.some((r) => r.url.endsWith("/api/workbench/ws-ticket"))).toBe(true);
++
++  const calls = seen.filter((r) => {
++    const p = new URL(r.url).pathname;
++    return p !== "/workbench/" && !p.startsWith("/workbench/assets/");
++  });
++  for (const r of calls) {
++    const p = new URL(r.url).pathname;
++    expect(new URL(r.url).origin, r.url).toBe(base);
++    // Nothing calls the sidecar's own /v1 or /ws paths directly, nor any other host.
++    expect(p === "/api/session" || p.startsWith("/api/workbench/") || p.startsWith("/workbench/"), r.url).toBe(true);
++  }
++  // The session token is read once, first, without one; everything after carries it, never the sidecar's.
++  expect(new URL(calls[0].url).pathname).toBe("/api/session");
++  expect(calls[0].headers["x-tgw-session"]).toBeUndefined();
++  for (const r of calls) {
++    expect(r.headers["x-openworker-token"], r.url).toBeUndefined();
++    if (new URL(r.url).pathname === "/api/session") continue;
++    expect(r.headers["x-tgw-session"], r.url).toBe(SESSION.token);
++  }
++  // The event socket asks for a ticket bound to its own path.
++  const ticket = calls.find((r) => r.url.endsWith("/api/workbench/ws-ticket"));
++  expect(ticket?.method).toBe("POST");
++  expect(JSON.parse(ticket?.body || "{}")).toEqual({ target: "/workbench/ws/events" });
++});
++
++test("settings only offers the pages TGW forwards; a hidden page falls back to General", async ({ page }) => {
++  const seen: Seen[] = [];
++  await mockTgw(page, seen);
++  await openShell(page, "#/settings/models");
++
++  await expect(page).toHaveURL(/\/workbench\/#\/settings\/general$/);
++  for (const shown of ["通用", "上下文优化", "技能", "记忆", "coworker"]) {
++    await expect(page.getByText(shown, { exact: true }).first()).toBeVisible();
++  }
++  for (const hidden of ["模型与密钥", "语音输入", "自定义", "沙箱", "可观测性", "Slack", "GitHub"]) {
++    await expect(page.getByText(hidden, { exact: true })).toHaveCount(0);
++  }
++});
+diff --git a/surfaces/gui/e2e/toolreq.spec.ts b/surfaces/gui/e2e/toolreq.spec.ts
+index 7efbf64fc9bed6ed3e69b978a668f004cdb6d4c7..3c718072db36e14a10fc94458f6232d359c6c750 100644
+--- a/surfaces/gui/e2e/toolreq.spec.ts
++++ b/surfaces/gui/e2e/toolreq.spec.ts
+@@ -22,10 +22,10 @@ test("request_tool surfaces a card naming the tool, the reason and the pinned ve
+   // the coworker's quoted reason (mixing them is what made the card confusing, 2026-08-14).
+   const facts = card.locator(".toolreq-facts");
+   await expect(facts).toContainText("8.30.1");
+-  // Plain-language consent: who installs (OpenWorker), from where, and the self-install
++  // Plain-language consent: who installs (TGW Workbench), from where, and the self-install
+   // alternative — no supply-chain jargon on the card (owner feedback 2026-08-15).
+   await expect(facts).toContainText(
+-    "OpenWorker installs its own verified copy from github.com/gitleaks — or install it yourself and continue.",
++    "TGW Workbench installs its own verified copy from github.com/gitleaks — or install it yourself and continue.",
+   );
+   // Declining must read as a normal choice that continues the run, not a failure.
+   await expect(card.getByTestId("toolreq-skip")).toHaveText("Continue without it");
+diff --git a/surfaces/gui/index.html b/surfaces/gui/index.html
+index 55c59902cd8529f101940e782b93ef7e76dcec96..44f469c217e410a66a2b0baa0ea9cbf329025dc9 100644
+--- a/surfaces/gui/index.html
++++ b/surfaces/gui/index.html
+@@ -1,9 +1,10 @@
+ <!doctype html>
+-<html lang="en">
++<html lang="zh-CN">
+   <head>
+     <meta charset="UTF-8" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+-    <title>OpenWorker</title>
++    <!-- TGW workbench shell (patch 0007): the window title shows TGW, not the upstream product. -->
++    <title>TGW 任务工作台</title>
+     <!-- Resolve the theme before first paint (no white flash for dark users).
+          Must match src/theme.ts: key "openwork-theme", absent/invalid = auto = follow macOS. -->
+     <script>
+diff --git a/surfaces/gui/src/App.tsx b/surfaces/gui/src/App.tsx
+index 559c416c53273f88bf08a93eb3f7feeabfe4dfc2..5cae20cb5f61a1f2219367e23a92675e9de334ea 100644
+--- a/surfaces/gui/src/App.tsx
++++ b/surfaces/gui/src/App.tsx
+@@ -94,6 +94,7 @@ import { SandboxChip, type SessionSandbox } from "./components/SandboxChip";
+ import { SendFolderDialog } from "./components/SendFolderDialog";
+ import { Onboarding } from "./components/Onboarding";
+ import { UpdateBanner } from "./components/UpdateBanner";
++import { flattenGroups, isWorkbench, tgwModels } from "./tgw";
+ import { reconcileResolvedGates, retireFinishedGate } from "./gateReconciliation";
+ import { ScheduledView } from "./components/ScheduledView";
+ import { RightRail } from "./components/RightRail";
+@@ -843,6 +844,35 @@ export function App() {
+     return () => clearTimeout(t);
+   }, [uiReady, booting]);
+ 
++  // TGW workbench shell (patch 0007-gui-tgw-shell): the model picker follows the groups TGW grants
++  // the workbench key (GET /api/workbench/models), labelled "model name · group name" like the
++  // upstream "name · provider". Re-read when settings load, when the window regains focus and
++  // every 30 s, so a group change shows up without a reload; when the endpoint is not there the
++  // sidecar's own list stays.
++  const loadWorkbenchModels = () =>
++    isWorkbench()
++      ? tgwModels().then((groups) => {
++          if (!groups || groups.length === 0) return;
++          const { models: names, labels } = flattenGroups(groups);
++          setModels(names);
++          setModelLabels((prev) => ({ ...prev, ...labels }));
++        })
++      : Promise.resolve();
++
++  useEffect(() => {
++    if (!isWorkbench()) return;
++    const refresh = () => void loadWorkbenchModels();
++    const timer = window.setInterval(refresh, 30_000);
++    window.addEventListener("focus", refresh);
++    document.addEventListener("visibilitychange", refresh);
++    return () => {
++      window.clearInterval(timer);
++      window.removeEventListener("focus", refresh);
++      document.removeEventListener("visibilitychange", refresh);
++    };
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, []);
++
+   const loadSettings = () =>
+     getSettings()
+       .then((s) => {
+@@ -859,7 +889,8 @@ export function App() {
+         setAnyModelReady(s.any_model_ready ?? true);
+         if (s.surfaces) setSurfaces(s.surfaces);
+       })
+-      .catch(() => {});
++      .catch(() => {})
++      .then(() => loadWorkbenchModels());
+ 
+   // Open Settings → Configure Models (from the composer's "No model connected" chip).
+   const openModelSetup = () => openSettings("models");
+@@ -2112,7 +2143,12 @@ export function App() {
+         {overlay && (
+           <div className="titlebar-drag" data-tauri-drag-region>
+             <span className="titlebar-brand brand-wordmark">
+-              <Icon name="logo" size={13} className="mark" /> OpenWorker<span className="beta-tag">beta</span>
++              <Icon name="logo" size={13} className="mark" />{" "}
++              {isWorkbench() ? (
++                <>TGW<span className="beta-tag">{t("tgw.workbench_tag")}</span></>
++              ) : (
++                <>OpenWorker<span className="beta-tag">beta</span></>
++              )}
+             </span>
+           </div>
+         )}
+@@ -2128,7 +2164,7 @@ export function App() {
+         </div>
+         <div className="boot-text">
+           {resumedExisting ? t("boot.restoring") : t("boot.starting")}
+-          <span className="beta-tag">beta</span>
++          {!isWorkbench() && <span className="beta-tag">beta</span>}
+         </div>
+       </div>
+     );
+@@ -2150,8 +2186,9 @@ export function App() {
+           <span /><span /><span />
+         </div>
+       )}
+-      {/* Desktop-only auto-update prompt (15s after boot, then every 30 min; inert in browser). */}
+-      <UpdateBanner />
++      {/* Desktop-only auto-update prompt (15s after boot, then every 30 min; inert in browser).
++          TGW manages updates itself (FR-720), so the workbench shell never shows it. */}
++      {!isWorkbench() && <UpdateBanner />}
+       {/* UX-026: automation-start toast — quiet panel, neutral dot/drain, accent only
+           on the action (rev 2); auto-dismisses with the 5s drain bar. */}
+       {runToast && (
+diff --git a/surfaces/gui/src/api.ts b/surfaces/gui/src/api.ts
+index a1111f082a2a65d6782c66b1f0fa2a383878a353..40d117f4a4de83804607b4e9fa6738d87e0e8d31 100644
+--- a/surfaces/gui/src/api.ts
++++ b/surfaces/gui/src/api.ts
+@@ -11,6 +11,7 @@ import {
+ } from "./cardPayloads";
+ import type { GroupedQuestion, QuestionOption, SessionInfo, WsEvent } from "./types";
+ import type { DayBoundary, FeedbackWhere, RollupGroup, TurnFeedback, TurnFooter } from "./obs3";
++import { isWorkbench, tgwSession, wsTarget, wsTicket } from "./tgw";
+ 
+ declare const __COWORKER_DEV_TOKEN__: string;
+ 
+@@ -21,12 +22,19 @@ declare const __COWORKER_DEV_TOKEN__: string;
+ // the desktop shell hits its sidecar; machines.openworker.com talks to itself.
+ const servedOverHttps = (): boolean =>
+   typeof location !== "undefined" && location.protocol === "https:";
++// TGW workbench shell (patch 0007-gui-tgw-shell, src/tgw.ts): when TGW hosts this page at
++// /workbench/, the API and WebSocket bases are the same-origin proxy paths — the proxy
++// injects the sidecar token, so the page never holds it.
+ export const httpBase = (): string =>
+   (globalThis as any).__COWORKER_HTTP__ ||
++  (isWorkbench() ? `${location.origin}/workbench/api` : undefined) ||
+   (import.meta as any).env?.VITE_COWORKER_HTTP ||
+   (servedOverHttps() ? location.origin : "http://127.0.0.1:8765");
+ const wsBase = (): string =>
+   (globalThis as any).__COWORKER_WS__ ||
++  (isWorkbench()
++    ? `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/workbench`
++    : undefined) ||
+   (import.meta as any).env?.VITE_COWORKER_WS ||
+   (servedOverHttps() ? `wss://${location.host}` : "ws://127.0.0.1:8765");
+ const apiToken = (): string =>
+@@ -69,16 +77,25 @@ const fetch = (
+   const token = apiToken();
+   if (token) headers.set("X-OpenWorker-Token", token);
+   if (activeOrg) headers.set("X-OCW-Org", activeOrg);
+-  return globalThis.fetch(input, { ...init, headers }).then((res) => {
+-    // Only the local sidecar's own 401 means "this window is signed out". A machine or
+-    // cloud call (/m/… proxies, cloud routes) returning 401 is that machine's problem
+-    // and is handled where the call is made.
+-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+-    if (res.status === 401 && url.startsWith(httpBase()) && !url.includes("/v1/machines/") && !url.includes("/v1/cloud/")) {
+-      announceUnauthorized();
+-    }
+-    return res;
+-  });
++  const send = (): Promise<Response> =>
++    globalThis.fetch(input, { ...init, headers }).then((res) => {
++      // Only the local sidecar's own 401 means "this window is signed out". A machine or
++      // cloud call (/m/… proxies, cloud routes) returning 401 is that machine's problem
++      // and is handled where the call is made.
++      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
++      if (res.status === 401 && url.startsWith(httpBase()) && !url.includes("/v1/machines/") && !url.includes("/v1/cloud/")) {
++        announceUnauthorized();
++      }
++      return res;
++    });
++  if (isWorkbench()) {
++    // TGW 同源托管：写请求要带看板会话（代理的守卫校验它），令牌由同源 /api/session 给出。
++    return tgwSession().then((session) => {
++      if (session) headers.set("X-TGW-Session", session);
++      return send();
++    });
++  }
++  return send();
+ };
+ 
+ // A Sec-WebSocket-Protocol entry must be an RFC 6455 token — no '@', '=', etc.
+@@ -102,6 +119,14 @@ const openWebSocket = (url: string): WebSocket => {
+     : new WebSocket(target);
+ };
+ 
++// TGW 同源托管：每次连接（含重连）先取一张绑定这个地址的短时票据，经子协议交给代理，
++// 代理用掉它再换上侧车令牌（contracts/workbench-api.md 第 1 节「会话授权」）。取票是
++// 异步的，所以只有这条路是 Promise；上游照旧同步拿到 WebSocket。
++const openWorkbenchWebSocket = async (url: string): Promise<WebSocket> => {
++  const ticket = await wsTicket(wsTarget(url));
++  return new WebSocket(url, ["openworker", ticket]);
++};
++
+ // -- remote homes: machine-aware session routing (remote-home-design.md P1c) ---
+ // A session that lives on a joined machine is reached through the controller's
+ // proxy prefix — "a machine is just a different base URL". This module-local map
+@@ -3287,20 +3312,36 @@ export function connectEvents(
+   let ws: WebSocket | null = null;
+   let timer: number | null = null;
+   let closed = false;
+-  const open = () => {
+-    if (closed) return;
+-    ws = openWebSocket(`${wsBase()}/ws/events`);
+-    ws.onmessage = (e) => {
++  const attach = (sock: WebSocket) => {
++    if (closed) {
++      sock.close();
++      return;
++    }
++    ws = sock;
++    sock.onmessage = (e) => {
+       try {
+         onEvent(JSON.parse(e.data));
+       } catch {
+         /* malformed frame — ignore */
+       }
+     };
+-    ws.onclose = () => {
++    sock.onclose = () => {
+       if (!closed) timer = window.setTimeout(open, 5000);
+     };
+   };
++  const open = () => {
++    if (closed) return;
++    if (isWorkbench()) {
++      openWorkbenchWebSocket(`${wsBase()}/ws/events`)
++        .then(attach)
++        .catch(() => {
++          // 取票失败（工作台还没就绪、网络抖动）：过一会儿再试，和连接断开一样。
++          if (!closed) timer = window.setTimeout(open, 5000);
++        });
++      return;
++    }
++    attach(openWebSocket(`${wsBase()}/ws/events`));
++  };
+   open();
+   return () => {
+     closed = true;
+@@ -3681,7 +3722,9 @@ export const WS_CLOSE_SESSION_REFUSED = 4403;
+ export const SESSION_RECONNECT_MS = [1000, 2000, 4000, 8000, 15000];
+ 
+ export class Session {
+-  private ws!: WebSocket;
++  // Null until the socket is open (in TGW's workbench shell the connection ticket is
++  // fetched first, so there is a short window before the WebSocket exists).
++  private ws: WebSocket | null = null;
+   // Payloads sent before the socket finished opening, replayed on `onopen`. Belt-and-suspenders
+   // against the first message being dropped if the user sends in the connect window.
+   private outbox: object[] = [];
+@@ -3716,45 +3759,62 @@ export class Session {
+   private connect() {
+     if (this.closed) return;
+     const reconnected = this.attempts > 0;
+-    const ws = openWebSocket(this.url);
+-    this.ws = ws;
+-    ws.onmessage = (e) => {
+-      try {
+-        this.handlers.onEvent(JSON.parse(e.data));
+-      } catch {
+-        /* malformed frame — ignore */
+-      }
+-    };
+-    ws.onopen = () => {
+-      this.attempts = 0;
+-      this.flush();
+-      this.handlers.onOpen?.(reconnected);
+-    };
+-    ws.onclose = (ev) => {
+-      this.handlers.onClose?.();
+-      if (this.closed) return;
+-      if (ev.code === WS_CLOSE_SESSION_REFUSED) {
+-        this.closed = true; // final: the server said this session cannot be built as configured
+-        this.handlers.onRefused?.();
++    const attach = (ws: WebSocket) => {
++      if (this.closed) {
++        ws.close();
+         return;
+       }
+-      const delay = SESSION_RECONNECT_MS[Math.min(this.attempts, SESSION_RECONNECT_MS.length - 1)];
+-      this.attempts += 1;
+-      this.timer = window.setTimeout(() => this.connect(), delay);
++      this.ws = ws;
++      ws.onmessage = (e) => {
++        try {
++          this.handlers.onEvent(JSON.parse(e.data));
++        } catch {
++          /* malformed frame — ignore */
++        }
++      };
++      ws.onopen = () => {
++        this.attempts = 0;
++        this.flush();
++        this.handlers.onOpen?.(reconnected);
++      };
++      ws.onclose = (ev) => {
++        this.handlers.onClose?.();
++        if (this.closed) return;
++        if (ev.code === WS_CLOSE_SESSION_REFUSED) {
++          this.closed = true; // final: the server said this session cannot be built as configured
++          this.handlers.onRefused?.();
++          return;
++        }
++        const delay = SESSION_RECONNECT_MS[Math.min(this.attempts, SESSION_RECONNECT_MS.length - 1)];
++        this.attempts += 1;
++        this.timer = window.setTimeout(() => this.connect(), delay);
++      };
+     };
++    if (isWorkbench()) {
++      // 取票失败（工作台还没就绪、网络抖动）：按同样的退避重连。
++      const retry = () => {
++        if (this.closed) return;
++        const delay = SESSION_RECONNECT_MS[Math.min(this.attempts, SESSION_RECONNECT_MS.length - 1)];
++        this.attempts += 1;
++        this.timer = window.setTimeout(() => this.connect(), delay);
++      };
++      openWorkbenchWebSocket(this.url).then(attach).catch(retry);
++      return;
++    }
++    attach(openWebSocket(this.url));
+   }
+ 
+   private flush() {
+-    if (this.ws.readyState !== WebSocket.OPEN) return;
++    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+     const pending = this.outbox;
+     this.outbox = [];
+     for (const p of pending) this.ws.send(JSON.stringify(p));
+   }
+ 
+   private send(payload: object) {
+-    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(payload));
++    if (!this.ws || this.ws.readyState === WebSocket.CONNECTING) this.outbox.push(payload);
+     // Still connecting: queue and flush on open rather than silently dropping.
+-    else if (this.ws.readyState === WebSocket.CONNECTING) this.outbox.push(payload);
++    else if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(payload));
+   }
+ 
+   /** `model` = the composer's CURRENT selection, carried on every message so the turn uses
+@@ -3842,10 +3902,12 @@ export class Session {
+     // session), and a torn-down socket must not clobber the new one's connected state.
+     this.closed = true;
+     if (this.timer !== null) window.clearTimeout(this.timer);
+-    this.ws.onopen = null;
+-    this.ws.onmessage = null;
+-    this.ws.onclose = null;
+-    this.ws.close();
++    if (this.ws) {
++      this.ws.onopen = null;
++      this.ws.onmessage = null;
++      this.ws.onclose = null;
++      this.ws.close();
++    }
+   }
+ }
+ 
+diff --git a/surfaces/gui/src/components/SettingsView.tsx b/surfaces/gui/src/components/SettingsView.tsx
+index 077faf513b6812b662eabf8b99dd0185bce1930d..45015925fe59ab315e9b3ba29a62db7ea85a9ce9 100644
+--- a/surfaces/gui/src/components/SettingsView.tsx
++++ b/surfaces/gui/src/components/SettingsView.tsx
+@@ -1,5 +1,6 @@
+ import { useEffect, useLayoutEffect, useRef, useState } from "react";
+ import { getI18n, Trans, useTranslation } from "react-i18next";
++import { isWorkbench } from "../tgw";
+ import { getStoredLanguage, setLanguage as setI18nLanguage, type Lang } from "../i18n";
+ import {
+   announceCloudChanged,
+@@ -248,6 +249,13 @@ type SetIcon =
+ // `labelKey` = the i18n key for the label; tabs without one yet show `label` as is.
+ type TabDef = { key: SetTab; label: string; labelKey?: string; icon: SetIcon };
+ 
++// TGW workbench shell (patch 0007-gui-tgw-shell): settings pages that need a vendor key, a cloud
++// account, connectors, remote machines, voice, local model downloads or an outbound integration
++// are not offered — the proxy refuses their routes and the capabilities are off (FR-723).
++const TGW_HIDDEN_TABS: ReadonlySet<string> = new Set([
++  "voice", "account", "slack", "github", "models", "connectors", "customization", "sandbox", "observability", "machines",
++]);
++
+ const SET_GROUPS: { name: string; nameKey?: string; scope: "app" | "machine" | "inventory"; tabs: TabDef[] }[] = [
+   {
+     name: "App",
+@@ -285,6 +293,20 @@ const SET_GROUPS: { name: string; nameKey?: string; scope: "app" | "machine" | "
+   },
+ ];
+ 
++/** Settings pages on offer: the personas flag, the connector glance pages, and — in TGW's
++ * workbench shell — only the pages whose routes the proxy forwards. */
++export function visibleSettingsGroups(personas: boolean, inbound: ReadonlySet<string>, wb: boolean) {
++  return SET_GROUPS.map((g) => ({
++    ...g,
++    tabs: g.tabs.filter(
++      (tb) =>
++        (personas || tb.key !== "personas") &&
++        !(wb && TGW_HIDDEN_TABS.has(tb.key)) &&
++        (tb.key !== "slack" && tb.key !== "github" ? true : inbound.has(tb.key)),
++    ),
++  })).filter((g) => g.tabs.length > 0);
++}
++
+ export function SettingsView({
+   initialTab,
+   onOpenPersona,
+@@ -329,15 +351,11 @@ export function SettingsView({
+   // "Manage on This Mac" from a glance page opens that connector's local
+   // management page inside Connectors (one shot; the list is the default).
+   const [manageDetail, setManageDetail] = useState<string | null>(null);
+-  const groups = SET_GROUPS.map((g) => ({
+-    ...g,
+-    tabs: g.tabs.filter(
+-      (tb) =>
+-        (personas || tb.key !== "personas") &&
+-        (tb.key !== "slack" && tb.key !== "github" ? true : inbound.has(tb.key)),
+-    ),
+-  }));
+-  const wanted = initialTab && (personas || initialTab !== "personas") ? initialTab : "appearance";
++  const wb = isWorkbench();
++  const hidden = (key: SetTab) => wb && TGW_HIDDEN_TABS.has(key);
++  const groups = visibleSettingsGroups(personas, inbound, wb);
++  const wanted =
++    initialTab && (personas || initialTab !== "personas") && !hidden(initialTab) ? initialTab : "appearance";
+   const [tab, setTab] = useState<SetTab>(wanted);
+ 
+   // The machine scope for the MACHINE group ("" = This Mac / the local engine).
+@@ -992,6 +1010,7 @@ function DesktopCloudCard() {
+ // -- Appearance + app behaviour ------------------------------------------------
+ function AppearanceSection() {
+   const { t } = useTranslation();
++  const wb = isWorkbench();
+   const [theme, setTheme] = useThemePref();
+   const [textSize, setTextSizePref] = useTextSize();
+   const [autostart, setAuto] = useState(false);
+@@ -1077,13 +1096,15 @@ function AppearanceSection() {
+ 
+       <ContextBarCard />
+ 
+-      <AutoApproveCard />
++      {/* Cards below call settings routes TGW's workbench proxy refuses (auto-approve, scratch
++          dir, worktrees, folder trust, setup replay); the workbench shell leaves them out. */}
++      {!wb && <AutoApproveCard />}
+ 
+-      <FilesCard />
++      {!wb && <FilesCard />}
+ 
+-      <WorktreesCard />
++      {!wb && <WorktreesCard />}
+ 
+-      <TrustedWorkspacesCard />
++      {!wb && <TrustedWorkspacesCard />}
+ 
+       {desktop && (
+         <div className={CARD + " p-4"}>
+@@ -1107,17 +1128,20 @@ function AppearanceSection() {
+ 
+       {/* One card for the app-lifecycle actions (UX-021): the onboarding replay (§24 —
+           every build, the browser dev shell runs the same first-run flow) and, on
+-          desktop, the manual update check (launch also checks automatically). */}
+-      <div className={CARD + " p-4 mt-4"}>
+-        <div className={FIELD_LABEL + " mb-2"}>{t("settings.setup_updates")}</div>
+-        <div className="flex items-center gap-2">
+-          <button className={BTN_BORDERED} onClick={runSetupAgain}>
+-            {t("settings.run_setup_again")}
+-          </button>
+-          {desktop && <UpdateInline />}
++          desktop, the manual update check (launch also checks automatically).
++          TGW: setup is TGW's own enable page and updates come from TGW (FR-720). */}
++      {!wb && (
++        <div className={CARD + " p-4 mt-4"}>
++          <div className={FIELD_LABEL + " mb-2"}>{t("settings.setup_updates")}</div>
++          <div className="flex items-center gap-2">
++            <button className={BTN_BORDERED} onClick={runSetupAgain}>
++              {t("settings.run_setup_again")}
++            </button>
++            {desktop && <UpdateInline />}
++          </div>
++          <div className={FIELD_HELP}>{t("settings.run_setup_help")}</div>
+         </div>
+-        <div className={FIELD_HELP}>{t("settings.run_setup_help")}</div>
+-      </div>
++      )}
+     </section>
+   );
+ }
+diff --git a/surfaces/gui/src/components/Sidebar.tsx b/surfaces/gui/src/components/Sidebar.tsx
+index ce5703b741ec892868690ce1e1b5f00dd7e0b8ee..4662262ee9544babec557f685d7a6b33602c692b 100644
+--- a/surfaces/gui/src/components/Sidebar.tsx
++++ b/surfaces/gui/src/components/Sidebar.tsx
+@@ -28,6 +28,8 @@ import { Icon, type IconName } from "./Icon";
+ import { personaGlyph } from "./personaIcon";
+ import { SearchModal } from "./SearchModal";
+ import { baseName } from "../paths";
++import { GATEWAY_URL, PROJECTS_URL, isWorkbench } from "../tgw";
++import { TgwAbout } from "./TgwAbout";
+ 
+ // Session surfaces shown as accordions, in display order. The surfaced personas drive this list
+ // (so third-party / Ops personas appear); the hardcoded set is the fallback before personas load.
+@@ -204,6 +206,10 @@ const compactAge = (iso?: string | null): string => {
+ 
+ export function Sidebar(props: Props) {
+   const { t } = useTranslation();
++  // TGW workbench shell (patch 0007-gui-tgw-shell): the sidebar shows TGW's wordmark, links back
++  // to the gateway and its projects, and leaves out the cloud account, connectors and automations.
++  const wb = isWorkbench();
++  const [aboutOpen, setAboutOpen] = useState(false);
+   const [searchModalOpen, setSearchModalOpen] = useState(false);
+   const [appMenuOpen, setAppMenuOpen] = useState(false);
+   // The account row (§26): cloud sign-in status drives the avatar/name/dot; refreshed on
+@@ -216,6 +222,7 @@ export function Sidebar(props: Props) {
+   );
+   const refreshCloud = () => getCloudStatus().then(setCloud).catch(() => {});
+   useEffect(() => {
++    if (wb) return; // TGW: no cloud account; the proxy does not forward cloud routes anyway.
+     refreshCloud();
+     const onFocus = () => refreshCloud();
+     window.addEventListener("focus", onFocus);
+@@ -236,6 +243,7 @@ export function Sidebar(props: Props) {
+   // (mark-seen must clear the badge the moment the detail opens).
+   const [automations, setAutomations] = useState<Automation[]>([]);
+   useEffect(() => {
++    if (wb) return; // TGW hides automations (the proxy refuses /v1/automations; plans come later)
+     const load = () => getAutomations().then(setAutomations).catch(() => {});
+     load();
+     const t = setInterval(load, 15_000);
+@@ -1085,7 +1093,13 @@ export function Sidebar(props: Props) {
+             <Icon name="sidebar" size={16} />
+           </button>
+         )}
+-        <div className="brand-wordmark text-body">OpenWorker<span className="beta-tag">beta</span></div>
++        {wb ? (
++          <div className="brand-wordmark text-body" data-testid="tgw-brand">
++            TGW<span className="beta-tag">{t("tgw.workbench_tag")}</span>
++          </div>
++        ) : (
++          <div className="brand-wordmark text-body">OpenWorker<span className="beta-tag">beta</span></div>
++        )}
+       </div>
+ 
+       {props.settingsRail ? (
+@@ -1120,7 +1134,8 @@ export function Sidebar(props: Props) {
+       </div>
+ 
+       {/* Automations: a first-class nav row (UX-023) — the account menu keeps its entry.
+-          The badge is the cross-automation unseen-run total. */}
++          The badge is the cross-automation unseen-run total. Not shown in TGW's workbench shell. */}
++      {!wb && (
+       <div className="px-2.5 mt-0.5">
+         <button
+           className={
+@@ -1134,6 +1149,7 @@ export function Sidebar(props: Props) {
+           <span className="flex-1">{t("sidebar.automations")}</span>
+         </button>
+       </div>
++      )}
+ 
+       {/* Scroll area: Pinned band + the RECENT header (with group/filter control), then the body —
+           grouped (per-persona accordion) or flat (chronological list). */}
+@@ -1283,7 +1299,11 @@ export function Sidebar(props: Props) {
+                 data-testid="account-menu"
+                 role="menu"
+               >
+-                {cloud?.signed_in || hostedActor ? (
++                {wb ? (
++                  <div className="px-3 py-1.5 mb-1 text-label text-faint truncate border-b border-line">
++                    {t("tgw.menu_label")}
++                  </div>
++                ) : cloud?.signed_in || hostedActor ? (
+                   /* Just the email — being signed in is implicit. On the hosted
+                      dashboard this is the Auth0 identity; the gateway sign-in
+                      below makes no sense there (no sidecar to open a browser). */
+@@ -1325,7 +1345,7 @@ export function Sidebar(props: Props) {
+                   props.inboxActive,
+                   <AttnBadge n={totalAttention} />,
+                 )}
+-                {appMenuItem("plug", t("nav.connectors"), props.onOpenIntegrations, props.integrationsActive)}
++                {!wb && appMenuItem("plug", t("nav.connectors"), props.onOpenIntegrations, props.integrationsActive)}
+                 <div className="h-px bg-line my-1 mx-2" />
+                 {appMenuItem(
+                   "gear",
+@@ -1336,7 +1356,15 @@ export function Sidebar(props: Props) {
+                 )}
+                 {/* No Automations here — the sidebar's top nav already carries it. */}
+                 {appMenuItem("audit", t("nav.activity"), props.onOpenAudit, props.auditActive)}
+-                {cloud?.signed_in && (
++                {wb && (
++                  <>
++                    <div className="h-px bg-line my-1 mx-2" />
++                    {appMenuItem("plug", t("tgw.back_to_gateway"), () => window.location.assign(GATEWAY_URL))}
++                    {appMenuItem("book", t("tgw.projects"), () => window.location.assign(PROJECTS_URL))}
++                    {appMenuItem("shield", t("tgw.about"), () => setAboutOpen(true))}
++                  </>
++                )}
++                {!wb && cloud?.signed_in && (
+                   <>
+                     <div className="h-px bg-line my-1 mx-2" />
+                     {appMenuItem("signOut", t("sidebar.sign_out"), async () => {
+@@ -1361,23 +1389,29 @@ export function Sidebar(props: Props) {
+             }}
+             aria-haspopup="menu"
+             aria-expanded={appMenuOpen}
+-            aria-label={accountSignedIn ? t("sidebar.account_aria", { email: accountEmail }) : t("sidebar.account_not_signed_in_aria")}
++            aria-label={
++              wb
++                ? t("tgw.menu_label")
++                : accountSignedIn
++                  ? t("sidebar.account_aria", { email: accountEmail })
++                  : t("sidebar.account_not_signed_in_aria")
++            }
+           >
+             <span
+               className={
+                 "w-6 h-6 rounded-full grid place-items-center text-label font-semibold shrink-0 " +
+-                (accountSignedIn
++                (wb || accountSignedIn
+                   ? "bg-accentSoft text-accent"
+                   : "bg-panel text-faint border border-line")
+               }
+               aria-hidden
+             >
+-              {accountSignedIn ? accountName.slice(0, 1).toUpperCase() : "?"}
++              {wb ? "T" : accountSignedIn ? accountName.slice(0, 1).toUpperCase() : "?"}
+             </span>
+-            <span className={"truncate " + (accountSignedIn ? "" : "text-muted")}>
+-              {accountSignedIn ? accountName : t("sidebar.not_signed_in_row")}
++            <span className={"truncate " + (wb || accountSignedIn ? "" : "text-muted")}>
++              {wb ? t("tgw.menu_label") : accountSignedIn ? accountName : t("sidebar.not_signed_in_row")}
+             </span>
+-            {accountSignedIn && (
++            {!wb && accountSignedIn && (
+               <span
+                 className="w-[7px] h-[7px] rounded-full bg-ok shrink-0"
+                 title={t("sidebar.signed_in_tooltip")}
+@@ -1419,6 +1453,7 @@ export function Sidebar(props: Props) {
+         </div>
+       </div>
+ 
++      {aboutOpen && <TgwAbout onClose={() => setAboutOpen(false)} />}
+       {searchModalOpen && (
+         <SearchModal
+           sessions={props.sessions}
+diff --git a/surfaces/gui/src/components/TgwAbout.tsx b/surfaces/gui/src/components/TgwAbout.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cf353e4e39610ae056393e0560ed94094ee1899
+--- /dev/null
++++ b/surfaces/gui/src/components/TgwAbout.tsx
+@@ -0,0 +1,49 @@
++// 「关于 TGW」：工作台外壳的关于信息（补丁 0007-gui-tgw-shell，FR-701）。产品名显示 TGW，
++// 版本取自看板 GET /api/session；上游项目的版权与 MIT 声明在 TGW 的许可清单里。
++import { useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { tgwSessionInfo } from "../tgw";
++
++export function TgwAbout({ onClose }: { onClose: () => void }) {
++  const { t } = useTranslation();
++  const [version, setVersion] = useState("");
++
++  useEffect(() => {
++    let live = true;
++    tgwSessionInfo().then((info) => {
++      if (live) setVersion(info.version);
++    });
++    return () => {
++      live = false;
++    };
++  }, []);
++
++  return (
++    <div
++      className="fixed inset-0 z-50 grid place-items-center bg-black/30 p-6"
++      onClick={onClose}
++      data-testid="tgw-about"
++    >
++      <div
++        className="w-full max-w-sm rounded-xl border border-line bg-panel shadow-2xl p-5"
++        role="dialog"
++        aria-modal="true"
++        aria-label={t("tgw.about")}
++        onClick={(e) => e.stopPropagation()}
++      >
++        <div className="text-heading font-semibold text-ink">{t("tgw.about_title")}</div>
++        {version && (
++          <div className="mt-1 text-ui text-muted" data-testid="tgw-about-version">
++            {t("tgw.about_version", { version })}
++          </div>
++        )}
++        <p className="mt-3 text-ui text-muted">{t("tgw.about_engine")}</p>
++        <div className="mt-4 flex justify-end">
++          <button className="btn" onClick={onClose}>
++            {t("tgw.close")}
++          </button>
++        </div>
++      </div>
++    </div>
++  );
++}
+diff --git a/surfaces/gui/src/i18n.ts b/surfaces/gui/src/i18n.ts
+index 243fd3c3fc865d3d9df74efc7387d1d4cfe5dff5..2e95557eff4a67b5600bf1b9375623aa2c9b882d 100644
+--- a/surfaces/gui/src/i18n.ts
++++ b/surfaces/gui/src/i18n.ts
+@@ -3,20 +3,22 @@
+  *
+  * Locale resources live in src/locales/*.json. English is the default and
+  * fallback; the language follows the system locale unless the user picks one
+- * explicitly in Settings (persisted in localStorage).
++ * explicitly in Settings (persisted in localStorage). In TGW's workbench shell
++ * (src/tgw.ts) Chinese is the default; English is a switch away.
+  */
+ import i18n from "i18next";
+ import { initReactI18next } from "react-i18next";
+ 
+ import en from "./locales/en.json";
+ import zh from "./locales/zh.json";
++import { isWorkbench } from "./tgw";
+ 
+ const STORAGE_KEY = "openworker.lang";
+ 
+ export const SUPPORTED_LANGS = ["en", "zh"] as const;
+ export type Lang = (typeof SUPPORTED_LANGS)[number];
+ 
+-/** The user's explicit choice wins; otherwise follow the system locale. */
++/** The user's explicit choice wins; otherwise follow the system locale (TGW: Chinese). */
+ function resolveLang(): Lang {
+   try {
+     const stored = localStorage.getItem(STORAGE_KEY);
+@@ -27,7 +29,8 @@ function resolveLang(): Lang {
+     /* localStorage unavailable — fall through to system locale */
+   }
+   const nav = (typeof navigator !== "undefined" && navigator.language) || "";
+-  return nav.toLowerCase().startsWith("zh") ? "zh" : "en";
++  if (nav.toLowerCase().startsWith("zh")) return "zh";
++  return isWorkbench() ? "zh" : "en";
+ }
+ 
+ export async function initI18n() {
+diff --git a/surfaces/gui/src/locales/en.json b/surfaces/gui/src/locales/en.json
+index a22a16751a316cb90d6b0ac66631476aae450325..b96eb20fc1a7c28f30a18b44e743377f0905f889 100644
+--- a/surfaces/gui/src/locales/en.json
++++ b/surfaces/gui/src/locales/en.json
+@@ -47,7 +47,7 @@
+     "staffing_not_assignment": "Creating the team does not start these tasks. Approval lets the lead create, assign, and steer this team. Workers receive only the connectors you select."
+   },
+   "boot": {
+-    "starting": "Starting OpenWorker…",
++    "starting": "Starting TGW Workbench…",
+     "restoring": "Restoring your session…"
+   },
+   "common": {
+@@ -388,7 +388,7 @@
+     "open": "Open",
+     "loading": "Loading…",
+     "working": "Working...",
+-    "empty_state": "For longer multi-step tasks, progress will appear here while OpenWorker plans, uses tools, waits for approval, and produces artifacts.",
++    "empty_state": "For longer multi-step tasks, progress will appear here while TGW Workbench plans, uses tools, waits for approval, and produces artifacts.",
+     "refresh": "Refresh artifacts",
+     "back": "Back",
+     "back_to_artifacts": "Back to artifacts",
+@@ -453,7 +453,7 @@
+       "customization": "Customization"
+     },
+     "general_title": "General",
+-    "general_sub": "How OpenWorker looks and behaves on this machine.",
++    "general_sub": "How TGW Workbench looks and behaves on this machine.",
+     "theme": "Theme",
+     "appearance_aria": "Appearance",
+     "theme_light": "Light",
+@@ -507,7 +507,7 @@
+     "files_saved": "Saved.",
+     "files_title": "Files",
+     "gallery_open": "Browse the Persona Gallery",
+-    "gallery_sub": "Curated coworkers from the OpenWorker team — see what each can do before installing.",
++    "gallery_sub": "Curated coworkers — see what each can do before installing.",
+     "gallery_title": "Persona Gallery",
+     "sidebar_card_help": "How many sessions the sidebar peeks before showing.",
+     "sidebar_card_title": "Sidebar density",
+@@ -1620,7 +1620,7 @@
+     "local_models_loading": "Asking the server which models it has…",
+     "local_models_failed": "Couldn't reach the server to list its models.",
+     "local_models_failed_ollama": "Couldn't reach Ollama to list its models.",
+-    "settings_failed": "Couldn't reach the server to load settings — make sure OpenWorker is running.",
++    "settings_failed": "Couldn't reach the server to load settings — make sure TGW Workbench is running.",
+     "retry": "Retry"
+   },
+   "models": {
+@@ -1860,7 +1860,7 @@
+   },
+   "workspace_trust": {
+     "title": "Trust this workspace’s commands?",
+-    "sub": "This project asks OpenWorker to run the commands below without individual approval. Trust applies to future configuration changes at this exact folder until you revoke it in Settings.",
++    "sub": "This project asks TGW Workbench to run the commands below without individual approval. Trust applies to future configuration changes at this exact folder until you revoke it in Settings.",
+     "save_failed": "Could not save workspace trust.",
+     "keep_asking": "Keep asking",
+     "saving": "Saving…",
+@@ -1990,9 +1990,9 @@
+   "toolreq": {
+     "needs": "The coworker needs <code>{{tool}}</code>",
+     "reason_line": "<label>Reason:</label> “{{reason}}”",
+-    "installs_with_source": "OpenWorker installs its own verified copy from {{source}} — or install it yourself and continue.",
+-    "installs": "OpenWorker installs its own verified copy — or install it yourself and continue.",
+-    "no_build": "OpenWorker has no verified build for this machine — install it yourself if you want this check, or continue and the coworker will note the gap.",
++    "installs_with_source": "TGW Workbench installs its own verified copy from {{source}} — or install it yourself and continue.",
++    "installs": "TGW Workbench installs its own verified copy — or install it yourself and continue.",
++    "no_build": "TGW Workbench has no verified build for this machine — install it yourself if you want this check, or continue and the coworker will note the gap.",
+     "skip": "Continue without it",
+     "install": "Install"
+   },
+@@ -2008,7 +2008,7 @@
+     "door_write_sub": "A name, a description, and the instructions",
+     "door_import": "Import a file",
+     "door_import_sub": "A .zip or SKILL.md someone shared — you review before it installs",
+-    "door_ai": "Create with OpenWorker",
++    "door_ai": "Create with TGW",
+     "door_ai_sub": "Starts a conversation — the worker builds it and asks before adding it to your skills",
+     "upload_aria": "Upload a skill archive",
+     "review_title": "Review before installing",
+@@ -3222,7 +3222,7 @@
+         "time": "How long the step took. \"<0.1s\" means under a tenth of a second."
+       },
+       "kind": {
+-        "context": "OpenWorker put the context together for this turn: instructions, memories, folders, skills and notes.",
++        "context": "TGW Workbench put the context together for this turn: instructions, memories, folders, skills and notes.",
+         "model_main": "A call to the model for the main work: it reads the conversation and answers or asks for a tool.",
+         "model_title": "A call that writes the session's name. It runs alongside the main work.",
+         "model_helper": "A call made by a helper agent (explore) that the main agent handed a search to.",
+@@ -3245,7 +3245,7 @@
+         "reviewer_paused": "The auto-approver refused three times in a row, so Auto-approve paused.",
+         "step_limit": "The agent used all the steps it may take in one turn.",
+         "truncated": "The model's answer hit its length limit.",
+-        "context_changed": "The text OpenWorker adds each turn changed mid-turn (for example a skill became available).",
++        "context_changed": "The text TGW Workbench adds each turn changed mid-turn (for example a skill became available).",
+         "stamp_changed": "Something changed mid-turn: who is at the app, the auto-approver, or the sandbox. Click for what changed.",
+         "summary_failed": "Writing a summary failed.",
+         "recording_gap": "The app stopped while this turn ran, so part of it was not recorded.",
+@@ -3296,7 +3296,7 @@
+       },
+       "sec": {
+         "tokens": "Tokens are the units models count text in (about ¾ of a word). \"in\" is everything sent, \"out\" is the reply.",
+-        "context_added": "What OpenWorker put into the model's context on this turn besides your message. Counts and codes only, not the text.",
++        "context_added": "What TGW Workbench put into the model's context on this turn besides your message. Counts and codes only, not the text.",
+         "context_now": "The context as it is after the change.",
+         "input": "The messages the model was given, as \"role · text\", each cut to 600 characters. The last 3 are shown; \"Show all\" shows every one.",
+         "output": "What the model answered, and the tools it asked for.",
+@@ -3304,7 +3304,7 @@
+         "how_allowed": "The approval path, in order: Permission (rules and risk), Grant (something allowed earlier), Auto-approver, Card (asked you) and Answer, each with how it ended.",
+         "arguments": "What the model asked the tool to do.",
+         "result": "What the tool returned to the model (cut if long).",
+-        "joined": "OpenWorker keeps a separate audit log of every tool call. These are its entries for this same call: when it was proposed, started and finished.",
++        "joined": "TGW Workbench keeps a separate audit log of every tool call. These are its entries for this same call: when it was proposed, started and finished.",
+         "inside": "The steps nested inside this one, such as the model call that wrote a summary.",
+         "stages": "The sandbox's start, stage by stage, in the order they ran.",
+         "error_text": "The sandbox's own error message.",
+@@ -3320,7 +3320,7 @@
+         "folder": "How many folders the agent was told it can use.",
+         "mode": "A note about the current mode (Discuss or Plan) was included.",
+         "sandbox": "A paragraph about the sandbox was included.",
+-        "block": "The text OpenWorker attaches to your message each turn (the <system-context> in the Input box): its length in characters and its fingerprint. If it changes mid-turn, a \"Context changed\" row appears."
++        "block": "The text TGW Workbench attaches to your message each turn (the <system-context> in the Input box): its length in characters and its fingerprint. If it changes mid-turn, a \"Context changed\" row appears."
+       },
+       "tok": {
+         "cache": "Input the provider served from its cache because it saw this text recently. Cheaper and faster.",
+@@ -3658,8 +3658,8 @@
+     },
+     "checks_line_one": "Auto-approve: {{count}} check · {{allowed}} allowed · {{asked}} asked you · {{blocked}} blocked · {{time}} · {{reviewer}}",
+     "checks_line_other": "Auto-approve: {{count}} checks · {{allowed}} allowed · {{asked}} asked you · {{blocked}} blocked · {{time}} · {{reviewer}}",
+-    "unknown_line_one": "{{count}} step was still running when OpenWorker stopped; its time is unknown.",
+-    "unknown_line_other": "{{count}} steps were still running when OpenWorker stopped; their times are unknown.",
++    "unknown_line_one": "{{count}} step was still running when TGW Workbench stopped; its time is unknown.",
++    "unknown_line_other": "{{count}} steps were still running when TGW Workbench stopped; their times are unknown.",
+     "mode": {
+       "plan": "Plan",
+       "dangerous": "Dangerous full access"
+@@ -4362,5 +4362,16 @@
+       "error": "error",
+       "not_recorded": "no recorded turn"
+     }
++  },
++  "tgw": {
++    "workbench_tag": "Workbench",
++    "menu_label": "TGW gateway",
++    "back_to_gateway": "TGW gateway console",
++    "projects": "Projects",
++    "about": "About TGW",
++    "about_title": "TGW Workbench",
++    "about_version": "TGW {{version}}",
++    "about_engine": "The workbench is built on an upstream open-source project under its MIT license; copyright and license notices are in TGW's license list.",
++    "close": "Close"
+   }
+ }
+diff --git a/surfaces/gui/src/locales/zh.json b/surfaces/gui/src/locales/zh.json
+index 101b6552c1f7cd6e22a89cb02437a23a3b99a931..a6206d95324e048a3a2ae34bdd6e7554b7f021a6 100644
+--- a/surfaces/gui/src/locales/zh.json
++++ b/surfaces/gui/src/locales/zh.json
+@@ -47,7 +47,7 @@
+     "staffing_not_assignment": "创建团队不会启动这些任务。批准后，主管可以创建、分配和指导此团队。工作者仅获得您选择的连接器。"
+   },
+   "boot": {
+-    "starting": "正在启动 OpenWorker…",
++    "starting": "正在启动 TGW 任务工作台…",
+     "restoring": "正在恢复你的会话…"
+   },
+   "common": {
+@@ -61,9 +61,9 @@
+     "new_project": "新建项目",
+     "collapse": "收起侧栏",
+     "dock": "停靠侧栏",
+-    "choose_persona": "选择角色",
+-    "start_with_persona": "从特定角色开始",
+-    "filter_coworker": "按同事筛选",
++    "choose_persona": "选择coworker",
++    "start_with_persona": "从特定coworker开始",
++    "filter_coworker": "按coworker筛选",
+     "group_by": "分组方式",
+     "group_and_filter": "分组与筛选会话",
+     "session_actions": "会话操作",
+@@ -97,7 +97,7 @@
+     "delete_confirm": "删除？",
+     "pinned": "已置顶",
+     "scheduled": "定时任务",
+-    "group_persona": "同事",
++    "group_persona": "coworker",
+     "group_chrono": "时间顺序",
+     "clear": "清除",
+     "filter_all_hint": "不勾选则显示全部。",
+@@ -114,7 +114,7 @@
+     "not_signed_in_row": "未登录",
+     "inbox_chip_pending": "收件箱 —— {{n}} 项待你处理",
+     "start_session_as": "以此身份开始会话",
+-    "manage_personas": "管理角色…",
++    "manage_personas": "管理coworker…",
+     "group_and_filter_short": "分组与筛选会话",
+     "unseen_new_other": "{{count}} 次新运行",
+     "unseen_failed_other": "{{count}} 次新运行 —— 最新一次失败"
+@@ -147,10 +147,10 @@
+     "code_suggest_review": "审查这个分支上的最新改动并指出风险。"
+   },
+   "composer": {
+-    "placeholder": "问问同事…",
++    "placeholder": "问问coworker…",
+     "placeholder_code": "让程序员构建、修复或解释…",
+     "placeholder_chat": "随便问…",
+-    "placeholder_cowork": "问问同事…",
++    "placeholder_cowork": "问问coworker…",
+     "attach": "附件",
+     "attach_image": "照片或图片",
+     "attach_other": "其他文件",
+@@ -230,7 +230,7 @@
+     "copied": "已复制",
+     "thinking_live": "思考中…",
+     "thinking_process": "思考过程",
+-    "who_assistant": "助手",
++    "who_assistant": "coworker",
+     "retry": "重试",
+     "approval": {
+       "approved": "✓ 你已批准",
+@@ -373,7 +373,7 @@
+     "open": "打开",
+     "loading": "加载中…",
+     "working": "处理中…",
+-    "empty_state": "对于较长的多步任务，进度会显示在这里：OpenWorker 规划、调用工具、等待批准并产出文件。",
++    "empty_state": "对于较长的多步任务，进度会显示在这里：TGW 工作台规划、调用工具、等待批准并产出文件。",
+     "refresh": "刷新产出文件",
+     "back": "返回",
+     "back_to_artifacts": "返回产出文件",
+@@ -427,14 +427,14 @@
+       "general": "通用",
+       "models": "模型与密钥",
+       "voice": "语音输入",
+-      "personas": "同事",
++      "personas": "coworker",
+       "context": "上下文优化",
+       "skills": "技能",
+       "memory": "记忆",
+       "customization": "自定义"
+     },
+     "general_title": "通用",
+-    "general_sub": "OpenWorker 在本机的外观与行为。",
++    "general_sub": "TGW 工作台在本机的外观与行为。",
+     "theme": "主题",
+     "appearance_aria": "外观",
+     "theme_light": "浅色",
+@@ -462,7 +462,7 @@
+     "update_error": "暂时无法检查更新。",
+     "update_downloading": "下载中 —— OpenWorker 准备好后会自动重启。",
+     "voice_desktop_only": "语音输入设置仅在 OpenWorker 桌面版中可用。",
+-    "personas_intro": "管理你的同事，并添加新同事。",
++    "personas_intro": "管理你的coworker，并添加新coworker。",
+     "scratch_placeholder": "~/OpenWorker",
+     "files_browse": "浏览…",
+     "files_help": "每个会话都会在此位置下获得自己的文件夹。已有会话保留当前文件夹；你可以在任意会话中授予更多文件夹的访问权限。",
+@@ -470,7 +470,7 @@
+     "files_save": "保存",
+     "files_save_error": "无法保存。",
+     "worktrees_title": "功能工作树",
+-    "worktrees_help": "Code 同事会为每个任务创建独立的分支和工作树，不会直接改动你的检出目录。这里是默认设置；仓库可以单独覆盖。",
++    "worktrees_help": "Code coworker会为每个任务创建独立的分支和工作树，不会直接改动你的检出目录。这里是默认设置；仓库可以单独覆盖。",
+     "worktrees_where": "存放位置",
+     "worktrees_in_repo": "仓库内部（.openworker/worktrees）",
+     "worktrees_sibling": "仓库旁边（<仓库名>-worktrees）",
+@@ -487,12 +487,12 @@
+     "worktrees_saved": "已保存。",
+     "files_saved": "已保存。",
+     "files_title": "文件",
+-    "gallery_open": "浏览角色画廊",
+-    "gallery_sub": "来自 OpenWorker 团队的精选角色 —— 安装前了解各自能做什么。",
+-    "gallery_title": "角色画廊",
++    "gallery_open": "浏览coworker画廊",
++    "gallery_sub": "精选 coworker —— 安装前了解各自能做什么。",
++    "gallery_title": "coworker画廊",
+     "sidebar_card_help": "侧栏在显示前预览的会话数。",
+     "sidebar_card_title": "侧栏密度",
+-    "sidebar_per_coworker": "每个角色的会话数",
++    "sidebar_per_coworker": "每个coworker的会话数",
+     "voice_checking": "正在检查兼容性…",
+     "voice_compatible": "兼容",
+     "voice_delete": "删除",
+@@ -549,7 +549,7 @@
+     "pdf_max_size": "最大大小",
+     "pdf_limits_help": "超过上述限制的 PDF 不会被附加 —— 输入框中会显示一条提示。",
+     "voice_action_failed": "语音输入无法完成该操作。",
+-    "personas_desc": "同事是专精于特定角色或任务的 agent，自带胜任该角色所需的工具与技能。启用同事后，即可在开始会话时选择它。",
++    "personas_desc": "coworker是专精于特定角色或任务的 agent，自带胜任该角色所需的工具与技能。启用coworker后，即可在开始会话时选择它。",
+     "composer_section": "输入框",
+     "context_bar_title": "在模型标签上显示上下文占用环",
+     "context_bar_desc": "一个小圆环，显示模型上下文窗口的占用程度。无论开关，标签的悬停提示都会给出具体数字。",
+@@ -836,7 +836,7 @@
+     "tab_connectors": "连接器",
+     "tab_mcp": "MCP 服务器",
+     "connectors_title": "连接器",
+-    "connectors_sub": "同事可以使用的应用和工具，已连接的排在前面。",
++    "connectors_sub": "coworker可以使用的应用和工具，已连接的排在前面。",
+     "mcp_title": "MCP 服务器",
+     "mcp_sub": "外部工具服务器（stdio 或 HTTP），所有 agent 共享。"
+   },
+@@ -874,7 +874,7 @@
+     "manage_all": "管理",
+     "back_to_sources": "返回来源",
+     "connect_title": "连接 {{title}}",
+-    "scope_note": "连接后 {{title}} 对所有同事可用 —— 此列表中的开关仅控制本次会话。",
++    "scope_note": "连接后 {{title}} 对所有coworker可用 —— 此列表中的开关仅控制本次会话。",
+     "channels_title": "{{label}} 频道",
+     "subscribed": "已订阅频道 · {{count}}",
+     "no_channels": "还没有订阅任何 {{label}} 频道。",
+@@ -922,7 +922,7 @@
+   },
+   "inbox": {
+     "title": "收件箱",
+-    "sub": "来自同事的审批、提问和通知 —— 包括无人值守会话。",
++    "sub": "来自coworker的审批、提问和通知 —— 包括无人值守会话。",
+     "tab_pending": "待处理",
+     "tab_configure": "配置",
+     "kind_all": "全部",
+@@ -930,7 +930,7 @@
+     "kind_questions": "提问",
+     "open_session": "打开「{{label}}」",
+     "session_unavailable": "会话不可用",
+-    "all_coworkers": "全部同事",
++    "all_coworkers": "全部coworker",
+     "nothing_pending": "暂无待处理。",
+     "nothing_pending_filter": "该筛选条件下暂无待处理。",
+     "also_delivered_to": "同时投送到",
+@@ -961,7 +961,7 @@
+     "collides": "⚠ 冲突",
+     "collision_title": "此频道也是你的收件箱路由目标 —— 同一频道上收发会把广播与请求/应答混在一起。",
+     "unsubscribe": "取消订阅",
+-    "no_subscriptions": "还没有频道订阅 —— 在下方添加一个，或让一位同事监听某频道。",
++    "no_subscriptions": "还没有频道订阅 —— 在下方添加一个，或让一位coworker监听某频道。",
+     "choose_session": "选择会话…",
+     "subscribe": "+ 订阅",
+     "unrouted_empty": "这里空空如也 —— 没有丢失的消息或失败的轮次。",
+@@ -1049,7 +1049,7 @@
+     "open_error": "无法打开该文件夹",
+     "choose_folder": "选择一个项目文件夹",
+     "create_sub": "选择一个文件夹或输入路径。若路径不存在，将会创建。",
+-    "choose_sub": "这位同事需要一个工作区来读取、编辑和运行。",
++    "choose_sub": "这位coworker需要一个工作区来读取、编辑和运行。",
+     "path_placeholder": "/path/to/your/project",
+     "pick_folder": "选择文件夹",
+     "browse": "浏览…",
+@@ -1196,7 +1196,7 @@
+     "hiw_summarize_room": "总结 #launch-room",
+     "hiw_via_slack": "通过 Slack",
+     "hiw_jira_linear": "Jira 与 Linear 对比",
+-    "hiw_coworker": "同事",
++    "hiw_coworker": "coworker",
+     "hiw_via_slack_same": "通过 Slack —— 同一会话",
+     "hiw_signups_referrer": "…注册量提升 3.4×，首要来源是 press 页面。",
+     "hiw_top_countries_full": "Top 国家：US 41%、India 22%、Germany 9% —— 上下文从整个话题保留。",
+@@ -1251,7 +1251,7 @@
+     "access_privacy": "访问与隐私",
+     "hidden_fields": "隐藏字段",
+     "hidden_fields_placeholder": "属性名，例如 salary",
+-    "hidden_fields_foot": "隐藏字段永远不会到达 agent；剥离计数显示在活动中。要限制人类同事能请求的内容，请在已连接用户上使用 HubSpot 权限集。",
++    "hidden_fields_foot": "隐藏字段永远不会到达 agent；剥离计数显示在活动中。要限制人类coworker能请求的内容，请在已连接用户上使用 HubSpot 权限集。",
+     "hidden_fields_foot_inner": "从 agent 读取的每条记录中剥离，跨所有门户。",
+     "portal_count_other": "{{count}} 个门户"
+   },
+@@ -1324,20 +1324,20 @@
+     "slack_manual_pause_note": "一次只能用一种模式 —— 这会暂停所有中转工作区。"
+   },
+   "gallery": {
+-    "all_personas": "全部同事",
++    "all_personas": "全部coworker",
+     "back_to_gallery": "← 画廊",
+     "can_message": "可使用消息",
+     "capabilities_desc": "由本应用自己的解析器读取，与安装审批将询问你的内容完全一致。不安装任何可执行代码。",
+     "capabilities_title": "它能做什么 —— 从清单核验",
+     "check_browser": "请查看你的浏览器…",
+     "close_aria": "关闭画廊",
+-    "connect_yourself_note": "这些由你自己连接（登录后一键）—— 在你连接之前，安装该同事不会授予任何权限。",
++    "connect_yourself_note": "这些由你自己连接（登录后一键）—— 在你连接之前，安装该coworker不会授予任何权限。",
+     "core_tag": "核心",
+     "could_not_load": "无法加载详情",
+     "detail_meta": "v{{version}} · {{publisher}} · {{risk}}",
+     "done": "完成",
+-    "empty_none": "还没有发布的同事。",
+-    "empty_search": "没有匹配的同事。",
++    "empty_none": "还没有发布的coworker。",
++    "empty_search": "没有匹配的coworker。",
+     "empty_team": "你的团队还没有分享任何内容。",
+     "featured": "精选",
+     "filter_all": "全部",
+@@ -1346,7 +1346,7 @@
+     "install": "安装",
+     "install_failed": "安装失败",
+     "installed": "已安装",
+-    "installed_waiting": "已安装 —— 已放入角色页，启用前需你审批。",
++    "installed_waiting": "已安装 —— 已放入coworker页，启用前需你审批。",
+     "installing": "安装中…",
+     "loading": "加载中…",
+     "loading_gallery": "正在加载画廊…",
+@@ -1355,13 +1355,13 @@
+     "none": "无",
+     "permissions_label": "权限：",
+     "risk_suffix": " · 风险：{{risk}}",
+-    "search_placeholder": "搜索同事",
++    "search_placeholder": "搜索coworker",
+     "sign_in": "登录",
+-    "signin_desc": "画廊是来自 OpenWorker Cloud 的精选同事集合，需要（免费的）云登录。从文件夹或 Git URL 安装角色 —— 在角色页 —— 始终无需账户即可使用。",
++    "signin_desc": "画廊是来自 OpenWorker Cloud 的精选coworker集合，需要（免费的）云登录。从文件夹或 Git URL 安装coworker —— 在coworker页 —— 始终无需账户即可使用。",
+     "signin_title": "登录以浏览画廊",
+-    "subtitle": "精选同事 · 安装后默认禁用，待你审批启用",
+-    "team_teaser": "来自你的团队 —— 暂无分享。向队友发布同事即将推出。",
+-    "title": "同事画廊",
++    "subtitle": "精选coworker · 安装后默认禁用，待你审批启用",
++    "team_teaser": "来自你的团队 —— 暂无分享。向队友发布coworker即将推出。",
++    "title": "coworker画廊",
+     "tools_label": "工具：",
+     "unreachable": "画廊暂时无法访问 —— 稍后再试。",
+     "version_publisher": "v{{version}} · {{publisher}}",
+@@ -1577,17 +1577,17 @@
+     "fit_cloud": "在云端",
+     "fit_unknown": "—",
+     "fit_not_usable": "不可用",
+-    "no_tools_note": "无法使用工具，因此同事无法使用它。",
++    "no_tools_note": "无法使用工具，因此coworker无法使用它。",
+     "thinking_tag": "思考",
+     "local_models_help": "勾选的模型会出现在选择器中；取消勾选即可移除。⚙ 设置模型的上下文、回复长度、思考和采样；“设为默认”选择新会话使用的模型。",
+     "local_server_not_answering": "该地址没有响应。",
+-    "vllm_tools_off": "此服务器尚不能使用工具，因此同事无法使用它。请开启工具调用后重新启动 vLLM，然后再检查。",
++    "vllm_tools_off": "此服务器尚不能使用工具，因此coworker无法使用它。请开启工具调用后重新启动 vLLM，然后再检查。",
+     "configure_model": "此模型的设置",
+     "remove_from_picker_btn": "从选择器中移除",
+     "local_models_loading": "正在向服务器查询可用模型…",
+     "local_models_failed": "无法连接服务器以列出模型。",
+     "local_models_failed_ollama": "无法连接 Ollama 以列出模型。",
+-    "settings_failed": "无法连接服务器以加载设置，请确认 OpenWorker 正在运行。",
++    "settings_failed": "无法连接服务器以加载设置，请确认 TGW 工作台正在运行。",
+     "retry": "重试"
+   },
+   "models": {
+@@ -1606,14 +1606,14 @@
+     "checking": "检查中…",
+     "coming_soon": "即将推出",
+     "connect": "连接",
+-    "connect_tools_intro": "仅聊天只能建议。连接后，你的同事才能真正干活：",
++    "connect_tools_intro": "仅聊天只能建议。连接后，你的coworker才能真正干活：",
+     "connect_tools_title": "连接你的日常工具",
+     "connected_ok": "✓ 已连接",
+     "continue_without_signin": "不登录继续",
+     "cta_automation_desc": "周报、晨间简报 —— 选个模板，两分钟跑起来。",
+     "cta_automation_title": "创建你的第一个自动化",
+     "cta_work_desc": "打开会话直接提问 —— 分析文件、起草、研究、构建。",
+-    "cta_work_title": "开始与同事协作",
++    "cta_work_title": "开始与coworker协作",
+     "google_pair_detail": "即将推出 —— 待 Google 应用审核通过。",
+     "google_pair_title": "Gmail 与 Google 日历",
+     "model_intro": "选择一个模型 provider 开始 —— OpenWorker 使用你自己的密钥运行，密钥和数据都保留在本机。",
+@@ -1657,19 +1657,19 @@
+     "connect_this_first": "请先连接",
+     "connect_to_enable": "连接以启用",
+     "connected": "● 就绪",
+-    "connections_desc": "由角色声明 —— 把 {{name}} 接入这些连接以解锁它的完整工作流。",
++    "connections_desc": "由coworker声明 —— 把 {{name}} 接入这些连接以解锁它的完整工作流。",
+     "connections_full_benefit": "充分发挥的连接",
+     "core_tag": "核心",
+     "disabled": "已禁用",
+-    "enable_title": "启用此同事",
++    "enable_title": "启用此coworker",
+     "enabled": "已启用",
+     "hero_art": "{{slug}} 配图",
+-    "load_error": "无法加载此同事。",
++    "load_error": "无法加载此coworker。",
+     "loading": "加载中…",
+     "new_sessions_default": "新会话默认启用",
+     "new_sessions_desc": "当你开始一个 {{name}} 会话时，这些会自动启用。你仍可在每个会话中静音任意一个。",
+     "on_by_default": "新会话默认开启",
+-    "persona": "同事",
++    "persona": "coworker",
+     "prev_screenshot": "上一张截图",
+     "next_screenshot": "下一张截图",
+     "screenshot_alt": "{{name}} 截图 {{n}}",
+@@ -1694,19 +1694,19 @@
+   },
+   "personas": {
+     "add_help": "从本地目录或公开 GitHub 仓库加载。文件会复制到托管区域（快照），因此源文件变更不会影响已安装版本。",
+-    "add_section": "添加角色",
++    "add_section": "添加coworker",
+     "builtin": "· 内置",
+     "configure_title": "配置 {{name}}",
+     "open_title": "打开 {{name}}：设置和表现如何",
+     "default_in_list": "Coworker（默认）",
+     "connectors_tag": "连接器",
+-    "default_for_new": "新会话默认角色",
++    "default_for_new": "新会话默认coworker",
+     "delete": "删除",
+-    "delete_failed": "无法删除 —— 该角色可能正在会话中使用。",
++    "delete_failed": "无法删除 —— 该coworker可能正在会话中使用。",
+     "delete_title": "删除 {{name}}",
+-    "delete_tooltip": "删除此角色",
++    "delete_tooltip": "删除此coworker",
+     "disable": "禁用",
+-    "enable_intro": "启用一位同事，然后选择是否显示在新会话选择器中。带星标的角色是新会话的默认角色。",
++    "enable_intro": "启用一位coworker，然后选择是否显示在新会话选择器中。带星标的coworker是新会话的默认coworker。",
+     "enabled": "已启用",
+     "in_picker": "在选择器中",
+     "install": "安装",
+@@ -1727,22 +1727,22 @@
+     "mode_zip": "Zip 压缩包",
+     "group_general": "通用",
+     "group_security": "安全",
+-    "unshipped_row_other": "未包含在本版本 · {{count}} 位同事",
++    "unshipped_row_other": "未包含在本版本 · {{count}} 位coworker",
+     "internal_build": "内部构建",
+     "not_in_release": "未包含在本版本",
+-    "install_coworker": "安装同事",
++    "install_coworker": "安装coworker",
+     "install_sources": "GitHub · 文件夹 · .zip",
+     "choose_folder": "选择文件夹…",
+     "dir_picker_note": "打开系统文件夹选择器；选定后即安装。",
+     "choose_zip": "选择 .zip 包…",
+-    "install_trust_note": "只从你信任且可追责的来源安装同事 —— 同事运行时可以访问你的系统。文件会快照到托管区域；不会运行第三方代码，但其指令会引导同事的行为。最适合由团队负责人通过官方渠道构建和分发同事的团队。",
++    "install_trust_note": "只从你信任且可追责的来源安装coworker —— coworker运行时可以访问你的系统。文件会快照到托管区域；不会运行第三方代码，但其指令会引导coworker的行为。最适合由团队负责人通过官方渠道构建和分发coworker的团队。",
+     "disable_warning_other": "禁用后会归档其 {{count}} 个会话 —— 仍可在「显示已归档」中查看。",
+-    "installed_other": "已安装 {{count}} 位同事 —— 请在下方审核并启用。",
++    "installed_other": "已安装 {{count}} 位coworker —— 请在下方审核并启用。",
+     "default_tag": "默认",
+-    "disable_coworker": "禁用此同事",
+-    "enable_coworker": "启用此同事",
++    "disable_coworker": "禁用此coworker",
++    "enable_coworker": "启用此coworker",
+     "enabling": "启用中…",
+-    "install_shield_warning": "只启用来自你信任之人的同事。这里不会运行第三方代码 —— 但其指令会引导同事的行为。",
++    "install_shield_warning": "只启用来自你信任之人的coworker。这里不会运行第三方代码 —— 但其指令会引导coworker的行为。",
+     "risk": {
+       "read": "读取文件",
+       "write_local": "创建和编辑文件",
+@@ -1764,7 +1764,7 @@
+     "consent_exact_tools": "具体工具 ({{n}})",
+     "consent_recommended_tag": "（推荐）",
+     "consent_optional_tag": "（可选）",
+-    "consent_enabled_note": "✓ 已启用 —— 已在你的同事选择器中。",
++    "consent_enabled_note": "✓ 已启用 —— 已在你的coworker选择器中。",
+     "consent_recommended_mode": "推荐模式：{{mode}}。",
+     "group_engineering": "工程"
+   },
+@@ -1824,7 +1824,7 @@
+   },
+   "workspace_trust": {
+     "title": "信任此工作区的命令？",
+-    "sub": "此项目请求 OpenWorker 无需逐条批准即可运行以下命令。信任仅对该文件夹（含其后续配置变更）生效，可随时在设置中撤销。",
++    "sub": "此项目请求 TGW 工作台无需逐条批准即可运行以下命令。信任仅对该文件夹（含其后续配置变更）生效，可随时在设置中撤销。",
+     "save_failed": "无法保存工作区信任设置。",
+     "keep_asking": "继续询问",
+     "saving": "保存中…",
+@@ -1850,7 +1850,7 @@
+     "blocked_with": "受阻：{{blocker}}",
+     "blocked_label": "受阻",
+     "close_board": "关闭看板",
+-    "open_worker_session": "打开该同事的会话",
++    "open_worker_session": "打开该coworker的会话",
+     "filed_by": "由 {{creator}} 创建",
+     "done_when_line": "<label>验收标准</label> —— {{criteria}}",
+     "add_note_placeholder": "添加备注…",
+@@ -1892,12 +1892,12 @@
+     "guidance_help": "可在此编辑负责人为每位工作者提出的指导。用于辅助自动审批决策，不会授予工具访问权限或覆盖您的限制。",
+     "back_to_session": "返回会话",
+     "chat_tagline": "问题与共识 —— 状态见看板",
+-    "chat_empty": "还没有消息。Agent 只在需要回复时才会在这里发言 —— @提及某位同事即可联系它。",
++    "chat_empty": "还没有消息。Agent 只在需要回复时才会在这里发言 —— @提及某位coworker即可联系它。",
+     "you": "你",
+     "chat_placeholder": "发消息到 # 团队聊天…（以你的身份发送 —— 所有成员可见）",
+     "proposed_other": "提议团队 —— {{count}} 名成员",
+     "enable_chat": "启用 <b># 团队聊天</b>",
+-    "chat_info": "用于问题与共识的群聊频道 —— @提及会唤醒被提及的同事。无论是否启用，状态都保留在看板上。",
++    "chat_info": "用于问题与共识的群聊频道 —— @提及会唤醒被提及的coworker。无论是否启用，状态都保留在看板上。",
+     "grant_note": "批准后授予负责人创建、指派与引导权限 —— 仅限本团队，可随时撤销。",
+     "not_now": "暂不",
+     "create_start": "创建团队并开始",
+@@ -1918,7 +1918,7 @@
+     "model_for": "{{who}} 的模型",
+     "model_for_role": "全部 {{n}} 名 {{persona}} 成员的模型",
+     "model_off_list_worker": "不在此成员的推荐模型之列。",
+-    "model_off_list_role": "不在此角色的推荐模型之列。",
++    "model_off_list_role": "不在此coworker的推荐模型之列。",
+     "mixed_models": "混合 · {{n}} 个模型",
+     "tally_model": "{{n}} 名使用 {{model}}",
+     "tally_default": "{{n}} 名使用默认模型",
+@@ -1939,17 +1939,17 @@
+     "create_team": "创建团队"
+   },
+   "toolreq": {
+-    "needs": "同事需要 <code>{{tool}}</code>",
++    "needs": "coworker需要 <code>{{tool}}</code>",
+     "reason_line": "<label>原因：</label>“{{reason}}”",
+-    "installs_with_source": "OpenWorker 会从 {{source}} 安装自己的已验证副本 —— 也可自行安装后继续。",
+-    "installs": "OpenWorker 会安装自己的已验证副本 —— 也可自行安装后继续。",
+-    "no_build": "OpenWorker 没有适用于本机的已验证构建 —— 需要此项检查请自行安装，或直接继续，同事会记录这一缺口。",
++    "installs_with_source": "TGW 工作台会从 {{source}} 安装自己的已验证副本 —— 也可自行安装后继续。",
++    "installs": "TGW 工作台会安装自己的已验证副本 —— 也可自行安装后继续。",
++    "no_build": "TGW 工作台没有适用于本机的已验证构建 —— 需要此项检查请自行安装，或直接继续，coworker 会记录这一缺口。",
+     "skip": "跳过并继续",
+     "install": "安装"
+   },
+   "skills": {
+-    "subtitle": "可复用的指令，同事在每个会话中都能遵循。在这里关闭即处处关闭。",
+-    "confirmation": "—— 同事现在可以在每个会话中使用它。",
++    "subtitle": "可复用的指令，coworker在每个会话中都能遵循。在这里关闭即处处关闭。",
++    "confirmation": "—— coworker现在可以在每个会话中使用它。",
+     "off_note": "已处处关闭。若某个会话已经用过它，新开一个会话即可完全干净。",
+     "delete_note": "已移除。若某个会话已经用过它，新开一个会话即可完全干净。",
+     "error_generic": "出了点问题。",
+@@ -1959,11 +1959,11 @@
+     "door_write_sub": "名称、描述和指令",
+     "door_import": "导入文件",
+     "door_import_sub": "他人分享的 .zip 或 SKILL.md —— 安装前先审阅",
+-    "door_ai": "用 OpenWorker 创建",
+-    "door_ai_sub": "开始一个会话 —— 同事完成后会先询问，再加入你的技能",
++    "door_ai": "用 TGW 创建",
++    "door_ai_sub": "开始一个会话 —— coworker完成后会先询问，再加入你的技能",
+     "upload_aria": "上传技能压缩包",
+     "review_title": "安装前审阅",
+-    "review_sub": "请阅读指令 —— 安装技能意味着同事会照着执行。",
++    "review_sub": "请阅读指令 —— 安装技能意味着coworker会照着执行。",
+     "no_description": "无描述",
+     "bundled_files": "附带文件：{{files}}",
+     "install_skill": "安装技能",
+@@ -1972,11 +1972,11 @@
+     "name_label": "名称",
+     "name_placeholder": "weekly-report",
+     "desc_label": "描述",
+-    "desc_placeholder": "一句话，供同事判断何时适用",
++    "desc_placeholder": "一句话，供coworker判断何时适用",
+     "instructions_label": "指令",
+     "instructions_placeholder": "1. 收集上周的进展\n2. 撰写报告，300 字以内",
+     "save_skill": "保存技能",
+-    "empty": "还没有技能 —— 点 <b>添加技能</b> 教同事第一个技能，比如“准备我的周一状态报告”。",
++    "empty": "还没有技能 —— 点 <b>添加技能</b> 教coworker第一个技能，比如“准备我的周一状态报告”。",
+     "show_folder": "显示文件夹",
+     "file_count_other": "{{count}} 个文件",
+     "edit_tip": "编辑",
+@@ -1986,7 +1986,7 @@
+     "on": "开"
+   },
+   "memory": {
+-    "section_sub": "同事可以在会话之间记住关于你的有用信息。它们知道的一切都列在这里。",
++    "section_sub": "coworker可以在会话之间记住关于你的有用信息。它们知道的一切都列在这里。",
+     "loading": "加载中…",
+     "toggle_title": "记住关于你的新信息",
+     "toggle_label": "记住关于我的新信息",
+@@ -2000,7 +2000,7 @@
+     "learned_help": "自动从你的会话中保存。有错就改 —— 或直接删除。编辑和删除只影响新会话；已打开的会话保留开始时已知的内容。",
+     "empty": "暂时没有。当你在聊天中提到长期偏好，或说“记住……”，就会显示在这里。",
+     "rules_title": "你的指令",
+-    "rules_help": "同事在每个会话中都会遵循这些指令。",
++    "rules_help": "coworker在每个会话中都会遵循这些指令。",
+     "rules_placeholder": "我使用屏幕阅读器 —— 不要表格，描述所有图片\n日期用 DD-MM-YYYY",
+     "save": "保存",
+     "rules_saved": "已保存 —— 适用于新会话。已打开的会话保留开始时的指令。",
+@@ -2008,8 +2008,8 @@
+     "delete_tip": "删除这条记忆"
+   },
+   "setup": {
+-    "import_coworker": "导入同事…",
+-    "manage_coworkers": "管理同事…",
++    "import_coworker": "导入coworker…",
++    "manage_coworkers": "管理coworker…",
+     "choose_folder": "选择文件夹",
+     "choose_another_folder": "选择其他文件夹…",
+     "choose_a_folder": "选择一个文件夹…",
+@@ -2152,9 +2152,9 @@
+   },
+   "connreq": {
+     "head_grant": "负责人请求授予 <b>{{worker}}</b> 访问 <b>{{label}}</b> 的权限",
+-    "head_connect": "同事希望连接 <b>{{label}}</b>",
+-    "explain_grant": "{{worker}} 仅在本团队内获得 {{label}} 的工具 —— 且不超出其同事声明可使用的范围。拒绝则该成员保持现状；负责人会改由自己或你来完成这一步。",
+-    "explain_connect": "连接需在「连接器」页面完成；在那里完成之前不会共享任何内容。拒绝也没关系 —— 同事会说明它未能完成的事项。",
++    "head_connect": "coworker希望连接 <b>{{label}}</b>",
++    "explain_grant": "{{worker}} 仅在本团队内获得 {{label}} 的工具 —— 且不超出其coworker声明可使用的范围。拒绝则该成员保持现状；负责人会改由自己或你来完成这一步。",
++    "explain_connect": "连接需在「连接器」页面完成；在那里完成之前不会共享任何内容。拒绝也没关系 —— coworker会说明它未能完成的事项。",
+     "grant": "授予 {{label}}",
+     "connected": "我已完成连接"
+   },
+@@ -2183,8 +2183,8 @@
+     "existing": "现有",
+     "new_session": "新会话",
+     "existing_session": "现有会话",
+-    "default_coworker": "默认同事",
+-    "default_coworker_lower": "默认同事",
++    "default_coworker": "默认coworker",
++    "default_coworker_lower": "默认coworker",
+     "target_in_dir": "位于 {{dir}}",
+     "target_session_under": "会话目录位于 {{dir}} 下",
+     "session_directory_hint": "每个新会话都有独立目录。留空则使用临时工作区。协作者自行决定是否通过 GitHub 连接器克隆仓库；系统不会自动创建检出目录。",
+@@ -2224,26 +2224,26 @@
+     "one_per_thread": "每个话题一个",
+     "one_per_pr_or_issue": "每个 PR 或 issue 一个",
+     "label_machine": "机器",
+-    "label_coworker": "同事",
++    "label_coworker": "coworker",
+     "label_models": "模型",
+     "model_unavailable": "{{model}} —— 在 {{machine}} 上不可用",
+     "this_machine": "这台机器",
+     "not_here": "此处不可用",
+     "no_models": "这台机器上还没有模型。",
+-    "models_hint": "按顺序：运行这台机器持有密钥的第一个模型。仅限该同事允许的模型。",
++    "models_hint": "按顺序：运行这台机器持有密钥的第一个模型。仅限该coworker允许的模型。",
+     "label_base_dir": "基础目录",
+     "base_dir_placeholder": "{{machine}} 上的 ~/work（可选）",
+     "the_machine": "该机器",
+     "worktree_per_session": "为每个会话创建一个 worktree",
+     "worktree_hint": "仓库只会在基础目录下克隆一次；每个会话从各自的 worktree 启动（例如 {{dir}}/repo/pr-142），会话归档时移除。取消勾选后，所有会话都直接在该克隆中启动，共用同一份检出。",
+     "label_approvals": "审批",
+-    "shell_warning": "这位同事拥有 shell —— 它会不经询问直接执行命令。",
++    "shell_warning": "这位coworker拥有 shell —— 它会不经询问直接执行命令。",
+     "approvals_to_inbox": "将审批请求发送到收件箱",
+     "approvals_to_inbox_hint": "这些会话无人值守：所有必须询问的事项都会进入收件箱（以及收件箱路由到的位置）。取消勾选后，询问会留在会话内等待。",
+     "label_skills": "技能",
+     "no_skills": "这台机器上没有技能。",
+     "label_instructions": "指令",
+-    "instructions_placeholder": "仅用于这些会话，追加在该同事的规则之后。",
++    "instructions_placeholder": "仅用于这些会话，追加在该coworker的规则之后。",
+     "advanced": "高级",
+     "advanced_hint": "共享看板 · 记忆",
+     "label_board": "共享看板",
+@@ -2254,7 +2254,7 @@
+     "cancel": "取消",
+     "add": "添加",
+     "save": "保存",
+-    "session_search_placeholder": "🔍 按标题、同事或机器搜索",
++    "session_search_placeholder": "🔍 按标题、coworker或机器搜索",
+     "loading_sessions": "正在加载会话…",
+     "no_sessions": "已连接 GitHub 的机器上没有会话。",
+     "show_all_more": "显示全部 · 还有 {{n}} 个"
+@@ -2271,12 +2271,12 @@
+     "manage_on_this_mac": "在这台 Mac 上管理 ›",
+     "connect_first": "请先在一台机器上连接 {{title}} —— 之后此页面会显示由谁应答什么。",
+     "mentions_go_to": "提及发往",
+-    "coworker_missing": "{{machine}} 上没有 {{coworker}} —— 在你重新选择之前，由其默认同事应答",
++    "coworker_missing": "{{machine}} 上没有 {{coworker}} —— 在你重新选择之前，由其默认coworker应答",
+     "one_session_per_thread": "每个话题一个会话",
+     "add_person_placeholder": "+ 添加人员（用户 ID）",
+     "add_login_placeholder": "+ 添加登录名",
+-    "people_foot_workspace": "列表中的每个人都可以向你的同事发消息并应答其审批请求，在每台连接了此工作区的机器上均有效。某台机器的审批发往何处，在该机器的「连接器」一行中设置。",
+-    "people_foot_installation": "列表中的每个人都可以向你的同事发消息并应答其审批请求，在每台连接了此安装的机器上均有效。某台机器的审批发往何处，在该机器的「连接器」一行中设置。",
++    "people_foot_workspace": "列表中的每个人都可以向你的coworker发消息并应答其审批请求，在每台连接了此工作区的机器上均有效。某台机器的审批发往何处，在该机器的「连接器」一行中设置。",
++    "people_foot_installation": "列表中的每个人都可以向你的coworker发消息并应答其审批请求，在每台连接了此安装的机器上均有效。某台机器的审批发往何处，在该机器的「连接器」一行中设置。",
+     "subscribed_channels": "已订阅频道 · {{n}}",
+     "subscribed_repos": "已订阅仓库 · {{n}}",
+     "none_claimed_channel": "还没有会话认领任何频道。",
+@@ -2471,9 +2471,9 @@
+       "context_unknown": "上下文中：{{used}} · 窗口大小未知",
+       "no_usage": "暂无用量",
+       "click_change_model": "点击更换模型",
+-      "follows_lead_title": "这位同事在负责人之下工作：其审批跟随负责人的模式。请在负责人的会话中更改模式。",
++      "follows_lead_title": "这位coworker在负责人之下工作：其审批跟随负责人的模式。请在负责人的会话中更改模式。",
+       "follows_lead": "审批跟随负责人",
+-      "runs_on_models": "这位同事运行于 {{models}} —— 请连接其中一个提供商",
++      "runs_on_models": "这位coworker运行于 {{models}} —— 请连接其中一个提供商",
+       "skills_aria": "技能",
+       "skills_loading": "正在加载技能…",
+       "skills_none": "没有匹配的技能。"
+@@ -2506,13 +2506,13 @@
+       "on_machine": "在 ⌂ {{machine}} 上",
+       "loading_what": "记忆",
+       "loading_what_machine": "⌂ {{machine}} 上的记忆",
+-      "remote_sub": "在 ⌂ {{machine}} 上 —— 那里的同事记住的内容。可在此查看；要更改，请与那里的同事对话。",
++      "remote_sub": "在 ⌂ {{machine}} 上 —— 那里的coworker记住的内容。可在此查看；要更改，请与那里的coworker对话。",
+       "remote_on": "这台机器上的记忆已开启",
+       "remote_off": "这台机器上的记忆已关闭",
+-      "remote_help": "那里的同事会整理自己记住的内容。要更正或补充，请直接告诉它 —— 对话在那台机器上进行。",
+-      "ask_worker": "询问同事…",
++      "remote_help": "那里的coworker会整理自己记住的内容。要更正或补充，请直接告诉它 —— 对话在那台机器上进行。",
++      "ask_worker": "询问coworker…",
+       "learned_title": "它学到的内容",
+-      "learned_help": "由同事从它在这台机器上的对话中保存。"
++      "learned_help": "由coworker从它在这台机器上的对话中保存。"
+     }
+   },
+   "settingsx": {
+@@ -2538,19 +2538,19 @@
+       "sub": "会话如何消耗 token —— 附件处理与长历史压缩。"
+     },
+     "connectors": {
+-      "sub_machine": "在 ⌂ {{name}} 上 —— 它的同事可以使用的应用和工具。"
++      "sub_machine": "在 ⌂ {{name}} 上 —— 它的coworker可以使用的应用和工具。"
+     },
+     "personas": {
+-      "machine_sub": "在 ⌂ {{name}} 上 —— 管理安装在这台机器上的同事。",
+-      "loading_what_on": "⌂ {{name}} 上的同事",
+-      "loading_what": "同事",
++      "machine_sub": "在 ⌂ {{name}} 上 —— 管理安装在这台机器上的coworker。",
++      "loading_what_on": "⌂ {{name}} 上的coworker",
++      "loading_what": "coworker",
+       "install_sources_machine": "GitHub · .zip"
+     },
+     "persona": {
+       "loading_from": "正在从 ⌂ {{name}} 加载…"
+     },
+     "skills": {
+-      "machine_subtitle": "在 ⌂ {{name}} 上 —— 可复用的指令，它的同事在那里的每个会话中都能遵循。",
++      "machine_subtitle": "在 ⌂ {{name}} 上 —— 可复用的指令，它的coworker在那里的每个会话中都能遵循。",
+       "loading_what_on": "⌂ {{name}} 上的技能",
+       "loading_what": "技能",
+       "files_live_on": "文件保存在 ⌂ {{name}} 上"
+@@ -2578,7 +2578,7 @@
+     },
+     "compaction": {
+       "title": "上下文压缩",
+-      "help": "长会话会自动压缩：较早的轮次会被总结，这样同事可以继续工作，而不会耗尽上下文。你看到的会话记录不会被改动 —— 一个小标记会显示压缩发生的位置。",
++      "help": "长会话会自动压缩：较早的轮次会被总结，这样coworker可以继续工作，而不会耗尽上下文。你看到的会话记录不会被改动 —— 一个小标记会显示压缩发生的位置。",
+       "compact_at": "压缩阈值：",
+       "pct_of_window": "% 的上下文窗口",
+       "or_at": "或达到",
+@@ -2619,17 +2619,17 @@
+     },
+     "sandbox": {
+       "title": "沙箱",
+-      "sub": "管理同事运行环境的限制。",
+-      "sub_machine": "管理 ⌂ {{name}} 上同事运行环境的限制。",
+-      "switch_title": "在沙箱中运行同事",
+-      "switch_desc": "同事只能使用你打开的文件夹。电脑上的其他内容保持私密。",
++      "sub": "管理coworker运行环境的限制。",
++      "sub_machine": "管理 ⌂ {{name}} 上coworker运行环境的限制。",
++      "switch_title": "在沙箱中运行coworker",
++      "switch_desc": "coworker只能使用你打开的文件夹。电脑上的其他内容保持私密。",
+       "type": "沙箱类型",
+       "provider_seatbelt": "macOS 沙箱",
+       "provider_seatbelt_desc": "macOS 内置。",
+       "provider_windows": "Windows 沙箱",
+       "provider_windows_desc": "Windows 内置。",
+       "provider_openshell": "OpenShell（NVIDIA）",
+-      "provider_openshell_desc": "每个同事一个 Linux 容器。需要 Docker。",
++      "provider_openshell_desc": "每个coworker一个 Linux 容器。需要 Docker。",
+       "needs_admin_why": "需要管理员进行设置。请管理员在这台 PC 上运行一次：{{command}}",
+       "set_up_on": "设置于 {{date}}",
+       "set_up": "设置",
+@@ -2662,14 +2662,14 @@
+       "label_configuration_title": "仅配置",
+       "label_configuration_desc": "不含机密信息。",
+       "field_hosts": "需要的主机",
+-      "field_does": "允许同事",
++      "field_does": "允许coworker",
+       "editor_note": "文件夹会被整体复制。尽量只选工具需要的那个文件。",
+       "toolchain_missing": "这台机器上没有",
+       "added_by_you": "由你添加",
+       "add_toolchain": "添加文件夹…",
+       "field_toolchain_path": "文件夹（在你的主目录下）",
+       "setup_title": "设置 Windows 沙箱",
+-      "setup_intro": "同事的命令将以一个看不到你的用户配置文件的隐藏 Windows 账户运行：看不到你的文档、你的密钥，也看不到 OpenWorker 自身的状态。设置只需一步，Windows 会请求一次管理员权限。",
++      "setup_intro": "coworker的命令将以一个看不到你的用户配置文件的隐藏 Windows 账户运行：看不到你的文档、你的密钥，也看不到 OpenWorker 自身的状态。设置只需一步，Windows 会请求一次管理员权限。",
+       "setup_changes": "设置会在这台 PC 上做出的更改",
+       "setup_change_accounts": "两个隐藏的本地账户 OWSandboxOpenNet 和 OWSandboxClosedNet，密码无人可见",
+       "setup_change_accounts_desc": "不在登录界面显示。不能远程登录，也不能通过网络登录。",
+@@ -2733,7 +2733,7 @@
+       "add_menu": "添加…",
+       "cli_all_added": "所有已知的登录都已添加。",
+       "cli_file_button": "文件或文件夹…",
+-      "cli_intro": "每个沙箱在会话期间获得一份副本，并告知同事可以用它做什么。",
++      "cli_intro": "每个沙箱在会话期间获得一份副本，并告知coworker可以用它做什么。",
+       "cli_not_listed": "没有列出？请作为文件或文件夹添加。",
+       "cli_title": "添加 CLI 的登录",
+       "does_aws-credentials": "你的访问密钥。",
+@@ -2745,8 +2745,8 @@
+       "file_intro": "在会话开始时复制到每个沙箱，并随会话一起删除。你的原始文件不会被更改。",
+       "file_title": "添加文件或文件夹",
+       "file_title_edit": "编辑此条目",
+-      "files_empty": "添加一个 CLI 的登录（例如 gh 或 aws），或同事需要的任意文件或文件夹。",
+-      "files_panel": "明确提供给同事的配置和密钥",
++      "files_empty": "添加一个 CLI 的登录（例如 gh 或 aws），或coworker需要的任意文件或文件夹。",
++      "files_panel": "明确提供给coworker的配置和密钥",
+       "files_sum": "{{list}}。副本会在会话结束时删除。",
+       "files_sum_none": "不会向沙箱复制任何内容。",
+       "get_docker": "获取 Docker",
+@@ -2757,10 +2757,10 @@
+       "not_on_pc": "这台 PC 上没有",
+       "os_done_intro": "这台机器上的新会话会在 OpenShell 容器中运行命令。",
+       "os_done_title": "OpenShell 已就绪",
+-      "os_intro": "每个同事将在自己的 Linux 容器中运行，容器中只有该会话的文件夹。",
++      "os_intro": "每个coworker将在自己的 Linux 容器中运行，容器中只有该会话的文件夹。",
+       "os_running_title": "正在设置 OpenShell",
+       "os_title": "设置 OpenShell",
+-      "provider_openshell_desc_mac": "每个同事一个 Linux 容器。需要 Docker Desktop。",
++      "provider_openshell_desc_mac": "每个coworker一个 Linux 容器。需要 Docker Desktop。",
+       "save": "保存",
+       "set_up_done": "已设置",
+       "step_todo": "待完成",
+@@ -2769,10 +2769,10 @@
+       "title_gcloud": "gcloud",
+       "title_npm": "npm",
+       "title_terraform": "Terraform Cloud",
+-      "tools_foot": "同事可以运行这些工具，但不能修改。主目录的其他内容保持私密。",
+-      "tools_panel": "以只读方式提供给同事的工具",
+-      "tools_sum": "{{list}}。同事可以运行它们，但不能修改。",
+-      "tools_sum_none": "无。同事看不到你主目录中的任何工具。",
++      "tools_foot": "coworker可以运行这些工具，但不能修改。主目录的其他内容保持私密。",
++      "tools_panel": "以只读方式提供给coworker的工具",
++      "tools_sum": "{{list}}。coworker可以运行它们，但不能修改。",
++      "tools_sum_none": "无。coworker看不到你主目录中的任何工具。",
+       "choose_sites": "选择网站…",
+       "get_docker_mac": "获取 Docker Desktop",
+       "os_cancel_setup": "取消设置",
+@@ -2794,7 +2794,7 @@
+       "site_group_search-apis": "搜索",
+       "sites_bad": "这不是有效的网站名。例如：api.example.com",
+       "sites_count": "{{on}} / {{total}}",
+-      "sites_intro": "同事只能访问你勾选的网站。对新会话生效。",
++      "sites_intro": "coworker只能访问你勾选的网站。对新会话生效。",
+       "sites_none": "尚未选择。",
+       "sites_placeholder": "网站，例如 api.example.com",
+       "sites_sum": "{{list}}。",
+@@ -2814,14 +2814,14 @@
+       "this_machine": "这台机器",
+       "offline_readonly": "{{name}} 已离线 —— 正在显示上次同步的视图（只读）。需要机器重新上线后才能发送新消息和处理审批。",
+       "offline_explainer": "{{name}} 已离线 —— 对话保存在那台机器上，重新连接后即可恢复。",
+-      "unauthorized_title": "已退出同事服务",
++      "unauthorized_title": "已退出coworker服务",
+       "unauthorized_body": "此窗口的启动令牌与正在运行的服务不再匹配 —— 通常是服务在后台重启了。请退出并重新打开应用；在开发环境中，请同时重启 GUI 和 sidecar。",
+       "reload": "重新加载",
+       "memory_prefill": "更新你的记忆：",
+       "machine_reconnecting": "机器正在重新连接…",
+       "reconnecting": "正在重新连接…",
+-      "machine_reconnecting_sub": "与这台机器的连接已断开。期间同事提出的任何请求都会进入你的收件箱。",
+-      "reconnecting_sub": "与同事的连接已断开；正在重试。"
++      "machine_reconnecting_sub": "与这台机器的连接已断开。期间coworker提出的任何请求都会进入你的收件箱。",
++      "reconnecting_sub": "与coworker的连接已断开；正在重试。"
+     },
+     "inbox_configure": {
+       "held_by": "已由 {{session}} 负责应答。请在该会话的「访问」面板中移动它。",
+@@ -3101,7 +3101,7 @@
+     "leave_ok": "可以离开此页面，它会继续进行。",
+     "switch_model": "切换模型",
+     "stop": "停止",
+-    "no_tools": "它能回答，但在要求时没有调用工具。同事在每个任务中都会使用工具，正式工作请选择更大的模型。",
++    "no_tools": "它能回答，但在要求时没有调用工具。coworker在每个任务中都会使用工具，正式工作请选择更大的模型。",
+     "context": "上下文",
+     "address": "地址",
+     "model_file": "模型文件",
+@@ -3166,7 +3166,7 @@
+         "time": "该步骤用时。\"<0.1s\" 表示不到十分之一秒。"
+       },
+       "kind": {
+-        "context": "OpenWorker 为本回合组装上下文：指令、记忆、文件夹、技能和说明。",
++        "context": "TGW 任务工作台为本回合组装上下文：指令、记忆、文件夹、技能和说明。",
+         "model_main": "用于主要工作的模型调用：读取对话后回答或请求使用工具。",
+         "model_title": "为会话命名的调用，与主要工作同时进行。",
+         "model_helper": "辅助智能体（explore）发出的调用，主智能体把搜索交给了它。",
+@@ -3189,7 +3189,7 @@
+         "reviewer_paused": "自动审批连续拒绝三次，因此已暂停。",
+         "step_limit": "智能体用完了一个回合可走的全部步骤。",
+         "truncated": "模型的回答达到了长度上限。",
+-        "context_changed": "OpenWorker 每回合附加的文字在回合中发生了变化（例如有新技能可用）。",
++        "context_changed": "TGW 任务工作台每回合附加的文字在回合中发生了变化（例如有新技能可用）。",
+         "stamp_changed": "回合中有设置变化：是否有人在应用前、自动审批或沙箱。点击查看变化内容。",
+         "summary_failed": "撰写摘要失败。",
+         "recording_gap": "本回合运行时应用停止了，因此部分内容没有记录。",
+@@ -3240,7 +3240,7 @@
+       },
+       "sec": {
+         "tokens": "token 是模型计算文字的单位（约为一个单词的四分之三）。\"in\" 是发送的全部内容，\"out\" 是回复。",
+-        "context_added": "本回合除你的消息外，OpenWorker 放入模型上下文的内容。只有数量和代码，不含文字。",
++        "context_added": "本回合除你的消息外，TGW 任务工作台放入模型上下文的内容。只有数量和代码，不含文字。",
+         "context_now": "变化之后的上下文。",
+         "input": "模型收到的消息，格式为 \"角色 · 文字\"，每条截取 600 个字符。默认显示最后 3 条；\"显示全部\" 显示所有。",
+         "output": "模型的回答，以及它请求使用的工具。",
+@@ -3248,7 +3248,7 @@
+         "how_allowed": "审批路径，按顺序：权限（规则和风险）、授权（之前已允许的）、自动审批、卡片（询问你）和回答，各自显示结果。",
+         "arguments": "模型要求工具做的事。",
+         "result": "工具返回给模型的内容（过长时截断）。",
+-        "joined": "OpenWorker 为每次工具调用另外保留一份审计日志。这些是同一调用的记录：何时被提议、开始和完成。",
++        "joined": "TGW 任务工作台为每次工具调用另外保留一份审计日志。这些是同一调用的记录：何时被提议、开始和完成。",
+         "inside": "嵌套在此步骤内的步骤，例如撰写摘要的模型调用。",
+         "stages": "沙箱的启动过程，按运行顺序逐个阶段列出。",
+         "error_text": "沙箱自己的错误信息。",
+@@ -3264,7 +3264,7 @@
+         "folder": "告知智能体可以使用的文件夹数量。",
+         "mode": "包含了关于当前模式（讨论或计划）的说明。",
+         "sandbox": "包含了一段关于沙箱的说明。",
+-        "block": "OpenWorker 每回合附加到你消息上的文字（输入框中的 <system-context>）：其字符长度和指纹。若在回合中变化，会出现 \"上下文已变化\" 一行。"
++        "block": "TGW 任务工作台每回合附加到你消息上的文字（输入框中的 <system-context>）：其字符长度和指纹。若在回合中变化，会出现 \"上下文已变化\" 一行。"
+       },
+       "tok": {
+         "cache": "提供方因最近见过这段文字而从缓存提供的输入。更便宜、更快。",
+@@ -3512,7 +3512,7 @@
+       "attempt_one": "1 / 1 · 没有重试",
+       "attempt_many": "{{n}} 次 · 重试 {{retries}} 次",
+       "session_prompt_note": "整个会话相同",
+-      "coworker_note": "这位同事的指令",
++      "coworker_note": "这位coworker的指令",
+       "tools_n_other": "{{count}} 个工具",
+       "tokens": "令牌",
+       "in_out": "输入 {{in}} · 输出 {{out}}",
+@@ -3595,8 +3595,8 @@
+       "helper_tokens": "辅助 token"
+     },
+     "checks_line_other": "自动审批：{{count}} 次检查 · {{allowed}} 次允许 · {{asked}} 次询问你 · {{blocked}} 次阻止 · {{time}} · {{reviewer}}",
+-    "unknown_line_one": "{{count}} 个步骤在 OpenWorker 停止时仍在运行，其用时未知。",
+-    "unknown_line_other": "{{count}} 个步骤在 OpenWorker 停止时仍在运行，其用时未知。",
++    "unknown_line_one": "{{count}} 个步骤在 TGW 任务工作台停止时仍在运行，其用时未知。",
++    "unknown_line_other": "{{count}} 个步骤在 TGW 任务工作台停止时仍在运行，其用时未知。",
+     "mode": {
+       "plan": "计划",
+       "dangerous": "危险的完全访问"
+@@ -3726,11 +3726,11 @@
+       "hide": "隐藏助手的步骤"
+     },
+     "worker": {
+-      "row": "同事 {{name}} · 第 {{seq}} 轮",
+-      "row_unnamed": "同事 · 第 {{seq}} 轮",
++      "row": "coworker {{name}} · 第 {{seq}} 轮",
++      "row_unnamed": "coworker · 第 {{seq}} 轮",
+       "tokens": "{{tokens}} 个 token",
+-      "open": "打开同事的会话 ↗",
+-      "title": "本轮唤醒的团队同事的一轮。它的 token 计入该同事自己的总量，不计入本会话。"
++      "open": "打开coworker的会话 ↗",
++      "title": "本轮唤醒的团队coworker的一轮。它的 token 计入该coworker自己的总量，不计入本会话。"
+     },
+     "detail": {
+       "status": "状态",
+@@ -3902,7 +3902,7 @@
+   },
+   "obs": {
+     "title": "可观测性",
+-    "sub": "你的同事执行的每一步都会记录在这台机器上，你可以在“追踪”中查看。你也可以把这些记录发送到公司使用的工具。记录采用 OpenTelemetry 标准。",
++    "sub": "你的coworker执行的每一步都会记录在这台机器上，你可以在“追踪”中查看。你也可以把这些记录发送到公司使用的工具。记录采用 OpenTelemetry 标准。",
+     "load_failed": "无法读取这台机器的可观测性设置。",
+     "error_save": "无法保存。",
+     "error_address": "请输入以 http:// 或 https:// 开头的地址。",
+@@ -4015,11 +4015,11 @@
+   },
+   "p3": {
+     "usage": {
+-      "all_coworkers": "所有同事",
+-      "coworker_filter": "只看一个同事",
++      "all_coworkers": "所有coworker",
++      "coworker_filter": "只看一个coworker",
+       "tab_log": "日志",
+       "tab_usage": "用量",
+-      "sub": "同事们用了多少令牌,按天、同事和机器分。等你回复的时间从不算作工作。",
++      "sub": "coworker们用了多少令牌,按天、coworker和机器分。等你回复的时间从不算作工作。",
+       "period_today": "今天",
+       "period_7d": "7 天",
+       "period_30d": "30 天",
+@@ -4042,12 +4042,12 @@
+       "overhead": "主要工作以外的全部",
+       "overhead_sub": "单独的刻度：最高的一天为 {{tokens}} 令牌。",
+       "point_hint": "指向柱形可查看每一部分的令牌数。",
+-      "by_coworker": "按同事",
+-      "by_coworker_all": "所有同事，供对比",
++      "by_coworker": "按coworker",
++      "by_coworker_all": "所有coworker，供对比",
+       "open_history": "{{name}}：表现如何",
+-      "coworker": "同事",
++      "coworker": "coworker",
+       "automation": "(自动化)",
+-      "unknown_coworker": "未知同事",
++      "unknown_coworker": "未知coworker",
+       "by_machine": "按机器",
+       "machine": "机器",
+       "this_machine": "这台机器",
+@@ -4145,7 +4145,7 @@
+     },
+     "doing": {
+       "title": "表现如何 · 最近 30 天,在这台机器上",
+-      "none": "最近 30 天这个同事没有运行。",
++      "none": "最近 30 天这个coworker没有运行。",
+       "version": "版本",
+       "in_use": "使用期间",
+       "with_issues": "有问题的轮次",
+@@ -4244,7 +4244,7 @@
+       "where": "{{actor}} 第 {{turn}} 轮,第 {{step}} 步",
+       "open_step": "打开步骤",
+       "missing": "没有运行{{area}}扫描",
+-      "promised": "同事清单承诺的范围:{{areas}}。",
++      "promised": "coworker清单承诺的范围:{{areas}}。",
+       "not_checked": "这台机器上没有记录的步骤:未检查覆盖情况。"
+     },
+     "area": {
+@@ -4282,5 +4282,16 @@
+       "error": "错误",
+       "not_recorded": "没有记录的轮次"
+     }
++  },
++  "tgw": {
++    "workbench_tag": "任务工作台",
++    "menu_label": "TGW 网关",
++    "back_to_gateway": "返回网关管理",
++    "projects": "项目",
++    "about": "关于 TGW",
++    "about_title": "TGW 任务工作台",
++    "about_version": "TGW {{version}}",
++    "about_engine": "任务工作台基于上游开源项目，按其 MIT 许可使用；版权与许可声明见 TGW 的许可清单。",
++    "close": "关闭"
+   }
+ }
+diff --git a/surfaces/gui/src/tgw.ts b/surfaces/gui/src/tgw.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba6255de0c0bb694d4d7c5f8e053cece33f5f822
+--- /dev/null
++++ b/surfaces/gui/src/tgw.ts
+@@ -0,0 +1,117 @@
++// TGW 工作台外壳（补丁 0007-gui-tgw-shell）：界面由 TGW 在 /workbench/ 同源托管时的地址、
++// 看板会话令牌与模型授权组（contracts/workbench-api.md 第 1、2 节）。
++//
++// 页面不在 /workbench/ 之下时（上游桌面壳、独立部署、开发与测试），这里的函数不参与，
++// 上游原有的取值方式原样保留。
++
++/** 页面是否由 TGW 的工作台入口托管（路径在 /workbench/ 之下）。 */
++export function isWorkbench(): boolean {
++  return typeof location !== "undefined" && /^\/workbench(\/|$)/.test(location.pathname);
++}
++
++/** 看板的路由：网关管理（首页）与项目。 */
++export const GATEWAY_URL = "/";
++export const PROJECTS_URL = "/projects";
++
++/** TGW 看板自己的接口（/api/…，不经工作台代理）。 */
++export function tgwApi(path: string): string {
++  return `${location.origin}/api${path}`;
++}
++
++export type TgwSessionInfo = { token: string; version: string };
++let sessionInfo: TgwSessionInfo = { token: "", version: "" };
++let sessionPending: Promise<TgwSessionInfo> | null = null;
++
++/** 看板会话令牌与 TGW 版本：同源 GET /api/session，取到后记住。TGW 每次启动换令牌，过期（401）时重取。 */
++export async function tgwSessionInfo(force = false): Promise<TgwSessionInfo> {
++  if (sessionInfo.token && !force) return sessionInfo;
++  if (!sessionPending || force) {
++    const request = globalThis
++      .fetch(tgwApi("/session"), { credentials: "same-origin" })
++      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`session ${res.status}`))))
++      .then((body: { token?: string; version?: string }) => {
++        sessionInfo = { token: body.token || "", version: body.version || "" };
++        return sessionInfo;
++      })
++      .catch(() => ({ token: "", version: "" }));
++    const pending: Promise<TgwSessionInfo> = request.finally(() => {
++      if (sessionPending === pending) sessionPending = null;
++    });
++    sessionPending = pending;
++  }
++  return (await sessionPending) || { token: "", version: "" };
++}
++
++/** 看板会话令牌（空串表示取不到）。 */
++export async function tgwSession(force = false): Promise<string> {
++  return (await tgwSessionInfo(force)).token;
++}
++
++/** 测试用：忘掉记住的会话令牌。 */
++export function resetTgwSession(): void {
++  sessionInfo = { token: "", version: "" };
++  sessionPending = null;
++}
++
++/** 带看板会话的 TGW 接口请求；令牌缺失或过期（401）时重取一次再发。 */
++export async function tgwFetch(path: string, init: RequestInit = {}): Promise<Response> {
++  const send = async (): Promise<Response> => {
++    const headers = new Headers(init.headers);
++    const token = await tgwSession();
++    if (token) headers.set("X-TGW-Session", token);
++    return globalThis.fetch(tgwApi(path), { credentials: "same-origin", ...init, headers });
++  };
++  const res = await send();
++  if (res.status !== 401) return res;
++  await tgwSession(true);
++  return send();
++}
++
++/** 连接票据：绑定一个连接地址，30 秒内用一次，经 WS 子协议交给代理（代理用掉它再注入侧车令牌）。 */
++export async function wsTicket(target: string): Promise<string> {
++  const res = await tgwFetch("/workbench/ws-ticket", {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ target }),
++  });
++  if (!res.ok) throw new Error(`ws-ticket ${res.status}`);
++  const body = (await res.json()) as { ticket?: string };
++  if (!body.ticket) throw new Error("ws-ticket: empty ticket");
++  return body.ticket;
++}
++
++/** 连接地址：去掉协议与主机，保留路径与查询串（票据按它绑定，与代理收到的地址一致）。 */
++export function wsTarget(url: string): string {
++  const u = new URL(url, typeof location !== "undefined" ? location.href : "http://127.0.0.1/");
++  return u.pathname + u.search;
++}
++
++export type TgwModelGroup = { id: number; name: string; models: string[] };
++
++/** 工作台专属 Key 可用的授权组与对外模型名（GET /api/workbench/models）。未启用或接口不可用时
++ * 返回 null，调用方退回侧车自己的清单。 */
++export async function tgwModels(): Promise<TgwModelGroup[] | null> {
++  try {
++    const res = await tgwFetch("/workbench/models");
++    if (!res.ok) return null;
++    const body = (await res.json()) as { groups?: TgwModelGroup[] };
++    return Array.isArray(body.groups) ? body.groups : null;
++  } catch {
++    return null;
++  }
++}
++
++/** 把授权组摊成选择器的模型清单与标签：标签是「对外模型名 · 组名」，与上游「名称 · 提供方」
++ * 的写法一致（Composer 按「 · 」拆成名称与副注）。同一个模型出现在多个组时取第一个组。 */
++export function flattenGroups(groups: TgwModelGroup[]): { models: string[]; labels: Record<string, string> } {
++  const models: string[] = [];
++  const labels: Record<string, string> = {};
++  for (const g of groups) {
++    for (const m of g.models || []) {
++      if (!m) continue;
++      if (!models.includes(m)) models.push(m);
++      if (!(m in labels)) labels[m] = `${m} · ${g.name}`;
++    }
++  }
++  return { models, labels };
++}
+diff --git a/surfaces/gui/src/tgwShell.test.tsx b/surfaces/gui/src/tgwShell.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ddc25955fa66506e2339cdbd38b0e9b1f90164b
+--- /dev/null
++++ b/surfaces/gui/src/tgwShell.test.tsx
+@@ -0,0 +1,356 @@
++// TGW 工作台外壳（补丁 0007-gui-tgw-shell，FR-701、SC-717）：界面由 TGW 在 /workbench/ 同源托管时的
++// 地址、看板会话与连接票据、品牌与隐藏入口、授权组的模型清单，以及中文有效键集。
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++
++import en from "./locales/en.json";
++import zh from "./locales/zh.json";
++import { getSettings, Session } from "./api";
++import { flattenGroups, isWorkbench, resetTgwSession, tgwModels, wsTarget } from "./tgw";
++import { Sidebar } from "./components/Sidebar";
++import { visibleSettingsGroups } from "./components/SettingsView";
++import { TgwAbout } from "./components/TgwAbout";
++
++const ORIGIN = "http://localhost:3000";
++
++const json = (body: unknown, status = 200): Response =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++
++const toWorkbench = () => window.history.replaceState(null, "", "/workbench/");
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++  vi.restoreAllMocks();
++  window.history.replaceState(null, "", "/");
++  resetTgwSession();
++  localStorage.clear();
++});
++
++describe("workbench shell transport", () => {
++  it("is only on under /workbench/", () => {
++    expect(isWorkbench()).toBe(false);
++    toWorkbench();
++    expect(isWorkbench()).toBe(true);
++    window.history.replaceState(null, "", "/workbench");
++    expect(isWorkbench()).toBe(true);
++    window.history.replaceState(null, "", "/workbench-other");
++    expect(isWorkbench()).toBe(false);
++  });
++
++  it("carries the TGW session on same-origin proxy calls and never the sidecar token", async () => {
++    toWorkbench();
++    const calls: { url: string; headers: Headers }[] = [];
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL, init: RequestInit = {}) => {
++        const url = String(input);
++        calls.push({ url, headers: new Headers(init.headers) });
++        if (url.endsWith("/api/session")) return Promise.resolve(json({ token: "tok-1", version: "0.5.0" }));
++        return Promise.resolve(json({ models: ["gw-a"], model_labels: {}, model: "gw-a" }));
++      }),
++    );
++
++    await getSettings();
++
++    expect(calls.map((c) => c.url)).toEqual([`${ORIGIN}/api/session`, `${ORIGIN}/workbench/api/v1/settings`]);
++    expect(calls[1].headers.get("X-TGW-Session")).toBe("tok-1");
++    expect(calls[1].headers.get("X-OpenWorker-Token")).toBeNull();
++  });
++
++  it("reads a fresh session after a 401 and keeps the group list", async () => {
++    toWorkbench();
++    let sessions = 0;
++    const sent: (string | null)[] = [];
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL, init: RequestInit = {}) => {
++        const url = String(input);
++        if (url.endsWith("/api/session")) return Promise.resolve(json({ token: `tok-${++sessions}`, version: "1" }));
++        sent.push(new Headers(init.headers).get("X-TGW-Session"));
++        return Promise.resolve(
++          sent.length === 1
++            ? json({ error: { code: "missing_session", message: "stale" } }, 401)
++            : json({ groups: [{ id: 1, name: "主组", models: ["gw-a"] }] }),
++        );
++      }),
++    );
++
++    expect(await tgwModels()).toEqual([{ id: 1, name: "主组", models: ["gw-a"] }]);
++    expect(sent).toEqual(["tok-1", "tok-2"]);
++  });
++
++  it("falls back to null when the models endpoint is not there", async () => {
++    toWorkbench();
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL) =>
++        Promise.resolve(String(input).endsWith("/api/session") ? json({ token: "t" }) : json({}, 404)),
++      ),
++    );
++    expect(await tgwModels()).toBeNull();
++  });
++
++  it("labels each model with its group, first group winning", () => {
++    expect(
++      flattenGroups([
++        { id: 1, name: "主组", models: ["gw-a", "gw-b"] },
++        { id: 2, name: "备用组", models: ["gw-b", "gw-c"] },
++      ]),
++    ).toEqual({
++      models: ["gw-a", "gw-b", "gw-c"],
++      labels: { "gw-a": "gw-a · 主组", "gw-b": "gw-b · 主组", "gw-c": "gw-c · 备用组" },
++    });
++    expect(flattenGroups([])).toEqual({ models: [], labels: {} });
++  });
++
++  it("binds the ticket to the socket's path and query", () => {
++    expect(wsTarget("ws://127.0.0.1:8787/workbench/ws/events")).toBe("/workbench/ws/events");
++    expect(wsTarget("ws://127.0.0.1:8787/workbench/ws/session/s1?workspace=D%3A%5Cw&agent=cowork")).toBe(
++      "/workbench/ws/session/s1?workspace=D%3A%5Cw&agent=cowork",
++    );
++  });
++});
++
++class FakeSocket {
++  static OPEN = 1;
++  static CONNECTING = 0;
++  static CLOSED = 3;
++  static instances: FakeSocket[] = [];
++  url: string;
++  protocols?: string | string[];
++  readyState = 0;
++  sent: string[] = [];
++  onopen: (() => void) | null = null;
++  onmessage: ((e: { data: string }) => void) | null = null;
++  onclose: ((ev: { code: number }) => void) | null = null;
++  constructor(url: string, protocols?: string | string[]) {
++    this.url = url;
++    this.protocols = protocols;
++    FakeSocket.instances.push(this);
++  }
++  send(data: string) {
++    this.sent.push(data);
++  }
++  close() {
++    this.readyState = 3;
++  }
++  open() {
++    this.readyState = 1;
++    this.onopen?.();
++  }
++}
++
++describe("workbench shell sockets", () => {
++  beforeEach(() => {
++    FakeSocket.instances = [];
++    toWorkbench();
++  });
++
++  it("fetches a single-use ticket for every connection and passes it as a subprotocol", async () => {
++    const ticketTargets: string[] = [];
++    const ticketHeaders: (string | null)[] = [];
++    vi.stubGlobal("WebSocket", FakeSocket);
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL, init: RequestInit = {}) => {
++        const url = String(input);
++        if (url.endsWith("/api/session")) return Promise.resolve(json({ token: "sess-token", version: "0" }));
++        if (url.endsWith("/api/workbench/ws-ticket") && init.method === "POST") {
++          ticketTargets.push(JSON.parse(String(init.body)).target);
++          ticketHeaders.push(new Headers(init.headers).get("X-TGW-Session"));
++          return Promise.resolve(json({ ticket: `t-${ticketTargets.length}`, expiresInSeconds: 30 }, 201));
++        }
++        return Promise.resolve(json({}, 404));
++      }),
++    );
++
++    const events: unknown[] = [];
++    const session = new Session("s1", "D:\\work\\项目", "cowork", { onEvent: (e) => events.push(e) });
++    await waitFor(() => expect(FakeSocket.instances.length).toBe(1));
++    const sock = FakeSocket.instances[0];
++    const target = `/workbench/ws/session/s1?workspace=${encodeURIComponent("D:\\work\\项目")}&agent=cowork`;
++    expect(ticketTargets).toEqual([target]);
++    expect(ticketHeaders).toEqual(["sess-token"]);
++    expect(sock.url).toBe(`ws://localhost:3000${target}`);
++    expect(sock.protocols).toEqual(["openworker", "t-1"]);
++
++    // Queued while the ticket was in flight, flushed on open.
++    session.userMessage("你好");
++    sock.open();
++    expect(sock.sent.map((m) => JSON.parse(m).type)).toEqual(["user_message"]);
++    sock.onmessage!({ data: JSON.stringify({ type: "assistant_message", data: { text: "hi" } }) });
++    expect(events).toHaveLength(1);
++    session.close();
++  });
++});
++
++describe("workbench shell chrome", () => {
++  const stubApi = () =>
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL) => {
++        const url = String(input);
++        if (url.endsWith("/api/session")) return Promise.resolve(json({ token: "tok", version: "0.5.0" }));
++        if (url.endsWith("/v1/personas")) return Promise.resolve(json([]));
++        if (url.endsWith("/v1/automations")) return Promise.resolve(json([]));
++        if (url.endsWith("/v1/cloud/status")) return Promise.resolve(json({ signed_in: false }));
++        return Promise.resolve(json({}));
++      }),
++    );
++
++  const sidebarProps = () => ({
++    agent: "cowork",
++    workspace: "",
++    surfaces: { cowork: true, chat: false, code: false },
++    sessions: [],
++    projects: [],
++    activeSession: "",
++    onSwitchAgent: vi.fn(),
++    onNewSession: vi.fn(),
++    onSelectSession: vi.fn(),
++    onNewProject: vi.fn(),
++    onRenameSession: vi.fn(),
++    onDeleteSession: vi.fn(),
++    onArchiveSession: vi.fn(),
++    onTogglePin: vi.fn(),
++    onManage: vi.fn(),
++    onOpenPersona: vi.fn(),
++    onOpenScheduled: vi.fn(),
++    onOpenAutomation: vi.fn(),
++    onOpenIntegrations: vi.fn(),
++    onOpenAudit: vi.fn(),
++    onOpenInbox: vi.fn(),
++    scheduledActive: false,
++    integrationsActive: false,
++    auditActive: false,
++    inboxActive: false,
++  });
++
++  it("shows TGW's brand, the gateway and projects links and the about dialog; no cloud, connectors or automations", async () => {
++    toWorkbench();
++    stubApi();
++    const { container } = render(<Sidebar {...sidebarProps()} />);
++
++    expect(screen.getByTestId("tgw-brand").textContent).toMatch(/^TGW/);
++    expect(container.textContent).not.toContain("OpenWorker");
++    await waitFor(() => expect(screen.queryByTestId("nav-automations")).toBeNull());
++    expect(screen.queryByTestId("account-sign-in")).toBeNull();
++
++    fireEvent.click(screen.getByTestId("account-row"));
++    expect(screen.getByText("TGW gateway console")).toBeTruthy();
++    expect(screen.getByText("Projects")).toBeTruthy();
++    expect(screen.queryByText("Connectors")).toBeNull();
++    expect(screen.queryByText(/Sign in/)).toBeNull();
++
++    fireEvent.click(screen.getByText("About TGW"));
++    expect(screen.getByTestId("tgw-about").textContent).toContain("TGW Workbench");
++    expect(screen.getByTestId("tgw-about").textContent).not.toContain("OpenWorker");
++    await waitFor(() => expect(screen.getByTestId("tgw-about-version").textContent).toContain("0.5.0"));
++  });
++
++  it("keeps the upstream sidebar outside the workbench", async () => {
++    stubApi();
++    const { container } = render(<Sidebar {...sidebarProps()} />);
++    expect(container.textContent).toContain("OpenWorker");
++    expect(screen.queryByTestId("tgw-brand")).toBeNull();
++    await waitFor(() => expect(screen.getByTestId("nav-automations")).toBeTruthy());
++  });
++
++  it("offers only the settings pages TGW forwards, and keeps them all upstream", () => {
++    const keys = (groups: ReturnType<typeof visibleSettingsGroups>) =>
++      groups.flatMap((g) => g.tabs.map((tb) => tb.key));
++    expect(keys(visibleSettingsGroups(true, new Set(), true))).toEqual([
++      "appearance",
++      "context",
++      "skills",
++      "memory",
++      "personas",
++    ]);
++    const upstream = keys(visibleSettingsGroups(true, new Set(["slack", "github"]), false));
++    for (const key of ["voice", "account", "models", "connectors", "customization", "machines", "sandbox", "observability", "slack", "github"]) {
++      expect(upstream).toContain(key);
++    }
++  });
++
++  it("shows TGW's name and version in the about dialog", async () => {
++    toWorkbench();
++    stubApi();
++    render(<TgwAbout onClose={() => {}} />);
++    expect(screen.getByText("TGW Workbench")).toBeTruthy();
++    await waitFor(() => expect(screen.getByTestId("tgw-about-version").textContent).toContain("0.5.0"));
++    expect(screen.queryByText(/OpenWorker/)).toBeNull();
++  });
++});
++
++describe("Chinese locale coverage (SC-717)", () => {
++  // 界面源码按文本读进来（与正式构建同一套 glob 解析），不用 Node 文件系统接口——这个包没有 @types/node。
++  const sources = import.meta.glob(["./**/*.{ts,tsx}", "!./**/*.test.*", "!./gallery/**", "!./test-setup.ts"], {
++    query: "?raw",
++    import: "default",
++    eager: true,
++  }) as Record<string, string>;
++
++  const flatten = (tree: Record<string, unknown>, prefix = ""): Set<string> => {
++    const out = new Set<string>();
++    for (const [k, v] of Object.entries(tree)) {
++      const p = prefix ? `${prefix}.${k}` : k;
++      if (v && typeof v === "object" && !Array.isArray(v)) {
++        for (const inner of flatten(v as Record<string, unknown>, p)) out.add(inner);
++      } else out.add(p);
++    }
++    return out;
++  };
++
++  it("every translation key the UI uses resolves in both English and Chinese", () => {
++    const enKeys = flatten(en as Record<string, unknown>);
++    const zhKeys = flatten(zh as Record<string, unknown>);
++    const used = new Map<string, string>();
++    const pattern = /(?<![\w$.])t\(\s*["']([A-Za-z0-9_.-]+)["']/g;
++    const files = Object.entries(sources);
++    expect(files.length).toBeGreaterThan(100);
++    for (const [file, text] of files) {
++      for (const m of text.matchAll(pattern)) {
++        const key = m[1];
++        // 前缀或后缀拼接的键（"teamview." + x、复数 "x_" + n）不是有效键，跳过。
++        if (key.endsWith(".") || key.endsWith("_")) continue;
++        used.set(key, file);
++      }
++    }
++    expect(used.size).toBeGreaterThan(2000);
++    const resolves = (key: string, keys: Set<string>) => keys.has(key) || keys.has(`${key}_other`);
++    const missingEn = [...used.keys()].filter((k) => !resolves(k, enKeys));
++    const missingZh = [...used.keys()].filter((k) => !resolves(k, zhKeys));
++    expect(missingEn.map((k) => `${k} (${used.get(k)})`)).toEqual([]);
++    expect(missingZh.map((k) => `${k} (${used.get(k)})`)).toEqual([]);
++  });
++
++  it("the product name shown in visible chrome and in the session is TGW, not the upstream one", () => {
++    const pick = (tree: unknown, key: string) => key.split(".").reduce((o: any, k) => o?.[k], tree) as string;
++    for (const locale of [en, zh]) {
++      for (const key of [
++        "boot.starting",
++        "rail.empty_state",
++        "settings.general_sub",
++        "settings.gallery_sub",
++        "manage.settings_failed",
++        "workspace_trust.sub",
++        "toolreq.installs_with_source",
++        "toolreq.installs",
++        "toolreq.no_build",
++        "skills.door_ai",
++        "steps.help.kind.context",
++        "steps.help.notice.context_changed",
++        "steps.help.sec.context_added",
++        "steps.help.sec.joined",
++        "steps.help.ctx.block",
++        "steps.unknown_line_one",
++        "steps.unknown_line_other",
++        "tgw.about_engine",
++      ]) {
++        expect(pick(locale, key), key).not.toMatch(/OpenWorker/);
++      }
++      expect(pick(locale, "tgw.about_title")).toContain("TGW");
++    }
++  });
++});

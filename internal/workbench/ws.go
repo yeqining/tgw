@@ -90,9 +90,10 @@ func wsTarget(r *http.Request) string {
 }
 
 // validWSTarget 报告一个连接地址是否可以代理：只有会话连接与全局事件流两种（contracts/sidecar.md 第 3 节）。
-// 上游的机器通道（/ws/machine、/ws/machines/…）与云机器通道不开放。
+// 上游的机器通道（/ws/machine、/ws/machines/…）与云机器通道不开放。会话连接的查询串里编着工作目录，
+// 中文和长路径编出来比原路径长几倍，所以上限放到 4096 字节（contracts/workbench-api.md 第 1 节）。
 func validWSTarget(target string) bool {
-	if len(target) > 512 || strings.ContainsAny(target, "#\r\n") {
+	if len(target) > 4096 || strings.ContainsAny(target, "#\r\n") {
 		return false
 	}
 	u, err := url.ParseRequestURI(target)

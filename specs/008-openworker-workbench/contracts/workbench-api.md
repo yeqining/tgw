@@ -19,7 +19,7 @@
 
 **收件箱决定**　`POST /v1/inbox/{id}/resolve` 只放行拒绝与回答：`resolution` 是 `allow`、`once`、`always*`、`always_task`、`this_run`、`readonly_session` 时 403——普通对话没有项目访问权，写入与检查要先创建任务（规格 FR-703）；「以后都允许」一类的持久授权任何情况下都不开放（规格 FR-711）。没有正文或没有 `resolution` 时上游按拒绝处理，照常放行。
 
-**会话授权**　导航先读同源 `GET /api/session`。业务请求带 `X-TGW-Session`。浏览器以受保护的 `POST /api/workbench/ws-ticket {target}` 取得票据（`201 {ticket, expiresInSeconds:30}`）：绑定一个连接地址，30 秒内用一次；经 WS 子协议（`openworker, <票据>`）交给 TGW，代理消费后换成 `openworker, <侧车令牌>`。重连重新取票。可代理的连接只有 `/workbench/ws/session/<会话号>` 与 `/workbench/ws/events`（上游的机器通道不开放）；升级前核对来源（Origin 与 Host 同源，或没有；`Sec-Fetch-Site` 不是 cross-site）。帧权限在代理上执行：浏览器发给侧车的每条消息先检查，普通对话只放行发消息、停止、回答提问、切换模型与拒绝（模型由网关的组授权，切换不会绕过网关）；批准、各类应答、目录授予、模式切换、「仍然允许」与重新触发一律不转发——丢弃并回一条 `input_rejected` 提示（上游界面显示为一条警告），连接保持。事件流只读。单条消息的上限沿用侧车的 16 MiB（超出以 1009 关闭），不符合协议的帧以 1002 关闭。受管任务只订阅，不通过帧批准、重试、改模式或切模型：计划写入打开之前（T721）在连接入口补上按会话的判定。
+**会话授权**　导航先读同源 `GET /api/session`。业务请求带 `X-TGW-Session`。浏览器以受保护的 `POST /api/workbench/ws-ticket {target}` 取得票据（`201 {ticket, expiresInSeconds:30}`）：绑定一个连接地址，30 秒内用一次；经 WS 子协议（`openworker, <票据>`）交给 TGW，代理消费后换成 `openworker, <侧车令牌>`。重连重新取票。可代理的连接只有 `/workbench/ws/session/<会话号>` 与 `/workbench/ws/events`（上游的机器通道不开放），连接地址连同查询串不超过 4096 字节（工作目录编在查询串里）；升级前核对来源（Origin 与 Host 同源，或没有；`Sec-Fetch-Site` 不是 cross-site）。帧权限在代理上执行：浏览器发给侧车的每条消息先检查，普通对话只放行发消息、停止、回答提问、切换模型与拒绝（模型由网关的组授权，切换不会绕过网关）；批准、各类应答、目录授予、模式切换、「仍然允许」与重新触发一律不转发——丢弃并回一条 `input_rejected` 提示（上游界面显示为一条警告），连接保持。事件流只读。单条消息的上限沿用侧车的 16 MiB（超出以 1009 关闭），不符合协议的帧以 1002 关闭。受管任务只订阅，不通过帧批准、重试、改模式或切模型：计划写入打开之前（T721）在连接入口补上按会话的判定。
 
 **设置**　`GET/PATCH /api/workbench/settings` 读写侧车的调度、预算和逐项外联偏好，修改须带版本，开启前须确认具体能力和外发范围。原生直通路径始终关闭。授权后仅经 `POST /api/workbench/features/{feature}/{action}` 分发，逐项校验开关、动作与固定服务范围，禁止自由转发地址，关闭即阻止后续调用。自动更新项仅由 TGW 管理，模型选择不能绕过网关。
 
@@ -30,6 +30,7 @@
 | 方法与路径 | 请求 | 响应 |
 | --- | --- | --- |
 | `GET /api/workbench` | — | `{state, code?, message?, components:{ok, version, missing[]}, enabled, key:{id, mask}, group:{id, name}}`。`state` 是 `stopped`、`starting`、`ready`、`error`；没有就绪时 `code` 与 `message` 说明原因（与代理的回答相同）。`enabled`、`key`、`group` 随启用接口（T712）补上 |
+| `GET /api/workbench/models` | — | `{groups:[{id, name, models:[…]}]}`：工作台专属 Key 所在授权组及其对外模型名。侧车的模型选择器以它为准，显示「对外模型名 · 组名」，组或模型变化后下次读取即反映；未启用时 `groups` 为空（T712 实现） |
 | `POST /api/workbench/enable` | `{groupId, confirm:true}` | `201 {enabled:true}`；已启用幂等 200；缺组件 409 `component_missing`；未确认 400；组不存在或空 404/422 |
 | `POST /api/workbench/disable` | — | `202 {enabled:false}`：停止新受理、在途安全暂停、回收侧车 |
 | `POST /api/workbench/retry` | — | 重新核对组件并拉起侧车；失败返回原因 |

@@ -40,7 +40,8 @@ func (a *API) wsTicket(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Target string `json:"target"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.Target == "" {
+	// 连接地址连同查询串最长 4096 字节（contracts/workbench-api.md 第 1 节），正文上限留出余量。
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&body); err != nil || body.Target == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "需要连接地址 target")
 		return
 	}
