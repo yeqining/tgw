@@ -76,3 +76,16 @@
 - **桌面壳**：不用上游 Tauri 壳、安装器与更新器；界面静态资源由 TGW 同源提供，Electron 桌面与浏览器共用（沿用 006 桌面契约的窗口约束）。
 - **模型**：工作台只配置一个指向本机 TGW 网关的 OpenAI 兼容自定义端点与 TGW 签发的专属 Key；不提供厂商 Key 入口。
 - **改动方式**：`third_party/` 固定快照 + 补丁 + 清单（沿用 006 的规则），升级按 FR-722 重放并复核。
+
+## 8. 计划期取舍（Phase 0）
+
+| 议题 | 决定 | 理由 | 考虑过的替代 |
+| --- | --- | --- | --- |
+| 上游导入范围 | 只导入桌面应用的最小集（`coworker/`、`surfaces/gui/`、`tests/`、打包 spec 与 `server_entry.py`、`LICENSE`、`pyproject.toml`），到 `third_party/openworker/app/` | 不引入不用的 `harness/`（52 MB）等目录；保留上游测试作回归基线 | 全仓库导入（体积大、含已退役的 Rust 线）；只导入 `coworker/`（失去上游界面与测试） |
+| 进程模型 | `internal/workbench` 启动并守护 `openworker-server.exe` 侧车，回环端口 + 每次启动随机令牌（只存内存，不落盘）；状态在 `<数据目录>/.tgw/workbench/` | 上游桌面壳正是该模型（`lib.rs` 启侧车并注入令牌）；令牌不落盘，浏览器不接触 | 复用上游 Tauri 壳（TGW 桌面是 Electron，两套壳并存）；让侧车直接服务界面（增加鉴权面） |
+| 界面托管 | 上游界面以 Vite 构建为静态资源，由 TGW 在 `/workbench/` 同源托管；`/workbench/api/*` 与 `/workbench/ws*` 由 TGW 反向代理到侧车，代理层注入侧车令牌并套用看板访问保护 | 单一来源、复用 TGW 会话与 Host/Origin 校验；上游 hash 路由与 TGW 路径路由互不干扰 | 让浏览器直连侧车端口（暴露令牌或另做鉴权）；iframe 嵌入（路由与样式冲突更多） |
+| 任务主体与放行 | 侧车负责受理、持久化领取、运行、收尾；TGW「受理门」决定是否放行（优先级、提权、并发、上限、互斥、暂停、依赖、额度与让路） | 符合 FR-706 的单一任务主体；把 002 的调度规则与网关额度状态留在 TGW 一侧 | 在侧车里再实现一遍优先级与让路（与网关额度状态割裂）；TGW 自建队列驱动侧车（变成第二套调度） |
+| 模型统一 | 侧车只配一个 OpenAI 兼容自定义端点指向 `http://127.0.0.1:<端口>/v1` 与 TGW 专属 Key；请求带执行标识头；关闭 SDK 自动重试与修参重发 | 上游自定义端点允许 localhost HTTP（`manager.py:137-156`）；Anthropic 无自定义端点，经网关转换；避免输出后重放 | 给上游加 Anthropic base URL 补丁（改动提供方客户端，收益小） |
+| 扩展接缝 | 全部走对上游源码的补丁（`contracts/patches.md` 列挂点），配合同机回环内部接口；不 fork 上游 | 沿用 006 的补丁 + 清单规则，可重放、可升级 | fork 后直接改（无法复核、升级断档） |
+| 打包 | PyInstaller onedir 冻结侧车（Python 3.12），界面静态嵌入 `tgw.exe`，侧车放 `resources/gateway/workbench/` 或 `tgw.exe` 旁；构建期需要 Node 与 Python，运行期离线 | 上游 `openworker-server.spec` 已验证收集清单；Electron 便携版已有随包资源模式 | 要求用户自装 Python（违反便携要求）；单文件 onefile（每次启动解压慢） |
+| 退役 | 阶段四删除旧任务系统的包、页面、测试与发行文件；`tgw task` 改写为工作台客户端 | 规格 FR-721、SC-714 的单一任务主体要求 | 保留旧调度并行（两套状态机） |
