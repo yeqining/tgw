@@ -522,4 +522,4 @@ Task: "T018 假上游 in tools/fakeupstream/"
 
 - [x] 复用 Token 格式化和提示组件，统一看板统计与明细，保留完整数值和阈值编辑精度。见 `web/src/lib/__tests__/format.test.ts` 的「千用 K，百万及以上用 M，保留零与未知的区别」及 `web/src/pages/__tests__/thresholds.test.tsx` 的「修改已有的流量阈值时，按数值回填数量级，不改上限也能原样保存」。
 - [x] 接入已有缓存统计，区分读取、未命中、写入、零与未上报。见 `web/src/pages/__tests__/overview.test.tsx` 的「缓存统计保留已上报的零，未报告读取的请求不参与未命中量」「读取量大于输入时，不显示负的未命中量，也不用其他成员抵消异常」和 `web/src/pages/__tests__/calls.test.tsx` 的「调用与每次尝试分别计算缓存未命中量，写入零和未上报分开显示」。
-- [ ] 定向测试通过后运行看板完整检查与真实浏览器回归。
+- [x] `scripts/check.ps1` 通过，含 Go 检查和看板 31 个文件的 207 项测试。独立构建后 `npm --prefix web run test:e2e` 通过 9 项。`web/e2e/dashboard.spec.ts` 的「从零配置到无感切换：引导页 → 上游 → Token组 → 对外 Key → 调用 → 实时刷新」用流式与非流式混合样本核对 2.00M 读取、500K 未命中、写入未上报和悬停精确值。收窄表格并补充异常样本处理后重新构建，定向复验该文件 4 项全部通过。
