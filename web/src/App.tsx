@@ -13,6 +13,7 @@ import {
   HistoryOutlined,
   KeyOutlined,
   MenuOutlined,
+  MessageOutlined,
   RobotOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
@@ -37,6 +38,7 @@ import Settings from './pages/Settings';
 import Tasks from './pages/Tasks';
 import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
+import Workbench from './pages/Workbench';
 import './styles.css';
 
 const sections = [
@@ -44,6 +46,8 @@ const sections = [
     label: '工作空间',
     items: [
       { key: '/', label: '总览', icon: <DashboardOutlined /> },
+      // v0.5（008 T707）：任务工作台的看板入口。工作台界面本身是另一份文档（/workbench/），就绪后从这个页面整页进入。
+      { key: '/workbench', label: '任务工作台', icon: <MessageOutlined /> },
       { key: '/projects', label: '项目', icon: <FolderOpenOutlined /> },
       { key: '/tasks', label: '任务', icon: <CheckSquareOutlined /> },
       { key: '/agents', label: 'agent', icon: <RobotOutlined /> },
@@ -177,6 +181,8 @@ function Shell() {
             <Route path="/" element={<Overview />} />
             <Route path="/projects" element={<Projects />} />
             <Route path="/projects/:id" element={<ProjectDetailPage />} />
+            {/* 不带斜杠的 /workbench 是看板里的入口页；带斜杠的 /workbench/ 是工作台界面（另一份文档，由网关直接提供） */}
+            <Route path="/workbench" element={<Workbench />} />
             <Route path="/tasks" element={<Tasks />} />
             {/* 带任务编号时页面自己弹出该任务的详情抽屉；命令行提交后打印的看板链接用的是这个地址 */}
             <Route path="/tasks/:id" element={<Tasks />} />

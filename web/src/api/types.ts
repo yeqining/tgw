@@ -1627,3 +1627,22 @@ export interface CacheRow {
   reused: number;
   changed: number;
 }
+
+// 任务工作台（v0.5，008）：GET /api/workbench 的运行状态与组件核对。启用开关与专属 Key 的字段随启用接口（T712）补上。
+export type WorkbenchState = 'stopped' | 'starting' | 'ready' | 'error';
+
+export interface WorkbenchComponents {
+  ok: boolean;
+  version?: string;
+  missing: string[];
+  code?: string;
+  message?: string;
+}
+
+export interface WorkbenchStatus {
+  state: WorkbenchState;
+  /** 没有就绪时的原因码与说明，例如 workbench_disabled、not_ready、component_missing。 */
+  code?: string;
+  message?: string;
+  components: WorkbenchComponents;
+}

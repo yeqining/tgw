@@ -68,6 +68,31 @@ type Manager struct {
 	tickets  map[string]ticket // 已签发、还没用的工作台连接票据（ws.go）
 	// internalToken 是本次启动给侧车的内部令牌（TGW_WORKBENCH_INTERNAL_TOKEN）；内部服务只认它。
 	internalToken string
+	// inspected 是最近一次组件核对的结果与时间（Components）。
+	inspected   Components
+	inspectedAt time.Time
+}
+
+// inspectTTL 是组件核对结果的缓存时间：核对要读完整个侧车包（约 100 MB），状态接口会被反复读取，不必每次都算。
+const inspectTTL = 15 * time.Second
+
+// Components 核对侧车包是否齐备、版本是否相符，给状态接口与启用页看。就绪时直接报告齐备（启动前已经核对过）；
+// 其余状态现算，结果缓存一小段时间。
+func (m *Manager) Components() Components {
+	m.mu.Lock()
+	ready, pkg, cached, at := m.state == StateReady, m.pkg, m.inspected, m.inspectedAt
+	m.mu.Unlock()
+	if ready && pkg != nil {
+		return Components{OK: true, Version: pkg.Version, UpstreamCommit: pkg.UpstreamCommit, Files: len(pkg.Sidecar.Files)}
+	}
+	if !at.IsZero() && time.Since(at) < inspectTTL {
+		return cached
+	}
+	c := Inspect(m.opt.PackageDir, m.opt.Version)
+	m.mu.Lock()
+	m.inspected, m.inspectedAt = c, time.Now()
+	m.mu.Unlock()
+	return c
 }
 
 func New(opt Options) *Manager {

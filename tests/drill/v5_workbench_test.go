@@ -89,6 +89,20 @@ func TestV5DrillWorkbenchEntryDisabled(t *testing.T) {
 		t.Errorf("Host 不是本机地址应 403 forbidden_host，实际 %d：%s", res.StatusCode, raw[:n])
 	}
 
+	// 状态接口（T707）：真实进程里如实报告未启用与组件缺失（演练用的程序旁边没有侧车包）。
+	var status struct {
+		State      string `json:"state"`
+		Code       string `json:"code"`
+		Components struct {
+			OK   bool   `json:"ok"`
+			Code string `json:"code"`
+		} `json:"components"`
+	}
+	if r := page(http.MethodGet, "/api/workbench", "", nil); r.status != http.StatusOK || json.Unmarshal(r.body, &status) != nil ||
+		status.State != "stopped" || status.Code != "" || status.Components.OK || status.Components.Code != "component_missing" {
+		t.Errorf("GET /api/workbench 应报告 stopped 与组件缺失，实际 %d：%s", r.status, r.body)
+	}
+
 	// 没有启用就没有工作台状态目录。
 	if _, err := os.Stat(filepath.Join(dir, "workbench")); !os.IsNotExist(err) {
 		t.Errorf("未启用时不应创建工作台状态目录（err=%v）", err)

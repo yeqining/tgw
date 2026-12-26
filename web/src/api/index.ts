@@ -4,6 +4,7 @@ import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from './client';
 import { agentCalls } from './agents';
 import { projectCalls } from './projects';
 import { systemCalls } from './system';
+import { workbenchCalls } from './workbench';
 import { taskCalls } from './tasks';
 import type {
   Call,
@@ -123,6 +124,9 @@ export type {
   UnassignedTmpView,
   UpstreamModelsQuery,
   UpstreamModelsResult,
+  WorkbenchComponents,
+  WorkbenchState,
+  WorkbenchStatus,
 } from './types';
 
 /** 时间常量（毫秒）。 */
@@ -214,4 +218,7 @@ export const api = {
 
   // 系统目录配置与 .tmp 清理（v0.3）
   ...systemCalls,
+
+  // 任务工作台（v0.5）
+  ...workbenchCalls,
 };

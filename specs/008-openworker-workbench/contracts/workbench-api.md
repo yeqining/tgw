@@ -29,7 +29,7 @@
 
 | 方法与路径 | 请求 | 响应 |
 | --- | --- | --- |
-| `GET /api/workbench` | — | `{enabled, components:{ok, version, missing[]}, key:{id, mask}, group:{id, name}}` |
+| `GET /api/workbench` | — | `{state, code?, message?, components:{ok, version, missing[]}, enabled, key:{id, mask}, group:{id, name}}`。`state` 是 `stopped`、`starting`、`ready`、`error`；没有就绪时 `code` 与 `message` 说明原因（与代理的回答相同）。`enabled`、`key`、`group` 随启用接口（T712）补上 |
 | `POST /api/workbench/enable` | `{groupId, confirm:true}` | `201 {enabled:true}`；已启用幂等 200；缺组件 409 `component_missing`；未确认 400；组不存在或空 404/422 |
 | `POST /api/workbench/disable` | — | `202 {enabled:false}`：停止新受理、在途安全暂停、回收侧车 |
 | `POST /api/workbench/retry` | — | 重新核对组件并拉起侧车；失败返回原因 |

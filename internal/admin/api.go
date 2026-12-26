@@ -101,6 +101,7 @@ func (a *API) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/session", a.session)
 	// v0.5（008 T705）：工作台连接用的短时单次票据。/workbench/ 本身由 WorkbenchHandler 单独挂载。
+	mux.HandleFunc("GET /api/workbench", a.getWorkbench)
 	mux.HandleFunc("POST /api/workbench/ws-ticket", a.wsTicket)
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)

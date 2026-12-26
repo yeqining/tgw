@@ -21,6 +21,19 @@ func (a *API) WorkbenchHandler() http.Handler {
 	}))
 }
 
+// getWorkbench 处理 GET /api/workbench：工作台的运行状态与组件核对，启用页与状态展示读它（008 T707）。
+// 停用或组件不可用时照常回答真实状态与原因，不伪装成就绪。启用开关与专属 Key 的信息在 T712 补上。
+func (a *API) getWorkbench(w http.ResponseWriter, _ *http.Request) {
+	m := a.workbench()
+	st := m.Status()
+	writeJSON(w, http.StatusOK, struct {
+		State      string               `json:"state"`
+		Code       string               `json:"code,omitempty"`
+		Message    string               `json:"message,omitempty"`
+		Components workbench.Components `json:"components"`
+	}{State: string(st.State), Code: st.Code, Message: st.Message, Components: m.Components()})
+}
+
 // wsTicket 签发工作台连接用的短时单次票据：POST /api/workbench/ws-ticket，请求 {target}。
 // 这是受保护的写操作（看板守卫校验会话与来源）；浏览器拿到票据后经 WS 子协议交给代理，代理用掉它再换上侧车令牌。
 func (a *API) wsTicket(w http.ResponseWriter, r *http.Request) {

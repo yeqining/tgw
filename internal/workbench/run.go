@@ -75,7 +75,7 @@ func (m *Manager) launch(ctx context.Context, gen uint64) error {
 	interrupted := m.gen != gen // 拉起之后才发现启动过程中被停止
 	if !interrupted {
 		m.proc, m.port, m.token, m.pkg = proc, port, env.APIToken, pkg
-		m.internalToken = env.InternalToken
+		m.internalToken, m.inspectedAt = env.InternalToken, time.Time{} // 组件已经核对过，缓存作废
 		m.logs.reset(env.secrets())
 	}
 	m.mu.Unlock()

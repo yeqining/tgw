@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -46,42 +47,62 @@ type Components struct {
 	Message        string   `json:"message,omitempty"`
 }
 
-// VerifyPackage 核对侧车包目录：清单在、版本与期望一致、清单登记的每个文件都在且摘要相同、没有未登记的文件。
-// 侧车启动前调用；任何一项不符都返回带错误码的 Error，调用方据此停用工作台并给出修复提示。
-func VerifyPackage(dir, version string) (*PackageManifest, error) {
+// checkPackage 核对侧车包目录并说明结论。顺序：清单在且有效 → 清单里的路径与摘要的格式 → 版本与期望一致 →
+// 可执行文件登记在册 → 清单登记的每个文件都在且摘要相同 → 没有未登记的文件。哪一类先不符就报哪一类，
+// 同一类里的问题全部列出（Missing 是全部缺失的文件），所以同一个包每次核对给出同样的结论。
+// 侧车启动前（VerifyPackage）与状态接口（Inspect）用的是同一套判断。
+func checkPackage(dir, version string) (Components, *PackageManifest) {
+	c := Components{Missing: []string{}}
 	raw, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, coded(CodeComponentMissing, "工作台组件缺失：%s 里没有 %s", dir, ManifestFile)
+			c.Code, c.Message = CodeComponentMissing, fmt.Sprintf("工作台组件缺失：%s 里没有 %s", dir, ManifestFile)
+		} else {
+			c.Code, c.Message = CodeComponentMissing, fmt.Sprintf("读不到工作台组件清单：%v", err)
 		}
-		return nil, coded(CodeComponentMissing, "读不到工作台组件清单：%v", err)
+		return c, nil
 	}
 	var mf PackageManifest
-	if err := json.Unmarshal(raw, &mf); err != nil || mf.Sidecar == nil || len(mf.Sidecar.Files) == 0 {
-		return nil, coded(CodeComponentMissing, "工作台组件清单 %s 不是有效的 manifest.json", ManifestFile)
+	if json.Unmarshal(raw, &mf) != nil || mf.Sidecar == nil || len(mf.Sidecar.Files) == 0 {
+		c.Code, c.Message = CodeComponentMissing, "工作台组件清单 "+ManifestFile+" 不是有效的清单"
+		return c, nil
 	}
-	if mf.Version != version {
-		return nil, coded(CodeVersionMismatch, "工作台组件的版本是 %s，这个 TGW 是 %s：请重新安装完整的 TGW", mf.Version, version)
-	}
-	if _, ok := mf.Sidecar.Files[sidecarExeName()]; !ok {
-		return nil, coded(CodeComponentMissing, "工作台组件清单里没有 %s", sidecarExeName())
-	}
-	listed := map[string]bool{}
+	c.Version, c.UpstreamCommit, c.Files = mf.Version, mf.UpstreamCommit, len(mf.Sidecar.Files)
 	for rel, want := range mf.Sidecar.Files {
 		if !safeRel(rel) || len(want) != 64 {
-			return nil, coded(CodeDigestMismatch, "工作台组件清单里的路径或摘要无效：%s", rel)
+			c.Code, c.Message = CodeDigestMismatch, "工作台组件清单里的路径或摘要无效："+rel
+			return c, &mf
 		}
-		listed[rel] = true
+	}
+	if mf.Version != version {
+		c.Code, c.Message = CodeVersionMismatch, fmt.Sprintf("工作台组件的版本是 %s，这个 TGW 是 %s：请重新安装完整的 TGW", mf.Version, version)
+		return c, &mf
+	}
+	if _, ok := mf.Sidecar.Files[sidecarExeName()]; !ok {
+		c.Code, c.Message = CodeComponentMissing, "工作台组件清单里没有 "+sidecarExeName()
+		return c, &mf
+	}
+	var changed []string
+	for rel, want := range mf.Sidecar.Files {
 		got, err := fileSHA256(filepath.Join(dir, filepath.FromSlash(rel)))
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, coded(CodeComponentMissing, "工作台组件缺失：%s", rel)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			c.Missing = append(c.Missing, rel)
+		case err != nil || got != want:
+			changed = append(changed, rel)
 		}
-		if err != nil {
-			return nil, coded(CodeDigestMismatch, "工作台组件 %s 读不了：%v", rel, err)
-		}
-		if got != want {
-			return nil, coded(CodeDigestMismatch, "工作台组件 %s 与清单的摘要不符：请重新安装完整的 TGW", rel)
-		}
+	}
+	sort.Strings(c.Missing)
+	sort.Strings(changed)
+	if len(c.Missing) > 0 {
+		c.Code = CodeComponentMissing
+		c.Message = fmt.Sprintf("工作台组件缺失：%s", strings.Join(c.Missing[:min(len(c.Missing), 5)], "、"))
+		return c, &mf
+	}
+	if len(changed) > 0 {
+		c.Code = CodeDigestMismatch
+		c.Message = fmt.Sprintf("工作台组件 %s 与清单的摘要不符：请重新安装完整的 TGW", strings.Join(changed[:min(len(changed), 5)], "、"))
+		return c, &mf
 	}
 	var extra []string
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
@@ -90,33 +111,35 @@ func VerifyPackage(dir, version string) (*PackageManifest, error) {
 		}
 		rel, _ := filepath.Rel(dir, p)
 		rel = filepath.ToSlash(rel)
-		if rel != ManifestFile && !listed[rel] {
+		if rel != ManifestFile && mf.Sidecar.Files[rel] == "" {
 			extra = append(extra, rel)
 		}
 		return nil
 	})
 	if len(extra) > 0 {
 		sort.Strings(extra)
-		return nil, coded(CodeDigestMismatch, "工作台组件目录里有清单未登记的文件：%s", strings.Join(extra[:min(len(extra), 5)], "、"))
+		c.Code = CodeDigestMismatch
+		c.Message = fmt.Sprintf("工作台组件目录里有清单未登记的文件：%s", strings.Join(extra[:min(len(extra), 5)], "、"))
+		return c, &mf
 	}
-	return &mf, nil
+	c.OK = true
+	return c, &mf
 }
 
-// Inspect 只核对组件、不启动侧车；给启用页与状态接口用。
-func Inspect(dir, version string) Components {
-	mf, err := VerifyPackage(dir, version)
-	if err != nil {
-		c := Components{Missing: []string{}}
-		var e *Error
-		if errors.As(err, &e) {
-			c.Code, c.Message = e.Code, e.Message
-		} else {
-			c.Code, c.Message = CodeComponentMissing, err.Error()
-		}
-		return c
+// VerifyPackage 核对侧车包目录：清单在、版本与期望一致、清单登记的每个文件都在且摘要相同、没有未登记的文件。
+// 侧车启动前调用；任何一项不符都返回带错误码的 Error，调用方据此停用工作台并给出修复提示。
+func VerifyPackage(dir, version string) (*PackageManifest, error) {
+	c, mf := checkPackage(dir, version)
+	if !c.OK {
+		return nil, coded(c.Code, "%s", c.Message)
 	}
-	return Components{OK: true, Version: mf.Version, UpstreamCommit: mf.UpstreamCommit,
-		Files: len(mf.Sidecar.Files), Missing: []string{}}
+	return mf, nil
+}
+
+// Inspect 只核对组件、不启动侧车；给状态接口与启用页看。除了结论与原因，还带上包的版本与全部缺失的文件。
+func Inspect(dir, version string) Components {
+	c, _ := checkPackage(dir, version)
+	return c
 }
 
 // safeRel 报告清单里的相对路径是否只能落在包目录内。

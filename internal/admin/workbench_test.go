@@ -110,6 +110,24 @@ func TestWorkbenchEntryBehindGuard(t *testing.T) {
 		t.Errorf("工作台未启用时应 503 workbench_disabled，实际 %d：%s", rw.Code, rw.Body.String())
 	}
 
+	// 状态接口（T707）：如实报告未启用与组件缺失，不伪装成就绪；启用页读它。
+	rw := workbenchDo(api, http.MethodGet, "http://127.0.0.1:8787/api/workbench", "", nil)
+	var status struct {
+		State      string `json:"state"`
+		Code       string `json:"code"`
+		Components struct {
+			OK      bool     `json:"ok"`
+			Code    string   `json:"code"`
+			Missing []string `json:"missing"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(rw.Body.Bytes(), &status); err != nil || rw.Code != http.StatusOK {
+		t.Fatalf("GET /api/workbench 应 200，实际 %d：%s", rw.Code, rw.Body.String())
+	}
+	if status.State != "stopped" || status.Code != "" || status.Components.OK || status.Components.Code != "component_missing" {
+		t.Errorf("没有装配侧车时应报告 stopped 与组件缺失，实际 %s", rw.Body.String())
+	}
+
 	// 网关接口照常。
 	if rw := workbenchDo(api, http.MethodGet, "http://127.0.0.1:8787/api/health", "", nil); rw.Code != http.StatusOK {
 		t.Errorf("GET /api/health 实际 %d：%s", rw.Code, rw.Body.String())
