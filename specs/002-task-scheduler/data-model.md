@@ -11,7 +11,7 @@
 - **任务 Task**：一次交给 agent 的完整工作。到达终态后不再变化，除非使用者手动重试。
 - **执行 Run**：为一个任务启动一次 agent 进程。每次执行有独有的 `run_id`，它随该进程的每个模型请求进入网关。
 - **会话 Session**：agent 自己维护的上下文，用 `session_id` 标识。同一个任务的多次执行尽量续接同一个会话。
-- **阻塞任务**：处于 `waiting_quota`、因而让更低优先级的任务给它让路的任务。它是否仍在阻塞由标记 `quota_blocked` 表示，精确定义见第 3.3 节。
+- **阻塞任务**：因额度不足触发让路且当前仍在阻塞集合的任务。它是否仍在阻塞由标记 `quota_blocked` 表示，精确定义见第 3.3 节。
 - **优先级**：`high`、`medium`、`low` 三档，序号 3、2、1。
 - **有效优先级**：任务自己的优先级；除非它在 `queued` 上连续等待的时长（不含让路）超过 `low_max_wait_ms` 且自己的优先级是 `low`，此时有效优先级为 `medium`（FR-116）。
 
@@ -111,7 +111,7 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 | `yielding_to` | 整数，可空 | 正在给哪个任务让路（`tasks.id`）；`yielding` 时有效 |
 | `yield_since` | 整数，可空 | 本次让路开始的时刻 |
 | `yield_pause_done` | 0/1 | 阻塞任务是否已经执行过「暂停低优先级」这一步（第 3.3 节，至多一次） |
-| `quota_blocked` | 0/1 | 是否因额度不足受阻且尚未被重新启动；为 1 且状态是 `waiting_quota` 或 `queued` 时属于阻塞集合（第 3.3 节） |
+| `quota_blocked` | 0/1 | 本次额度阻塞是否尚未解除，跨重试运行保留，有效集合见第 3.3 节 |
 | `resume_state` | 文本，可空 | 让路前的状态（`queued` 或 `waiting_quota`），让路解除时回到它 |
 | `yield_ms_since_queue` | 整数 | 自当前 `queued_at` 起累计的让路时长；计算有效优先级时扣除（第 3.2 节），`queued_at` 重置时清零 |
 | `auto_retry_count` | 整数 | 自动重试计数，0 或 1（FR-144） |
@@ -168,7 +168,7 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 | 当前 | 触发 | 之后 | 附带效果 | 规格 |
 | --- | --- | --- | --- | --- |
 | （新提交） | 提交被受理 | `queued` | `queued_at = 现在`；生成并固定 `full_prompt` | FR-109 |
-| `queued` | 调度器选中它，且执行位与 agent、工作目录约束都满足 | `running` | 新建一条 `task_runs`；生成 `run_id`；有 `session_id` 则续接 | FR-113、FR-123 |
+| `queued` | 调度器选中它，且执行位与 agent、工作目录约束都满足 | `running` | 新建一条 `task_runs`；生成 `run_id`，保留 `quota_blocked`，有 `session_id` 则按恢复规则续接 | FR-113、FR-123 |
 | `running` | agent 进程退出码为 0，且输出流里 agent 报告了完成（第 4 节） | `done` | 执行的 `end_reason = success` | — |
 | `running` | 进程非 0 退出，按第 4 节判定为额度不足 | `waiting_quota` | `end_reason = quota`；`next_retry_at = 现在 + retryIntervalMs`；触发让路判断（3.3） | FR-119、FR-120 |
 | `running` | 超过 agent 的 `max_run_ms` | 按「其他失败」处理 | 终止进程；`end_reason = timeout` | 边界情况 |
@@ -222,12 +222,11 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
 输出：哪些任务应处于 yielding、各自 yielding_to 是谁
 ```
 
-**阻塞集合** B = { t | t.quota_blocked = 1 且 t.state ∈ {waiting_quota, queued} }。
+**阻塞集合** B = { t | t.quota_blocked = 1 且 t.state ∈ {waiting_quota, queued, running} 且其指定 agent 未被停用 }。
 
-`quota_blocked` 的含义是「这个任务因额度不足受阻，还没被重新启动过」。任务进入 `waiting_quota` 时置 1；
-它被调度器启动（转 `running`）时置 0；到达终态或被取消时置 0。
-集合里要包含 `queued` 的原因是：等待额度的任务到了重试时刻先转 `queued`，在被调度器选中并启动之前的这段时间里，
-让路不能提前解除——否则低优先级任务会抢在它前面拿到执行位。
+进入 `waiting_quota` 置 1，到期或立即重试、运行、重启恢复、失败自动重排均保留。执行终态清零，返工另起。手动暂停、停用与被更高优先级抢占期间不在 B，保留原标记，恢复时重算。006 的待批准、待回答、待核对（含预算和安全）清空本次额度阻塞及其升级标记，答复不恢复旧阻塞。重新因额度不足中断才开始新一轮让路。
+
+重算要在分配下一执行位前达到稳定状态。被高优先级释放的中优先级任务若恢复后仍带标记，先恢复它的阻塞作用，再挑选低优先级任务。启动时保留标记是 FR-142 的要求，旧实现在此清零的偏差由 [T504a](../006-openworker-execution/tasks.md) 修正。
 
 对每个非终态任务 x，令 H = { t ∈ B | 优先级(t) > 优先级(x) }（用任务自己的优先级比较，不用有效优先级；H 用严格大于，所以优先级相等的任务互不让路）：
 
@@ -239,20 +238,20 @@ Key 本身不变，所以正在执行的任务不受影响，也不需要处理�
    - x 当前是 `paused` → 不动（使用者已经暂停了它，不替使用者改变决定）。
 2. H 为空：x **不应**让路。x 当前是 `yielding` → 解除，回到 `resume_state`（按 3.1 的两行迁移回去）。
 
-注意处于 `yielding` 的任务本身不在 B 里（它的状态不是 `waiting_quota` 或 `queued`），但它的 `quota_blocked` 仍为 1：
-让路解除后它回到 `resume_state = waiting_quota` 时，就重新成为阻塞任务，可以继续阻塞比它低的任务。
+注意处于 `yielding` 的任务本身不在 B 里（其状态是 `yielding`），但它的 `quota_blocked` 仍为 1：
+让路解除后它回到 `waiting_quota` 或 `queued` 时，就重新成为阻塞任务，可以继续阻塞比它低的任务。
 
 **暂停（让路的第二步）**：只有在「阻塞任务 t 被调度器启动过、再次因额度不足被打断」这一事件上触发，而不是每次重算都触发。
 事件发生时，若 `t.yield_pause_done = 0`，则对所有 `running` 且优先级低于 t 的任务执行 `running → yielding`
 （终止进程、保留会话、`resume_state = queued`），然后 `t.yield_pause_done = 1`。没有可暂停的任务时同样置 1（表示这一步已经做过）。
-`t.yield_pause_done` 在 t 到达终态或被取消时清零，下次它再进入 `waiting_quota` 时重新来。
+`t.yield_pause_done` 随本次额度阻塞解除时清零，下次它再进入 `waiting_quota` 时重新来。
 
 **为什么不在第一次被打断时就暂停**：这是用户确认的取舍（「先让路，再暂停」）。第一次被打断时只停止低优先级任务的重试与调度，
 正在跑的不动；只有高优先级任务重试后仍被额度挡住，才说明正在跑的任务确实在挤占额度，这时才暂停它们。这样一次偶发的额度不足
 不会无谓地打断正在推进的低优先级任务。
 
 **解除**：阻塞任务到达终态或被取消后自动离开 B，下一次重算时 H 为空的 `yielding` 任务就回到 `resume_state`。
-多个阻塞任务并存时（US3b 场景 7），只要 H 仍非空就让路持续。
+多个阻塞任务并存时（US3b 场景 7），只要 H 仍非空就让路持续。暂停与停用期间排除阻塞任务，不能基于停用 agent 的待调度任务永久阻塞无关队列。
 
 **重启**：`quota_blocked`、`yielding_to`、`yield_pause_done` 都落盘。启动时先按第 5 节恢复中断的执行，
 再跑一次让路重算：`yielding` 的任务若 H 已为空则解除；其余保持。
@@ -436,3 +435,7 @@ v0.1 的 `crypto.Seal` / `Open` 直接复用，不引入新的加密手段。
 ## 任务验收扩展（2026-12-16）
 
 [004](../004-task-acceptance/plan.md) 扩展。仅调度器的返工命令可将尚未通过验收的 done 任务送回 queued 并开启新一轮，原 retry 不变。前置未通过的排队任务不参与挑选与公平性提权。全部前置通过时重置排队计时。
+
+## v0.4 受管执行增量
+
+仅对 OpenWorker 使用[执行契约第 3 节](../006-openworker-execution/contracts/execution.md)细分运行结束原因、等待人工和安全恢复。任务的八个状态与 `task_runs.end_reason` 枚举保持不变。[新增表](../006-openworker-execution/data-model.md)与任务共用 SQLite 事务。

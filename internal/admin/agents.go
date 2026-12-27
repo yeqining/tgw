@@ -19,6 +19,13 @@ import (
 // 与任务相关的写接口返回 503，停用 agent 只吊销 Key。
 // 接口层只通过它递交变更与读取任务，不直接改任务表——任务的状态只由调度器迁移。
 type Scheduler interface {
+	// 受管执行的待办与权限（006 契约第 12 节）。
+	ExecutionSnapshot(context.Context, int64) (*model.ExecutionSnapshot, error)
+	ManagedSpecFiles(context.Context, *model.ProjectSpec, *model.WorkerBinding, string) (map[string]string, error)
+	DecideExecution(context.Context, int64, string, model.ExecutionDecision) (*model.ExecutionSnapshot, error)
+	RestrictExecution(context.Context, int64, model.ExecutionRestrict) (*model.ExecutionSnapshot, error)
+	ExecutionEvents(context.Context, int64, int64, int) (*model.ExecutionEventsPage, error)
+	ClearExecutionSession(context.Context, int64, model.ExecutionSessionClear) (*model.ExecutionSnapshot, error)
 	// PauseAgentFor 终止该 agent 正在执行的全部任务并把它们置为已暂停（保留会话标识）。
 	PauseAgentFor(ctx context.Context, agentID int64) error
 	// PrepareSubmit 校验一个待受理的任务并组装完整提示词，不写库。
@@ -62,6 +69,8 @@ type agentView struct {
 	RunningCount     int          `json:"runningCount"`
 	CreatedAt        int64        `json:"createdAt"`
 	UpdatedAt        int64        `json:"updatedAt"`
+	// Managed 只对受管种类（openworker）出现，其余种类省略这个字段。
+	Managed *managedView `json:"managed,omitempty"`
 }
 
 type agentKeyRef struct {
@@ -76,6 +85,29 @@ type tierView struct {
 	GroupLabel string          `json:"groupLabel"`
 	ModelName  string          `json:"modelName"`
 	Usage      store.TierUsage `json:"usage"`
+}
+
+// managedView 是受管种类在 agent 视图里的 managed 字段（006 contracts/execution.md 第 5 节）。
+// 自检结果不落库：每次读取现算，包换了结果就跟着变。
+type managedView struct {
+	Version      string   `json:"version"`
+	Protocol     int      `json:"protocol"`
+	SelfTest     string   `json:"selfTest"`
+	Reason       string   `json:"reason"`
+	Capabilities []string `json:"capabilities"`
+}
+
+// managedDir 是受管引擎所在的目录：API.ManagedDir 优先，否则 tgw.exe 所在的目录。
+func (a *API) managedDir() string {
+	if a.ManagedDir != "" {
+		return a.ManagedDir
+	}
+	return agent.ManagedDir()
+}
+
+// discoverManaged 做一次发现与自检。
+func (a *API) discoverManaged(ctx context.Context) agent.Managed {
+	return agent.Discover(ctx, a.managedDir())
 }
 
 // groupInfo 是 group_invalid 错误里附带的可用 token group（contracts 2.3）。
@@ -109,6 +141,11 @@ func (a *API) agentView(ctx context.Context, snap *model.Snapshot, p *model.Agen
 		}
 	}
 	v.RunningCount, _ = a.Store.RunningCount(ctx, &p.ID)
+	if p.Kind == model.KindOpenWorker {
+		m := a.discoverManaged(ctx)
+		v.Managed = &managedView{Version: m.Version, Protocol: m.Protocol, SelfTest: string(m.SelfTest),
+			Reason: m.Reason, Capabilities: m.Capabilities}
+	}
 	return v
 }
 
@@ -165,7 +202,14 @@ func (a *API) scanAgents(w http.ResponseWriter, r *http.Request) {
 	for _, p := range list {
 		registered = append(registered, p.ID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"found": found, "registered": registered})
+	// 受管引擎与请求里的 paths 无关：只从发行清单的固定位置发现；包里没有它时是 null。
+	// 它不在 agent.Kinds() 的登记表里，所以上面的 Scan 不会按名字找到任何同名程序。
+	var managed any
+	if m := a.discoverManaged(r.Context()); m.Present {
+		managed = managedView{Version: m.Version, Protocol: m.Protocol, SelfTest: string(m.SelfTest),
+			Reason: m.Reason, Capabilities: m.Capabilities}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"found": found, "registered": registered, "managed": managed})
 }
 
 // pathList 返回 PATH 里的目录（按顺序）。
@@ -214,7 +258,12 @@ func (a *API) createAgent(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if req.Kind == nil || req.Name == nil || req.ExePath == nil {
+	if req.Kind == nil || req.Name == nil {
+		writeError(w, http.StatusBadRequest, "missing_fields", "登记 agent 需要 kind 与 name")
+		return
+	}
+	// 受管种类的可执行路径由 TGW 从包里取，不必给（带了也被忽略）；其余种类必须给。
+	if req.ExePath == nil && model.AgentKind(*req.Kind) != model.KindOpenWorker {
 		writeError(w, http.StatusBadRequest, "missing_fields", "登记 agent 需要 kind、name 与 exePath")
 		return
 	}
@@ -222,13 +271,27 @@ func (a *API) createAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unknown_kind", "未知的 agent 种类")
 		return
 	}
+	in := store.AgentInput{Kind: model.AgentKind(*req.Kind), Name: *req.Name,
+		ExePath: deref(req.ExePath), Version: deref(req.Version), CmdTemplate: deref(req.CmdTemplate),
+		MaxRunMS: req.MaxRunMS, MaxConcurrent: req.MaxConcurrent}
+	if in.Kind == model.KindOpenWorker {
+		// 受管种类：路径与版本由 TGW 从包里取，请求体里的值不采信（006 contracts/execution.md 第 5 节）。
+		if req.CmdTemplate != nil && *req.CmdTemplate != "" {
+			writeError(w, http.StatusUnprocessableEntity, "managed_field_not_allowed", "受管引擎不接受命令模板")
+			return
+		}
+		m := a.discoverManaged(r.Context())
+		if m.SelfTest != agent.SelfTestOK {
+			writeError(w, http.StatusUnprocessableEntity, "managed_self_test_failed", m.Reason)
+			return
+		}
+		in.ExePath, in.Version, in.CmdTemplate = m.ExePath, m.Version, ""
+	}
 	var created *model.AgentProfile
 	if !a.mutateAs(w, "agent", func(ctx context.Context) error {
-		p, err := a.Store.CreateAgent(ctx, store.AgentInput{Kind: model.AgentKind(*req.Kind), Name: *req.Name,
-			ExePath: *req.ExePath, Version: deref(req.Version), CmdTemplate: deref(req.CmdTemplate),
-			MaxRunMS: req.MaxRunMS, MaxConcurrent: req.MaxConcurrent})
+		p, err := a.Store.CreateAgent(ctx, in)
 		if err != nil {
-			return err
+			return a.translateAgentErr(err)
 		}
 		created = p
 		configEvent(ctx, a.Store, a.Clock.Now(), "created", "agent", p.ID, p.Name)
@@ -254,11 +317,15 @@ func (a *API) patchAgent(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
+		// 受管种类由 TGW 按固定的命令行启动，不接受命令模板（002 起 PATCH 本来就不提供改可执行路径）。
+		if cur.Kind == model.KindOpenWorker && req.CmdTemplate != nil && *req.CmdTemplate != "" {
+			return coded(http.StatusUnprocessableEntity, "managed_field_not_allowed", "受管引擎不接受命令模板：它由 TGW 按固定的命令行启动")
+		}
 		p, err := a.Store.UpdateAgent(ctx, id, store.AgentInput{Name: derefOr(req.Name, cur.Name),
 			CmdTemplate: derefOr(req.CmdTemplate, cur.CmdTemplate), MaxRunMS: derefOrPtr(req.MaxRunMS, cur.MaxRunMS),
 			MaxConcurrent: derefOrIntPtr(req.MaxConcurrent, cur.MaxConcurrent)})
 		if err != nil {
-			return err
+			return a.translateAgentErr(err)
 		}
 		updated = p
 		configEvent(ctx, a.Store, a.Clock.Now(), "updated", "agent", p.ID, p.Name)
@@ -297,8 +364,9 @@ func (a *API) enableAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req, ok := decode[struct {
-		AckUnattended bool   `json:"ackUnattended"`
-		MainGroupID   *int64 `json:"mainGroupId"`
+		AckUnattended  bool   `json:"ackUnattended"`
+		MainGroupID    *int64 `json:"mainGroupId"`
+		AckManagedRisk bool   `json:"ackManagedRisk"`
 	}](w, r)
 	if !ok {
 		return
@@ -306,6 +374,19 @@ func (a *API) enableAgent(w http.ResponseWriter, r *http.Request) {
 	if !req.AckUnattended {
 		writeError(w, http.StatusUnprocessableEntity, "unattended_ack_required", "启用 agent 前必须确认无人值守的风险（agent 将跳过它自身的权限确认运行）")
 		return
+	}
+	// 受管种类的两条（006 contracts/execution.md 第 5 节）：先看自检，再要风险确认。
+	// 自检不过时把原因给出来，使用者不必先确认一个用不了的引擎。
+	if p, err := a.Store.GetAgent(r.Context(), id); err == nil && p.Kind == model.KindOpenWorker {
+		if m := a.discoverManaged(r.Context()); m.SelfTest != agent.SelfTestOK {
+			writeError(w, http.StatusUnprocessableEntity, "managed_self_test_failed", m.Reason)
+			return
+		}
+		if !req.AckManagedRisk {
+			writeError(w, http.StatusUnprocessableEntity, "managed_risk_ack_required",
+				"启用受管引擎前必须确认它的风险：引擎能读取任务指定的目录、选中的内容会经网关送往模型、会在授权范围内写文件并消耗额度")
+			return
+		}
 	}
 	if req.MainGroupID == nil || !a.groupExists(*req.MainGroupID) {
 		fail(w, a.groupInvalid("主配置的 token group 缺省或不存在"))
@@ -409,6 +490,10 @@ func (a *API) translateAgentErr(err error) error {
 		return coded(http.StatusConflict, "agent_disabled", "只能对已启用的 agent 操作，请先启用它")
 	case errors.Is(err, store.ErrSubagentUnsupported):
 		return coded(http.StatusUnprocessableEntity, "subagent_unsupported", "这种 agent 不支持子 agent 配置")
+	case errors.Is(err, store.ErrManagedAlreadyRegistered):
+		return coded(http.StatusConflict, "managed_already_registered", "已经登记过一个受管引擎：一个 TGW 只带一份，请直接使用已有的那一个")
+	case errors.Is(err, store.ErrManagedFieldNotAllowed):
+		return coded(http.StatusUnprocessableEntity, "managed_field_not_allowed", "受管引擎不接受命令模板：它由 TGW 按固定的命令行启动")
 	}
 	return err
 }

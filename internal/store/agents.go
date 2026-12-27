@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 
 	"tgw/internal/crypto"
 	"tgw/internal/model"
@@ -26,6 +27,11 @@ var (
 	ErrAgentEnabled = errors.New("agent 已启用，请先停用")
 	// ErrAgentInUse 表示仍有非终态任务指定这个 agent（contracts 2.4 节）。
 	ErrAgentInUse = errors.New("仍有任务指定这个 agent")
+	// ErrManagedAlreadyRegistered 表示库里已经登记了一个受管引擎，不能重复登记——一个 TGW 只带一份
+	//（006 contracts/execution.md 第 5 节）。
+	ErrManagedAlreadyRegistered = errors.New("已登记过受管引擎")
+	// ErrManagedFieldNotAllowed 表示受管种类不接受命令模板这类字段（006 contracts/execution.md 第 5 节）。
+	ErrManagedFieldNotAllowed = errors.New("受管引擎不接受命令模板")
 )
 
 // AgentInput 是登记或修改 agent 时的输入。
@@ -77,12 +83,28 @@ func scanAgent(sc rowScanner, a *model.AgentProfile) error {
 func agentAAD(id int64) []byte { return []byte("agent-key:" + strconv.FormatInt(id, 10)) }
 
 // CreateAgent 登记一个 agent（不启用）。名称唯一。
+//
+// 受管种类（openworker）的两条不变量由存储层保证（006 contracts/execution.md 第 5 节）：
+// 一个库只能登记一份受管引擎；受管种类不带命令模板——它由 TGW 按固定的命令行启动，
+// 使用者给出的模板会让引擎以未经核对的方式运行。
 func (s *Store) CreateAgent(ctx context.Context, in AgentInput) (*model.AgentProfile, error) {
 	if !in.Kind.Valid() {
-		return nil, model.Invalid("agent 种类「%s」无效：只支持 claude-code 与 codex", in.Kind)
+		return nil, model.Invalid("agent 种类「%s」无效：只支持 claude-code、codex 与 openworker", in.Kind)
 	}
 	if err := model.ValidateName("agent 名称", in.Name); err != nil {
 		return nil, err
+	}
+	if in.Kind == model.KindOpenWorker {
+		if strings.TrimSpace(in.CmdTemplate) != "" {
+			return nil, ErrManagedFieldNotAllowed
+		}
+		n, err := s.managedAgentCount(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			return nil, ErrManagedAlreadyRegistered
+		}
 	}
 	var maxConc any
 	if in.MaxConcurrent != nil {
@@ -100,6 +122,13 @@ func (s *Store) CreateAgent(ctx context.Context, in AgentInput) (*model.AgentPro
 	return s.GetAgent(ctx, id)
 }
 
+// managedAgentCount 返回库里受管种类的 agent 个数。
+func (s *Store) managedAgentCount(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM agent_profiles WHERE kind = ?", model.KindOpenWorker).Scan(&n)
+	return n, err
+}
+
 func getAgentTx(ctx context.Context, q queryRower, id int64) (*model.AgentProfile, error) {
 	a := &model.AgentProfile{}
 	err := scanAgent(q.QueryRowContext(ctx, "SELECT "+agentColumns+" FROM agent_profiles WHERE id = ?", id), a)
@@ -109,6 +138,11 @@ func getAgentTx(ctx context.Context, q queryRower, id int64) (*model.AgentProfil
 // GetAgent 返回 agent 定义（含两档配置）。
 func (s *Store) GetAgent(ctx context.Context, id int64) (*model.AgentProfile, error) {
 	return getAgentTx(ctx, s.db, id)
+}
+
+// GetAgentTx 在调用方的事务里读 agent 定义。
+func (s *Store) GetAgentTx(ctx context.Context, tx *sql.Tx, id int64) (*model.AgentProfile, error) {
+	return getAgentTx(ctx, s.queryer(tx), id)
 }
 
 // ListAgents 返回全部已登记的 agent。
@@ -381,8 +415,13 @@ func (s *Store) DeleteAgent(ctx context.Context, id int64) error {
 
 // UpdateAgent 修改名称、启动参数、并发上限与最长运行时长（FR-106）。
 func (s *Store) UpdateAgent(ctx context.Context, id int64, in AgentInput) (*model.AgentProfile, error) {
-	if _, err := s.GetAgent(ctx, id); err != nil {
+	cur, err := s.GetAgent(ctx, id)
+	if err != nil {
 		return nil, err
+	}
+	// 受管种类由 TGW 按固定的命令行启动，不给命令模板留改动的余地。
+	if cur.Kind == model.KindOpenWorker && strings.TrimSpace(in.CmdTemplate) != "" {
+		return nil, ErrManagedFieldNotAllowed
 	}
 	if err := model.ValidateName("agent 名称", in.Name); err != nil {
 		return nil, err
@@ -397,9 +436,8 @@ func (s *Store) UpdateAgent(ctx context.Context, id int64, in AgentInput) (*mode
 	if in.MaxConcurrent != nil {
 		maxConc = *in.MaxConcurrent
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE agent_profiles SET name = ?, cmd_template = ?, max_run_ms = ?, max_concurrent = ?,
-		updated_at = ? WHERE id = ?`, in.Name, in.CmdTemplate, nullInt64(in.MaxRunMS), maxConc, s.Now(), id)
-	if err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE agent_profiles SET name = ?, cmd_template = ?, max_run_ms = ?, max_concurrent = ?,
+		updated_at = ? WHERE id = ?`, in.Name, in.CmdTemplate, nullInt64(in.MaxRunMS), maxConc, s.Now(), id); err != nil {
 		return nil, mapErr(err)
 	}
 	return s.GetAgent(ctx, id)

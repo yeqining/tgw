@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"tgw/internal/model"
 )
@@ -63,7 +64,13 @@ func insertAcceptance(ctx context.Context, tx *sql.Tx, id, now int64, in *TaskIn
 	}
 	a := model.Acceptance{Plan: *in.Acceptance, Source: in.AcceptanceSource, Round: 1, Status: "pending", Version: 1, At: now, Results: []model.CheckResult{}}
 	raw := acceptanceJSON(a)
-	if _, err := tx.ExecContext(ctx, "INSERT INTO task_acceptance(task_id,status,version,snapshot,checks) VALUES(?,?,?,?,?)", id, a.Status, 1, raw, acceptanceJSON(in.Checks)); err != nil {
+	// locks 是受管任务提交时锁定的检查事实（契约 11.5）；既有 agent 的任务没有，存空数组。
+	locks := in.CheckLocks
+	if locks == nil {
+		locks = []model.CheckLock{}
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO task_acceptance(task_id,status,version,snapshot,checks,locks) VALUES(?,?,?,?,?,?)",
+		id, a.Status, 1, raw, acceptanceJSON(in.Checks), acceptanceJSON(locks)); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, "INSERT INTO acceptance_history(task_id,version,snapshot) VALUES(?,?,?)", id, 1, raw)
@@ -97,6 +104,22 @@ func (s *Store) AcceptanceChecks(ctx context.Context, id int64) ([]model.CheckPr
 	err := json.Unmarshal([]byte(raw), &checks)
 	return checks, err
 }
+
+// AcceptanceLocks 读任务提交时锁定的检查事实（受管任务才有，契约 11.5）。没有验收记录时报不到行。
+func (s *Store) AcceptanceLocks(ctx context.Context, id int64) ([]model.CheckLock, error) {
+	var raw string
+	if err := s.db.QueryRowContext(ctx, "SELECT locks FROM task_acceptance WHERE task_id=?", id).Scan(&raw); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		// 015 之前受理的验收记录、既有 agent 的任务：没有锁定事实。
+		return nil, nil
+	}
+	var locks []model.CheckLock
+	err := json.Unmarshal([]byte(raw), &locks)
+	return locks, err
+}
+
 func (s *Store) AcceptanceHistory(ctx context.Context, id int64) ([]*model.Acceptance, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT snapshot FROM acceptance_history WHERE task_id=? ORDER BY version", id)
 	if err != nil {
@@ -166,7 +189,7 @@ func (s *Store) SaveAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, a *m
 }
 
 // 在执行成功的收尾事务内登记待检查状态，崩溃时不会把未完成的检查当成通过。
-func (s *Store) BeginAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, runID string) (*model.Acceptance, error) {
+func (s *Store) BeginAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, runID string, delivery model.Delivery) (*model.Acceptance, error) {
 	a, err := readAcceptance(tx.QueryRowContext(ctx, "SELECT snapshot FROM task_acceptance WHERE task_id=?", id))
 	if err != nil || a == nil {
 		return a, err
@@ -176,6 +199,7 @@ func (s *Store) BeginAcceptanceTx(ctx context.Context, tx *sql.Tx, id int64, run
 	}
 	a.Status = "checking"
 	a.RunID = runID
+	a.Delivery = delivery
 	a.Reason = "正在核对交付版本"
 	return a, s.SaveAcceptanceTx(ctx, tx, id, a, "", "")
 }

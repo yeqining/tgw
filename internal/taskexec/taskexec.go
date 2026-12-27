@@ -100,6 +100,12 @@ func RunCheck(ctx context.Context, spec Spec) (int, error) {
 }
 
 func start(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser) (Process, error) {
+	return startGated(cmd, stdoutPipe, stderrPipe, nil)
+}
+
+// startGated 与 start 相同，但等待协程要等 gate 关闭（若 gate 非 nil）之后才调 cmd.Wait()。
+// 受管进程的管道用它保证「读端读到 EOF 之后才关管道」，见 StartPipe。
+func startGated(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser, gate <-chan struct{}) (Process, error) {
 	configureCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		if stdoutPipe != nil {
@@ -108,15 +114,21 @@ func start(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser) (Process, error)
 		}
 		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
 	}
-	p := &proc{cmd: cmd, stdout: stdoutPipe, stderr: stderrPipe, done: make(chan struct{})}
+	p := &proc{cmd: cmd, stdout: stdoutPipe, stderr: stderrPipe, done: make(chan struct{}), waitGate: gate}
 	if err := p.afterStart(); err != nil {
 		p.Terminate()
 		// 等待协程尚未启动，直接回收进程，避免等待永远不会关闭的 done。
-		p.wait()
+		p.waitWithGateBypass()
 		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
 	}
 	go p.wait()
 	return p, nil
+}
+
+// waitWithGateBypass 在启动失败时回收进程：此时读端协程还没起，等 gate 会永远等下去。
+func (p *proc) waitWithGateBypass() {
+	p.waitGate = nil
+	p.wait()
 }
 
 // appendEnv 把 extra 追加到 base 之后，同名时后者生效（Go 的 exec 只取每个名字最后一次出现的值）。
@@ -138,6 +150,9 @@ type proc struct {
 	waitErr    error
 	// job 是 Windows 的 Job Object 句柄（proc_windows.go）；其他平台为 0。
 	job uintptr
+	// waitGate 非 nil 时，wait() 先等它关闭再调 cmd.Wait()：标准输出与标准错误的读端都读到 EOF 之后
+	// 才能让 Wait 关掉父端管道，否则子进程退出前写的最后几行可能丢（见 StartPipe）。
+	waitGate <-chan struct{}
 }
 
 func (p *proc) Stdout() io.Reader     { return p.stdout }
@@ -171,6 +186,9 @@ func (p *proc) Wait() (int, error) {
 
 // wait 在后台等进程结束并关闭管道、释放平台资源。
 func (p *proc) wait() {
+	if p.waitGate != nil {
+		<-p.waitGate
+	}
 	err := p.cmd.Wait()
 	code := p.cmd.ProcessState.ExitCode()
 	if err != nil {

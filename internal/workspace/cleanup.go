@@ -101,6 +101,8 @@ type CleanOptions struct {
 	All bool
 	// SkipDirs 是绝对路径的目录清单：这些目录及其中的全部内容都不动。
 	SkipDirs []string
+	// SkipFiles 是受保护文件的绝对路径清单（T511：仍被受管任务使用的附件）：单个文件跳过、不删除。
+	SkipFiles []string
 }
 
 // CleanResult 是一次清理的结果。
@@ -108,6 +110,8 @@ type CleanResult struct {
 	FreedBytes    int64
 	DeletedFiles  int64
 	SkippedActive int64
+	// SkippedProtected 是因仍被受管任务使用而跳过的附件文件数（不重复计数，T511）。
+	SkippedProtected int64
 }
 
 // CleanTmp 按范围清理 .tmp 下的文件，保留目录骨架（项目的 attachments/、runs/ 等空目录留着，
@@ -122,9 +126,18 @@ func CleanTmp(l *Layout, opt CleanOptions) (*CleanResult, error) {
 			skip[strings.ToLower(filepath.ToSlash(abs))] = true
 		}
 	}
+	skipFile := make(map[string]bool, len(opt.SkipFiles))
+	for _, f := range opt.SkipFiles {
+		if f == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(f); err == nil {
+			skipFile[strings.ToLower(filepath.ToSlash(abs))] = true
+		}
+	}
 	tmpDir := l.CurrentTmpDir()
 	if opt.All {
-		return cleanDir(tmpDir, skip)
+		return cleanDir(tmpDir, skip, skipFile)
 	}
 	var total CleanResult
 	for _, uuid := range opt.ProjectUUIDs {
@@ -135,19 +148,20 @@ func CleanTmp(l *Layout, opt CleanOptions) (*CleanResult, error) {
 		if _, err := os.Stat(p); os.IsNotExist(err) {
 			continue
 		}
-		r, err := cleanDir(p, skip)
+		r, err := cleanDir(p, skip, skipFile)
 		if err != nil {
 			return nil, err
 		}
 		total.FreedBytes += r.FreedBytes
 		total.DeletedFiles += r.DeletedFiles
 		total.SkippedActive += r.SkippedActive
+		total.SkippedProtected += r.SkippedProtected
 	}
 	return &total, nil
 }
 
 // cleanDir 删除 dir 下的全部文件，保留目录本身。命中 skip 的目录整棵跳过并计一次「跳过」。
-func cleanDir(dir string, skip map[string]bool) (*CleanResult, error) {
+func cleanDir(dir string, skip, skipFile map[string]bool) (*CleanResult, error) {
 	res := &CleanResult{}
 	key := strings.ToLower(filepath.ToSlash(dir))
 	if skip[key] {
@@ -164,13 +178,18 @@ func cleanDir(dir string, skip map[string]bool) (*CleanResult, error) {
 	for _, e := range entries {
 		p := filepath.Join(dir, e.Name())
 		if e.IsDir() {
-			r, err := cleanDir(p, skip)
+			r, err := cleanDir(p, skip, skipFile)
 			if err != nil {
 				return nil, err
 			}
 			res.FreedBytes += r.FreedBytes
 			res.DeletedFiles += r.DeletedFiles
 			res.SkippedActive += r.SkippedActive
+			res.SkippedProtected += r.SkippedProtected
+			continue
+		}
+		if skipFile[strings.ToLower(filepath.ToSlash(p))] {
+			res.SkippedProtected++
 			continue
 		}
 		info, err := e.Info()

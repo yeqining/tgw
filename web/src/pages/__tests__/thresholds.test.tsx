@@ -185,6 +185,8 @@ describe('阈值页', () => {
     vi.spyOn(api, 'patchThreshold').mockResolvedValue(threshold());
 
     renderWith('/thresholds', <Thresholds />);
+    expect(await screen.findByText('500.00M')).toBeInTheDocument();
+    expect(screen.getByText('40 / 500.00M Token')).toBeInTheDocument();
     fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
 
     const dialog = await screen.findByRole('dialog');

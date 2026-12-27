@@ -62,13 +62,25 @@ func (s *Store) AddAttachment(ctx context.Context, in AttachmentInput) (*model.T
 		ProjectID: in.ProjectID, DraftID: in.DraftID, TaskID: in.TaskID,
 		FileName: name, RelPath: in.RelPath, MimeType: in.MimeType, SizeBytes: in.SizeBytes, CreatedAt: s.Now(),
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO task_attachments (project_id, draft_id, task_id, file_name, rel_path, mime_type, size_bytes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		nullInt64(a.ProjectID), nullInt64(a.DraftID), nullInt64(a.TaskID), a.FileName, a.RelPath, a.MimeType, a.SizeBytes, a.CreatedAt)
+	// 附件编号不复用（T511 数据模型第 5 节）：已进入 worker_context_attachments 的历史编号不能重新指向
+	// 另一份资料，所以新编号取两处最大编号加一，显式写入而不是依赖 rowid 复用。
+	err := s.InTx(ctx, func(tx *sql.Tx) error {
+		var maxID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM (
+			SELECT MAX(id) AS id FROM task_attachments
+			UNION ALL SELECT MAX(attachment_id) AS id FROM worker_context_attachments
+		)`).Scan(&maxID); err != nil {
+			return err
+		}
+		a.ID = maxID + 1
+		_, err := tx.ExecContext(ctx, `INSERT INTO task_attachments (id, project_id, draft_id, task_id, file_name, rel_path, mime_type, size_bytes, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.ID, nullInt64(a.ProjectID), nullInt64(a.DraftID), nullInt64(a.TaskID), a.FileName, a.RelPath, a.MimeType, a.SizeBytes, a.CreatedAt)
+		return mapErr(err)
+	})
 	if err != nil {
-		return nil, mapErr(err)
+		return nil, err
 	}
-	a.ID, _ = res.LastInsertId()
 	return a, nil
 }
 

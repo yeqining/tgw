@@ -4,7 +4,7 @@ import { api } from '../../api';
 import type { TaskAcceptance } from '../../api/types';
 import { taskDetail, task, agent } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
-import { AcceptancePanel } from '../AcceptancePanel';
+import { AcceptanceBadge, AcceptancePanel } from '../AcceptancePanel';
 import { AcceptanceSettings } from '../AcceptanceSettings';
 import { TaskSubmitDrawer } from '../TaskSubmitDrawer';
 
@@ -28,6 +28,23 @@ function show(overrides: Partial<TaskAcceptance> = {}) {
 
 describe('任务验收与交付', () => {
   beforeEach(() => vi.restoreAllMocks());
+  it('兼容提交执行成功后列表和详情仍标为未验收，内部规范任务不显示该标签', () => {
+    const legacy = taskDetail({ state: 'done', taskKind: 'normal', acceptance: undefined });
+    const spec = taskDetail({ state: 'done', taskKind: 'spec_gen', acceptance: undefined });
+    renderWith(
+      '/tasks',
+      <>
+        <AcceptanceBadge task={legacy} />
+        <AcceptancePanel detail={legacy} onChanged={vi.fn()} />
+        <AcceptanceBadge task={spec} />
+        <AcceptancePanel detail={spec} onChanged={vi.fn()} />
+      </>,
+    );
+    expect(screen.getByText('未验收')).toBeInTheDocument();
+    expect(screen.getByText('执行成功 · 未验收')).toBeInTheDocument();
+    expect(screen.queryByText('验收通过')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '确认通过' })).not.toBeInTheDocument();
+  });
   it('未指定验收方式时不提交新任务', async () => {
     vi.spyOn(api, 'listTaskCwds').mockResolvedValue({ items: [] });
     const submit = vi.spyOn(api, 'submitTask');

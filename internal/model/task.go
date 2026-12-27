@@ -9,13 +9,19 @@ type AgentKind string
 const (
 	KindClaudeCode AgentKind = "claude-code"
 	KindCodex      AgentKind = "codex"
+	// KindOpenWorker 是 v0.4 随包交付的受管执行引擎（specs/006-openworker-execution）。
+	// 它不是本机扫描出来的命令行工具，而是由 TGW 启动并管制的专用进程。
+	KindOpenWorker AgentKind = "openworker"
 )
 
-// Valid 报告 k 是否是 v0.2 登记过的 agent 种类。
-func (k AgentKind) Valid() bool { return k == KindClaudeCode || k == KindCodex }
+// Valid 报告 k 是否是已登记的 agent 种类。
+func (k AgentKind) Valid() bool {
+	return k == KindClaudeCode || k == KindCodex || k == KindOpenWorker
+}
 
 // SupportsSubagent 报告这种 agent 是否支持子 agent 配置。只有 Claude Code 有指定子 agent 模型的
 // 配置项（research 第 7.1 节已实测）；Codex 的多 agent 能力不在 v0.2 能控制的范围（research 第 8.3 节）。
+// OpenWorker 只走主组（006 FR-502：受管引擎固定单主组），没有子 agent 档。
 func (k AgentKind) SupportsSubagent() bool { return k == KindClaudeCode }
 
 // AgentTierName 是 agent 两档配置之一：主配置（父 agent 用）与子 agent 配置（data-model.md 2.2b）。
@@ -253,6 +259,10 @@ type TaskRun struct {
 	InputTokens  *int64       `json:"inputTokens"`
 	OutputTokens *int64       `json:"outputTokens"`
 	OutputTail   string       `json:"-"`
+	// 受管运行（OpenWorker）补执行轮次、代次与尝试（T510 契约第 3 节）；旧 agent 的运行省略这三项。
+	ExecutionRound int `json:"executionRound,omitempty"`
+	Generation     int `json:"generation,omitempty"`
+	Attempt        int `json:"attempt,omitempty"`
 }
 
 // TaskEvent 是一条任务状态变更记录（data-model.md 2.5 节）。

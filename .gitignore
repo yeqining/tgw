@@ -4,6 +4,9 @@
 !.env.example
 *.pem
 *.key
+# 例外：OpenWorker 上游原文里的一个测试夹具（store-postgres 的测试用 CA 证书）。
+# 它被上游源码用 include_str! 引用，缺了编译不过；导入必须逐字节完整（third_party/openworker/manifest.json）。
+!third_party/openworker/upstream/harness/store-postgres/tests/fixtures/public-ca.pem
 
 # 运行时数据（上游凭据、对外 Key、用量记录、项目记忆与知识库），任何情况下都不进仓库
 # v0.1/v0.2 的兼容布局是 data/；v0.3 起默认布局是 tgw.exe 同级的 .tgw（数据）与 .tmp（临时文件）
@@ -13,6 +16,9 @@ data/
 
 # AI 协作工具的本机工作区（会话日志与记忆），属于个人内容，不进仓库
 .workbuddy/
+
+# 本机环境（工具装在哪里、磁盘余量、已知偶发失败）。模板在 .local.example/，复制成 .local/ 后按本机填写
+.local/
 
 # 改写历史前留下的 .git 备份，确认无误后可手动删除
 .git-backup-*/
@@ -33,10 +39,14 @@ build/
 coverage/
 *.log
 
+# Windows 单文件桌面版。TEMP 在仓库内时也忽略 NSIS 临时解压目录。
+ns*.tmp/
+
 # 编译出的可执行文件
 /tgw
 tgw.exe
 *.exe
+/TGW Desktop.exe
 # 目标文件正在运行时 go build 无法覆盖，会把旧文件改名为 *.exe~ 再写新文件
 *.exe~
 

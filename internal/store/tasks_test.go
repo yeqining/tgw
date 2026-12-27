@@ -163,6 +163,76 @@ func TestCreateTaskDefaults(t *testing.T) {
 	}
 }
 
+// TestQuotaBlockedKeptWhileRetrying 覆盖 FR-142 对标记的要求（T504a 修正的偏差）：
+// 阻塞任务被调度器启动时**保留** quota_blocked，到期排队、重试运行、安全失败自动重排、重启恢复期间
+// 都保留；只有到达执行终态才清零。旧实现在 queued → running 时把它清零，使阻塞任务一启动
+// 就让低优先级任务被解除让路。
+func TestQuotaBlockedKeptWhileRetrying(t *testing.T) {
+	s, clock, _ := newTestStore(t)
+	ctx := context.Background()
+	b := newTask(t, s, TaskHigh, "B")
+	startRun(t, s, b.ID)
+	clock.Advance(time.Millisecond)
+	transition(t, s, b.ID, TaskWaitingQuota, "额度不足")
+
+	// 到期排队：保留
+	clock.Advance(time.Millisecond)
+	if task := transition(t, s, b.ID, TaskQueued, "重试时刻已到"); !task.QuotaBlocked {
+		t.Fatalf("到期排队应保留 quota_blocked：%+v", task)
+	}
+	// 重试运行：保留（旧实现在此清零）
+	run := startRun(t, s, b.ID)
+	if task := getTask(t, s, b.ID); task.State != TaskRunning || !task.QuotaBlocked {
+		t.Fatalf("重试运行期间应保留 quota_blocked：%+v", task)
+	}
+	// 重试运行中再次因额度不足被打断：仍是阻塞任务
+	clock.Advance(time.Millisecond)
+	if task := transition(t, s, b.ID, TaskWaitingQuota, "额度不足"); !task.QuotaBlocked {
+		t.Fatalf("再次受阻应保留 quota_blocked：%+v", task)
+	}
+	if err := s.FinishRunTx(ctx, nil, run.RunID, &RunFinish{EndReason: model.RunQuota}); err != nil {
+		t.Fatal(err)
+	}
+	// 立即重试 → 运行 → 安全失败自动重排：保留（下一次仍是阻塞任务的重试）
+	clock.Advance(time.Millisecond)
+	transition(t, s, b.ID, TaskQueued, "使用者立即重试")
+	run = startRun(t, s, b.ID)
+	clock.Advance(time.Millisecond)
+	if task := transition(t, s, b.ID, TaskQueued, "其他失败，自动重试"); !task.QuotaBlocked || task.AutoRetryCount != 1 {
+		t.Fatalf("安全失败自动重排应保留 quota_blocked：%+v", task)
+	}
+	if err := s.FinishRunTx(ctx, nil, run.RunID, &RunFinish{EndReason: model.RunAgentFailed}); err != nil {
+		t.Fatal(err)
+	}
+	// 进程重启回排队：保留，且不消耗自动重试机会
+	run = startRun(t, s, b.ID)
+	clock.Advance(time.Millisecond)
+	task, err := s.TransitionTx(ctx, nil, b.ID, TaskQueued, "进程重启", model.SourceRestart)
+	if err != nil {
+		t.Fatalf("重启回排队失败：%v", err)
+	}
+	if !task.QuotaBlocked || task.AutoRetryCount != 1 {
+		t.Fatalf("重启回排队应保留 quota_blocked、不消耗自动重试机会：%+v", task)
+	}
+	if err := s.FinishRunTx(ctx, nil, run.RunID, &RunFinish{EndReason: model.RunRestart}); err != nil {
+		t.Fatal(err)
+	}
+	// 手动暂停：保留标记（它记的是「在阻塞集合里」），由让路判断按状态把它排除出有效集合
+	if task := transition(t, s, b.ID, TaskPaused, "使用者暂停"); !task.QuotaBlocked {
+		t.Fatalf("手动暂停应保留 quota_blocked：%+v", task)
+	}
+	transition(t, s, b.ID, TaskQueued, "使用者继续")
+	// 到达执行终态：清零
+	startRun(t, s, b.ID)
+	clock.Advance(time.Millisecond)
+	if task := transition(t, s, b.ID, TaskDone, "agent 报告完成"); task.QuotaBlocked {
+		t.Fatalf("到达终态应清零 quota_blocked：%+v", task)
+	}
+	if task := getTask(t, s, b.ID); task.YieldPauseDone {
+		t.Fatalf("到达终态应清零升级标记 yield_pause_done：%+v", task)
+	}
+}
+
 // TestTaskTransitionsTable 覆盖 data-model.md 3.1 节迁移表的每一行：附带效果与事件记录。
 // 时长用假时钟推进，断言精确到毫秒。
 func TestTaskTransitionsTable(t *testing.T) {
@@ -260,6 +330,15 @@ func TestTransitionQuotaAndRetry(t *testing.T) {
 	if !task.QuotaBlocked || task.NextRetryAt == nil {
 		t.Errorf("被调度器启动过又被打断，quota_blocked 应重新置 1：%+v", task)
 	}
+	// 升级标记（yield_pause_done）记阻塞任务已执行过「暂停低优先级」：本次额度阻塞期间保留，
+	// 到达终态时随 quota_blocked 一起清零（3.3 节「随本次额度阻塞解除时清零」）。
+	if err := s.SetYieldPauseDoneTx(ctx, nil, b.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	task = getTask(t, s, b.ID)
+	if !task.YieldPauseDone {
+		t.Fatalf("前置：应已记下升级标记：%+v", task)
+	}
 	clock.Advance(100 * time.Millisecond)
 	transition(t, s, b.ID, TaskFailed, "额度不足，已等待 12 小时")
 	b = getTask(t, s, b.ID)
@@ -268,6 +347,9 @@ func TestTransitionQuotaAndRetry(t *testing.T) {
 	}
 	if b.WaitQuotaMS != 1334 || b.QuotaBlocked || b.NextRetryAt != nil {
 		t.Errorf("到达终态时 quota_blocked 清零、next_retry_at 清空，wait 累计 1334：%+v", b)
+	}
+	if b.YieldPauseDone {
+		t.Errorf("到达终态时升级标记应随本次额度阻塞一起清零，下次进入等待额度时重新来：%+v", b)
 	}
 	if b.YieldMSinceQueue != 0 || b.QueuedAt == 0 {
 		t.Errorf("queued_at 保持：%+v", b)

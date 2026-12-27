@@ -10,6 +10,8 @@ import (
 	"sort"
 	"sync"
 	"unsafe"
+
+	"github.com/blevesearch/mmap-go"
 )
 
 // 本文件封装向量文件 vectors.bin 的读写、只读内存映射与余弦相似度检索（FR-240、data-model.md 2.5.1 节）。
@@ -28,8 +30,8 @@ type VectorFile struct {
 	path      string
 	dim       int
 	slotCount int
-	mapped    *platformMapping
-	floats    []float32 // 指向 mapped.data（小端主机）或按小端解码的只读视图
+	mapped    mmap.MMap
+	floats    []float32 // 指向 mapped（小端主机）或按小端解码的只读视图
 }
 
 // OpenVectorFile 创建一个向量文件管理器；不会主动创建或映射文件，直到首次读写。
@@ -65,10 +67,8 @@ func (v *VectorFile) unmapLocked() error {
 		v.floats = nil
 		return nil
 	}
-	err := v.mapped.close()
-	v.mapped = nil
 	v.floats = nil
-	return err
+	return v.mapped.Unmap()
 }
 
 // FileInfo 返回向量文件的当前字节数与健康状态（与 dim * slotCount * 4 校验）。
@@ -269,18 +269,38 @@ func (v *VectorFile) Compact(dim int, validSlots []int) (oldToNew map[int]int, e
 	return oldToNew, nil
 }
 
+// 映射前在同一个文件句柄上核对长度。映射的释放由 unmapLocked 负责。
+func mapFileReadOnly(path string, expectedSize int64) (mmap.MMap, error) {
+	if expectedSize <= 0 || int64(int(expectedSize)) != expectedSize {
+		return nil, fmt.Errorf("向量文件映射长度无效：%d", expectedSize)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() != expectedSize {
+		return nil, fmt.Errorf("向量文件长度不符：实际 %d 字节，期望 %d 字节", info.Size(), expectedSize)
+	}
+	return mmap.MapRegion(f, int(expectedSize), mmap.RDONLY, 0, 0)
+}
+
 // lockMapped 确保向量文件按 (dim, slotCount) 映射进只读内存，并在持有锁（快路径为读锁，冷启动映射时为写锁）的状态下返回解锁函数。
 // 这样映射建立与使用之间没有空档，并发写操作不会在空档里解除刚建好的映射。
 func (v *VectorFile) lockMapped(dim, slotCount int) (unlock func(), err error) {
 	expected := int64(slotCount) * int64(dim) * 4
 	v.mu.RLock()
-	if v.mapped != nil && v.dim == dim && v.slotCount == slotCount && int64(len(v.mapped.data)) == expected {
+	if v.mapped != nil && v.dim == dim && v.slotCount == slotCount && int64(len(v.mapped)) == expected {
 		return v.mu.RUnlock, nil
 	}
 	v.mu.RUnlock()
 
 	v.mu.Lock()
-	if v.mapped != nil && v.dim == dim && v.slotCount == slotCount && int64(len(v.mapped.data)) == expected {
+	if v.mapped != nil && v.dim == dim && v.slotCount == slotCount && int64(len(v.mapped)) == expected {
 		return v.mu.Unlock, nil
 	}
 	if err := v.unmapLocked(); err != nil {
@@ -295,7 +315,7 @@ func (v *VectorFile) lockMapped(dim, slotCount int) (unlock func(), err error) {
 	v.mapped = m
 	v.dim = dim
 	v.slotCount = slotCount
-	v.floats = bytesAsFloat32LE(m.data)
+	v.floats = bytesAsFloat32LE(m)
 	return v.mu.Unlock, nil
 }
 

@@ -32,6 +32,9 @@ type taskView struct {
 	CurrentRun *taskRunRef `json:"currentRun"`
 	// ProjectName 是所属项目的名称（v0.3，FR-207）；无项目或项目已删时为空串。
 	ProjectName string `json:"projectName"`
+	// NeedsAction 与 WaitReason 是「待我处理」的标记与细因（T510 契约第 3 节）；旧任务可为 false / 省略。
+	NeedsAction bool   `json:"needsAction"`
+	WaitReason  string `json:"waitReason,omitempty"`
 }
 
 type taskAgentRef struct {
@@ -49,6 +52,8 @@ type taskRunRef struct {
 // taskDetailView 是任务详情（contracts 1.4 节）：任务对象另加执行列表、事件历史与输出末尾。
 type taskDetailView struct {
 	AcceptanceHistory []*model.Acceptance `json:"acceptanceHistory,omitempty"`
+	// Execution 是受管任务的执行信息（006 契约 10.12）；非受管任务与 T506 之前没有绑定时为 null。
+	Execution *model.ExecutionSnapshot `json:"execution"`
 	*taskView
 	UserPrompt string            `json:"userPrompt"`
 	FullPrompt string            `json:"fullPrompt"`
@@ -58,6 +63,15 @@ type taskDetailView struct {
 }
 
 func (a *API) taskView(ctx context.Context, t *model.Task) *taskView {
+	v := a.taskViewBase(ctx, t)
+	if reason, err := a.Store.WorkerActionState(ctx, t.ID); err == nil && reason != "" {
+		v.WaitReason, v.NeedsAction = reason, true
+	}
+	return v
+}
+
+// taskViewBase 只拼任务行与关联信息；待我处理标记由调用方补（列表批量查，详情单条查）。
+func (a *API) taskViewBase(ctx context.Context, t *model.Task) *taskView {
 	settings := a.Snap.Load().Settings
 	v := &taskView{
 		Task:              t,
@@ -119,6 +133,17 @@ func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	f.AgentIDs = queryInt64s(q, "agentId")
+	if isTrue(q.Get("needsAction")) {
+		f.NeedsAction = true
+	}
+	for _, v := range queryParams(q, "waitReason") {
+		if store.ValidWaitReason(v) {
+			f.WaitReasons = append(f.WaitReasons, v)
+		}
+	}
+	if len(f.WaitReasons) > 0 {
+		f.NeedsAction = true
+	}
 	if v := strings.TrimSpace(q.Get("projectId")); v != "" {
 		if pid, err := strconv.ParseInt(v, 10, 64); err == nil && pid > 0 {
 			f.ProjectID = &pid
@@ -140,8 +165,17 @@ func (a *API) listTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]*taskView, 0, len(tasks))
+	ids := make([]int64, 0, len(tasks))
 	for _, t := range tasks {
-		items = append(items, a.taskView(r.Context(), t))
+		items = append(items, a.taskViewBase(r.Context(), t))
+		ids = append(ids, t.ID)
+	}
+	if states, err := a.Store.WorkerActionStates(r.Context(), ids); err == nil {
+		for _, v := range items {
+			if reason := states[v.ID]; reason != "" {
+				v.WaitReason, v.NeedsAction = reason, true
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": f.Page, "pageSize": f.PageSize})
 }
@@ -183,6 +217,12 @@ func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 	if runs == nil {
 		runs = []*model.TaskRun{}
 	}
+	// 受管运行补执行轮次、代次与尝试（T510 契约第 3 节）；旧 agent 的运行没有 worker_runs 行，保持省略。
+	for _, run := range runs {
+		if wr, err := a.Store.GetWorkerRunTx(r.Context(), nil, run.RunID); err == nil && wr != nil {
+			run.ExecutionRound, run.Generation, run.Attempt = wr.ExecutionRound, wr.Generation, wr.Attempt
+		}
+	}
 	if events == nil {
 		events = []model.TaskEvent{}
 	}
@@ -191,7 +231,16 @@ func (a *API) getTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	var snap *model.ExecutionSnapshot
+	if a.Scheduler != nil {
+		snap, err = a.Scheduler.ExecutionSnapshot(r.Context(), id)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, &taskDetailView{AcceptanceHistory: history,
+		Execution:  snap,
 		taskView:   a.taskView(r.Context(), t),
 		UserPrompt: model.MaskKeyInText(t.UserPrompt),
 		FullPrompt: model.MaskKeyInText(t.FullPrompt),

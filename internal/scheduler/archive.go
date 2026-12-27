@@ -26,7 +26,10 @@ func (s *Scheduler) afterRun(t *model.Task, run *model.TaskRun, next model.TaskS
 		s.archiveMemory(t, next, reason, ex)
 	}
 	if t.TaskKind == model.TaskKindSpecGen || t.TaskKind == model.TaskKindSpecRevise {
-		s.callbackSpec(t, run, next, reason, ex.sessionID)
+		// 受管任务的成功回调已在收尾事务内登记，不能再按修改时间猜目录。
+		if ex.managed == nil || next != model.TaskDone {
+			s.callbackSpec(t, run, next, reason, ex.sessionID)
+		}
 	}
 }
 

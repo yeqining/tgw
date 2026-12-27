@@ -40,7 +40,7 @@
 - [x] **FR-211 在线预览与路径边界** — 测试 `store.TestSpecLifecycle`、`admin.TestReadBoundedFileUTF8Safe`（多字节 UTF-8 截断不乱码）；集成 `TestV3SC202SpecKitThreeStepLoop`（预览，越界路径 422）；看板 `projects.test.tsx`「Spec Kit 审阅与修订：未确认前禁用生成队列，提交修订意见调用 reviseProjectSpec」
 - [x] **FR-212 修订并续接原会话** — 测试 `store.TestSpecLifecycle`；集成 `TestV3SC202SpecKitThreeStepLoop`（修订续接同一 `session_id`，完成后回到 `reviewing`）；看板 `projects.test.tsx`「Spec Kit 审阅与修订：未确认前禁用生成队列，提交修订意见调用 reviseProjectSpec」
 - [x] **FR-213 确认规范、未确认不能生成队列** — 测试 `store.TestSpecLifecycle`；集成 `TestV3SC202SpecKitThreeStepLoop`（未确认请求生成队列返回 409）；看板 `projects.test.tsx`「Spec Kit 确认、生成队列、草稿调序与开始调度闭环」；端到端 `web/e2e/projects.spec.ts`（单独运行：确认前「生成待调度队列」禁用）
-- [x] **FR-214 按 Phase 拆解草稿** — 测试 `workspace.TestParseTasksMarkdown`、`TestDraftsFromSpecDir`（无分段时退化为单条草稿）；集成 `TestV3SC202SpecKitThreeStepLoop`（按 Phase 生成 3 条草稿）
+- [x] **FR-214 按 Phase 拆解草稿** — 测试 `workspace.TestParseTasksMarkdown`、`TestDraftsFromSpecDir`、`TestParseMarkdownSkipsExamples`（无分段仍逐条保留，排除代码、引用与注释，无可拆条目时才兜底）；集成 `TestV3SC202SpecKitThreeStepLoop`（按 Phase 生成 3 条草稿）
 - [x] **FR-215 草稿的增删改排** — 测试 `store.TestDraftQueueAndDispatch`、`store.TestAdminStoreHelpers`（`CreateDraft`）；集成 `TestV3SC202SpecKitThreeStepLoop`（改排、增删）、`TestV3DraftSpecOwnershipAndMissingAttachment`（`specSessionId` 归属校验与过滤已清理附件）；看板 `projects.test.tsx`「Spec Kit 确认、生成队列、草稿调序与开始调度闭环」（按钮调序）、「待调度草稿支持拖拽排序并调用 reorderProjectDrafts（FR-215）」（原生拖拽调序）；端到端 `web/e2e/projects.spec.ts`（单独运行：按钮上移与 `dragTo` 拖拽回首位）
 - [x] **FR-216 开始调度：先校验再批量转正** — 测试 `store.TestDraftQueueAndDispatch`、`store.TestAdminStoreHelpers`（`DispatchDraftPrepared`、已调度草稿再调度报 `ErrDraftDispatched`）；集成 `TestV3SC202SpecKitThreeStepLoop`（一键调度 → 全部完成）；看板 `projects.test.tsx`「Spec Kit 确认、生成队列、草稿调序与开始调度闭环」
 
@@ -126,7 +126,7 @@
 Phase 9（知识库语义检索）的边界：
 
 - **真实的嵌入与重排模型**：全部用例用的是假服务。假嵌入按「同义主题词表」把不同措辞映射到相近的向量方向，假重排按「是否含指定子串」打分。它们能证明流程、排序与回退的逻辑正确，**证明不了真实模型的检索质量**——真实嵌入模型对中文改述的召回效果、真实重排模型能提升多少，没有测过（会消耗额度，按约定动之前先问使用者）。SC-213 的延迟数字也只反映本机 mmap 余弦计算，真实场景还要加上一次嵌入请求的网络耗时。
-- **语义检索只在 Windows 上运行过**：`internal/ragvec/mmap_unix.go`（darwin / linux / freebsd 等）与 `mmap_windows.go` 各有构建约束，`GOOS=linux`、`GOOS=darwin` 的 `go vet` 通过，但 Unix 分支从未实际运行。大端主机上的解码分支只在单元测试里靠切换变量验证（`ragvec.TestBytesAsFloat32LEBigEndianFallback`）。
+- **语义检索只在 Windows 上运行过**：2026-12-24 起采用 `github.com/blevesearch/mmap-go` 的只读映射，Linux 与 macOS amd64 仅通过交叉 `go vet`。大端主机上的解码分支只在单元测试里靠切换变量验证（`ragvec.TestBytesAsFloat32LEBigEndianFallback`）。
 - **没有重跑端到端演练**：Phase 9 只跑了 `scripts/check.ps1`（不带 `-WithDrill`）与看板 e2e。v0.1 网关与 v0.2 调度的演练（`tests/drill`）最近一次通过是 FR-039 / FR-040 收尾时；Phase 9 的提交没有改动这些演练覆盖的转发、选路、调度与适配器代码。
 - **几个没有专门用例的接口细节**（条目里已逐条标注）：不合法的 `docId` 返回 422；502 响应体里的错误码 `embedding_failed`；查询词为空时只返回关键词结果；重排配置读接口的脱敏与缺令牌 401（与嵌入共用处理代码）；连接测试在网络不可达、模型不存在、返回格式异常三种情况下接口层的可读文案（只在客户端层由 `ragvec.TestClientErrorClassificationAndSecretRedaction` 归类）；混合检索最终返回条数（代码里配置重排取 5 条、未配置取 10 条，没有断言条数）。
 - **模型 API Key 不进日志与事件**：依据是处理代码不打印请求体、客户端的错误信息会脱敏（`ragvec.TestClientErrorClassificationAndSecretRedaction` 断言错误文本里不含 Key），没有对日志文件或 SSE 事件流做专门的扫描断言。
@@ -143,7 +143,7 @@ Phase 9（知识库语义检索）的边界：
   - Phase 8（T225–T228）深度自查与加固：6 项后端边界/归属/回滚修复、1 项 FTS5 trigram 长查询词截断修复、1 项 `settings.test.tsx` 去硬等待修复，以及 FR-234 高亮、FR-215 拖拽和真进程演练补齐；
   - Phase 9（T231 ~ T236）：分块器 Markdown 标题边界（标题孤立在上一父块末尾，`6307d42`）；`TestScanRealRun` 再次在全量并发下超时，测试内上限放宽到 60 秒（根因未查明，见 tasks.md）；SC-214 用例补上「重排前目标文档不在第 1 位」的前提断言。
 - 清单里出现的测试名都对照过仓库里真实存在的函数（Go 用 `grep "^func Test"`，看板用 `it(...)` 的标题原文或其起始部分）。
-  `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在这台机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，3.02 秒）。
+  `TestScanRealRun` 在无法创建符号链接时会 `t.Skip`（Windows 需要开发者模式或管理员）；在验证所用的机器上它实际运行并通过（`go test -count=1 -v ./internal/agent -run TestScanRealRun` 输出 `PASS`，3.02 秒）。
 - 本清单不替评审者做决定：第一、二节里所有 `[x]` 表示「有证据」，第四节的客观边界是否可以接受，由评审者判断。
 
 ## 2026-12-16 · 项目默认验收和草稿前置

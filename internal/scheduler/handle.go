@@ -2,7 +2,10 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"strconv"
+	"strings"
 
 	"tgw/internal/model"
 	"tgw/internal/store"
@@ -13,24 +16,36 @@ func (s *Scheduler) handle(ev event) {
 	switch ev.kind {
 	case evAcceptance:
 		task, err := s.decide(ev.taskID, ev.arg.(decision))
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evEvidence:
 		s.finishChecks(ev.arg.(checkReport))
 	case evSubmit:
 		task, err := s.submit(ev.arg.(SubmitInput))
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evCancel, evPause, evResume, evRetry:
 		task, err := s.userAction(ev.kind, ev.taskID)
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evSetPriority:
 		task, err := s.setPriority(ev.taskID, ev.arg.(model.TaskPriority))
-		ev.reply <- reply{task, err}
+		ev.reply <- reply{task: task, err: err}
 	case evPauseAgent:
-		ev.reply <- reply{nil, s.pauseAgent(ev.arg.(int64))}
+		ev.reply <- reply{err: s.pauseAgent(ev.arg.(int64))}
 	case evSession:
 		s.recordSession(ev.taskID, ev.arg.(string))
 	case evExited:
 		s.finish(ev.taskID)
+	case evManagedDone:
+		s.finish(ev.taskID)
+	case evExecutionDecision:
+		in := ev.arg.(executionDecision)
+		snap, err := s.decideExecution(ev.taskID, in)
+		ev.reply <- reply{snapshot: snap, err: err}
+	case evExecutionRestrict:
+		snap, err := s.restrictExecution(ev.taskID, ev.arg.(model.ExecutionRestrict))
+		ev.reply <- reply{snapshot: snap, err: err}
+	case evExecutionClear:
+		snap, err := s.clearExecutionSession(ev.taskID, ev.arg.(model.ExecutionSessionClear))
+		ev.reply <- reply{snapshot: snap, err: err}
 	case evShutdown:
 		// 正常关闭：终止全部执行，running 清空后循环退出（见 beginShutdown / maybeFinishShutdown）
 		s.beginShutdown()
@@ -42,8 +57,50 @@ func (s *Scheduler) handle(ev event) {
 // submit 受理一个任务：写库（状态 queued、记受理事件），记下规格文档基准修改时间，然后通知看板。
 func (s *Scheduler) submit(in SubmitInput) (*model.Task, error) {
 	ctx := context.Background()
+	if in.Execution != nil {
+		// 受管任务：策略只能落在受管 agent 上（PrepareSubmit 已查过一次；这里再核对，接口之外的调用方也挡住）。
+		if in.AgentID == nil {
+			return nil, submitErr("execution_not_supported", "没有指定 agent，不能指定执行策略")
+		}
+		prof, err := s.store.GetAgent(ctx, *in.AgentID)
+		if err != nil {
+			return nil, mapTaskErr(err)
+		}
+		if prof.Kind != model.KindOpenWorker {
+			return nil, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
+		}
+		// 带调试检查的策略必须带着冻结的调试清单（经 PrepareSubmit 校验后才有）。
+		if len(in.Execution.DebugCheckIDs) > 0 && strings.TrimSpace(in.DebugChecks) == "" {
+			return nil, submitErr("execution_invalid", "策略带了 debugCheckIds，但调试清单没有冻结：请先经提交校验")
+		}
+		// 带预授权目录或资料授权的策略必须回送预览时的摘要（契约 10.7；t511 第 2.5 节）：
+		// 摘要不符说明策略、附件版本、服务范围或归属在预览之后被改过。
+		_, digest := in.Execution.CanonicalJSON()
+		needDigest := len(in.Execution.CreateRoots) > 0 || len(in.Execution.ModifyRoots) > 0 || in.ContextDigest != ""
+		if needDigest {
+			expected := model.ContextSubmitDigest(digest, in.ContextDigest)
+			if strings.TrimSpace(in.PolicyDigest) == "" {
+				reason := "策略带了预授权目录（createRoots / modifyRoots），请先预览并回送 policyDigest"
+				if in.ContextDigest != "" && len(in.Execution.CreateRoots) == 0 && len(in.Execution.ModifyRoots) == 0 {
+					reason = "任务开启了资料能力（附件或知识库），请先预览并回送 policyDigest"
+				}
+				return nil, submitErr("policy_digest_required", "%s", reason)
+			}
+			if in.PolicyDigest != expected {
+				se := submitErr("policy_digest_mismatch", "策略摘要与提交内容不符：预览之后策略、附件或服务范围被改过，请重新预览")
+				se.Status = 409
+				se.with("policyDigest", expected)
+				return nil, se
+			}
+		}
+	}
 	task, err := s.store.CreateTask(ctx, &in)
 	if err != nil {
+		if errors.Is(err, store.ErrContextConflict) {
+			se := submitErr("policy_digest_mismatch", "附件归属或版本已变化，请重新预览")
+			se.Status = 409
+			return nil, se
+		}
 		return nil, err
 	}
 	s.recordSpecBaseline(task)
@@ -67,11 +124,24 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 			return nil, stateErr(cur, "取消")
 		}
 		if rt != nil {
-			rt.stop = stopCancel
-			rt.proc.Terminate()
+			s.requestStop(rt, stopCancel)
 			return s.store.GetTask(ctx, id)
 		}
-		return s.transition(id, model.TaskCancelled, "使用者取消")
+		// 取消与作废未消费的许可、解除等待连接、清掉待处理标志在同一事务（T510 数据模型 3.1）。
+		var task *model.Task
+		err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+			t, err := s.store.TransitionTx(ctx, tx, id, model.TaskCancelled, "使用者取消", model.SourceUser)
+			if err != nil {
+				return err
+			}
+			task = t
+			return s.voidDecisionsOnCancelTx(ctx, tx, id)
+		})
+		if err != nil {
+			return nil, mapTaskErr(err)
+		}
+		s.notify(id)
+		return task, nil
 
 	case evPause:
 		// 合同 1.5 节：排队中、等待额度、让路中的任务也可以暂停（没有进程可终止）。
@@ -81,8 +151,7 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 		case model.TaskQueued, model.TaskWaitingQuota, model.TaskYielding:
 			return s.transition(id, model.TaskPaused, "使用者暂停")
 		case model.TaskRunning:
-			rt.stop = stopPause
-			rt.proc.Terminate()
+			s.requestStop(rt, stopPause)
 			return s.store.GetTask(ctx, id)
 		}
 		return nil, stateErr(cur, "暂停")
@@ -90,6 +159,11 @@ func (s *Scheduler) userAction(kind eventKind, id int64) (*model.Task, error) {
 	case evResume:
 		switch cur.State {
 		case model.TaskPaused:
+			// 受管任务有未解除的等待连接时不能跳过待办（FR-510；006 契约第 3 节）。
+			// 放回排队的话调度器每轮都会因为等待连接而不启动它，任务会无声地停在排队中。
+			if rt, err := s.managedWaitReason(cur); err == nil && rt != "" {
+				return nil, &PendingDecisionError{TaskID: id, WaitReason: rt}
+			}
 			// queued_at 保持不变（不算新的尝试）
 			return s.transition(id, model.TaskQueued, "使用者继续")
 		case model.TaskYielding:
@@ -131,8 +205,7 @@ func (s *Scheduler) pauseAgent(agentID int64) error {
 		if rt.task.AgentID == nil || *rt.task.AgentID != agentID {
 			continue
 		}
-		rt.stop = stopPause
-		rt.proc.Terminate()
+		s.requestStop(rt, stopPause)
 	}
 	return nil
 }
@@ -164,6 +237,21 @@ func mapTaskErr(err error) error {
 	}
 	return err
 }
+
+// PendingDecisionError 报告受管任务（OpenWorker）有未处理的待办（等待批准、回答或核对）：
+// 普通的「继续」不能跳过待办，要先处理待办（006 契约第 3 节：普通 resume 返回 409；FR-510）。
+// 决定接口在 T507 接通，在那之前这些任务停在已暂停。
+type PendingDecisionError struct {
+	TaskID     int64
+	WaitReason string
+}
+
+func (e *PendingDecisionError) Error() string {
+	return "任务有未处理的待办（等待" + waitReasonText(e.WaitReason) + "），普通的「继续」不能跳过它：先处理待办（任务 #" +
+		strconv.FormatInt(e.TaskID, 10) + "）"
+}
+
+func (e *PendingDecisionError) Unwrap() error { return ErrInvalidState }
 
 // StateError 是「当前状态不允许这个操作」的结构化形式：接口层据 Action 与 State 区分错误码
 // （contracts/dashboard-api.md 第 1.5 节：对终态任务取消是 already_finished，对已完成或已取消的任务

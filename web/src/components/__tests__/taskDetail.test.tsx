@@ -76,8 +76,9 @@ describe('任务详情抽屉（T153、T162）', () => {
     expect(within(dialog).getByText(/公平性提升/)).toBeInTheDocument();
     expect(within(dialog).getByText(/sk-tgw-…a1b2/)).toBeInTheDocument();
     expect(within(dialog).getByText(/line 1/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/12,345/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/6,789/)).toBeInTheDocument();
+    expect(within(dialog).getByText('6.8K')).toBeInTheDocument();
+    fireEvent.focus(within(dialog).getByText('12.3K'));
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('12,345 Token');
 
     // 点击刷新输出会再次拉取详情。
     getSpy.mockResolvedValueOnce(taskDetail({ id: 7, outputTail: 'line 1\nline 2\nline 3' }));

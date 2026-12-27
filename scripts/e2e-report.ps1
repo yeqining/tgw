@@ -20,7 +20,7 @@ if (-not $List) {
         # 不覆盖仓库根的 tgw.exe：使用者可能正运行着它。有 tgw-e2e.exe 时用它。
         $e2eBin = Join-Path $root 'tgw-e2e.exe'
         if (Test-Path -LiteralPath $e2eBin) { $env:TGW_BIN = $e2eBin }
-        # 本机没有下载 Playwright 自带的浏览器，默认用系统里的 Edge（与 README 的说明一致）。
+        # 没有下载 Playwright 自带的浏览器时，默认用系统里已装的 Edge；要换浏览器设 TGW_E2E_CHANNEL（可写在 .local/env.ps1）。
         if (-not $env:TGW_E2E_CHANNEL) { $env:TGW_E2E_CHANNEL = 'msedge' }
         $env:PLAYWRIGHT_JSON_OUTPUT_NAME = $report
         & npx playwright test --reporter=json 2>&1 | Out-Null

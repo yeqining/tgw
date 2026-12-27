@@ -7,6 +7,8 @@ import type {
   AgentTier,
   Call,
   EventItem,
+  ExecutionPolicy,
+  ExecutionSnapshot,
   IssuedKey,
   ModelRuntime,
   Overview,
@@ -364,6 +366,40 @@ export function agentFound(overrides: Partial<AgentFound> = {}): AgentFound {
   };
 }
 
+/** 一个已启用（或按 overrides 调整）的受管引擎 OpenWorker。 */
+export function managedAgent(overrides: Partial<AgentProfile> = {}): AgentProfile {
+  return agent({
+    id: 3,
+    kind: 'openworker',
+    name: 'OpenWorker',
+    supportsSubagent: false,
+    exePath: '',
+    version: '0.4.0',
+    cmdTemplate: '',
+    managed: {
+      version: '0.4.0',
+      protocol: 1,
+      selfTest: 'ok',
+      reason: '',
+      // P1 包（无 context_tools）：受管资料选择不可用；完整包用 contextManagedAgent。
+      capabilities: ['tools', 'patch', 'debug'],
+    },
+    ...overrides,
+  });
+}
+
+/** 完整发行包的受管引擎（声明资料能力 context_tools，T511）。 */
+export function contextManagedAgent(overrides: Partial<AgentProfile> = {}): AgentProfile {
+  const base = managedAgent(overrides);
+  return {
+    ...base,
+    managed: {
+      ...(base.managed ?? { version: '0.4.0', protocol: 1, selfTest: 'ok', reason: '', capabilities: [] }),
+      capabilities: ['application_callbacks', 'application_tools', 'context_tools'],
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 任务（v0.2）
 // ---------------------------------------------------------------------------
@@ -438,6 +474,44 @@ export function taskDetail(overrides: Partial<TaskDetail> = {}): TaskDetail {
     runs: [taskRun()],
     events: [taskEvent()],
     outputTail: 'hello from agent\ndone',
+    ...overrides,
+  };
+}
+
+export function executionPolicy(overrides: Partial<ExecutionPolicy> = {}): ExecutionPolicy {
+  return {
+    readRoots: ['.'],
+    writeRoots: ['.'],
+    createRoots: [],
+    modifyRoots: [],
+    requiredFiles: [],
+    debugCheckIds: [],
+    ...overrides,
+  };
+}
+
+export function executionSnapshot(overrides: Partial<ExecutionSnapshot> = {}): ExecutionSnapshot {
+  return {
+    round: 1,
+    version: 2,
+    policy: executionPolicy(),
+    policyDigest: 'sha256:policy-demo',
+    policyVersion: 1,
+    waitReason: '',
+    pending: [],
+    artifacts: [],
+    receipts: [],
+    session: { state: 'none', canClear: false, expiresAt: null, reason: '' },
+    budget: {
+      limit: { model: 32, tool: 64, debug: 3 },
+      used: { model: 5, tool: 9, debug: 0 },
+      remaining: { model: 27, tool: 55, debug: 3 },
+      attempt: 1,
+      activeMs: 12_000,
+      maxRunMs: null,
+    },
+    lastSeq: 42,
+    minAfter: 40,
     ...overrides,
   };
 }
@@ -581,6 +655,7 @@ export function taskAttachment(overrides: Partial<TaskAttachment> = {}): TaskAtt
     createdAt: T0,
     existsOnDisk: true,
     absPath: 'D:\\tgw\\.tmp\\11111111-2222-4333-8444-555555555555\\attachments\\abcd1234-ui-mock.png',
+    available: true,
     ...overrides,
   };
 }

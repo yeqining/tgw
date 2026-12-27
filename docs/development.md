@@ -14,15 +14,20 @@ Vite 会把 `/api` 与 `/v1` 代理到网关，改了看板代码浏览器自动
 Go 没有装在 PATH 上时，用环境变量告诉脚本它在哪里：
 
 ```powershell
-$env:TGW_GOROOT = 'D:\tools\go'  # 该目录下应有 bin\go.exe
-$env:TGW_GOPATH = 'D:\gopath'    # 模块与缓存的目录
+$env:TGW_GOROOT = 'C:\Go'        # 该目录下应有 bin\go.exe
+$env:TGW_GOPATH = 'C:\gopath'    # 模块与缓存的目录
 ```
 
 两个变量都可选：Go 已在 PATH 上时不需要设置，脚本会从 `go env` 读取；只想换缓存位置时只设 `TGW_GOPATH` 即可。
 `scripts/build.ps1` 与 `scripts/check.ps1` 自己会加载这个环境；运行 PowerShell 脚本用
 `powershell -NoProfile -File scripts\<名字>.ps1`。
+
+本机的路径与环境变量不要写在文档里，放在仓库根目录的 `.local/`（已被 git 忽略）。把 [.local.example](../.local.example/) 整个复制成 `.local/`，填写 `env.*` 与 `NOTES.md`，
+之后每个 shell 先加载一次：Git Bash 里 `source .local/env.sh`，PowerShell 7 里 `. .\.local\env.ps1`（开头的点表示在当前会话里生效）。
+这一步同时设置 Go、Rust 与端到端测试用的浏览器；没装的工具会被跳过。
+
 - Playwright 自带的浏览器没有下载时，看板的冒烟测试可以用系统里已安装的 Edge 或 Chrome：`web` 下
-  `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e`。要改用自带浏览器，先 `npx playwright install chromium`。
+  `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e`（也可以写进 `.local/env.ps1`）。要改用自带浏览器，先 `npx playwright install chromium`。
 - 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。
 
 - 真实上游演练需要单独配置。v0.2 的真实环境演练（会消耗额度）用 `scripts/t163-real.ps1` 从本机 Claude Code 的配置里读取接入信息，不进仓库；详见
@@ -33,18 +38,21 @@ $env:TGW_GOPATH = 'D:\gopath'    # 模块与缓存的目录
 | 命令 | 做什么 | 耗时 |
 | --- | --- | --- |
 | `.\scripts\check.ps1` | 格式、vet、Go 的单元与集成测试（含调度器）、看板的 lint 与组件测试 | 约 4 到 6 分半 |
-| `.\scripts\check.ps1 -WithDrill` | 再加上端到端演练：构建并启动真实的 TGW 进程，断言两个规格里的成功标准（网关的故障切换与阈值，调度的让路、重启与崩溃恢复、真实 Codex 打假上游） | 约 14 分 45 秒 |
+| `.\scripts\check.ps1 -WithDrill` | 再加上端到端演练：构建并启动真实的 TGW 进程，断言两个规格里的成功标准（网关的故障切换与阈值，调度的让路、重启与崩溃恢复、真实 Codex 打假上游）。演练在其余检查之后单独跑 | 约 14 分 45 秒 |
+| `.\scripts\check.ps1 -Changed` / `-Short` / `-DrillOnly -Run '<正则>'` | 快速入口：只跑改动涉及的范围 / 跳过依赖真实时钟等待与计时的慢用例 / 只跑匹配的演练用例 | 视改动而定 |
+| `.\scripts\check.ps1 -WithDrill -DrillParallel N` | 演练按用例分给 N 个 `go test -run` 进程（默认 4；计时敏感用例独占串行，并行失败的串行复跑一次）；`-DrillParallel 1` 为单进程 | 视 N 与用例耗时 |
 | `web` 下 `npm run test:e2e` | 真实浏览器里的冒烟测试：从零配置、实时刷新、总览统计、跨站写请求被拒绝；任务页的配置流程、创建任务、查看详情、整页重新打开命令行打印的任务链接直达详情 | 约 50 秒，先运行 `scripts/build.ps1` |
 
 演练都不消耗真实额度（用假上游与假 agent，或真实 Codex 打假上游）。唯一会消耗额度的是 v0.2 的真实环境演练
 `.\scripts\t163-real.ps1`，它需要你明确同意后再手动运行，见 [验证指南](../specs/002-task-scheduler/quickstart.md) 第 6 节。
 
 场景、步骤与预期结果：网关见 [v0.1 的验证指南](../specs/001-token-gateway/quickstart.md)，调度见
-[v0.2 的验证指南](../specs/002-task-scheduler/quickstart.md)。给代理看的工作说明（先读什么、怎么验证、本机环境的坑）在 [AGENTS.md](../AGENTS.md)。
+[v0.2 的验证指南](../specs/002-task-scheduler/quickstart.md)。给代理看的工作说明（先读什么、怎么验证）在 [AGENTS.md](../AGENTS.md)。
 
 ### 耗时的构成
 
-上面的数字是 2026-12-13 在这台机器上各跑一次得到的，供安排时间参考，不是验收目标；`check.ps1` 与 `npm run test:e2e` 两行于 2026-12-14 复测。
+上面的数字是 2026-12-13 在开发所用的机器上各跑一次得到的，供安排时间参考，不是验收目标；`check.ps1` 与 `npm run test:e2e` 两行于 2026-12-14 复测。
+换一台机器会明显不同，实测时以本机的结果为准。
 
 - `check.ps1`：实测 256 秒，当时 Go 测试多数命中缓存；Go 测试全部重跑时再加约 2 分钟。看板组件测试（18 个文件 115 个用例）约 1 分钟。
 - `check.ps1 -WithDrill`：实测 886 秒。端到端演练约 10 分钟（让路、重启恢复、真实 Codex 打假上游等都在里面），Go 集成测试约 97 秒。
@@ -110,7 +118,7 @@ v0.1 仍待验证 WSL 和容器的可达性（T079），因此整套演练记录
 `.specify/feature.json` 记录的是 Spec Kit 的「当前功能」，目前仍指向 001。
 改需求时从 `/speckit-specify` 或 `/speckit-clarify` 开始，规格更新后再 `/speckit-plan`、`/speckit-tasks`、`/speckit-implement`。
 
-需要从终端运行 Specify CLI 时，可以用本机已有的 `uv` 隔离执行，无需全局安装：
+需要从终端运行 Specify CLI 时，可以用 `uv` 隔离执行，无需全局安装：
 
 ```powershell
 $env:UV_TOOL_DIR = Join-Path $env:TEMP 'tgw-speckit-uv-tools'
@@ -122,7 +130,8 @@ uvx --from 'specify-cli==1.4.0' specify --version
 
 - 文档默认中文，保留英文术语和配置项原名。
 - 上游凭据与对外 Key 的明文不进仓库；默认运行时目录 `.tgw/`、`.tmp/` 与兼容目录 `data/` 均在 `.gitignore` 里。
-- `.research-scratch/` 是调研用的只读源码副本（已忽略、约 700M），可随时删除；对应的 commit 记录在 `specs/001-token-gateway/research/_meta/clone-manifest-2026-11-28.txt`。
+- 本机的环境信息（工具装在哪里、磁盘余量、正在运行的进程）不进仓库，放在 `.local/`，见上面的「Go 路径与测试环境」。
+- `.research-scratch/` 是调研用的只读源码副本（已忽略，体积大），可随时删除；对应的 commit 记录在 `specs/001-token-gateway/research/_meta/clone-manifest-2026-11-28.txt`。
 
 ## 后续方向
 

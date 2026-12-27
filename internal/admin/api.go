@@ -55,6 +55,9 @@ type API struct {
 	FetchModels func(ctx context.Context, target ModelsTarget) ([]string, error)
 	// EffectiveListen 返回当前进程实际监听的地址与端口（测试里替换它）。
 	EffectiveListen func() (string, int)
+	// ManagedDir 是受管引擎（发行清单、宿主与 runner）所在的目录。为空时用 tgw.exe 所在的目录——
+	// 引擎随包交付、位置固定，不从 PATH 或扫描目录里找（006 contracts/execution.md 第 5 节）。测试里替换它。
+	ManagedDir string
 	// ListenOverride 是启动参数对监听地址的覆盖（环境变量 TGW_LISTEN）。不为空时以它为准，
 	// 设置页里的监听地址不作用于本次运行，看板上会说明。
 	ListenOverride *model.ListenSettings
@@ -141,6 +144,11 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/acceptance/{action}", a.decideAcceptance)
 	mux.HandleFunc("GET /api/tasks", a.listTasks)
 	mux.HandleFunc("POST /api/tasks", a.createTask)
+	mux.HandleFunc("POST /api/tasks/preview", a.previewTask)
+	mux.HandleFunc("POST /api/tasks/{id}/execution/interactions/{interactionId}", a.executionDecision)
+	mux.HandleFunc("POST /api/tasks/{id}/execution/restrict", a.executionDecision)
+	mux.HandleFunc("GET /api/tasks/{id}/execution/events", a.executionEvents)
+	mux.HandleFunc("DELETE /api/tasks/{id}/execution/session", a.executionSessionClear)
 	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
 	mux.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
 	mux.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)

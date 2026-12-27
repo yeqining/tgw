@@ -11,8 +11,8 @@
 TGW 是一个在本机运行的单进程程序：它用自己签发的 Key 替 coding agent 调用多家大模型上游，在上游失效时无感切换，
 并用窗口阈值约束上游与调用方；全部配置与调用情况通过本机浏览器里的看板查看和操作。
 
-技术上分四块。**转发**由自建的转发引擎完成，在向调用方写出响应头之前读完上游状态并决定是否切换，
-流式转发时用增量解析器识别首个内容事件之前的错误（research.md D-6）。**健康**是一个按「上游 + 模型」维护的状态机
+技术上分四块。**转发**复用标准库 `net/http` 执行 HTTP 请求，TGW 在提交响应之前根据上游状态和事件决定是否切换，
+流式转发时用增量解析器识别首个内容事件之前的错误（[D-6](research.md#d-6-转发引擎) 与[复用复核](research/2026-12-24-reuse.md)）。**健康**是一个按「上游 + 模型」维护的状态机
 （2026-12-21 之前以上游为单位，见下方「实施后的修订」第 8 条），
 把上游信号分成故障、瞬时限流、配额耗尽三类分别处理，冷却翻倍设上限，恢复时先试探后放量（D-5、data-model.md 第 3 节）。
 **阈值**引擎把检查与扣减放进 SQLite 的同一个写事务，支持三种窗口语义（D-8）。**看板**是 React 单页应用，
@@ -27,7 +27,7 @@ TGW 是一个在本机运行的单进程程序：它用自己签发的 Key 替 c
 
 ## Technical Context
 
-**Language/Version**: Go 1.26.10 或更高（协议转换库的最低要求；本机已装 1.26.11，便携包位置由 `TGW_GOROOT` 指定，见 `scripts/go-env.*`）；TypeScript 5.9 与 React 18（看板）
+**Language/Version**: Go 1.26.10 或更高（协议转换库的最低要求；Go 不在 PATH 上时由 `TGW_GOROOT` 指定位置，见 `scripts/go-env.*`）；TypeScript 5.9 与 React 18（看板）
 
 **Primary Dependencies**:
 
@@ -153,6 +153,12 @@ scripts/              build / dev / check / go-env
     推进放在 `health.Manager` 里由 `cmd/tgw` 启动一个每秒一次的循环来调用，测试里直接调用同一个方法并推进假时钟。
 11. **一次检测全部模型**（规格 FR-025）：探测本来就是按模型发的请求，改为对模型列表里的每个模型各发一次、每个模型各记一条调用记录与事件。
     模型多时一次检测的消耗按模型数成倍增加，所以巡检仍然默认关闭，并且只探测等待试探的成员。
+
+### 2026-12-26 缓存分析与 Token 用量显示（FR-066）
+
+- 复用 `GET /api/stats/cache` 的 `coveredInput`、`read`、`covered`、`written`、`writesReported`。按原值求差后再格式化。写入和读取各自判断有没有报告。调用详情按同一次尝试的输入和读取计算，不改协议、存储或接口。
+- 复用 `web/src/lib/format.ts` 的 `fmtTokens` 和 `fmtNumber`，接入已锁定的 [Ant Design 5.29.3](https://github.com/ant-design/ant-design/releases/tag/5.29.3)（MIT）。核对了 [Statistic 的 formatter](https://github.com/ant-design/ant-design/blob/5.29.3/components/statistic/Number.tsx) 与本地发行文件，可直接渲染带 Tooltip 的数值，与现有表格共用。通过组件和浏览器用例验证显示与完整值。
+- 对照 [d3-format 3.1.3](https://github.com/d3/d3-format/releases/tag/v3.1.3)（ISC，图表的传递依赖）及其 [SI 前缀规则](https://github.com/d3/d3-format/blob/v3.1.3/src/formatPrefixAuto.js)。本机 Node 实测，`format('.3s')` 把 1,234 和十亿显示为 1.23k 和 1.00G，`Intl.NumberFormat('zh-CN', { notation: 'compact' })` 则用万、亿。保留产品的 K/M 约定，复用标准库处理小数舍入。沿用既有浏览器与桌面运行环境，无新增依赖、许可分发项或外部请求。
 
 ## Complexity Tracking
 

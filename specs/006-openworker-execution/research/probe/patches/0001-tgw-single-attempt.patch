@@ -1,0 +1,52 @@
+--- a/harness/runtime/Cargo.toml
++++ b/harness/runtime/Cargo.toml
+@@ -22,6 +22,10 @@
+ compliance-export = ["compliance"]
+ test-fixtures = []
+ workspace-reference = []
++# TGW 构建专用（v0.4，specs/006-openworker-execution）。默认关闭，保留上游默认模式的测试。
++# 开启后同一次模型生成只尝试 1 次：上游默认是主循环 3 次、压缩摘要 2 次，
++# 会把同一个请求体重发，违反 FR-504「引擎无权另行重试同一次请求」与 SC-502。
++tgw-single-attempt = []
+ 
+ [dependencies]
+ openworker-compliance = { version = "=0.1.0-beta.7", path = "../compliance" }
+--- a/harness/harness-sdk/Cargo.toml
++++ b/harness/harness-sdk/Cargo.toml
+@@ -22,6 +22,8 @@
+ test-support = []
+ compliance-export = ["compliance", "openworker-runtime/compliance-export"]
+ security-adapters = ["guardrails", "dep:openworker-security-adapters"]
++# 透传到 runtime；默认关闭。见 runtime/Cargo.toml 同名特性。
++tgw-single-attempt = ["openworker-runtime/tgw-single-attempt"]
+ 
+ [[bin]]
+ name = "openworker-harness"
+--- a/harness/runtime/src/runtime.rs
++++ b/harness/runtime/src/runtime.rs
+@@ -841,6 +841,11 @@
+         let started = tokio::time::Instant::now();
+         let state = self.store.lock().unwrap().metadata(sid)?;
+         let generation_timeout = self.session_model(&state).timeouts()?.generation();
++        // TGW 构建（特性 tgw-single-attempt）：网关自己负责切换与重试，引擎对同一次
++        // 生成只尝试一次，否则会把同一请求体再发（FR-504、SC-502）。
++        #[cfg(feature = "tgw-single-attempt")]
++        let max_attempts = 1;
++        #[cfg(not(feature = "tgw-single-attempt"))]
+         let max_attempts = if summary { 1 } else { 3 };
+         for number in 1..=max_attempts {
+             if started.elapsed() >= generation_timeout {
+@@ -1484,7 +1489,12 @@
+                 if let Some(model) = &cfg.summary_model {
+                     summarizer.name = model.clone();
+                 }
+-                for attempt in 1..=2 {
++                // TGW 构建：压缩摘要同样不自动重发（与 sample_unchecked 的主循环一致）。
++                #[cfg(feature = "tgw-single-attempt")]
++                let compaction_attempts = 1;
++                #[cfg(not(feature = "tgw-single-attempt"))]
++                let compaction_attempts = 2;
++                for attempt in 1..=compaction_attempts {
+                     let cap = cfg.summary_max_tokens as u32;
+                     let (reserved, auxiliary_attempt) = if manual.is_some() {
+                         (cap, None)

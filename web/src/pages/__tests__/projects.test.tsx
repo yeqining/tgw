@@ -300,7 +300,8 @@ describe('项目详情工作台（T220 / T222）', () => {
     // 切换到记忆页签
     fireEvent.click(screen.getByText(/记忆（/));
     const textarea = await screen.findByLabelText('MEMORY.md 内容');
-    expect(textarea).toHaveValue('# 项目记忆\n- 数据库采用 SQLite WAL');
+    // 文本框先挂载，随后 useEffect 才把异步读取的内容填入草稿。
+    await waitFor(() => expect(textarea).toHaveValue('# 项目记忆\n- 数据库采用 SQLite WAL'));
 
     fireEvent.change(textarea, { target: { value: '# 更新后的记忆' } });
     fireEvent.click(screen.getByText('保存 MEMORY.md'));

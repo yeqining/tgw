@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"mime"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 	"tgw/internal/workspace"
 )
 
@@ -20,6 +22,10 @@ type attachmentView struct {
 	*model.TaskAttachment
 	ExistsOnDisk bool   `json:"existsOnDisk"`
 	AbsPath      string `json:"absPath"`
+	// Available 与 UnavailableReason 是作为受管资料附件可选项的文件级判断（T511 第 2.1 节）：
+	// 存在、普通文本、不含禁止外发内容、不超过 4 MiB。绑定归属由 draftId/taskId 另行判断。
+	Available         bool   `json:"available"`
+	UnavailableReason string `json:"unavailableReason,omitempty"`
 }
 
 func (a *API) toAttachmentView(att *model.TaskAttachment) *attachmentView {
@@ -28,6 +34,16 @@ func (a *API) toAttachmentView(att *model.TaskAttachment) *attachmentView {
 		if abs, err := workspace.AttachmentAbsPath(a.Layout, att.RelPath); err == nil {
 			v.AbsPath = abs
 			v.ExistsOnDisk = workspace.AttachmentExists(a.Layout, att.RelPath)
+		}
+		if root, err := filepath.Abs(a.Layout.CurrentTmpDir()); err == nil {
+			_, _, _, code, reason := workertools.SnapshotAttachment(root, att.RelPath)
+			if code == "" {
+				v.Available = true
+			} else if code == workertools.CodeMissing {
+				v.UnavailableReason = "附件文件已被清理或不存在，请重新上传"
+			} else {
+				v.UnavailableReason = reason
+			}
 		}
 	}
 	return v
@@ -195,7 +211,11 @@ func (a *API) deleteProjectAttachment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "附件不存在")
 		return
 	}
-	if err := a.Store.DeleteAttachment(ctx, attID); err != nil {
+	if err := a.Store.DeleteAttachmentIfUnused(ctx, attID); err != nil {
+		if errors.Is(err, store.ErrAttachmentInUse) {
+			writeError(w, http.StatusConflict, "attachment_in_use", "附件仍被受管任务使用（执行中、待验收或可返工），暂时不能删除")
+			return
+		}
 		fail(w, err)
 		return
 	}
@@ -205,4 +225,25 @@ func (a *API) deleteProjectAttachment(w http.ResponseWriter, r *http.Request) {
 	a.NotifyProjects()
 	a.NotifySystem()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+// protectedAttachmentPaths 返回仍受受管任务保护（不能清理或删除）的附件文件绝对路径（T511 第 4.4 节）。
+func (a *API) protectedAttachmentPaths(ctx context.Context) []string {
+	rows, err := a.Store.ListProtectedContextAttachments(ctx)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(rows))
+	if a.Layout == nil {
+		return out
+	}
+	// 读取与清理都针对「当前缓存根」下的登记路径（与资料工具的读取位置一致）。
+	for _, p := range rows {
+		abs, err := workspace.AttachmentAbsPath(a.Layout, p.RelPath)
+		if err != nil {
+			continue
+		}
+		out = append(out, abs)
+	}
+	return out
 }

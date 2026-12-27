@@ -35,6 +35,7 @@ import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
 import { StateTag } from '../components/StateTag';
 import { ThresholdBar } from '../components/ThresholdBar';
+import { TokenCount, TokenPair } from '../components/TokenCount';
 import { useConfirmDelete } from '../components/ConfirmDelete';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
@@ -688,8 +689,9 @@ export default function Upstreams() {
               </Descriptions.Item>
               <Descriptions.Item label="状态码">{probe.result.status || '—'}</Descriptions.Item>
               <Descriptions.Item label="耗时">{fmtDuration(probe.result.durationMs)}</Descriptions.Item>
-              <Descriptions.Item label="消耗 token">
-                {probe.result.inputTokens ?? '—'} 输入 / {probe.result.outputTokens ?? '—'} 输出
+              <Descriptions.Item label="消耗 Token">
+                <TokenCount value={probe.result.inputTokens} /> 输入 / <TokenCount value={probe.result.outputTokens} />{' '}
+                输出
               </Descriptions.Item>
               {probe.result.errorHint && (
                 <Descriptions.Item label="错误摘要">{probe.result.errorHint}</Descriptions.Item>
@@ -723,10 +725,10 @@ export default function Upstreams() {
                     render: (v: number) => fmtDuration(v),
                   },
                   {
-                    title: 'token（输入 / 输出）',
+                    title: 'Token（输入 / 输出）',
                     key: 'tokens',
                     width: 150,
-                    render: (_, r) => `${r.inputTokens ?? '—'} / ${r.outputTokens ?? '—'}`,
+                    render: (_, r) => <TokenPair usage={r} />,
                   },
                   {
                     title: '错误摘要',

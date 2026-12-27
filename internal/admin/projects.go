@@ -362,6 +362,7 @@ func (a *API) deleteProject(w http.ResponseWriter, r *http.Request) {
 		_, _ = workspace.CleanTmp(a.Layout, workspace.CleanOptions{
 			ProjectUUIDs: []string{p.UUID},
 			SkipDirs:     a.activeRunDirs(),
+			SkipFiles:    a.protectedAttachmentPaths(ctx),
 		})
 		a.NotifySystem()
 	}

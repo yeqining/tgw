@@ -1,0 +1,12 @@
+[package]
+name = "ow-loop"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+openworker-sdk = { path = "../harness/harness-sdk", default-features = false }
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+serde_json = "1"
+anyhow = "1"

@@ -289,7 +289,7 @@ func (a *API) cleanSystemCache(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	opts := workspace.CleanOptions{SkipDirs: a.activeRunDirs()}
+	opts := workspace.CleanOptions{SkipDirs: a.activeRunDirs(), SkipFiles: a.protectedAttachmentPaths(ctx)}
 	switch {
 	case req.All:
 		opts.All = true
@@ -314,9 +314,10 @@ func (a *API) cleanSystemCache(w http.ResponseWriter, r *http.Request) {
 	a.NotifySystem()
 	a.NotifyProjects()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"freedBytes":    res.FreedBytes,
-		"deletedFiles":  res.DeletedFiles,
-		"skippedActive": res.SkippedActive,
+		"freedBytes":         res.FreedBytes,
+		"deletedFiles":       res.DeletedFiles,
+		"skippedActive":      res.SkippedActive,
+		"skippedAttachments": res.SkippedProtected,
 	})
 }
 

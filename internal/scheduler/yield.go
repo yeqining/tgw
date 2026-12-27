@@ -16,6 +16,9 @@ type TaskView struct {
 	Priority       model.TaskPriority
 	QuotaBlocked   bool
 	YieldPauseDone bool
+	// AgentDisabled 表示它指定的 agent 已被停用：此时它退出有效阻塞集合（3.3 节），
+	// 不能让一个永远不会被调度的任务永久阻塞无关队列。
+	AgentDisabled bool
 	// YieldingTo 是它当前给谁让路（已在 yielding 时有值）。
 	YieldingTo *int64
 	// StateSince 用来在多个阻塞任务里挑「最早进入等待额度」的那个。
@@ -38,11 +41,17 @@ type YieldDecision struct {
 	ToRelease bool
 }
 
-// blockingSet 返回阻塞集合 B = { t | t.quota_blocked = 1 且 t.state ∈ {waiting_quota, queued} }。
+// blockingSet 返回阻塞集合 B = { t | t.quota_blocked = 1 且 t.state ∈ {waiting_quota, queued, running} 且 agent 未停用 }
+// （data-model.md 3.3 节）。
+//
+// running 必须在里面（FR-142）：阻塞任务到期排队、重试运行、安全失败自动重排、重启恢复期间都保留标记。
+// 旧实现在这里把它排除，阻塞任务一启动，低优先级任务就被解除让路——在它拿到成果之前重新抢额度
+// （T504a 修正的偏差）。
 func blockingSet(tasks []TaskView) []TaskView {
 	var b []TaskView
 	for _, t := range tasks {
-		if t.QuotaBlocked && (t.State == model.TaskWaitingQuota || t.State == model.TaskQueued) {
+		if t.QuotaBlocked && !t.AgentDisabled &&
+			(t.State == model.TaskWaitingQuota || t.State == model.TaskQueued || t.State == model.TaskRunning) {
 			b = append(b, t)
 		}
 	}
@@ -105,10 +114,12 @@ func (s *Scheduler) applyYield(triggerID *int64) {
 		slogErr("读取任务失败", "err", err)
 		return
 	}
+	disabled := s.disabledAgents(ctx)
 	views := make([]TaskView, len(active))
 	for i, t := range active {
 		views[i] = TaskView{ID: t.ID, State: t.State, Priority: t.Priority, QuotaBlocked: t.QuotaBlocked,
-			YieldPauseDone: t.YieldPauseDone, YieldingTo: t.YieldingTo, StateSince: t.StateSince}
+			YieldPauseDone: t.YieldPauseDone, YieldingTo: t.YieldingTo, StateSince: t.StateSince,
+			AgentDisabled: t.AgentID != nil && disabled[*t.AgentID]}
 	}
 	for _, d := range EvaluateYield(views) {
 		switch {
@@ -152,6 +163,22 @@ func (s *Scheduler) applyYield(triggerID *int64) {
 	}
 }
 
+// disabledAgents 返回已停用 agent 的编号集合（3.3 节：停用的 agent 上的任务退出有效阻塞集合）。
+// 读不到 agent 列表时返回空集合：此时按「都未停用」判断，与旧实现一致，不让一个读取失败卡住全部让路。
+func (s *Scheduler) disabledAgents(ctx context.Context) map[int64]bool {
+	out := map[int64]bool{}
+	profs, err := s.store.ListAgents(ctx)
+	if err != nil {
+		return out
+	}
+	for _, p := range profs {
+		if !p.Enabled {
+			out[p.ID] = true
+		}
+	}
+	return out
+}
+
 // pauseForBlocker 是让路的第二步（FR-141）：阻塞任务 blockerID 被启动后再次因额度不足被打断时，
 // 暂停全部 running 且优先级低于它的任务（终止进程、保留会话、resume_state = queued）。
 // 每个阻塞任务至多做一次（yield_pause_done）；没有可暂停的对象时同样置 1。
@@ -168,8 +195,7 @@ func (s *Scheduler) pauseForBlocker(blockerID int64) {
 		}
 	}
 	for _, rt := range targets {
-		rt.stop = stopYield
-		rt.proc.Terminate()
+		s.requestStop(rt, stopYield)
 	}
 	_ = s.store.SetYieldPauseDoneTx(ctx, nil, blockerID, true)
 }

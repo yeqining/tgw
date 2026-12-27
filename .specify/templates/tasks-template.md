@@ -13,6 +13,8 @@ description: "Task list template for feature implementation"
 
 **Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
 
+**复用检查**：先核对 plan.md 中的 GitHub 候选与选型证据。通用能力拆成接入、必要适配、许可核对与行为回归任务。只对已确认的缺口安排自研。
+
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: Can run in parallel (different files, no dependencies)

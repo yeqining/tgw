@@ -1,7 +1,14 @@
 # TGW：给代理的工作说明
 
 TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关与任务网关（Go + React）——既是词元网关，更是任务网关。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
-目前有三个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）与 `specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）。
+目前有八个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，进行中）、`specs/007-desktop-continuity/`（v0.5 配套·首次使用引导）、`specs/008-openworker-workbench/`（v0.5 主规格·OpenWorker 任务工作台，评审草案）。
+
+## 先查 GitHub，再决定是否自研
+
+- 新增、扩展或替换功能时，先查仓库已有能力、标准库和锁定依赖，同时在 GitHub 查找成熟开源方案。已有可核验的调研可先复用，版本或需求变化时补查。确认适用方案后再拆开发任务、写实现。修复旧功能时也要检查出错的通用逻辑能否直接复用。
+- 优先采用能满足需求的现成实现。核对官方仓库的源码、版本与维护记录、许可证及分发义务、平台兼容性、依赖成本、数据去向和测试覆盖。按项目约束验证关键行为，不能只看星数或 README。搜索只用公开的通用技术描述，禁止上传项目内容、用户数据或凭据。
+- 在对应功能的 `plan.md` 或调研记录里留下候选仓库链接、评估版本、取舍与验证依据。`spec.md` 写用户可观察的行为和验收条件，`tasks.md` 优先安排接入、适配和回归验证。选用新依赖时固定版本、同步锁文件和必要的许可声明。
+- 仅对现成方案无法覆盖的部分自行实现，写明缺口、复现用例和保留范围。上游行为不符时优先配置、适配或向上游反馈。禁止无依据地重写通用组件、复制上游整套实现或为引库削弱既有安全、离线、性能与兼容要求。无法联网核实时记录未核实项，不把“没查到”当作自研理由。
 
 ## 规格先于实现
 
@@ -41,6 +48,39 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 | 项目、规范、草稿、附件、记忆、RAG、系统配置与 SSE 新事件的接口契约 | `specs/003-project-workspace/contracts/dashboard-api.md` |
 | 某条 v0.3 需求有没有被验证、证据是哪个测试 | `specs/003-project-workspace/checklists/requirements.md`；完成说明在 `specs/003-project-workspace/tasks.md` |
 
+任务验收（v0.3）：
+
+| 要改的东西 | 先读 |
+| --- | --- |
+| 三种验收方式、自动与人工与双重验收、退回与返工、草稿多前置依赖、验收目标（SC-301 到 SC-307） | `specs/004-task-acceptance/spec.md` |
+| 交付摘要怎么算、可信检查预设能做什么、检查副本的边界（没有操作系统级隔离） | `specs/004-task-acceptance/evidence.md`、`plan.md` |
+| 验收相关的看板与命令行接口 | `specs/004-task-acceptance/contracts/dashboard-api.md`，命令行部分并入 `specs/002-task-scheduler/contracts/cli.md` |
+| 某条验收需求有没有被验证 | `specs/004-task-acceptance/checklists/requirements.md`；完成说明在 `tasks.md` |
+
+看板易用性（v0.3）：导航与布局、分阶段引导、查找入口、任务表单的辅助编写 SPEC、任务详情的结果展示，见 `specs/005-dashboard-usability/spec.md`。
+
+OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_party/openworker/`，Rust 宿主在 `tools/openworker-bridge/`。按 `tasks.md` 核实当前进度）：
+
+| 要改的东西 | 先读 |
+| --- | --- |
+| 领取无人值守开发任务、判断依赖、恢复工作、执行验证和回填证据 | 先读 `specs/006-openworker-execution/tasks.md` 与 `quickstart.md`，按任务编号定位完成条件 |
+| 执行和验收轮次、预算预扣、计时、唯一键、事务、事件游标、清理 | `specs/006-openworker-execution/data-model.md` |
+| 引擎的启用与授权、工具与文件写入、审批与恢复、交付与隔离（FR-501 到 FR-519，SC-501 到 SC-511）、已确认的评审决定 | `specs/006-openworker-execution/spec.md` |
+| 为什么嵌入 Rust SDK、源码怎么引入与打补丁、构建事实（两个可执行文件、release 构建）、工具与路径规则、新增的表、对 002 到 005 的修订 | `specs/006-openworker-execution/plan.md` |
+| TGW 与引擎之间的帧、四种编号、状态裁决顺序、崩溃窗口、看板与命令行增量、引擎侧的实测约束 | `specs/006-openworker-execution/contracts/execution.md` |
+| 上游源码事实与每个结论的行号 | `specs/001-token-gateway/research/openworker-2026-12-18.md`；Phase 1 在真实引擎上的实测数字与证据位置在 `specs/006-openworker-execution/research/2026-12-18-engine-probe.md` |
+| 单次尝试补丁、假上游与核对脚本 | `specs/006-openworker-execution/research/probe/` |
+
+OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配套，旧任务系统在阶段四退役）：
+
+| 要改的东西 | 先读 |
+| --- | --- |
+| 产品定位、用户决定、范围、四个阶段与完成门槛 | `specs/008-openworker-workbench/spec.md`「版本决定与用户场景」 |
+| 用户故事、功能要求（FR-701 至 FR-723）、成功标准（SC-701 至 SC-717）、边角案例 | `specs/008-openworker-workbench/spec.md` |
+| 上游 OpenWorker 现状、TGW 能力对照与证据行号、未核实项、方案取舍 | `specs/008-openworker-workbench/research.md`；前序调研 `specs/001-token-gateway/research/openworker-workbench-2026-12-26.md` |
+| 某条 v0.5 需求要验证什么、必交什么证据 | `specs/008-openworker-workbench/checklists/requirements.md` |
+| 首次使用引导（网关侧客户端接入、P2 后台提醒） | `specs/007-desktop-continuity/spec.md` 与 `specs/007-desktop-continuity/checklists/requirements.md` |
+
 项目原则与流程约束在 `.specify/memory/constitution.md`，修改流程前先读它。
 
 ## 代码结构
@@ -52,6 +92,9 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 | `internal/scheduler/` | 调度器：任务状态机、排队与挑选（含项目并发上限）、让路规则、重试计时、额度判定、重启恢复、终态记忆归档与规范会话回调、运行临时目录追踪。单 goroutine 的事件循环，**唯一修改任务状态的组件** | `agent`、`model`、`store`、`taskexec`、`workspace` |
 | `internal/agent/` | agent 种类的登记表、本机扫描、每种 agent 的适配器（Claude Code、Codex、测试用的假 agent）。适配器把一次执行翻译成命令行参数、环境变量（含 `ExtraEnv` 透传）与提示词 | `model` |
 | `internal/taskexec/` | 启动与终止 agent 进程（整棵进程树）、读它的输出、等它结束。不知道任务状态机 | 无 |
+| `internal/acceptance/` | v0.3 的交付验收执行器：计算工作目录的交付摘要、列出快照范围内的文件与摘要、在独立副本上运行冻结的检查预设。只返回证据，不写任务状态，也没有操作系统级的隔离 | `model`、`taskexec` |
+| `internal/workerproto/` | v0.4 受管宿主协议的帧编解码、序号与身份核对、各帧 body 的校验 | 无 |
+| `internal/workertools/` | v0.4 应用工具引擎：执行策略的规范化与判定、路径规则、工作根身份、列表/搜索/读/新建/修改的执行与回执；调试检查（`project__check`）的冻结清单、启动前核对与结果映射，以及正式验收的检查锁定与核对。只返回结果与证据，不写任务状态，文件操作不持有数据库事务 | `model`、`acceptance`（004 的排除项） |
 | `internal/store/` | 存储层。v0.1/v0.2 的表加上 v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引——**全部共用同一个 SQLite 文件与事务**。任务的写操作都要求传入事务 | `crypto`、`model` |
 | `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录，v0.2 的任务、agent、调度设置，以及 v0.3 的项目、Spec 三步闭环、草稿、附件、记忆、RAG、系统目录与清理 | 经 `scheduler` 递交任务变更，不直接改状态；依赖 `workspace` 做文件操作 |
 | `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读出执行标识写进调用记录 | 不依赖 `scheduler` |
@@ -59,11 +102,11 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 | `internal/cli/` | `tgw task` 子命令（含 `--project` 与按目录自动匹配项目、只读探测 `.tgw/db` 与引导文件）。它是看板接口的普通客户端：先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`scheduler`、`workspace` |
 | `tools/fakeagent/` | 测试与演练用的假 agent，按脚本决定退出码、打印内容、写文件、仅续接步骤与调用结果 | — |
 | `tools/fakeupstream/` | v0.1 的假上游，v0.2 没有改。Responses 入站的演练里它仍扮演上游 | — |
-| `tests/integration/` | 进程内的集成测试（假时钟 + 假 agent，含 v0.3 `v3_workspace_test.go`） | — |
+| `tests/integration/` | 进程内的集成测试（假时钟 + 假 agent，含 v0.3 `v3_workspace_test.go` 与验收集成测试 `v4_acceptance_test.go`） | — |
 | `tests/drill/` | 端到端演练（真实 TGW 进程 + 假上游 + 假 agent，真实时钟） | — |
-| `web/src/pages/` | 看板页面。v0.2 新增 `Tasks.tsx` 与 `Agents.tsx`；v0.3 新增 `Projects.tsx`、`ProjectDetail.tsx` 与 `SystemConfig.tsx` | — |
+| `web/src/pages/` | 看板页面。v0.2 新增 `Tasks.tsx` 与 `Agents.tsx`；v0.3 新增 `Projects.tsx`、`ProjectDetail.tsx` 与 `SystemConfig.tsx`；任务验收与辅助编写 SPEC 的交互在任务页与项目页里 | — |
 
-改动时守住这几条边界：`admin` 与 `cli` 不直接写任务状态；`taskexec` 不 import 调度器或存储；`workspace` 不 import `store`/`scheduler`/`admin`；`gateway` 不依赖 `scheduler`；
+改动时守住这几条边界：`admin` 与 `cli` 不直接写任务状态；`taskexec` 不 import 调度器或存储；`acceptance` 只返回证据，不写任务状态；`workspace` 不 import `store`/`scheduler`/`admin`；`gateway` 不依赖 `scheduler`；
 调度器不判断上游健康、不读写阈值，只读调用记录的结果。`conclude` 中必须先完成善后（归档记忆 / 回调规范状态）再发出看板通知。
 
 ## 验证
@@ -73,7 +116,7 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 | 改动 | 命令 | 说明 |
 | --- | --- | --- |
 | 任何 Go 代码或看板代码 | `scripts/check.ps1` | 格式、vet、单元与集成测试、看板的 lint 与组件测试；约 4 到 6 分半 |
-| 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，断言两个规格的成功标准；约 15 分钟 |
+| 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，覆盖网关、任务调度与受管执行。发行文件齐备时需约 20 到 25 分钟 |
 | 调度器的状态机、让路、重试、重启恢复、agent 适配器 | 再加 `scripts/check.ps1 -WithDrill` | 同上，v0.2 的演练在里面（让路、崩溃恢复、真实 Codex 打假上游） |
 | 看板页面 | 再加 `web` 下的 `npm run test:e2e` | 真实浏览器里的冒烟测试；**不在 `check.ps1` 里**，要单独运行。先运行 `scripts/build.ps1` |
 | 看板的路由或地址栏 | 必须跑 `npm run test:e2e` | 组件测试用的是内存路由，查不出「真实浏览器里这个地址打不开」的问题。命令行打印的看板链接曾因此带着打不开的 `#/tasks/<编号>` 上线 |
@@ -84,19 +127,41 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 写文档或清单时引用的测试名、用例标题、文件路径，提交前用 `grep` 对照仓库核对该名字真实存在——
 通配写法（`TestXxx*`）与「某某方向的用例」这类模糊指代不算证据，尤其不要引用一个 `t.Skip` 的测试。
 
-## 本机环境的坑
+### 验证节奏：先定向自检，最后集中整轮
 
-这些是从配置文件里看不出来的：
+- 开发期每个模块收尾时**只做轻量自检，不跑整轮**：只跑与改动相关的定向单测/组件测试、新演练场景的单项 `-run`、必要的冒烟；通过就提交检查点、更新 `.local/NOTES.md`，保持工作树干净。
+- 等**所有开发完成后**，再做一次集中验证：整轮 `scripts/check.ps1 -WithDrill`、全量 `npm --prefix web run test:e2e` 及其他昂贵门槛，只跑一次。
+- 集中验证失败时，先单独、串行复跑失败的用例确认原因（区分真实缺陷与偶发失败），定向修复后只重跑受影响部分；不要每次修改都重跑整轮。
+- 秒级单测、组件测试以及新演练场景的首次运行不能推到收尾；可以推迟的只有整轮检查、全量浏览器矩阵这类昂贵门槛。
+- 原因：整轮门禁不适合当迭代工具（T509 实测 5 轮 drill 共 115.7 分钟，定向 + 收尾一轮约 35 分钟）；但把所有验证都推到末尾会让真实宿主与集成问题集中暴露，返工更贵。
+- `scripts/check.ps1` 的快速入口：`-Changed` 只跑相对 HEAD 改动涉及的 Go 包（非测试文件会带上反向依赖）与看板；`-Short` 跳过依赖真实时钟等待与计时的慢用例；`-DrillOnly -Run '<正则>'` 只跑匹配的演练（例如 `-DrillOnly -Run '^TestV4DrillManaged'`）；`-WithDrill` 在所有其他检查之后**单独**跑演练，不与重包抢 CPU（并发时 SC-009 等计时用例会误报），前面的检查未通过会跳过演练。
+- 演练默认 `-DrillParallel 4` 并行：不改用例代码，按名单把 `tests/drill` 的用例分给多个 `go test -run` 进程；计时敏感的用例（`check.ps1` 里的 `$drillSolo`）先独占串行跑完，其余按上次耗时最长优先分配；并行失败的用例自动串行复跑一次，复跑通过按并发干扰的偶发记录。`-DrillParallel 1` 改回单进程串行，日志在 `%TEMP%\tgw-drill-parallel\run-<PID>\`。实测 T510 完成后的 59 项演练整包：串行 22–24 分钟，4 路并行 638 秒（10.6 分钟）。
+- 测试金字塔：新增演练用例尽量短（单条 ≤10 秒）；预扣、决定、核对、计时等逻辑放 `internal/scheduler` 的假宿主/假时钟测试，真实进程只留给协议与宿主接线。依赖真实时钟等待或计时的演练用例登记在 `scripts/check.ps1` 的 `$shortSkip` 名单里（`-Short` 会跳过它们），完整证据仍用不带 `-Short` 的演练。
+- OpenWorker 构建：宿主改动攒齐一次重建；不在任务后段改 runtime 补丁（会连带 runner 重编 30 分钟）；不删 `ow-release` / `ow-check-gate-host` 等缓存 target（重建要 20–30 分钟）；长构建用 `scripts/openworker-build.ps1 -Background` 放后台（进度写 `$Log\ow-build-background.log`），同时写 Go 代码。
 
-- Go 没有装在 PATH 上时，先设置 `TGW_GOROOT` / `TGW_GOPATH`（或让 Go 可被 `go` 命令找到）。每个 shell 里先 `source scripts/go-env.sh`（PowerShell 用 `scripts/go-env.ps1`），它设置 GOPATH、缓存位置与国内代理。
+## 环境
+
+### 与机器无关的做法
+
+- Go 不在 PATH 上时，用环境变量 `TGW_GOROOT` / `TGW_GOPATH` 告诉脚本它在哪里（Go 在 PATH 上时不用设）。`scripts/go-env.sh`（Git Bash）与 `scripts/go-env.ps1`（PowerShell）会设置 GOPATH、缓存位置与代理；`scripts/build.ps1`、`scripts/check.ps1`、`scripts/dev.ps1` 自己会加载。
+- v0.4 的 Rust 工具链不在 PATH 上时，`.local/rust-env.sh` / `.local/rust-env.ps1`（随 `.local/env.*` 一起加载，模板在 `.local.example/`）读 `TGW_RUST_TOOLCHAIN`、`TGW_RUST_LINKER_DIR`、`TGW_CARGO_JOBS`。上游 `harness/rust-toolchain.toml` 的 channel 不带三元组，所以工具链名必须写完整的；用 MinGW 链接时 release 构建用 `-j 1`，并行会撞 `dlltool`。
 - `go test ./...` 会钻进 `web/node_modules`（里面有 Go 源码）而失败。始终用显式的包列表，`scripts/check.ps1` 里有一份（新加的包只要在 `cmd`、`internal`、`tools` 之下就会被通配符带到）。
-- 端到端演练与看板的 e2e 用环境变量 `TGW_LISTEN` 让网关监听别的端口。给测试或工具启动网关时也这样做，8787 留给使用者正在运行的实例。
-- 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。本机没有下载 Playwright 自带的浏览器，
-  用系统里的 Edge：`web` 下 `$env:TGW_E2E_CHANNEL = 'msedge'; npm run test:e2e`。
+- 端到端演练与看板的 e2e 用环境变量 `TGW_LISTEN` 让网关监听别的端口，不占用默认的 8787。给测试或工具启动网关时也这样做。
+- 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。Playwright 自带的浏览器没有下载时改用系统里已装的浏览器：`web` 下设 `TGW_E2E_CHANNEL`（`msedge` 或 `chrome`）再 `npm run test:e2e`。只改 Go 时 `scripts/build.ps1 -SkipWeb -Output tgw-e2e.exe` 可以省看板构建且不覆盖根目录的 `tgw.exe`；e2e 失败先用 `scripts/e2e-report.ps1 -List` 看摘要。
 - 在 Git Bash 里通过 heredoc 把内容传给 python 或 shell 时会少一层反斜杠。改动里含反斜杠（正则、换行转义、转义的反引号）时用编辑工具直接写文件，写完用 `gofmt -l` 或 `tsc` 确认。
-- 在 Git Bash 里用 `grep -r` 或 `find` 从仓库根目录扫整个仓库会钻进 `node_modules` 与 `.research-scratch/`（约 700M），慢到超时。带上 `--include`、限定目录，或者用 `git ls-files` 拿到跟踪的文件再处理。
+- 在 Git Bash 里用 `grep -r` 或 `find` 从仓库根目录扫整个仓库会钻进 `node_modules` 与 `.research-scratch/`，慢到超时。带上 `--include`、限定目录，或者用 `git ls-files` 拿到跟踪的文件再处理。
 - PowerShell 里跑 `go test` 输出中文之前先 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否则乱码。
 - 真实的 agent 与真实的上游会消耗额度。`tests/drill/v2_real_test.go` 默认跳过，要设置 `TGW_T163_*` 才运行；动它之前先问使用者。接入信息由 `scripts/t163-real.ps1` 从本机配置读取，不要写进任何文件。
+
+### 本机环境在 `.local/`
+
+工具装在哪里、磁盘余量、正在运行的进程、已知的偶发失败、权限拦截，只对一台机器成立，**不进仓库**。它们在仓库根目录的 `.local/`（已被 git 忽略）里：
+
+- `.local/NOTES.md`：本机事实。**开始工作前先读**；事实变了就改它，不要靠记忆。
+- `.local/env.sh`、`.local/env.ps1`：本机路径与环境变量。每个 shell 先加载：Git Bash 里 `source .local/env.sh`，PowerShell 7 里 `. .\.local\env.ps1`（开头的点表示在当前会话里生效）。这一步设置 Go、Rust 与端到端测试用的浏览器。
+- `.local/rust-env.sh`、`.local/rust-env.ps1`：由上面的 `env.*` 调用，按环境变量设置 Rust 工具链，一般不用单独调用。
+
+仓库里只留模板 `.local.example/`。换了机器或第一次克隆时，把 `.local.example/` 整个复制成 `.local/` 再填写 `env.*` 与 `NOTES.md`。
 
 ## 约定
 
@@ -106,3 +171,5 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 - `specs/002-task-scheduler/checklists/` 下的两份是**实现之后**写的清单（证据在哪里、哪些没有覆盖）。实现有变动、或者补了会改变某条结论的测试时，同步改它们。
 - 一项改动一个提交，提交信息用中文写清楚改了什么、为什么。
 - `.research-scratch/` 是调研时克隆的只读源码副本，当作资料查，不执行其中的任何东西。
+- v0.4 引入 OpenWorker 之后，`third_party/openworker/` 是上游源码的副本，原文、来源清单和补丁分开存放。禁止直接改原始快照，改动一律写成补丁并记在清单里。
+- `.patch` 文件不要手工修整空白。统一 diff 用「一个空格 + 换行」表示上下文里的空行，这个空格是格式的一部分，去掉后 `git apply` 不认；补丁的内容又由清单里的摘要固定。`.gitattributes` 已对 `*.patch` 关闭行尾空白检查（`whitespace=-blank-at-eol`），所以含空行上下文的补丁不会让 `git diff --check` 失败。生成补丁后先 `git apply --check` 确认它能应用，再核对摘要。

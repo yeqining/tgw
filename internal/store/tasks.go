@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -39,8 +40,35 @@ type TaskInput struct {
 	ProjectID     *int64
 	SpecSessionID *int64
 	TaskKind      model.TaskKind
+	// SpecDir 仅由规范接口确定，不能从提示词或普通任务传入。
+	SpecDir            string
+	SpecPreviousTaskID *int64
 	// SessionID 可选的初始会话标识（规范修订 spec_revise 续接原会话时使用，FR-212）。
 	SessionID *string
+	// Execution 是受管任务（OpenWorker）的执行策略（契约第 5、10.7 节）。由调度器规范化后传入；
+	// CreateTask 在受理事务里把它与摘要冻结到 worker_bindings 的第 1 轮行（批量失败不留部分授权）。
+	Execution *model.ExecutionPolicy
+	// PolicyDigest 是提交方回送预览时拿到的策略摘要（有预授权目录时必须与重算结果一致）。
+	PolicyDigest string
+	// CheckLocks 是受管任务的正式验收在提交时锁定的检查事实（契约 11.5）；由调度器在提交校验里算出传入，
+	// 与冻结的检查定义一起落进 task_acceptance。
+	CheckLocks []model.CheckLock
+	// DebugChecks 是受理时冻结的调试清单（规范 JSON 文本，契约 11.2）；由调度器校验后传入，
+	// CreateTask 在受理事务里写进第 1 轮绑定。
+	DebugChecks string
+	// T511 资料授权：AttachmentIDs 是显式选择的附件编号；ContextPolicy/ContextDigest 是解析后冻结的
+	// 资料授权（规范 JSON 与摘要，空串表示没有资料授权）；ContextBindings 是落盘所需的冻结附件事实。
+	// 新字段带 omitempty：没有资料授权时草稿批次摘要与 T510 完全相同。
+	AttachmentIDs   []int64                          `json:",omitempty"`
+	ContextPolicy   string                           `json:"contextPolicy,omitempty"`
+	ContextDigest   string                           `json:"contextDigest,omitempty"`
+	ContextEnabled  bool                             `json:"contextEnabled,omitempty"`
+	ContextPreview  json.RawMessage                  `json:"-"`
+	ContextBindings []model.ContextAttachmentBinding `json:"-"`
+	// FromDraft/DraftID 只在受管草稿受理与预览时由接口层填写（JSON 不参与草稿批次摘要）：
+	// 草稿可再选本草稿的附件，且从未显式选择的旧草稿要拒绝（T511 第 2.1、2.2 节）。
+	FromDraft bool  `json:"-"`
+	DraftID   int64 `json:"-"`
 }
 
 // CreateTask 受理一个任务（迁移表第一行）：状态 queued，queued_at、state_since、created_at 都取现在，
@@ -117,6 +145,40 @@ func (s *Store) CreateTask(ctx context.Context, in *TaskInput) (*model.Task, err
 		VALUES (?, ?, '', ?, ?, ?)`, task.ID, now, model.TaskQueued, "受理", model.SourceUser); err != nil {
 			return err
 		}
+		// 受管任务的策略与摘要冻结在受理事务里（契约 10.7）：与任务、事件、验收同一个事务。
+		if in.Execution != nil {
+			text, digest := in.Execution.CanonicalJSON()
+			if err := s.FreezeWorkerPolicyTx(ctx, tx, task.ID, text, digest, cwd); err != nil {
+				return err
+			}
+			if in.ContextPolicy != "" {
+				if task.ProjectID == nil {
+					// 资料授权只属于项目任务（调度器的提交校验已挡住；这里是受理事务的兜底）。
+					return fmt.Errorf("%w：没有项目的任务不能带资料授权", ErrContextConflict)
+				}
+				if err := s.SetWorkerContextPolicyTx(ctx, tx, task.ID, 1, in.ContextPolicy, in.ContextDigest, false); err != nil {
+					return err
+				}
+				for _, b := range in.ContextBindings {
+					if err := s.InsertWorkerContextAttachmentTx(ctx, tx, task.ID, 1, b, 0); err != nil {
+						return err
+					}
+					if err := s.ClaimAttachmentForTaskTx(ctx, tx, b.ID, task.ID, *task.ProjectID, nil); err != nil {
+						return err
+					}
+				}
+			}
+			if kind == model.TaskKindSpecGen || kind == model.TaskKindSpecRevise {
+				if err := s.bindManagedSpecTx(ctx, tx, task, in); err != nil {
+					return err
+				}
+			}
+			if in.DebugChecks != "" {
+				if err := s.SetWorkerDebugChecksTx(ctx, tx, task.ID, in.DebugChecks); err != nil {
+					return err
+				}
+			}
+		}
 		return insertAcceptance(ctx, tx, task.ID, now, in)
 	})
 	if err != nil {
@@ -183,6 +245,15 @@ func scanTask(sc rowScanner, t *model.Task) error {
 func (s *Store) GetTask(ctx context.Context, id int64) (*model.Task, error) {
 	t := &model.Task{}
 	if err := scanTask(s.db.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id), t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// GetTaskTx 在调用方的事务里读任务（T510 快照的一致读事务用）。
+func (s *Store) GetTaskTx(ctx context.Context, tx *sql.Tx, id int64) (*model.Task, error) {
+	t := &model.Task{}
+	if err := scanTask(s.queryer(tx).QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id), t); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -359,8 +430,9 @@ func applyTransition(cur, next *model.Task, to model.TaskState, reason, source s
 		}
 
 	case model.TaskRunning:
-		// 被调度器启动：quota_blocked 置 0
-		next.QuotaBlocked = false
+		// 被调度器启动：保留 quota_blocked（3.1 节；FR-142 要求阻塞任务在重试运行期间继续阻塞低优先级任务）。
+		// 标记只在执行终态清零（见下方 failed / done / cancelled）。旧实现在此清零，使阻塞任务一启动
+		// 就让低优先级任务被解除让路，是 T504a 修正的偏差。
 
 	case model.TaskWaitingQuota:
 		next.QuotaBlocked = true
@@ -385,14 +457,19 @@ func applyTransition(cur, next *model.Task, to model.TaskState, reason, source s
 	case model.TaskFailed:
 		next.FailureReason = &reason
 		next.QuotaBlocked = false
+		// 升级标记随本次额度阻塞解除而清零（3.3 节）：下次它再进入 waiting_quota 时重新做「暂停低优先级」。
+		// 旧实现从不清零，任务失败后被手动重试就永远不会再触发这一步。
+		next.YieldPauseDone = false
 		next.NextRetryAt = nil
 
 	case model.TaskDone:
 		next.QuotaBlocked = false
+		next.YieldPauseDone = false
 		next.NextRetryAt = nil
 
 	case model.TaskCancelled:
 		next.QuotaBlocked = false
+		next.YieldPauseDone = false
 		next.NextRetryAt = nil
 		next.FailureReason = nil
 	}
@@ -773,10 +850,10 @@ func addTaskEventTx(ctx context.Context, tx *sql.Tx, id int64, reason string, no
 func writeTransition(ctx context.Context, tx *sql.Tx, t *model.Task) error {
 	_, err := tx.ExecContext(ctx, `UPDATE tasks SET state = ?, state_since = ?, next_retry_at = ?, wait_quota_ms = ?,
 		yield_ms = ?, yielding_to = ?, yield_since = ?, quota_blocked = ?, resume_state = ?, yield_ms_since_queue = ?,
-		auto_retry_count = ?, manual_retry_count = ?, queued_at = ?, failure_reason = ?
+		auto_retry_count = ?, manual_retry_count = ?, queued_at = ?, failure_reason = ?, yield_pause_done = ?
 		WHERE id = ?`,
 		t.State, t.StateSince, nullInt64(t.NextRetryAt), t.WaitQuotaMS, t.YieldMS, nullInt64(t.YieldingTo),
 		nullInt64(t.YieldSince), t.QuotaBlocked, t.ResumeState, t.YieldMSinceQueue,
-		t.AutoRetryCount, t.ManualRetryCount, t.QueuedAt, nullStr(t.FailureReason), t.ID)
+		t.AutoRetryCount, t.ManualRetryCount, t.QueuedAt, nullStr(t.FailureReason), t.YieldPauseDone, t.ID)
 	return err
 }

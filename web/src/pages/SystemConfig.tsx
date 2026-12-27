@@ -99,7 +99,13 @@ export default memo(function SystemConfig() {
       const res = await api.cleanSystemCache(input);
       storageRes.refresh();
       const skipNote = res.skippedActive > 0 ? `，已自动跳过 ${res.skippedActive} 个运行中任务目录` : '';
-      message.success(`${label}完成：删除 ${res.deletedFiles} 个文件，释放 ${fmtBytes(res.freedBytes)}${skipNote}`);
+      const keepNote =
+        res.skippedAttachments > 0
+          ? `，保留 ${res.skippedAttachments} 个受保护附件（仍被资料授权或任务使用，不随缓存清理删除）`
+          : '';
+      message.success(
+        `${label}完成：删除 ${res.deletedFiles} 个文件，释放 ${fmtBytes(res.freedBytes)}${skipNote}${keepNote}`,
+      );
     });
 
   const dirColumns: ColumnsType<StorageDirView> = [
@@ -422,7 +428,7 @@ export default memo(function SystemConfig() {
             extra={
               <Popconfirm
                 title="一键清理全部 .tmp 缓存"
-                description="会清理所有项目与未归属目录中的非运行中缓存和大文件附件；运行中的任务目录会自动跳过，.tgw 里的记忆与知识库不受影响。"
+                description="会清理所有项目与未归属目录中的非运行中缓存和大文件附件；运行中的任务目录会自动跳过，受保护的受管资料附件会保留不删，.tgw 里的记忆与知识库不受影响。"
                 okText="确认清理"
                 okButtonProps={{ danger: true }}
                 onConfirm={() => handleClean({ all: true }, '一键清理全部缓存')}

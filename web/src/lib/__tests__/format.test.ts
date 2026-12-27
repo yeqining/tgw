@@ -1,5 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { splitTokens, tokensFromScale } from '../format';
+import { fmtTokens, splitTokens, tokensFromScale } from '../format';
+
+describe('Token 用量缩写', () => {
+  it('千用 K，百万及以上用 M，保留零与未知的区别', () => {
+    expect(fmtTokens(null)).toBe('—');
+    expect(fmtTokens(undefined)).toBe('—');
+    expect(fmtTokens(0)).toBe('0');
+    expect(fmtTokens(999)).toBe('999');
+    expect(fmtTokens(1000)).toBe('1K');
+    expect(fmtTokens(1050)).toBe('1.1K');
+    expect(fmtTokens(90_210)).toBe('90.2K');
+    expect(fmtTokens(999_999)).toBe('999.999K');
+    expect(fmtTokens(1_000_000)).toBe('1.00M');
+    expect(fmtTokens(1_005_000)).toBe('1.01M');
+    expect(fmtTokens(503_445_504)).toBe('503.45M');
+    expect(fmtTokens(1_000_000_000)).toBe('1,000.00M');
+  });
+});
 
 describe('阈值上限的「数值 + 数量级」互转（FR-063）', () => {
   it('按数量级换算成 token 个数', () => {

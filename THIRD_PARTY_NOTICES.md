@@ -4,6 +4,13 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 
 分发 TGW 时，请将 `LICENSE`、本文件和完整的 `licenses/` 目录随程序一同提供。更新依赖或更换构建平台后，请重新核对版本、许可和实际打包内容。
 
+## 可选桌面入口
+
+[桌面工程](desktop-starters/README.md)独立锁定版本。Electron 45.8.2 保留运行时随附的许可与 Chromium 声明。electron-builder 26.18.0 与 Tauri CLI 2.13.1 只用于开发构建。新增的随包依赖许可见 [licenses/desktop](licenses/desktop/)。
+
+- Electron 窗口状态使用 electron-window-state 5.0.3、jsonfile 4.0.0、mkdirp 0.5.6、minimist 1.2.8（MIT）及 graceful-fs 4.2.12（Blue Oak 1.0.0）。
+- Tauri 2.13.1、tauri-build 2.8.1 和官方插件 dialog 2.9.0、single-instance 2.5.5、window-state 2.5.1 采用 MIT 许可。正式分发前还需按目标系统核对 Rust 传递依赖、系统 WebView 与签名。
+
 ## 仓库中的工具与模板
 
 [GitHub Spec Kit 1.4.0](https://github.com/github/spec-kit/blob/v1.4.0/LICENSE) 的脚本、模板及技能见 [.specify](.specify/) 和 [.claude/skills](.claude/skills/)，版本来自 [初始化记录](.specify/init-options.json)。Copyright GitHub, Inc.，采用 [MIT](licenses/spec-kit-MIT.txt)。
@@ -17,6 +24,7 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | 组件 | 版本 | 许可与版权声明 |
 | --- | --- | --- |
 | Go | 1.26.11 | [BSD-3-Clause](licenses/go/Go-1.26.11.txt) |
+| github.com/blevesearch/mmap-go | v1.2.0 | [BSD-3-Clause](licenses/go/github.com_blevesearch_mmap-go-v1.2.0.txt) |
 | github.com/cespare/xxhash/v2 | v2.3.0 | [MIT](licenses/go/github.com_cespare_xxhash_v2-v2.3.0.txt) |
 | github.com/dustin/go-humanize | v1.1.0 | [MIT](licenses/go/github.com_dustin_go-humanize-v1.1.0.txt) |
 | github.com/gabriel-vasile/mimetype | v1.4.3 | [MIT](licenses/go/github.com_gabriel-vasile_mimetype-v1.4.3.txt) |
@@ -36,6 +44,7 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | github.com/router-for-me/CLIProxyAPI/v8 | v8.1.15 | [MIT](licenses/go/github.com_router-for-me_CLIProxyAPI_v8-v8.1.15.txt) |
 | github.com/sirupsen/logrus | v1.9.3 | [MIT](licenses/go/github.com_sirupsen_logrus-v1.9.3.txt) |
 | github.com/ugorji/go/codec | v1.2.12 | [MIT](licenses/go/github.com_ugorji_go_codec-v1.2.12.txt) |
+| github.com/yuin/goldmark/v2 | v2.2.1 | [MIT](licenses/go/github.com_yuin_goldmark_v2-v2.2.1.txt) |
 | go.etcd.io/bbolt | v1.5.0 | [MIT](licenses/go/go.etcd.io_bbolt-v1.5.0.txt) |
 | go.uber.org/atomic | v1.11.0 | [MIT](licenses/go/go.uber.org_atomic-v1.11.0.txt) |
 | golang.org/x/crypto | v0.58.0 | [BSD-3-Clause](licenses/go/golang.org_x_crypto-v0.58.0.txt) |
@@ -48,6 +57,7 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | modernc.org/mathutil | v1.7.1 | [BSD-3-Clause](licenses/go/modernc.org_mathutil-v1.7.1.txt) |
 | modernc.org/memory | v1.12.1 | [BSD-3-Clause](licenses/go/modernc.org_memory-v1.12.1.txt) |
 | modernc.org/sqlite | v1.64.0 | [BSD-3-Clause](licenses/go/modernc.org_sqlite-v1.64.0.txt) |
+| znkr.io/diff | v1.1.4 | [Apache-2.0](licenses/go/znkr.io_diff-v1.1.4.txt) |
 
 ### 其他 Go 模块
 
@@ -208,3 +218,439 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | toggle-selection | 1.0.6 | [MIT](licenses/npm/toggle-selection-1.0.6.txt) |
 | use-sync-external-store | 1.7.0 | [MIT](licenses/npm/use-sync-external-store-1.7.0.txt) |
 | victory-vendor | 38.1.1 | [MIT AND ISC AND BSD-3-Clause](licenses/npm/victory-vendor-38.1.1.txt) |
+
+## OpenWorker 执行引擎（v0.4）
+
+受管宿主 `tgw-openworker.exe` 与引擎的 runner `openworker-harness.exe` 依据 [third_party/openworker](third_party/openworker/) 的固定快照构建。上游 [OpenWorker](https://github.com/andrewyng/openworker)（提交 `5cc16c23c8dd9f196f26d341b825fac956fc9e7a`）采用 [MIT](third_party/openworker/LICENSE)，Copyright (c) 2024 Andrew Ng；TGW 对上游的改动以补丁形式保存在 [third_party/openworker/patches](third_party/openworker/patches/)。
+
+根据两份锁文件与两个构建目标的依赖树（cargo tree --locked --target x86_64-pc-windows-gnu）收录真正链接进 runner（315 个包）与宿主（305 个包）的 crate，去重后 423 个版本。锁文件里其余包属于上游 workspace 的其他成员，不进发行包。此表由 [scripts/openworker-licenses.ps1](scripts/openworker-licenses.ps1) 生成。表中列出主许可，组件内部的其他许可见相应全文。
+
+上游 workspace 的 9 个成员（`openworker-artifacts`、`openworker-compliance`、`openworker-guardrails`、`openworker-observability`、`openworker-runtime`、`openworker-sdk`、`openworker-store-postgres`、`openworker-telemetry`、`openworker-tools`）随两个可执行文件一起分发，采用 [MIT](licenses/openworker/openworker-MIT.txt)。
+
+其中 11 个依赖的发布包里没有附许可文件（`agent-client-protocol`、`agent-client-protocol-derive`、`agent-client-protocol-schema`、`opentelemetry`、`opentelemetry-http`、`opentelemetry-otlp`、`opentelemetry-proto`、`opentelemetry_sdk`、`uuid-simd`、`vsimd`、`winapi-x86_64-pc-windows-gnu`），按各自声明的许可补入上游仓库的全文，来源逐个记在 [third_party/openworker/licenses-supplement/SOURCES.md](third_party/openworker/licenses-supplement/SOURCES.md)。
+
+| 组件 | 版本 | 用于 | 许可与版权声明 |
+| --- | --- | --- | --- |
+| agent-client-protocol | 5.9.0 | 两者 | [Apache-2.0](licenses/openworker/agent-client-protocol-5.9.0.txt) |
+| agent-client-protocol-derive | 5.9.0 | 两者 | [Apache-2.0](licenses/openworker/agent-client-protocol-derive-5.9.0.txt) |
+| agent-client-protocol-schema | 1.25.0 | 两者 | [Apache-2.0](licenses/openworker/agent-client-protocol-schema-1.25.0.txt) |
+| ahash | 0.8.12 | runner | [MIT OR Apache-2.0](licenses/openworker/ahash-0.8.12.txt) |
+| ahash | 0.8.17 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/ahash-0.8.17.txt) |
+| aho-corasick | 1.1.5 | 两者 | [Unlicense OR MIT](licenses/openworker/aho-corasick-1.1.5.txt) |
+| ambient-authority | 0.0.2 | 两者 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/ambient-authority-0.0.2.txt) |
+| anstream | 1.0.0 | runner | [MIT OR Apache-2.0](licenses/openworker/anstream-1.0.0.txt) |
+| anstream | 1.0.1 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/anstream-1.0.1.txt) |
+| anstyle | 1.0.14 | runner | [MIT OR Apache-2.0](licenses/openworker/anstyle-1.0.14.txt) |
+| anstyle | 1.0.15 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/anstyle-1.0.15.txt) |
+| anstyle-parse | 1.0.0 | runner | [MIT OR Apache-2.0](licenses/openworker/anstyle-parse-1.0.0.txt) |
+| anstyle-parse | 1.0.1 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/anstyle-parse-1.0.1.txt) |
+| anstyle-query | 1.1.5 | runner | [MIT OR Apache-2.0](licenses/openworker/anstyle-query-1.1.5.txt) |
+| anstyle-query | 1.1.6 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/anstyle-query-1.1.6.txt) |
+| anstyle-wincon | 3.0.11 | runner | [MIT OR Apache-2.0](licenses/openworker/anstyle-wincon-3.0.11.txt) |
+| anstyle-wincon | 3.0.12 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/anstyle-wincon-3.0.12.txt) |
+| anyhow | 1.0.104 | runner | [MIT OR Apache-2.0](licenses/openworker/anyhow-1.0.104.txt) |
+| anyhow | 1.0.105 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/anyhow-1.0.105.txt) |
+| async-channel | 2.5.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/async-channel-2.5.0.txt) |
+| async-stream | 0.3.6 | 两者 | [MIT](licenses/openworker/async-stream-0.3.6.txt) |
+| async-stream-impl | 0.3.6 | 两者 | [MIT](licenses/openworker/async-stream-impl-0.3.6.txt) |
+| async-task | 4.8.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/async-task-4.8.0.txt) |
+| async-trait | 0.1.92 | 两者 | [MIT OR Apache-2.0](licenses/openworker/async-trait-0.1.92.txt) |
+| atomic-waker | 1.1.2 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/atomic-waker-1.1.2.txt) |
+| autocfg | 1.5.1 | runner | [Apache-2.0 OR MIT](licenses/openworker/autocfg-1.5.1.txt) |
+| autocfg | 1.5.2 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/autocfg-1.5.2.txt) |
+| axum | 0.7.9 | 两者 | [MIT](licenses/openworker/axum-0.7.9.txt) |
+| axum-core | 0.4.5 | 两者 | [MIT](licenses/openworker/axum-core-0.4.5.txt) |
+| base64 | 0.22.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/base64-0.22.1.txt) |
+| base64 | 0.23.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/base64-0.23.1.txt) |
+| bit-set | 0.8.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/bit-set-0.8.0.txt) |
+| bit-vec | 0.8.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/bit-vec-0.8.0.txt) |
+| bitflags | 2.13.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/bitflags-2.13.2.txt) |
+| block-buffer | 0.10.4 | 两者 | [MIT OR Apache-2.0](licenses/openworker/block-buffer-0.10.4.txt) |
+| block-buffer | 0.12.1 | runner | [MIT OR Apache-2.0](licenses/openworker/block-buffer-0.12.1.txt) |
+| block-buffer | 0.12.2 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/block-buffer-0.12.2.txt) |
+| blocking | 1.7.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/blocking-1.7.0.txt) |
+| borrow-or-share | 0.2.4 | 两者 | [MIT-0](licenses/openworker/borrow-or-share-0.2.4.txt) |
+| bstr | 1.13.1 | runner | [MIT OR Apache-2.0](licenses/openworker/bstr-1.13.1.txt) |
+| bstr | 1.14.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/bstr-1.14.0.txt) |
+| bytecount | 0.6.9 | 两者 | [Apache-2.0/MIT](licenses/openworker/bytecount-0.6.9.txt) |
+| byteorder | 1.5.0 | runner | [Unlicense OR MIT](licenses/openworker/byteorder-1.5.0.txt) |
+| byteorder | 1.5.1 | 宿主 | [Unlicense OR MIT](licenses/openworker/byteorder-1.5.1.txt) |
+| bytes | 1.12.1 | runner | [MIT](licenses/openworker/bytes-1.12.1.txt) |
+| bytes | 1.12.2 | 宿主 | [MIT](licenses/openworker/bytes-1.12.2.txt) |
+| cap-primitives | 4.0.3 | 两者 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/cap-primitives-4.0.3.txt) |
+| cap-std | 4.0.3 | 两者 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/cap-std-4.0.3.txt) |
+| cc | 1.14.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/cc-1.14.0.txt) |
+| cc | 1.5.1 | runner | [MIT OR Apache-2.0](licenses/openworker/cc-1.5.1.txt) |
+| cfg-if | 1.0.5 | 两者 | [MIT OR Apache-2.0](licenses/openworker/cfg-if-1.0.5.txt) |
+| chacha20 | 0.10.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/chacha20-0.10.2.txt) |
+| clap | 4.6.10 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/clap-4.6.10.txt) |
+| clap | 4.6.7 | runner | [MIT OR Apache-2.0](licenses/openworker/clap-4.6.7.txt) |
+| clap_builder | 4.6.10 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/clap_builder-4.6.10.txt) |
+| clap_builder | 4.6.7 | runner | [MIT OR Apache-2.0](licenses/openworker/clap_builder-4.6.7.txt) |
+| clap_derive | 4.6.7 | runner | [MIT OR Apache-2.0](licenses/openworker/clap_derive-4.6.7.txt) |
+| clap_derive | 4.6.9 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/clap_derive-4.6.9.txt) |
+| clap_lex | 1.1.1 | runner | [MIT OR Apache-2.0](licenses/openworker/clap_lex-1.1.1.txt) |
+| clap_lex | 1.1.2 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/clap_lex-1.1.2.txt) |
+| cmov | 0.5.4 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/cmov-0.5.4.txt) |
+| colorchoice | 1.0.5 | runner | [MIT OR Apache-2.0](licenses/openworker/colorchoice-1.0.5.txt) |
+| colorchoice | 1.0.6 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/colorchoice-1.0.6.txt) |
+| concurrent-queue | 2.5.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/concurrent-queue-2.5.0.txt) |
+| const-oid | 0.10.2 | runner | [Apache-2.0 OR MIT](licenses/openworker/const-oid-0.10.2.txt) |
+| const-oid | 0.10.3 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/const-oid-0.10.3.txt) |
+| convert_case | 0.10.0 | 两者 | [MIT](licenses/openworker/convert_case-0.10.0.txt) |
+| cpufeatures | 0.2.17 | 两者 | [MIT OR Apache-2.0](licenses/openworker/cpufeatures-0.2.17.txt) |
+| cpufeatures | 0.3.1 | runner | [MIT OR Apache-2.0](licenses/openworker/cpufeatures-0.3.1.txt) |
+| cpufeatures | 0.3.2 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/cpufeatures-0.3.2.txt) |
+| crossbeam-deque | 0.8.8 | 两者 | [MIT OR Apache-2.0](licenses/openworker/crossbeam-deque-0.8.8.txt) |
+| crossbeam-epoch | 0.9.21 | 两者 | [MIT OR Apache-2.0](licenses/openworker/crossbeam-epoch-0.9.21.txt) |
+| crossbeam-utils | 0.8.23 | 两者 | [MIT OR Apache-2.0](licenses/openworker/crossbeam-utils-0.8.23.txt) |
+| crypto-common | 0.1.7 | 两者 | [MIT OR Apache-2.0](licenses/openworker/crypto-common-0.1.7.txt) |
+| crypto-common | 0.2.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/crypto-common-0.2.2.txt) |
+| ctutils | 0.4.3 | runner | [Apache-2.0 OR MIT](licenses/openworker/ctutils-0.4.3.txt) |
+| ctutils | 0.4.9 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/ctutils-0.4.9.txt) |
+| darling | 0.24.1 | 两者 | [MIT](licenses/openworker/darling-0.24.1.txt) |
+| darling_core | 0.24.1 | 两者 | [MIT](licenses/openworker/darling_core-0.24.1.txt) |
+| darling_macro | 0.24.1 | 两者 | [MIT](licenses/openworker/darling_macro-0.24.1.txt) |
+| derive_more | 2.1.1 | 两者 | [MIT](licenses/openworker/derive_more-2.1.1.txt) |
+| derive_more-impl | 2.1.1 | 两者 | [MIT](licenses/openworker/derive_more-impl-2.1.1.txt) |
+| digest | 0.10.7 | 两者 | [MIT OR Apache-2.0](licenses/openworker/digest-0.10.7.txt) |
+| digest | 0.11.3 | 两者 | [MIT OR Apache-2.0](licenses/openworker/digest-0.11.3.txt) |
+| displaydoc | 0.2.7 | 两者 | [MIT OR Apache-2.0](licenses/openworker/displaydoc-0.2.7.txt) |
+| either | 1.18.0 | runner | [MIT OR Apache-2.0](licenses/openworker/either-1.18.0.txt) |
+| either | 1.19.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/either-1.19.0.txt) |
+| email_address | 0.2.10 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/email_address-0.2.10.txt) |
+| email_address | 0.2.9 | runner | [MIT](licenses/openworker/email_address-0.2.9.txt) |
+| equivalent | 1.0.2 | runner | [Apache-2.0 OR MIT](licenses/openworker/equivalent-1.0.2.txt) |
+| equivalent | 1.0.3 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/equivalent-1.0.3.txt) |
+| event-listener | 5.4.2 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/event-listener-5.4.2.txt) |
+| event-listener-strategy | 0.5.4 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/event-listener-strategy-0.5.4.txt) |
+| fallible-iterator | 0.2.0 | 两者 | [MIT/Apache-2.0](licenses/openworker/fallible-iterator-0.2.0.txt) |
+| fallible-iterator | 0.3.0 | 两者 | [MIT/Apache-2.0](licenses/openworker/fallible-iterator-0.3.0.txt) |
+| fallible-streaming-iterator | 0.1.9 | 两者 | [MIT/Apache-2.0](licenses/openworker/fallible-streaming-iterator-0.1.9.txt) |
+| fancy-regex | 0.16.2 | 两者 | [MIT](licenses/openworker/fancy-regex-0.16.2.txt) |
+| fastrand | 2.5.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/fastrand-2.5.0.txt) |
+| find-msvc-tools | 0.1.14 | runner | [MIT OR Apache-2.0](licenses/openworker/find-msvc-tools-0.1.14.txt) |
+| find-msvc-tools | 0.1.18 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/find-msvc-tools-0.1.18.txt) |
+| fixedbitset | 0.5.9 | 两者 | [MIT OR Apache-2.0](licenses/openworker/fixedbitset-0.5.9.txt) |
+| fluent-uri | 0.3.2 | 两者 | [MIT](licenses/openworker/fluent-uri-0.3.2.txt) |
+| fnv | 1.0.7 | 两者 | [Apache-2.0 / MIT](licenses/openworker/fnv-1.0.7.txt) |
+| foldhash | 0.2.0 | 宿主 | [Zlib](licenses/openworker/foldhash-0.2.0.txt) |
+| form_urlencoded | 1.2.2 | runner | [MIT OR Apache-2.0](licenses/openworker/form_urlencoded-1.2.2.txt) |
+| form_urlencoded | 1.2.3 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/form_urlencoded-1.2.3.txt) |
+| fraction | 0.15.4 | 两者 | [MIT OR Apache-2.0](licenses/openworker/fraction-0.15.4.txt) |
+| fs-set-times | 0.20.3 | runner | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/fs-set-times-0.20.3.txt) |
+| fs-set-times | 0.20.4 | 宿主 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/fs-set-times-0.20.4.txt) |
+| fs2 | 0.4.3 | 两者 | [MIT/Apache-2.0](licenses/openworker/fs2-0.4.3.txt) |
+| futures | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-0.3.34.txt) |
+| futures-channel | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-channel-0.3.34.txt) |
+| futures-concurrency | 7.7.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-concurrency-7.7.1.txt) |
+| futures-core | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-core-0.3.34.txt) |
+| futures-executor | 0.3.34 | runner | [MIT OR Apache-2.0](licenses/openworker/futures-executor-0.3.34.txt) |
+| futures-io | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-io-0.3.34.txt) |
+| futures-lite | 2.7.0 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/futures-lite-2.7.0.txt) |
+| futures-macro | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-macro-0.3.34.txt) |
+| futures-sink | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-sink-0.3.34.txt) |
+| futures-task | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-task-0.3.34.txt) |
+| futures-util | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/futures-util-0.3.34.txt) |
+| generic-array | 0.14.7 | 两者 | [MIT](licenses/openworker/generic-array-0.14.7.txt) |
+| getrandom | 0.2.17 | 两者 | [MIT OR Apache-2.0](licenses/openworker/getrandom-0.2.17.txt) |
+| getrandom | 0.3.4 | runner | [MIT OR Apache-2.0](licenses/openworker/getrandom-0.3.4.txt) |
+| getrandom | 0.4.3 | runner | [MIT OR Apache-2.0](licenses/openworker/getrandom-0.4.3.txt) |
+| getrandom | 0.4.4 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/getrandom-0.4.4.txt) |
+| globset | 0.4.20 | runner | [Unlicense OR MIT](licenses/openworker/globset-0.4.20.txt) |
+| globset | 0.4.22 | 宿主 | [Unlicense OR MIT](licenses/openworker/globset-0.4.22.txt) |
+| h2 | 0.4.19 | runner | [MIT](licenses/openworker/h2-0.4.19.txt) |
+| h2 | 0.4.21 | 宿主 | [MIT](licenses/openworker/h2-0.4.21.txt) |
+| hashbrown | 0.12.3 | 两者 | [MIT OR Apache-2.0](licenses/openworker/hashbrown-0.12.3.txt) |
+| hashbrown | 0.14.5 | 两者 | [MIT OR Apache-2.0](licenses/openworker/hashbrown-0.14.5.txt) |
+| hashbrown | 0.17.1 | runner | [MIT OR Apache-2.0](licenses/openworker/hashbrown-0.17.1.txt) |
+| hashbrown | 0.17.2 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/hashbrown-0.17.2.txt) |
+| hashlink | 0.9.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/hashlink-0.9.1.txt) |
+| heck | 0.5.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/heck-0.5.0.txt) |
+| hmac | 0.13.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/hmac-0.13.0.txt) |
+| http | 1.5.0 | runner | [MIT OR Apache-2.0](licenses/openworker/http-1.5.0.txt) |
+| http | 1.6.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/http-1.6.0.txt) |
+| http-body | 1.1.0 | 两者 | [MIT](licenses/openworker/http-body-1.1.0.txt) |
+| http-body-util | 0.1.5 | 两者 | [MIT](licenses/openworker/http-body-util-0.1.5.txt) |
+| httparse | 1.10.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/httparse-1.10.1.txt) |
+| httpdate | 1.0.3 | runner | [MIT OR Apache-2.0](licenses/openworker/httpdate-1.0.3.txt) |
+| httpdate | 1.0.4 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/httpdate-1.0.4.txt) |
+| hybrid-array | 0.4.15 | runner | [MIT OR Apache-2.0](licenses/openworker/hybrid-array-0.4.15.txt) |
+| hybrid-array | 0.4.16 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/hybrid-array-0.4.16.txt) |
+| hyper | 1.11.1 | runner | [MIT](licenses/openworker/hyper-1.11.1.txt) |
+| hyper | 1.13.1 | 宿主 | [MIT](licenses/openworker/hyper-1.13.1.txt) |
+| hyper-rustls | 0.27.10 | runner | [Apache-2.0 OR ISC OR MIT](licenses/openworker/hyper-rustls-0.27.10.txt) |
+| hyper-rustls | 0.27.11 | 宿主 | [Apache-2.0 OR ISC OR MIT](licenses/openworker/hyper-rustls-0.27.11.txt) |
+| hyper-timeout | 0.5.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/hyper-timeout-0.5.2.txt) |
+| hyper-util | 0.1.21 | runner | [MIT](licenses/openworker/hyper-util-0.1.21.txt) |
+| hyper-util | 0.1.22 | 宿主 | [MIT](licenses/openworker/hyper-util-0.1.22.txt) |
+| icu_collections | 2.3.0 | runner | [Unicode-3.0](licenses/openworker/icu_collections-2.3.0.txt) |
+| icu_collections | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_collections-2.4.0.txt) |
+| icu_locale_core | 2.3.0 | runner | [Unicode-3.0](licenses/openworker/icu_locale_core-2.3.0.txt) |
+| icu_locale_core | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_locale_core-2.4.0.txt) |
+| icu_normalizer | 2.3.0 | runner | [Unicode-3.0](licenses/openworker/icu_normalizer-2.3.0.txt) |
+| icu_normalizer | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_normalizer-2.4.0.txt) |
+| icu_normalizer_data | 2.3.0 | runner | [Unicode-3.0](licenses/openworker/icu_normalizer_data-2.3.0.txt) |
+| icu_normalizer_data | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_normalizer_data-2.4.0.txt) |
+| icu_properties | 2.3.0 | runner | [Unicode-3.0](licenses/openworker/icu_properties-2.3.0.txt) |
+| icu_properties | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_properties-2.4.0.txt) |
+| icu_properties_data | 2.3.0 | runner | [Unicode-3.0](licenses/openworker/icu_properties_data-2.3.0.txt) |
+| icu_properties_data | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_properties_data-2.4.0.txt) |
+| icu_provider | 2.3.1 | runner | [Unicode-3.0](licenses/openworker/icu_provider-2.3.1.txt) |
+| icu_provider | 2.4.0 | 宿主 | [Unicode-3.0](licenses/openworker/icu_provider-2.4.0.txt) |
+| ident_case | 1.0.1 | 两者 | [MIT/Apache-2.0](licenses/openworker/ident_case-1.0.1.txt) |
+| idna | 1.1.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/idna-1.1.0.txt) |
+| idna_adapter | 1.2.2 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/idna_adapter-1.2.2.txt) |
+| ignore | 0.4.33 | runner | [Unlicense OR MIT](licenses/openworker/ignore-0.4.33.txt) |
+| ignore | 0.4.35 | 宿主 | [Unlicense OR MIT](licenses/openworker/ignore-0.4.35.txt) |
+| indexmap | 1.9.3 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/indexmap-1.9.3.txt) |
+| indexmap | 2.14.2 | runner | [Apache-2.0 OR MIT](licenses/openworker/indexmap-2.14.2.txt) |
+| indexmap | 2.15.0 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/indexmap-2.15.0.txt) |
+| io-extras | 0.19.0 | runner | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/io-extras-0.19.0.txt) |
+| io-extras | 0.19.1 | 宿主 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/io-extras-0.19.1.txt) |
+| io-lifetimes | 2.0.4 | 两者 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/io-lifetimes-2.0.4.txt) |
+| io-lifetimes | 3.0.1 | runner | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/io-lifetimes-3.0.1.txt) |
+| io-lifetimes | 3.0.2 | 宿主 | [Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT](licenses/openworker/io-lifetimes-3.0.2.txt) |
+| ipnet | 2.12.2 | runner | [MIT OR Apache-2.0](licenses/openworker/ipnet-2.12.2.txt) |
+| ipnet | 2.12.3 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/ipnet-2.12.3.txt) |
+| is_terminal_polyfill | 1.70.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/is_terminal_polyfill-1.70.2.txt) |
+| itertools | 0.14.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/itertools-0.14.0.txt) |
+| itoa | 1.0.18 | runner | [MIT OR Apache-2.0](licenses/openworker/itoa-1.0.18.txt) |
+| itoa | 1.0.19 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/itoa-1.0.19.txt) |
+| jsonschema | 0.33.0 | 两者 | [MIT](licenses/openworker/jsonschema-0.33.0.txt) |
+| lazy_static | 1.5.0 | runner | [MIT OR Apache-2.0](licenses/openworker/lazy_static-1.5.0.txt) |
+| lazy_static | 1.5.1 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/lazy_static-1.5.1.txt) |
+| libc | 0.2.189 | runner | [MIT OR Apache-2.0](licenses/openworker/libc-0.2.189.txt) |
+| libc | 0.2.191 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/libc-0.2.191.txt) |
+| libsqlite3-sys | 0.30.1 | 两者 | [MIT](licenses/openworker/libsqlite3-sys-0.30.1.txt) |
+| litemap | 0.8.3 | 两者 | [Unicode-3.0](licenses/openworker/litemap-0.8.3.txt) |
+| lock_api | 0.4.14 | 两者 | [MIT OR Apache-2.0](licenses/openworker/lock_api-0.4.14.txt) |
+| log | 0.4.34 | runner | [MIT OR Apache-2.0](licenses/openworker/log-0.4.34.txt) |
+| log | 0.4.35 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/log-0.4.35.txt) |
+| matchit | 0.7.3 | 两者 | [MIT AND BSD-3-Clause](licenses/openworker/matchit-0.7.3.txt) |
+| maybe-owned | 0.3.4 | 两者 | [MIT OR Apache-2.0](licenses/openworker/maybe-owned-0.3.4.txt) |
+| md-5 | 0.11.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/md-5-0.11.0.txt) |
+| memchr | 2.8.3 | runner | [Unlicense OR MIT](licenses/openworker/memchr-2.8.3.txt) |
+| memchr | 2.8.4 | 宿主 | [Unlicense OR MIT](licenses/openworker/memchr-2.8.4.txt) |
+| mime | 0.3.17 | runner | [MIT OR Apache-2.0](licenses/openworker/mime-0.3.17.txt) |
+| mime | 0.3.18 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/mime-0.3.18.txt) |
+| mio | 1.2.3 | runner | [MIT](licenses/openworker/mio-1.2.3.txt) |
+| mio | 1.2.6 | 宿主 | [MIT](licenses/openworker/mio-1.2.6.txt) |
+| native-tls | 0.2.18 | 两者 | [MIT OR Apache-2.0](licenses/openworker/native-tls-0.2.18.txt) |
+| num | 0.4.3 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-0.4.3.txt) |
+| num-bigint | 0.4.8 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-bigint-0.4.8.txt) |
+| num-cmp | 0.1.0 | 两者 | [MIT/Apache-2.0](licenses/openworker/num-cmp-0.1.0.txt) |
+| num-complex | 0.4.6 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-complex-0.4.6.txt) |
+| num-integer | 0.1.47 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-integer-0.1.47.txt) |
+| num-iter | 0.1.46 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-iter-0.1.46.txt) |
+| num-rational | 0.4.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-rational-0.4.2.txt) |
+| num-traits | 0.2.19 | 两者 | [MIT OR Apache-2.0](licenses/openworker/num-traits-0.2.19.txt) |
+| once_cell | 1.21.4 | 两者 | [MIT OR Apache-2.0](licenses/openworker/once_cell-1.21.4.txt) |
+| once_cell_polyfill | 1.70.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/once_cell_polyfill-1.70.2.txt) |
+| opentelemetry | 0.33.1 | runner | [Apache-2.0](licenses/openworker/opentelemetry-0.33.1.txt) |
+| opentelemetry-http | 0.33.1 | runner | [Apache-2.0](licenses/openworker/opentelemetry-http-0.33.1.txt) |
+| opentelemetry-otlp | 0.33.1 | runner | [Apache-2.0](licenses/openworker/opentelemetry-otlp-0.33.1.txt) |
+| opentelemetry-proto | 0.33.1 | runner | [Apache-2.0](licenses/openworker/opentelemetry-proto-0.33.1.txt) |
+| opentelemetry_sdk | 0.33.1 | runner | [Apache-2.0](licenses/openworker/opentelemetry_sdk-0.33.1.txt) |
+| openworker-artifacts | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-compliance | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-guardrails | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-observability | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-runtime | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-sdk | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-store-postgres | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-telemetry | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| openworker-tools | 0.1.0-beta.7 | 两者 | [MIT](licenses/openworker/openworker-MIT.txt) |
+| outref | 0.5.2 | 两者 | [MIT](licenses/openworker/outref-0.5.2.txt) |
+| parking | 2.2.1 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/parking-2.2.1.txt) |
+| parking_lot | 0.12.5 | 两者 | [MIT OR Apache-2.0](licenses/openworker/parking_lot-0.12.5.txt) |
+| parking_lot_core | 0.9.12 | 两者 | [MIT OR Apache-2.0](licenses/openworker/parking_lot_core-0.9.12.txt) |
+| percent-encoding | 2.3.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/percent-encoding-2.3.2.txt) |
+| phf | 0.13.1 | 两者 | [MIT](licenses/openworker/phf-0.13.1.txt) |
+| phf_shared | 0.13.1 | 两者 | [MIT](licenses/openworker/phf_shared-0.13.1.txt) |
+| pin-project | 1.1.13 | runner | [Apache-2.0 OR MIT](licenses/openworker/pin-project-1.1.13.txt) |
+| pin-project | 1.2.0 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/pin-project-1.2.0.txt) |
+| pin-project-internal | 1.1.13 | runner | [Apache-2.0 OR MIT](licenses/openworker/pin-project-internal-1.1.13.txt) |
+| pin-project-internal | 1.2.0 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/pin-project-internal-1.2.0.txt) |
+| pin-project-lite | 0.2.17 | runner | [Apache-2.0 OR MIT](licenses/openworker/pin-project-lite-0.2.17.txt) |
+| pin-project-lite | 0.2.19 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/pin-project-lite-0.2.19.txt) |
+| piper | 0.2.5 | 两者 | [MIT OR Apache-2.0](licenses/openworker/piper-0.2.5.txt) |
+| pkg-config | 0.3.34 | 两者 | [MIT OR Apache-2.0](licenses/openworker/pkg-config-0.3.34.txt) |
+| postgres | 0.19.14 | runner | [MIT OR Apache-2.0](licenses/openworker/postgres-0.19.14.txt) |
+| postgres | 0.19.15 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/postgres-0.19.15.txt) |
+| postgres-native-tls | 0.5.3 | 两者 | [MIT OR Apache-2.0](licenses/openworker/postgres-native-tls-0.5.3.txt) |
+| postgres-protocol | 0.6.12 | runner | [MIT OR Apache-2.0](licenses/openworker/postgres-protocol-0.6.12.txt) |
+| postgres-protocol | 0.6.13 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/postgres-protocol-0.6.13.txt) |
+| postgres-types | 0.2.14 | runner | [MIT OR Apache-2.0](licenses/openworker/postgres-types-0.2.14.txt) |
+| postgres-types | 0.2.15 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/postgres-types-0.2.15.txt) |
+| potential_utf | 0.1.6 | 两者 | [Unicode-3.0](licenses/openworker/potential_utf-0.1.6.txt) |
+| ppv-lite86 | 0.2.21 | 两者 | [MIT OR Apache-2.0](licenses/openworker/ppv-lite86-0.2.21.txt) |
+| proc-macro2 | 1.0.107 | 两者 | [MIT OR Apache-2.0](licenses/openworker/proc-macro2-1.0.107.txt) |
+| prost | 0.13.5 | 两者 | [Apache-2.0](licenses/openworker/prost-0.13.5.txt) |
+| prost | 0.14.4 | runner | [Apache-2.0](licenses/openworker/prost-0.14.4.txt) |
+| prost-derive | 0.13.5 | 两者 | [Apache-2.0](licenses/openworker/prost-derive-0.13.5.txt) |
+| prost-derive | 0.14.4 | runner | [Apache-2.0](licenses/openworker/prost-derive-0.14.4.txt) |
+| quote | 1.0.47 | 两者 | [MIT OR Apache-2.0](licenses/openworker/quote-1.0.47.txt) |
+| rand | 0.10.3 | runner | [MIT OR Apache-2.0](licenses/openworker/rand-0.10.3.txt) |
+| rand | 0.10.5 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/rand-0.10.5.txt) |
+| rand | 0.8.8 | 两者 | [MIT OR Apache-2.0](licenses/openworker/rand-0.8.8.txt) |
+| rand | 0.9.5 | runner | [MIT OR Apache-2.0](licenses/openworker/rand-0.9.5.txt) |
+| rand_chacha | 0.3.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/rand_chacha-0.3.1.txt) |
+| rand_chacha | 0.9.0 | runner | [MIT OR Apache-2.0](licenses/openworker/rand_chacha-0.9.0.txt) |
+| rand_core | 0.10.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/rand_core-0.10.1.txt) |
+| rand_core | 0.6.4 | 两者 | [MIT OR Apache-2.0](licenses/openworker/rand_core-0.6.4.txt) |
+| rand_core | 0.9.5 | runner | [MIT OR Apache-2.0](licenses/openworker/rand_core-0.9.5.txt) |
+| ref-cast | 1.0.27 | 两者 | [MIT OR Apache-2.0](licenses/openworker/ref-cast-1.0.27.txt) |
+| ref-cast-impl | 1.0.27 | 两者 | [MIT OR Apache-2.0](licenses/openworker/ref-cast-impl-1.0.27.txt) |
+| referencing | 0.33.0 | 两者 | [MIT](licenses/openworker/referencing-0.33.0.txt) |
+| regex | 1.13.1 | runner | [MIT OR Apache-2.0](licenses/openworker/regex-1.13.1.txt) |
+| regex | 1.13.2 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/regex-1.13.2.txt) |
+| regex-automata | 0.4.18 | runner | [MIT OR Apache-2.0](licenses/openworker/regex-automata-0.4.18.txt) |
+| regex-automata | 0.4.19 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/regex-automata-0.4.19.txt) |
+| regex-syntax | 0.8.11 | runner | [MIT OR Apache-2.0](licenses/openworker/regex-syntax-0.8.11.txt) |
+| regex-syntax | 0.8.12 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/regex-syntax-0.8.12.txt) |
+| reqwest | 0.12.28 | 两者 | [MIT OR Apache-2.0](licenses/openworker/reqwest-0.12.28.txt) |
+| ring | 0.17.14 | 两者 | [Apache-2.0 AND ISC](licenses/openworker/ring-0.17.14.txt) |
+| rusqlite | 0.32.1 | 两者 | [MIT](licenses/openworker/rusqlite-0.32.1.txt) |
+| rustc-hash | 2.1.3 | runner | [Apache-2.0 OR MIT](licenses/openworker/rustc-hash-2.1.3.txt) |
+| rustc-hash | 2.1.5 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/rustc-hash-2.1.5.txt) |
+| rustc_version | 0.4.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/rustc_version-0.4.1.txt) |
+| rustls | 0.23.45 | runner | [Apache-2.0 OR ISC OR MIT](licenses/openworker/rustls-0.23.45.txt) |
+| rustls | 0.23.49 | 宿主 | [Apache-2.0 OR ISC OR MIT](licenses/openworker/rustls-0.23.49.txt) |
+| rustls-native-certs | 0.8.4 | runner | [Apache-2.0 OR ISC OR MIT](licenses/openworker/rustls-native-certs-0.8.4.txt) |
+| rustls-native-certs | 0.8.5 | 宿主 | [Apache-2.0 OR ISC OR MIT](licenses/openworker/rustls-native-certs-0.8.5.txt) |
+| rustls-pemfile | 2.2.0 | 两者 | [Apache-2.0 OR ISC OR MIT](licenses/openworker/rustls-pemfile-2.2.0.txt) |
+| rustls-pki-types | 1.15.1 | runner | [MIT OR Apache-2.0](licenses/openworker/rustls-pki-types-1.15.1.txt) |
+| rustls-pki-types | 1.16.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/rustls-pki-types-1.16.0.txt) |
+| rustls-webpki | 0.103.15 | runner | [ISC](licenses/openworker/rustls-webpki-0.103.15.txt) |
+| rustls-webpki | 0.103.17 | 宿主 | [ISC](licenses/openworker/rustls-webpki-0.103.17.txt) |
+| rustversion | 1.0.23 | 两者 | [MIT OR Apache-2.0](licenses/openworker/rustversion-1.0.23.txt) |
+| ryu | 1.0.23 | 两者 | [Apache-2.0 OR BSL-1.0](licenses/openworker/ryu-1.0.23.txt) |
+| same-file | 1.0.6 | 两者 | [Unlicense/MIT](licenses/openworker/same-file-1.0.6.txt) |
+| schannel | 0.1.29 | runner | [MIT](licenses/openworker/schannel-0.1.29.txt) |
+| schannel | 0.1.31 | 宿主 | [MIT](licenses/openworker/schannel-0.1.31.txt) |
+| scopeguard | 1.2.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/scopeguard-1.2.0.txt) |
+| semver | 1.0.28 | 两者 | [MIT OR Apache-2.0](licenses/openworker/semver-1.0.28.txt) |
+| serde | 1.0.229 | runner | [MIT OR Apache-2.0](licenses/openworker/serde-1.0.229.txt) |
+| serde | 1.0.230 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/serde-1.0.230.txt) |
+| serde_core | 1.0.229 | runner | [MIT OR Apache-2.0](licenses/openworker/serde_core-1.0.229.txt) |
+| serde_core | 1.0.230 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/serde_core-1.0.230.txt) |
+| serde_derive | 1.0.229 | runner | [MIT OR Apache-2.0](licenses/openworker/serde_derive-1.0.229.txt) |
+| serde_derive | 1.0.230 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/serde_derive-1.0.230.txt) |
+| serde_json | 1.0.151 | runner | [MIT OR Apache-2.0](licenses/openworker/serde_json-1.0.151.txt) |
+| serde_json | 1.0.157 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/serde_json-1.0.157.txt) |
+| serde_urlencoded | 0.7.1 | 两者 | [MIT/Apache-2.0](licenses/openworker/serde_urlencoded-0.7.1.txt) |
+| serde_with | 3.25.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/serde_with-3.25.0.txt) |
+| serde_with_macros | 3.25.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/serde_with_macros-3.25.0.txt) |
+| serde_yaml | 0.9.34+deprecated | 两者 | [MIT OR Apache-2.0](licenses/openworker/serde_yaml-0.9.34+deprecated.txt) |
+| sha2 | 0.10.9 | 两者 | [MIT OR Apache-2.0](licenses/openworker/sha2-0.10.9.txt) |
+| sha2 | 0.11.0 | runner | [MIT OR Apache-2.0](licenses/openworker/sha2-0.11.0.txt) |
+| sha2 | 0.11.3 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/sha2-0.11.3.txt) |
+| shlex | 2.0.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/shlex-2.0.1.txt) |
+| siphasher | 1.0.4 | runner | [MIT OR Apache-2.0](licenses/openworker/siphasher-1.0.4.txt) |
+| siphasher | 1.0.5 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/siphasher-1.0.5.txt) |
+| slab | 0.4.12 | 两者 | [MIT](licenses/openworker/slab-0.4.12.txt) |
+| smallvec | 1.16.2 | runner | [MIT OR Apache-2.0](licenses/openworker/smallvec-1.16.2.txt) |
+| smallvec | 1.16.6 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/smallvec-1.16.6.txt) |
+| socket2 | 0.5.10 | 两者 | [MIT OR Apache-2.0](licenses/openworker/socket2-0.5.10.txt) |
+| socket2 | 0.6.5 | runner | [MIT OR Apache-2.0](licenses/openworker/socket2-0.6.5.txt) |
+| socket2 | 0.6.7 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/socket2-0.6.7.txt) |
+| stable_deref_trait | 1.2.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/stable_deref_trait-1.2.1.txt) |
+| stringprep | 0.1.5 | 两者 | [MIT/Apache-2.0](licenses/openworker/stringprep-0.1.5.txt) |
+| strsim | 0.11.1 | 两者 | [MIT](licenses/openworker/strsim-0.11.1.txt) |
+| strum | 0.28.0 | 两者 | [MIT](licenses/openworker/strum-0.28.0.txt) |
+| strum_macros | 0.28.0 | 两者 | [MIT](licenses/openworker/strum_macros-0.28.0.txt) |
+| subtle | 2.6.1 | 两者 | [BSD-3-Clause](licenses/openworker/subtle-2.6.1.txt) |
+| syn | 2.0.119 | 两者 | [MIT OR Apache-2.0](licenses/openworker/syn-2.0.119.txt) |
+| syn | 3.0.10 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/syn-3.0.10.txt) |
+| syn | 3.0.6 | runner | [MIT OR Apache-2.0](licenses/openworker/syn-3.0.6.txt) |
+| sync_wrapper | 1.0.2 | runner | [Apache-2.0](licenses/openworker/sync_wrapper-1.0.2.txt) |
+| sync_wrapper | 1.0.3 | 宿主 | [Apache-2.0](licenses/openworker/sync_wrapper-1.0.3.txt) |
+| synstructure | 0.14.0 | 两者 | [MIT](licenses/openworker/synstructure-0.14.0.txt) |
+| thiserror | 2.0.21 | runner | [MIT OR Apache-2.0](licenses/openworker/thiserror-2.0.21.txt) |
+| thiserror-impl | 2.0.21 | runner | [MIT OR Apache-2.0](licenses/openworker/thiserror-impl-2.0.21.txt) |
+| tinystr | 0.8.4 | runner | [Unicode-3.0](licenses/openworker/tinystr-0.8.4.txt) |
+| tinystr | 0.8.5 | 宿主 | [Unicode-3.0](licenses/openworker/tinystr-0.8.5.txt) |
+| tinyvec | 1.13.3 | 两者 | [Zlib OR Apache-2.0 OR MIT](licenses/openworker/tinyvec-1.13.3.txt) |
+| tokio | 1.54.1 | runner | [MIT](licenses/openworker/tokio-1.54.1.txt) |
+| tokio | 1.54.2 | 宿主 | [MIT](licenses/openworker/tokio-1.54.2.txt) |
+| tokio-macros | 2.7.2 | 两者 | [MIT](licenses/openworker/tokio-macros-2.7.2.txt) |
+| tokio-native-tls | 0.3.1 | 两者 | [MIT](licenses/openworker/tokio-native-tls-0.3.1.txt) |
+| tokio-postgres | 0.7.18 | runner | [MIT OR Apache-2.0](licenses/openworker/tokio-postgres-0.7.18.txt) |
+| tokio-postgres | 0.7.19 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/tokio-postgres-0.7.19.txt) |
+| tokio-rustls | 0.26.6 | 两者 | [MIT OR Apache-2.0](licenses/openworker/tokio-rustls-0.26.6.txt) |
+| tokio-stream | 0.1.19 | 两者 | [MIT](licenses/openworker/tokio-stream-0.1.19.txt) |
+| tokio-util | 0.7.19 | runner | [MIT](licenses/openworker/tokio-util-0.7.19.txt) |
+| tokio-util | 0.7.20 | 宿主 | [MIT](licenses/openworker/tokio-util-0.7.20.txt) |
+| tonic | 0.12.3 | 两者 | [MIT](licenses/openworker/tonic-0.12.3.txt) |
+| tower | 0.4.13 | 两者 | [MIT](licenses/openworker/tower-0.4.13.txt) |
+| tower | 0.5.3 | 两者 | [MIT](licenses/openworker/tower-0.5.3.txt) |
+| tower-http | 0.6.11 | 两者 | [MIT](licenses/openworker/tower-http-0.6.11.txt) |
+| tower-layer | 0.3.3 | 两者 | [MIT](licenses/openworker/tower-layer-0.3.3.txt) |
+| tower-service | 0.3.3 | 两者 | [MIT](licenses/openworker/tower-service-0.3.3.txt) |
+| tracing | 0.1.44 | runner | [MIT](licenses/openworker/tracing-0.1.44.txt) |
+| tracing | 0.1.45 | 宿主 | [MIT](licenses/openworker/tracing-0.1.45.txt) |
+| tracing-attributes | 0.1.31 | runner | [MIT](licenses/openworker/tracing-attributes-0.1.31.txt) |
+| tracing-attributes | 0.1.32 | 宿主 | [MIT](licenses/openworker/tracing-attributes-0.1.32.txt) |
+| tracing-core | 0.1.36 | runner | [MIT](licenses/openworker/tracing-core-0.1.36.txt) |
+| tracing-core | 0.1.37 | 宿主 | [MIT](licenses/openworker/tracing-core-0.1.37.txt) |
+| try-lock | 0.2.5 | 两者 | [MIT](licenses/openworker/try-lock-0.2.5.txt) |
+| typenum | 1.20.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/typenum-1.20.1.txt) |
+| unicode-bidi | 0.3.18 | 两者 | [MIT OR Apache-2.0](licenses/openworker/unicode-bidi-0.3.18.txt) |
+| unicode-ident | 1.0.26 | runner | [(MIT OR Apache-2.0) AND Unicode-3.0](licenses/openworker/unicode-ident-1.0.26.txt) |
+| unicode-ident | 1.0.27 | 宿主 | [(MIT OR Apache-2.0) AND Unicode-3.0](licenses/openworker/unicode-ident-1.0.27.txt) |
+| unicode-normalization | 0.1.25 | runner | [MIT OR Apache-2.0](licenses/openworker/unicode-normalization-0.1.25.txt) |
+| unicode-normalization | 0.1.26 | 宿主 | [(MIT OR Apache-2.0) AND Unicode-3.0](licenses/openworker/unicode-normalization-0.1.26.txt) |
+| unicode-properties | 0.1.4 | runner | [MIT/Apache-2.0](licenses/openworker/unicode-properties-0.1.4.txt) |
+| unicode-properties | 0.1.5 | 宿主 | [(MIT OR Apache-2.0) AND Unicode-3.0](licenses/openworker/unicode-properties-0.1.5.txt) |
+| unicode-segmentation | 1.14.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/unicode-segmentation-1.14.0.txt) |
+| unicode-xid | 0.2.6 | 两者 | [MIT OR Apache-2.0](licenses/openworker/unicode-xid-0.2.6.txt) |
+| unsafe-libyaml | 0.2.11 | 两者 | [MIT](licenses/openworker/unsafe-libyaml-0.2.11.txt) |
+| untrusted | 0.9.0 | 两者 | [ISC](licenses/openworker/untrusted-0.9.0.txt) |
+| url | 2.5.8 | runner | [MIT OR Apache-2.0](licenses/openworker/url-2.5.8.txt) |
+| url | 2.5.9 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/url-2.5.9.txt) |
+| utf8_iter | 1.0.4 | runner | [Apache-2.0 OR MIT](licenses/openworker/utf8_iter-1.0.4.txt) |
+| utf8_iter | 1.1.0 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/utf8_iter-1.1.0.txt) |
+| utf8parse | 0.2.2 | 两者 | [Apache-2.0 OR MIT](licenses/openworker/utf8parse-0.2.2.txt) |
+| utf_types | 1.0.0 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/utf_types-1.0.0.txt) |
+| uuid | 1.26.1 | runner | [Apache-2.0 OR MIT](licenses/openworker/uuid-1.26.1.txt) |
+| uuid | 1.29.3 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/uuid-1.29.3.txt) |
+| uuid-simd | 0.8.0 | 两者 | [MIT](licenses/openworker/uuid-simd-0.8.0.txt) |
+| vcpkg | 0.2.15 | 两者 | [MIT/Apache-2.0](licenses/openworker/vcpkg-0.2.15.txt) |
+| version_check | 0.9.5 | 两者 | [MIT/Apache-2.0](licenses/openworker/version_check-0.9.5.txt) |
+| vsimd | 0.8.0 | 两者 | [MIT](licenses/openworker/vsimd-0.8.0.txt) |
+| walkdir | 2.5.0 | runner | [Unlicense/MIT](licenses/openworker/walkdir-2.5.0.txt) |
+| walkdir | 2.5.1 | 宿主 | [Unlicense/MIT](licenses/openworker/walkdir-2.5.1.txt) |
+| want | 0.3.1 | runner | [MIT](licenses/openworker/want-0.3.1.txt) |
+| want | 0.3.2 | 宿主 | [MIT](licenses/openworker/want-0.3.2.txt) |
+| webpki-roots | 1.0.12 | 宿主 | [CDLA-Permissive-2.0](licenses/openworker/webpki-roots-1.0.12.txt) |
+| webpki-roots | 1.0.9 | runner | [CDLA-Permissive-2.0](licenses/openworker/webpki-roots-1.0.9.txt) |
+| whoami | 2.1.3 | 两者 | [Apache-2.0 OR BSL-1.0 OR MIT](licenses/openworker/whoami-2.1.3.txt) |
+| winapi | 0.3.9 | 两者 | [MIT/Apache-2.0](licenses/openworker/winapi-0.3.9.txt) |
+| winapi-util | 0.1.11 | 两者 | [Unlicense OR MIT](licenses/openworker/winapi-util-0.1.11.txt) |
+| winapi-x86_64-pc-windows-gnu | 0.4.0 | 两者 | [MIT/Apache-2.0](licenses/openworker/winapi-x86_64-pc-windows-gnu-0.4.0.txt) |
+| windows-link | 0.101.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/windows-link-0.101.0.txt) |
+| windows-link | 0.2.1 | 两者 | [MIT OR Apache-2.0](licenses/openworker/windows-link-0.2.1.txt) |
+| windows-sys | 0.101.0 | 宿主 | [MIT OR Apache-2.0](licenses/openworker/windows-sys-0.101.0.txt) |
+| windows-sys | 0.52.0 | 两者 | [MIT OR Apache-2.0](licenses/openworker/windows-sys-0.52.0.txt) |
+| windows-sys | 0.61.2 | 两者 | [MIT OR Apache-2.0](licenses/openworker/windows-sys-0.61.2.txt) |
+| windows-targets | 0.52.6 | 两者 | [MIT OR Apache-2.0](licenses/openworker/windows-targets-0.52.6.txt) |
+| windows_x86_64_gnu | 0.52.6 | 两者 | [MIT OR Apache-2.0](licenses/openworker/windows_x86_64_gnu-0.52.6.txt) |
+| winx | 0.36.4 | runner | [Apache-2.0 WITH LLVM-exception](licenses/openworker/winx-0.36.4.txt) |
+| winx | 0.36.5 | 宿主 | [Apache-2.0 WITH LLVM-exception](licenses/openworker/winx-0.36.5.txt) |
+| writeable | 0.6.4 | 两者 | [Unicode-3.0](licenses/openworker/writeable-0.6.4.txt) |
+| yoke | 0.8.3 | runner | [Unicode-3.0](licenses/openworker/yoke-0.8.3.txt) |
+| yoke | 0.8.4 | 宿主 | [Unicode-3.0](licenses/openworker/yoke-0.8.4.txt) |
+| yoke-derive | 0.8.4 | 两者 | [Unicode-3.0](licenses/openworker/yoke-derive-0.8.4.txt) |
+| zerocopy | 0.8.59 | runner | [BSD-2-Clause OR Apache-2.0 OR MIT](licenses/openworker/zerocopy-0.8.59.txt) |
+| zerocopy | 0.8.66 | 宿主 | [BSD-2-Clause OR Apache-2.0 OR MIT](licenses/openworker/zerocopy-0.8.66.txt) |
+| zerofrom | 0.1.8 | 两者 | [Unicode-3.0](licenses/openworker/zerofrom-0.1.8.txt) |
+| zerofrom-derive | 0.1.8 | 两者 | [Unicode-3.0](licenses/openworker/zerofrom-derive-0.1.8.txt) |
+| zeroize | 1.9.0 | runner | [Apache-2.0 OR MIT](licenses/openworker/zeroize-1.9.0.txt) |
+| zeroize | 1.9.2 | 宿主 | [Apache-2.0 OR MIT](licenses/openworker/zeroize-1.9.2.txt) |
+| zerotrie | 0.2.5 | 两者 | [Unicode-3.0](licenses/openworker/zerotrie-0.2.5.txt) |
+| zerovec | 0.11.8 | runner | [Unicode-3.0](licenses/openworker/zerovec-0.11.8.txt) |
+| zerovec | 0.11.9 | 宿主 | [Unicode-3.0](licenses/openworker/zerovec-0.11.9.txt) |
+| zerovec-derive | 0.11.6 | runner | [Unicode-3.0](licenses/openworker/zerovec-derive-0.11.6.txt) |
+| zerovec-derive | 0.11.7 | 宿主 | [Unicode-3.0](licenses/openworker/zerovec-derive-0.11.7.txt) |
+| zmij | 1.0.23 | 两者 | [MIT](licenses/openworker/zmij-1.0.23.txt) |

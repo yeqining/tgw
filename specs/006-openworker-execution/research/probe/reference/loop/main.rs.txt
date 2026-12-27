@@ -1,0 +1,59 @@
+// 验证 1：无工具回环推理与程序关闭。
+// 不依赖桌面应用、Node、Python；引擎在进程内运行。
+use futures_util::StreamExt;
+use openworker_sdk::agents::RunEvent;
+use openworker_sdk::{Agent, Credentials, Harness, Model, ModelProvider, Sandbox};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let base = std::env::var("LOOP_BASE_URL")?;
+    let key = std::env::var("LOOP_KEY")?;
+    let model_id = std::env::var("LOOP_MODEL")?;
+    let state = std::env::var("LOOP_STATE")?;
+
+    let harness = Harness::builder()
+        .sandbox(Sandbox::Off)
+        .state_dir(&state)
+        .persist_sessions(false)
+        .model_provider(
+            ModelProvider::chat_completions("tgw-loop")
+                .base_url(base)
+                .credentials(Credentials::secure(key).memory_only()),
+        )
+ .start()
+        .await?;
+
+    let handle = harness
+        .create_agent(
+            Agent::new("echo")
+                .instructions("你是回环测试助手。用户说什么，你就原样复述，不加解释。")
+                .default_model(Model::new("tgw-loop", &model_id))
+                .tools([] as [&str; 0])
+                .planning(false)
+                .memory(false)
+                .scheduling(false),
+        )
+        .await?;
+
+    let session = handle.new_session().await?;
+    let run = session.send("ping-42").await?;
+    let mut events = run.events();
+    let mut texts = vec![];
+    while let Some(event) = events.next().await {
+        if let RunEvent::TextDelta { text, .. } = event? {
+            texts.push(text);
+        }
+    }
+    let result = run.result().await?;
+    println!("STATUS={:?}", result.status);
+    println!("FINAL={:?}", result.final_output);
+    println!("DELTA_COUNT={}", texts.len());
+    println!("TURN_ID={:?}", result.turn_id);
+    println!("CURSOR={}", result.cursor);
+    println!("SUBMISSION={:?}", result.submission_id);
+
+    session.close().await?;
+    harness.shutdown().await?;
+    println!("SHUTDOWN_OK");
+    Ok(())
+}

@@ -35,9 +35,10 @@ import type { RangeKind } from '../api';
 import type { ModelStats, TimeRange, UpstreamStats } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { CacheAnalysis } from '../components/CacheAnalysis';
+import { TokenCount, TokenPair } from '../components/TokenCount';
 import { TrendChart } from '../components/TrendChart';
 import { useResource } from '../hooks/useResource';
-import { DAY_MS, MINUTE_MS, fmtDuration, fmtNumber, fmtPercent, fmtTime, fmtTokens } from '../lib/format';
+import { DAY_MS, MINUTE_MS, fmtDuration, fmtNumber, fmtPercent, fmtTime } from '../lib/format';
 import { minuteStart, parseCustomRange } from '../lib/timeRange';
 
 type ModelRow = ModelStats & { key: string };
@@ -67,8 +68,8 @@ const COLUMNS: ColumnsType<ModelRow> = [
     render: (_, row) => fmtPercent(row.success, row.success + row.failed),
   },
   { title: '切换次数', dataIndex: 'switched', key: 'switched', align: 'right', render: fmtNumber },
-  { title: '输入 token', dataIndex: 'inputTokens', key: 'inputTokens', align: 'right', render: fmtTokens },
-  { title: '输出 token', dataIndex: 'outputTokens', key: 'outputTokens', align: 'right', render: fmtTokens },
+  { title: '输入 Token', key: 'inputTokens', align: 'right', render: (_, r) => <TokenCount value={r.inputTokens} /> },
+  { title: '输出 Token', key: 'outputTokens', align: 'right', render: (_, r) => <TokenCount value={r.outputTokens} /> },
 ];
 
 const upstreamColumns = (kind: RangeKind, custom: TimeRange | null): ColumnsType<UpstreamRow> => [
@@ -101,8 +102,8 @@ const upstreamColumns = (kind: RangeKind, custom: TimeRange | null): ColumnsType
     align: 'right',
     render: fmtDuration,
   },
-  { title: '输入 token', dataIndex: 'inputTokens', key: 'inputTokens', align: 'right', render: fmtTokens },
-  { title: '输出 token', dataIndex: 'outputTokens', key: 'outputTokens', align: 'right', render: fmtTokens },
+  { title: '输入 Token', key: 'inputTokens', align: 'right', render: (_, r) => <TokenCount value={r.inputTokens} /> },
+  { title: '输出 Token', key: 'outputTokens', align: 'right', render: (_, r) => <TokenCount value={r.outputTokens} /> },
 ];
 
 function logsLink(kind: RangeKind, custom: TimeRange | null, extra: Record<string, string> = {}) {
@@ -435,10 +436,7 @@ export default function Overview() {
           </Link>
         </section>
         <section>
-          <Statistic
-            title="token 用量"
-            value={totals ? `${fmtTokens(totals.inputTokens)} / ${fmtTokens(totals.outputTokens)}` : '—'}
-          />
+          <Statistic title="Token 用量" formatter={() => (totals ? <TokenPair usage={totals} /> : '—')} />
           <span>输入 / 输出</span>
         </section>
       </div>

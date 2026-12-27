@@ -11,6 +11,7 @@ import type { RangeKind } from '../api';
 import type { Attempt, Call, CallListQuery, CallOutcome, Charge } from '../api/types';
 import { CopyButton } from '../components/KeyConnectInfo';
 import { PageTitle } from '../components/PageTitle';
+import { CacheCount, CacheMiss, TokenCount, TokenPair } from '../components/TokenCount';
 import { useResource } from '../hooks/useResource';
 import { useUrlState } from '../hooks/useUrlState';
 import { fmtDuration, fmtMinute, fmtNumber, fmtTime } from '../lib/format';
@@ -183,18 +184,19 @@ const ATTEMPT_COLUMNS: ColumnsType<Attempt> = [
   { title: '首字节', dataIndex: 'firstByteMs', key: 'firstByteMs', render: fmtDuration },
   { title: '耗时', key: 'duration', render: (_, a) => fmtDuration(a.finishedAt - a.startedAt) },
   {
-    title: 'token（输入 / 输出）',
+    title: 'Token（输入 / 输出）',
     key: 'tokens',
-    render: (_, a) => `${a.inputTokens ?? '—'} / ${a.outputTokens ?? '—'}`,
+    render: (_, a) => <TokenPair usage={a} />,
   },
   {
-    title: '选路 / 缓存读写',
+    title: '选路 / 缓存读取 · 未命中 · 写入',
     key: 'cache',
     render: (_, a) => (
       <>
         {routeLabel(a.routingReason)}
         <br />
-        {a.cacheReadTokens ?? '—'} / {a.cacheWriteTokens ?? '—'}
+        <CacheCount value={a.cacheReadTokens} /> · <CacheMiss input={a.inputTokens} read={a.cacheReadTokens} /> ·{' '}
+        <CacheCount value={a.cacheWriteTokens} />
       </>
     ),
   },
@@ -283,16 +285,19 @@ function CallDetail({ call }: { call: Call }) {
         ),
       },
       { key: 'reason', label: '切换原因', children: routeLabel(call.switchReason) },
-      {
-        key: 'cache',
-        label: '缓存 Token',
-        children: (
-          <span>
-            读取 {call.cacheReadTokens ?? '未知'} · 写入 {call.cacheWriteTokens ?? '未知'}
-          </span>
-        ),
-      },
     );
+  if (call.routingStrategy || call.cacheReadTokens != null || call.cacheWriteTokens != null)
+    items.push({
+      key: 'cache',
+      label: '缓存 Token',
+      children: (
+        <span>
+          读取 <CacheCount value={call.cacheReadTokens} /> · 未命中{' '}
+          <CacheMiss input={call.inputTokens} read={call.cacheReadTokens} /> · 写入{' '}
+          <CacheCount value={call.cacheWriteTokens} />
+        </span>
+      ),
+    });
   if (call.errorCode) items.push({ key: 'code', label: '错误类别', children: call.errorCode });
   if (call.errorHint) {
     items.push({
@@ -303,8 +308,12 @@ function CallDetail({ call }: { call: Call }) {
   }
   items.push({
     key: 'tokens',
-    label: 'token 用量',
-    children: `${call.inputTokens ?? '—'} 输入 / ${call.outputTokens ?? '—'} 输出`,
+    label: 'Token 用量',
+    children: (
+      <span>
+        <TokenCount value={call.inputTokens} /> 输入 / <TokenCount value={call.outputTokens} /> 输出
+      </span>
+    ),
   });
 
   return (
@@ -316,7 +325,7 @@ function CallDetail({ call }: { call: Call }) {
         size="small"
         pagination={false}
         columns={ATTEMPT_COLUMNS}
-        scroll={{ x: 940 }}
+        scroll={{ x: 1050 }}
         dataSource={call.attempts ?? []}
         locale={{ emptyText: '没有发起尝试' }}
       />
@@ -471,7 +480,12 @@ export default function Calls() {
               {routeLabel(row.routingReason)}
               {row.affinityChanged ? ' · 更换成员' : ''}
               {row.switchReason ? ' · ' + routeLabel(row.switchReason) : ''}
-              {row.cacheReadTokens != null ? ' · 缓存读取 ' + row.cacheReadTokens.toLocaleString() : ''}
+              {row.cacheReadTokens != null && (
+                <>
+                  {' '}
+                  · 缓存读取 <TokenCount value={row.cacheReadTokens} />
+                </>
+              )}
             </Typography.Text>
           )}
         </div>
@@ -498,11 +512,11 @@ export default function Calls() {
         ),
     },
     {
-      title: 'token（输入 / 输出）',
+      title: 'Token（输入 / 输出）',
       key: 'tokens',
-      width: 130,
+      width: 150,
       align: 'right',
-      render: (_, row) => `${row.inputTokens ?? '—'} / ${row.outputTokens ?? '—'}`,
+      render: (_, row) => <TokenPair usage={row} />,
     },
   ];
 

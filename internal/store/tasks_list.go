@@ -33,9 +33,22 @@ type TaskFilter struct {
 	Active bool
 	// IncludeOld 包含 24 小时前的终态任务。
 	IncludeOld bool
+	// NeedsAction 只看待我处理的任务（已暂停且当前受管绑定有等待原因）；WaitReasons 可重复，多个原因取并集。
+	// 给出了 WaitReasons 时隐含 NeedsAction（T510 契约第 3 节）。
+	NeedsAction bool
+	WaitReasons []string
 	// LowMaxWaitMS 是计算有效优先级用的（低优先级等待超过它按中优先级排序）；0 表示不提升。
 	LowMaxWaitMS   int64
 	Page, PageSize int
+}
+
+// ValidWaitReason 报告 r 是不是受管执行的等待细因之一。
+func ValidWaitReason(r string) bool {
+	switch r {
+	case model.WaitApproval, model.WaitQuestion, model.WaitReconcile, model.WaitSafety, model.WaitBudget:
+		return true
+	}
+	return false
 }
 
 func (f *TaskFilter) normalize() {
@@ -97,6 +110,21 @@ func (f *TaskFilter) where(now int64) (string, []any) {
 	}
 	if f.Active {
 		conds = append(conds, "state NOT IN ('done', 'failed', 'cancelled')")
+	}
+	if f.NeedsAction || len(f.WaitReasons) > 0 {
+		sub := `EXISTS (SELECT 1 FROM worker_tasks wt
+			JOIN worker_bindings wb ON wb.task_id = wt.task_id AND wb.execution_round = wt.execution_round
+			WHERE wt.task_id = tasks.id AND wt.pending = 1 AND tasks.state = 'paused' AND COALESCE(wb.wait_reason, '') <> ''`
+		var subArgs []any
+		if len(f.WaitReasons) > 0 {
+			sub += " AND wb.wait_reason IN (" + placeholders(len(f.WaitReasons)) + ")"
+			for _, r := range f.WaitReasons {
+				subArgs = append(subArgs, r)
+			}
+		}
+		sub += ")"
+		conds = append(conds, sub)
+		args = append(args, subArgs...)
 	}
 	// 默认排除 24 小时前的终态。按状态筛选时不按时间裁剪（使用者明确点了「已完成」这一列，
 	// 想看的就是全部已完成的）；只有不带任何状态条件的列表才隐藏它们。

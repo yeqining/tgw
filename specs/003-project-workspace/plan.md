@@ -18,7 +18,7 @@
 
 | 包 | v0.3 职责变化 | 依赖限制 |
 | --- | --- | --- |
-| `internal/workspace/`（新增） | ① 目录布局解析（默认同级 `.tgw` / `.tmp` + 引导文件 `.tgw-bootstrap.json` + Windows `FILE_ATTRIBUTE_HIDDEN` + 旧 `./data` 自动复制迁移 + `--data-dir` 兼容）；② 项目目录探测（`AGENTS.md`/`.specify`/`specs`）；③ Spec Kit 规范生成模板与 `tasks.md` 分阶段拆解；④ 脱敏记忆自动归档、索引与精简抽取；⑤ RAG 文件读写安全封装；⑥ `.tgw` / `.tmp` 磁盘统计与跳过运行中目录的安全清理 | 仅依赖 `model` 与标准库/`golang.org/x/sys`（不依赖 `store`/`scheduler`/`admin`） |
+| `internal/workspace/`（新增） | ① 目录布局解析（默认同级 `.tgw` / `.tmp` + 引导文件 `.tgw-bootstrap.json` + Windows `FILE_ATTRIBUTE_HIDDEN` + 旧 `./data` 自动复制迁移 + `--data-dir` 兼容）；② 项目目录探测（`AGENTS.md`/`.specify`/`specs`）；③ Spec Kit 规范生成模板与 `tasks.md` 分阶段拆解；④ 脱敏记忆自动归档、索引与精简抽取；⑤ RAG 文件读写安全封装；⑥ `.tgw` / `.tmp` 磁盘统计与跳过运行中目录的安全清理 | 依赖 `model`、标准库、`golang.org/x/sys` 和 goldmark（不依赖 `store`/`scheduler`/`admin`） |
 | `internal/model/` | 新增 `project.go`：项目、规范会话、草稿、附件、RAG 文档、存储状态等领域模型与校验 | 无内部依赖 |
 | `internal/store/` | 迁移 `005_workspace.sql`；新增 `projects.go`、`specs.go`、`drafts.go`、`attachments.go`、`rag.go`；扩展 `tasks.go` / `tasks_list.go` 读写 `project_id`/`spec_session_id`/`task_kind` | `crypto`、`model` |
 | `internal/agent/` | `Run` 新增 `ExtraEnv []string`，三个适配器（Claude Code、Codex、Fake）在默认变量之后追加非敏感项目环境变量 | `model` |
@@ -32,19 +32,18 @@
 
 | 包 | 职责 | 依赖限制 |
 | --- | --- | --- |
-| `internal/ragvec/`（新增） | 父子分块器、向量文件的映射读写与槽位分配、余弦相似度计算、嵌入与重排的 HTTP 客户端 | 仅标准库与 `golang.org/x/sys`（不依赖 `store`/`admin`/`scheduler`） |
+| `internal/ragvec/`（新增） | 父子分块器、向量文件的映射读写与槽位分配、余弦相似度计算、嵌入与重排的 HTTP 客户端 | 标准库与 `github.com/blevesearch/mmap-go`（不依赖 `store`/`admin`/`scheduler`） |
 | `internal/store/`（扩展） | 迁移 `006_rag_vectors.sql`；`rag.go` 扩展分块与向量的增删查、索引状态 | `crypto`、`model`、`ragvec` |
 | `internal/admin/`（扩展） | `rag.go` 增加模型配置、连接测试、重新索引、混合检索；SSE 增加 `rag.changed` | 经 `store` 与 `ragvec`，不直接改任务状态 |
 | `web/src/`（扩展） | 合并「设置」与「系统配置」为「系统设置」；`RagManager.tsx` 增加模型配置与检索结果展示 | — |
 
-**mmap 的跨平台封装**：`golang.org/x/sys v0.49.0` 已是直接依赖，无需新增任何第三方库。`internal/ragvec` 内用两个文件封装同一套接口：
+**通用能力复用**（2026-12-24）。[选型证据](../001-token-gateway/research/2026-12-24-reuse.md)覆盖三处替换。
 
-- `mmap_unix.go`（`//go:build darwin || linux || freebsd || netbsd || openbsd`）：`unix.Mmap` / `unix.Munmap`。
-- `mmap_windows.go`：`windows.CreateFileMapping` + `windows.MapViewOfFile` / `UnmapViewOfFile` + `CloseHandle`。
+- `internal/workspace` 用 goldmark v2.2.1 解析 Markdown 块、标题和任务状态，TGW 只选取允许的标记、阶段与标题，保留原始行内格式。仅解析，不渲染或执行。
+- `internal/model` 用项目已锁定的 google/uuid v1.6.0 生成项目 UUIDv4，沿用现有文本格式与目录。
+- `internal/ragvec` 用 blevesearch/mmap-go v1.2.0 建立和解除只读映射，移除两份平台封装。保留长度校验、读写锁、写前解映、槽位与小端文件格式，不迁移索引。
 
 **向量为什么不放 SQLite**（实测数据见 `research/2026-12-14-vector-storage.md`）：逐行 `Scan` BLOB 每行都要分配一次切片，1 万子块 × 1536 维单次检索 110–270 毫秒、分配 124MB；映射文件后同样的计算约 30 毫秒、零分配。SQLite 仍记录「哪个子块用哪个模型、在哪个槽位」，文件只是可重建的派生数据。
-
-## 3. 关键技术细节
 
 ## 3. 关键技术细节
 

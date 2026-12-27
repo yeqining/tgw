@@ -8,6 +8,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/yuin/goldmark/v2/ast"
+	"github.com/yuin/goldmark/v2/extension"
+	"github.com/yuin/goldmark/v2/parser"
 )
 
 // 本文件是 Spec Kit 规范引擎（specs/003-project-workspace spec.md FR-203、FR-209、FR-214）：
@@ -101,9 +105,12 @@ func findSpecFiles(dir string) ([]SpecFileInfo, error) {
 	return out, nil
 }
 
-// specGenTemplateRule 是「不得修改业务代码」的硬约束，生成与修订提示词都带上。
+// specNoCodeRule 是「不得修改业务代码」的硬约束，生成与修订提示词都带上。
 const specNoCodeRule = `严格限制：你这次只写规格文档，禁止修改项目里的任何业务代码、配置或依赖（不要新建或改动 src、源码文件、package 清单等）。
 如果为了理解现状需要读代码，可以读，但不要改。`
+
+// 生成和修订使用同一条选型要求，不给执行者新增联网或写入权限。
+const specReuseRule = "在 plan.md 中说明如何复用项目已有实现、标准库与依赖。按项目规则和现有权限优先查找 GitHub 成熟开源方案，记录仓库链接、版本、许可、维护情况、适配验证和未覆盖的需求。仅为明确的缺口安排自研任务。搜索只用通用技术描述，不得上传项目内容、用户数据或凭据。无法联网时标注待核实，不得编造调研结果。"
 
 // SpecGenPrompt 生成「生成规范」任务的提示词（FR-209）。
 // specDir 是要写入的规范目录（相对项目根，如 specs/003-billing）；hasSpecKit 为真时要求遵循 .specify 的模板。
@@ -126,7 +133,7 @@ func SpecGenPrompt(specDir, requirement string, hasSpecKit bool) string {
 	b.WriteString("\n## 内置 Spec Kit 模板\n\n")
 	b.WriteString("```\n# 功能规格：<名称>\n\n## 背景与目标\n## 用户故事（User Stories）\n## 功能需求（Functional Requirements）\n   - FR-001 …\n## 成功标准（Success Criteria）\n   - SC-001 …\n```\n")
 	b.WriteString("\n## 约束\n\n")
-	b.WriteString(specNoCodeRule + "\n")
+	b.WriteString(specNoCodeRule + "\n" + specReuseRule + "\n")
 	b.WriteString("文档用简体中文书写；需求要写成可以直接验收的句子。\n")
 	b.WriteString("\n## 需求\n\n")
 	b.WriteString(strings.TrimSpace(requirement) + "\n")
@@ -137,7 +144,7 @@ func SpecGenPrompt(specDir, requirement string, hasSpecKit bool) string {
 func SpecRevisePrompt(specDir, feedback string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "请按下面的修订意见修改 `%s/` 下的规范文档（spec.md、plan.md、tasks.md）。\n\n", specDir)
-	b.WriteString(specNoCodeRule + "\n\n")
+	b.WriteString(specNoCodeRule + "\n" + specReuseRule + "\n\n")
 	b.WriteString("保持原有的章节结构；修订意见与现有内容冲突时以修订意见为准，并把受影响的其他文件同步改好。\n")
 	b.WriteString("\n## 修订意见\n\n")
 	b.WriteString(strings.TrimSpace(feedback) + "\n")
@@ -154,37 +161,53 @@ type DraftItem struct {
 	NoSpec     bool
 }
 
-var taskLineRe = regexp.MustCompile(`^\s*[-*]\s+\[([ xX])\]\s*(.*)$`)
 var specDirNumRe = regexp.MustCompile(`^(\d+)-`)
 
-// ParseTasksMarkdown 按 Phase / 功能块拆解 tasks.md（FR-214）。只收未勾选的任务行；
-// `## ` 开头的一级标题是阶段，`### ` 开头的二级标题是功能块。没有分段时阶段为空串。
+// ParseTasksMarkdown 只取正文里的任务项。列表、复选框、代码与注释边界由 Markdown 解析器识别。
 func ParseTasksMarkdown(text string) []DraftItem {
+	source := []byte(text)
+	doc := parser.New(parser.WithExtensions(extension.NewTaskListItemParser())).Parse(source)
 	var out []DraftItem
 	phase, group := "", ""
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "#### "):
-			// 更深的标题不改变阶段与功能块
-		case strings.HasPrefix(line, "### "):
-			group = strings.TrimSpace(line[4:])
-		case strings.HasPrefix(line, "## "):
-			phase = strings.TrimSpace(line[3:])
-			group = ""
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
 		}
-		m := taskLineRe.FindStringSubmatch(trimmed)
-		if m == nil || m[1] != " " {
-			continue
+		switch node := n.(type) {
+		case *ast.Blockquote:
+			return ast.WalkSkipChildren, nil
+		case *ast.Heading:
+			if node.Parent() == doc && node.HeadingKind == ast.HeadingKindATX {
+				switch node.Level {
+				case 2:
+					phase, group = firstLine(node, source), ""
+				case 3:
+					group = firstLine(node, source)
+				}
+			}
+		case *ast.ListItem:
+			list, ok := node.Parent().(*ast.List)
+			status, task := extension.TaskStatusOf(node)
+			if !ok || (list.Marker != '-' && list.Marker != '*') || !task || status != extension.TaskStatusActive {
+				break
+			}
+			// 用源行保留链接、代码和强调标记，避免把渲染结果交给 agent。
+			_, raw, _ := strings.Cut(firstLine(node.FirstChild(), source), "]")
+			if title := strings.TrimSpace(raw); title != "" {
+				out = append(out, DraftItem{Title: title, UserPrompt: title, Phase: phase, Group: group})
+			}
 		}
-		title := strings.TrimSpace(m[2])
-		if title == "" {
-			continue
-		}
-		// 去掉行尾的说明性括注之外，保留原始任务行作为提示词的主体
-		out = append(out, DraftItem{Title: title, UserPrompt: title, Phase: phase, Group: group})
-	}
+		return ast.WalkContinue, nil
+	})
 	return out
+}
+
+func firstLine(n ast.Node, source []byte) string {
+	block, ok := n.(ast.BlockNode)
+	if !ok || len(block.Source()) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(block.Source()[0].Str(source))
 }
 
 // DraftsFromSpecDir 从规范目录生成草稿（FR-214）：有 tasks.md 就按它拆，全部引用同目录的 spec.md；
@@ -194,13 +217,20 @@ func DraftsFromSpecDir(specDir string) ([]DraftItem, error) {
 	if !fileExists(specPath) {
 		return nil, fmt.Errorf("规范目录 %s 下没有 spec.md", specDir)
 	}
-	var items []DraftItem
-	if raw, err := os.ReadFile(filepath.Join(specDir, "tasks.md")); err == nil {
-		items = ParseTasksMarkdown(string(raw))
-	}
+	tasks := osRead(filepath.Join(specDir, "tasks.md"))
+	return specDrafts(specPath, tasks, func() string { return osRead(specPath) }, false), nil
+}
+
+// DraftsFromLockedSpec 只解析调用方已核对的文本，已锁版的任务清单不可由普通任务勾改。
+func DraftsFromLockedSpec(specPath, spec, tasks string) []DraftItem {
+	return specDrafts(specPath, tasks, func() string { return spec }, true)
+}
+
+func specDrafts(specPath, tasks string, readSpec func() string, locked bool) []DraftItem {
+	items := ParseTasksMarkdown(tasks)
 	if len(items) == 0 {
 		title := "按 spec.md 实施"
-		if head := firstHeading(osRead(specPath)); head != "" {
+		if head := firstHeading(readSpec()); head != "" {
 			title = "实施：" + head
 		}
 		items = []DraftItem{{Title: title, UserPrompt: "请严格按照 spec.md 实施（需要时参考同目录的 plan.md），完成后自查成功标准。", Phase: "", Group: ""}}
@@ -208,13 +238,13 @@ func DraftsFromSpecDir(specDir string) ([]DraftItem, error) {
 	for i := range items {
 		p := specPath
 		items[i].SpecPath = &p
-		items[i].UserPrompt = enrichDraftPrompt(items[i])
+		items[i].UserPrompt = enrichDraftPrompt(items[i], locked)
 	}
-	return items, nil
+	return items
 }
 
 // enrichDraftPrompt 在任务行之外补上阶段与规范引用，让 agent 不看 tasks.md 也知道上下文。
-func enrichDraftPrompt(it DraftItem) string {
+func enrichDraftPrompt(it DraftItem, locked bool) string {
 	var b strings.Builder
 	b.WriteString(it.Title)
 	b.WriteString("。")
@@ -225,7 +255,11 @@ func enrichDraftPrompt(it DraftItem) string {
 		}
 		b.WriteString("）")
 	}
-	b.WriteString(" 实施前先阅读同目录的 spec.md 与 plan.md；完成后在 tasks.md 里把这一项勾选。")
+	if locked {
+		b.WriteString(" 实施前先阅读同目录的 spec.md 与 plan.md。规范已锁版，请在交付说明中报告完成情况。")
+	} else {
+		b.WriteString(" 实施前先阅读同目录的 spec.md 与 plan.md；完成后在 tasks.md 里把这一项勾选。")
+	}
 	return b.String()
 }
 
@@ -239,9 +273,10 @@ func osRead(p string) string {
 
 // firstHeading 取 Markdown 的第一个一级标题文字。
 func firstHeading(text string) string {
-	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(line, "# ") {
-			return strings.TrimSpace(line[2:])
+	source := []byte(text)
+	for n := range parser.New().Parse(source).Children() {
+		if h, ok := n.(*ast.Heading); ok && h.Level == 1 && h.HeadingKind == ast.HeadingKindATX {
+			return firstLine(h, source)
 		}
 	}
 	return ""

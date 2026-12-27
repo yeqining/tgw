@@ -9,8 +9,8 @@
 - 来源优先级：官方文档 > 官方仓库 README / 配置样例 > 源码。每条给 URL 与原文引用；源码给「相对路径：行号」+ 关键片段。
 - 标注：**verified**（已打开官方页面或读到源码）；**ref-impl**（仅参考实现源码佐证，未经官方文档核实）；**unverified**（打不开或未找到，不凭印象补全）。
 - 本地参考实现（只用 Read / Grep 读取，未执行任何代码）：
-  - `d:/code/TGW/.research-scratch/repos/claude-code-router`（musistudio/claude-code-router，v3.1.6，TypeScript monorepo；下文简称 **CCR**）
-  - `d:/code/TGW/.research-scratch/repos/aiclient2api`（justlovemaki/AIClient-2-API，v3.7.5；**实为 Node.js ESM，不是 Go**，仅 `tls-sidecar/main.go` 是 Go；下文简称 **A2A**）
+  - `.research-scratch/repos/claude-code-router`（musistudio/claude-code-router，v3.1.6，TypeScript monorepo；下文简称 **CCR**）
+  - `.research-scratch/repos/aiclient2api`（justlovemaki/AIClient-2-API，v3.7.5；**实为 Node.js ESM，不是 Go**，仅 `tls-sidecar/main.go` 是 Go；下文简称 **A2A**）
 - 两个参考实现的架构事实：
   - CCR 的协议枚举：`packages/core/src/contracts/app.ts:146-151` `GatewayProviderProtocol = "openai_responses" | "openai_chat_completions" | "anthropic_messages" | "gemini_generate_content" | "gemini_interactions"`。入站路径→协议判定在 `packages/core/src/routing/protocol-endpoints.ts:3-21`（Gemini 用正则 `/\/v1(?:beta)?\/models\/[^/]+:(?:generatecontent|streamgeneratecontent)$/i`，Interactions 用 `/\/v1(?:beta)?\/interactions/`）。转换委托 `@the-next-ai/ai-gateway` ^1.0.21（`packages/core/package.json:19`）并在 `build/patches/*.patch` 打补丁。
   - A2A 同时暴露 `/v1/chat/completions`、`/v1/responses`、`/v1/models`、`/v1beta/models/{model}:generateContent`、`/v1/messages`（`src/services/api-server.js:338-341`），鉴权 `Authorization: Bearer` / `x-goog-api-key` / `?key=`（`:34-35`）；转换器为策略模式（`src/converters/register-converters.js:19-26`：OPENAI / OPENAI_RESPONSES / CLAUDE / GEMINI / CODEX / GROK）。README 自述「支持 OpenAI、Claude、Gemini 三大协议的智能互转，让 Cherry-Studio、NextChat、Cline 等工具能够…使用」（`README-ZH.md:218, 281`）。

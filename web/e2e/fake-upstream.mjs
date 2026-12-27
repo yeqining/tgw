@@ -67,9 +67,15 @@ const reply = (req, res) => {
     res.write(chunk({ role: 'assistant', content: '' }, null));
     res.write(chunk({ content: 'pong' }, null));
     res.write(chunk({}, 'stop'));
-    // 用量数据段：不带 choices。
+    // 流式用量带百万级读取量，未报告写入。非流式保持小样本且不报告读写，核对混合覆盖。
+    const usage = {
+      prompt_tokens: 2_500_000,
+      prompt_tokens_details: { cached_tokens: 2_000_000 },
+      completion_tokens: 1,
+      total_tokens: 2_500_001,
+    };
     res.write(
-      `data: ${JSON.stringify({ id: 'chatcmpl-fake', object: 'chat.completion.chunk', model, choices: [], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } })}\n\n`,
+      `data: ${JSON.stringify({ id: 'chatcmpl-fake', object: 'chat.completion.chunk', model, choices: [], usage })}\n\n`,
     );
     res.write('data: [DONE]\n\n');
     res.end();

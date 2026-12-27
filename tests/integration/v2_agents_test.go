@@ -93,6 +93,9 @@ func TestMain(m *testing.M) {
 	if fakeAgentDir != "" {
 		_ = os.RemoveAll(fakeAgentDir)
 	}
+	if fakeManagedDir != "" {
+		_ = os.RemoveAll(fakeManagedDir)
+	}
 	os.Exit(code)
 }
 

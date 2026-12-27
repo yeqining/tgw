@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 	"tgw/internal/workspace"
 )
 
@@ -38,6 +40,9 @@ type SubmitError struct {
 	Code    string
 	Message string
 	Extra   map[string]any
+	// Status 是接口层应回的 HTTP 状态码；0 表示按惯例的 422（输入不合法）。只有「输入合法但与当前状态
+	// 不符」的情形才用别的状态，例如策略摘要过期（409 policy_digest_mismatch）。
+	Status int
 }
 
 func (e *SubmitError) Error() string { return e.Message }
@@ -204,6 +209,62 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 		return out, submitErr("prompt_empty", "任务描述不能为空")
 	}
 
+	// 受管任务（OpenWorker）的执行策略（契约 10.7）：只有受管 agent 能带 execution，非受管带了一律拒绝；
+	// 受管任务不带 execution 时用默认策略（工作根内可读、可写，每次写入都等人批准）。规范化后的策略
+	// 放进 out.Execution，受理事务按它冻结策略与摘要。
+	if prof.Kind == model.KindOpenWorker || out.Execution != nil {
+		if prof.Kind != model.KindOpenWorker {
+			return out, submitErr("execution_not_supported", "agent「%s」不是受管执行引擎（OpenWorker），不能指定执行策略", prof.Name)
+		}
+		if out.TaskKind == model.TaskKindSpecGen || out.TaskKind == model.TaskKindSpecRevise {
+			if len(out.AttachmentIDs) > 0 || (out.Execution != nil && out.Execution.AllowKnowledge) {
+				return out, submitErr("execution_invalid", "规范生成与修订不使用项目资料：请去掉附件与知识库开关")
+			}
+			dir, why := workertools.ValidateRelPath(out.SpecDir, false)
+			if proj == nil || !sameDirectory(cwd, proj.Cwd) || why != "" || !strings.HasPrefix(dir, "specs/") || strings.Count(dir, "/") != 1 {
+				return out, submitErr("execution_invalid", "受管规范只能写入本项目指定的 specs 子目录")
+			}
+			out.SpecDir = dir
+			// 会话由提交事务核对上一任务的归属后继承；不向其他 agent 转交 SDK 会话。
+			out.SessionID = nil
+			out.DebugChecks = ""
+			out.Execution = &model.ExecutionPolicy{WriteRoots: []string{dir}}
+			change := model.ChangeCreate
+			if out.TaskKind == model.TaskKindSpecRevise {
+				change = model.ChangeEither
+			}
+			for _, name := range []string{"spec.md", "plan.md", "tasks.md"} {
+				out.Execution.RequiredFiles = append(out.Execution.RequiredFiles, model.RequiredFile{Path: dir + "/" + name, Change: change})
+			}
+		}
+		policy, err := workertools.NormalizePolicy(out.Execution)
+		if err != nil {
+			return out, submitErr("execution_invalid", "%s", err.Error())
+		}
+		out.Execution = &policy
+		// 预授权调试检查（契约 11.1、11.2）：校验调试资格并把调试清单冻结进 out.DebugChecks。
+		if len(policy.DebugCheckIDs) > 0 {
+			manifest, err := s.buildDebugManifest(ctx, out)
+			if err != nil {
+				return out, err
+			}
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				return out, submitErr("execution_invalid", "调试清单无法冻结：%s", err.Error())
+			}
+			out.DebugChecks = string(raw)
+		}
+		// T511：普通受管任务的资料授权（附件逐项授权与项目/全局知识库）。规范任务不支持资料。
+		if out.TaskKind != model.TaskKindSpecGen && out.TaskKind != model.TaskKindSpecRevise {
+			if err := s.prepareManagedContext(ctx, proj, &out); err != nil {
+				return out, err
+			}
+		} else {
+			out.ContextPolicy, out.ContextDigest, out.ContextBindings, out.ContextEnabled = "", "", nil, false
+			out.ContextPreview = nil
+		}
+	}
+
 	// 规范生成/修订任务由 TGW 专用提示词驱动，不要求已有 spec.md，也不套普通开发任务的提示词模板。
 	if out.TaskKind == model.TaskKindSpecGen || out.TaskKind == model.TaskKindSpecRevise {
 		out.NoSpec = true
@@ -266,6 +327,38 @@ func (s *Scheduler) PrepareSubmit(ctx context.Context, in store.TaskInput) (stor
 		out.FullPrompt += s.projectContext(proj)
 	}
 	return s.prepareAcceptance(ctx, out, proj)
+}
+
+// buildDebugManifest 校验调试资格并冻结调试清单（契约 11.1、11.2）。调试检查只对可信项目开放：预设取自任务
+// 所属项目的验收配置；检查要读的固定文件与可变路径必须在策略的可读范围内（不能借检查扩大读权限）。
+func (s *Scheduler) buildDebugManifest(ctx context.Context, in store.TaskInput) (*workertools.DebugManifest, error) {
+	if in.ProjectID == nil {
+		return nil, submitErr("execution_invalid", "调试检查只能在带项目的任务上使用：检查预设属于项目的验收配置")
+	}
+	config, err := s.store.AcceptanceConfig(ctx, *in.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := workertools.BuildDebugManifest(ctx, in.Cwd, config.Presets, in.Execution.DebugCheckIDs)
+	if err != nil {
+		return nil, submitErr("execution_invalid", "%s", err.Error())
+	}
+	for _, spec := range manifest.Checks {
+		for _, p := range append(append([]string{}, spec.Mutable...), protectedPathsOf(spec)...) {
+			if !workertools.InRoots(in.Execution.ReadRoots, p) {
+				return nil, submitErr("execution_invalid", "检查 %q 要读的 %s 不在可读范围内", spec.ID, p)
+			}
+		}
+	}
+	return manifest, nil
+}
+
+func protectedPathsOf(spec workertools.CheckSpec) []string {
+	out := make([]string, 0, len(spec.Protected))
+	for _, p := range spec.Protected {
+		out = append(out, p.Path)
+	}
+	return out
 }
 
 // 项目工作区环境变量的名字（FR-231）：启动项目任务的进程时注入，提示词的目录指引也引用它们，

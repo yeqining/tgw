@@ -44,7 +44,22 @@ func followTask(ctx context.Context, client *Client, o showOpts, stdout, stderr 
 	}
 	// 每次进入待确认时给出直达看板的链接。JSON 模式只向标准输出发送最终详情。
 	var reviewShown bool
+	// 首次进入待办、等待原因改变或离开后再进入各提示一次（T510 契约第 6 节）；同一等待期间刷新、重连不重复。
+	var lastWaitReason string
+	// --json 的提示只写 stderr，stdout 只输出原约定的单个结果对象。
+	hintW := stdout
+	if jsonMode {
+		hintW = stderr
+	}
 	evaluate := func(d *taskDetail, raw []byte) (bool, int) {
+		wait := ""
+		if d.Execution != nil {
+			wait = d.Execution.WaitReason
+		}
+		if wait != "" && wait != lastWaitReason {
+			fmt.Fprintln(hintW, pendingHintText(d, client.BaseURL))
+		}
+		lastWaitReason = wait
 		reviewing := d.Acceptance != nil && d.Acceptance.Status == "reviewing"
 		if reviewing && !reviewShown && !jsonMode {
 			fmt.Fprintf(stdout, "请在看板确认：%s/tasks/%d\n", client.BaseURL, id)
@@ -138,6 +153,10 @@ func followTask(ctx context.Context, client *Client, o showOpts, stdout, stderr 
 func followResult(t *taskItem, waitAcceptance bool) (bool, int) {
 	if t.State == "failed" || t.State == "cancelled" {
 		return true, ExitTaskFailed
+	}
+	// 等待人工处理时挂起不退出：不读 stdin 代答，也不发送决定（T510 契约第 6 节）。
+	if waitAcceptance && t.Execution != nil && t.Execution.WaitReason != "" {
+		return false, ExitOK
 	}
 	if !waitAcceptance {
 		return isTerminalState(t.State), ExitOK
@@ -247,6 +266,40 @@ func latestRunID(d *taskDetail) string {
 		return ""
 	}
 	return d.Runs[len(d.Runs)-1].RunID
+}
+
+// waitReasonLabel 是受管执行等待细因的中文名（T510 契约第 6 节）。
+func waitReasonLabel(r string) string {
+	switch r {
+	case "approval":
+		return "待批准"
+	case "question":
+		return "待回答"
+	case "budget":
+		return "待追加预算"
+	case "reconcile":
+		return "待核对"
+	case "safety":
+		return "安全检查"
+	}
+	return r
+}
+
+// pendingHintText 是遇到待办时打印的中文细因与看板链接（链接不带 #、会话凭证或查询正文）。
+func pendingHintText(d *taskDetail, baseURL string) string {
+	reason := ""
+	summary := ""
+	if d.Execution != nil {
+		reason = d.Execution.WaitReason
+		if len(d.Execution.Pending) > 0 {
+			summary = d.Execution.Pending[0].Summary
+		}
+	}
+	line := "需要人工处理：" + waitReasonLabel(reason)
+	if summary != "" {
+		line += "（" + summary + "）"
+	}
+	return fmt.Sprintf("%s\n请在看板处理：%s/tasks/%d", line, strings.TrimRight(baseURL, "/"), d.ID)
 }
 
 func latestTransitionReason(d *taskDetail, state string) string {

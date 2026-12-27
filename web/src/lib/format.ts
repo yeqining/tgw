@@ -27,12 +27,17 @@ export function fmtNumber(n: number | null | undefined): string {
   return n === null || n === undefined ? '—' : n.toLocaleString('zh-CN');
 }
 
-/** token 用量：1234 → '1.2K'，1234567 → '1.23M'。 */
+const millions = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+/** Token 用量统一用十进制 K、M。临近百万时保留尾数，避免把 999,999 显示为 1000K。 */
 export function fmtTokens(n: number | null | undefined): string {
   if (n === null || n === undefined) return '—';
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}K`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n < 1_000_000) {
+    const k = Math.round(n / 100) / 10;
+    return `${k === 1000 ? n / 1000 : k}K`;
+  }
+  return `${millions.format(n / 1_000_000)}M`;
 }
 
 /** 阈值上限可选的 token 数量级（FR-063）：1 个、1 千、1 百万、10 亿个 token。 */

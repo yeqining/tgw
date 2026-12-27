@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -30,21 +31,68 @@ type submitOpts struct {
 	JSON       bool
 	URL        string
 	DataDir    string
+	// RequireFiles 是 --require-file 的原样输入（每个映射为 {path, change:"either"}，T510 契约第 6 节）。
+	RequireFiles []string
+	// RequiredFiles 是校验与规范化后的必交文件。
+	RequiredFiles []model.RequiredFile
 }
 
 var submitValueFlags = map[string]bool{
-	"acceptance":  true,
-	"criteria":    true,
-	"checks":      true,
-	"cwd":         true,
-	"priority":    true,
-	"agent":       true,
-	"project":     true,
-	"spec":        true,
-	"prompt-file": true,
-	"title":       true,
-	"url":         true,
-	"data-dir":    true,
+	"acceptance":   true,
+	"criteria":     true,
+	"checks":       true,
+	"cwd":          true,
+	"priority":     true,
+	"agent":        true,
+	"project":      true,
+	"spec":         true,
+	"prompt-file":  true,
+	"title":        true,
+	"url":          true,
+	"data-dir":     true,
+	"require-file": true,
+}
+
+// requireFileFlag 收集可重复的 --require-file 原样值：不按逗号切分，也不吞掉空值（空值由校验拒绝）。
+type requireFileFlag []string
+
+func (f *requireFileFlag) String() string { return strings.Join(*f, ",") }
+func (f *requireFileFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+// normalizeRequireFiles 校验并规范化 --require-file（T510 契约第 6 节）：以工作根为基准的相对路径，
+// 空值、绝对路径、父级穿越或规范化后重复都是用法错误（退出码 2）。
+func normalizeRequireFiles(raw []string) ([]model.RequiredFile, error) {
+	seen := map[string]bool{}
+	out := make([]model.RequiredFile, 0, len(raw))
+	for _, item := range raw {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			return nil, fmt.Errorf("--require-file 不能为空")
+		}
+		if filepath.IsAbs(s) || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || (len(s) >= 2 && s[1] == ':') {
+			return nil, fmt.Errorf("--require-file 必须是工作根下的相对路径：%q", item)
+		}
+		s = strings.ReplaceAll(s, "\\", "/")
+		for _, seg := range strings.Split(s, "/") {
+			if seg == ".." {
+				return nil, fmt.Errorf("--require-file 不能包含父级目录穿越（..）：%q", item)
+			}
+		}
+		clean := path.Clean(s)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, ":") {
+			return nil, fmt.Errorf("--require-file 不是有效的相对路径：%q", item)
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			return nil, fmt.Errorf("--require-file 规范化后重复：%q", clean)
+		}
+		seen[key] = true
+		out = append(out, model.RequiredFile{Path: clean, Change: model.ChangeEither})
+	}
+	return out, nil
 }
 
 // parseSubmitArgs 解析并校验 `tgw task submit` 的参数。用法错误返回非空 err（对应退出码 2）。
@@ -75,6 +123,7 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	fs.BoolVar(&o.JSON, "json", false, "以 JSON 输出")
 	fs.StringVar(&o.URL, "url", "", "TGW 地址")
 	fs.StringVar(&o.DataDir, "data-dir", "", "数据目录")
+	fs.Var((*requireFileFlag)(&o.RequireFiles), "require-file", "必交文件（工作根相对路径），可重复指定")
 
 	if err := fs.Parse(reorderFlags(args, submitValueFlags)); err != nil {
 		return o, fmt.Errorf("参数错误：%w", err)
@@ -154,6 +203,13 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	} else if abs, err := filepath.Abs(o.Cwd); err == nil {
 		o.Cwd = abs
 	}
+	if len(o.RequireFiles) > 0 {
+		files, err := normalizeRequireFiles(o.RequireFiles)
+		if err != nil {
+			return o, err
+		}
+		o.RequiredFiles = files
+	}
 	return o, nil
 }
 
@@ -209,28 +265,24 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	} else if pid, err := client.AutoProjectID(ctx, o.Cwd); err == nil && pid > 0 {
 		req["projectId"] = pid
 	}
+	if len(o.RequiredFiles) > 0 {
+		req["execution"] = map[string]any{"requiredFiles": o.RequiredFiles}
+	}
+
+	// 受管任务先预览再提交（T510 契约第 6 节）：显式 --agent、项目继承与系统默认都由服务端解析后的
+	// 结果判断；预览只读，不建任务、不产生许可。旧服务没有预览接口时按不支持处理。
+	if info, ok, err := previewSubmit(ctx, client, req); err != nil {
+		return handleSubmitError(err, o, stderr)
+	} else if ok && info.Execution != nil {
+		printManagedPreview(stderr, info)
+		if info.PolicyDigest != "" {
+			req["policyDigest"] = info.PolicyDigest
+		}
+	}
 
 	raw, err := client.Post(ctx, "/api/tasks", req)
 	if err != nil {
-		if ae, ok := asAPIErr(err); ok && ae.Status == http.StatusUnprocessableEntity {
-			switch ae.Code {
-			case "spec_missing":
-				// 显式传了 --spec 但文件不存在时只打印具体消息；未传 --spec 时打印完整 spec kit 引导（4.1.1）
-				if strings.TrimSpace(o.Spec) != "" {
-					fmt.Fprintln(stderr, ae.Error())
-				} else {
-					fmt.Fprint(stderr, FormatSpecMissing(o.Cwd, ae.Guide))
-				}
-				return ExitUsage
-			case "spec_ambiguous":
-				fmt.Fprint(stderr, FormatSpecAmbiguous(o.Cwd, ae.Candidates))
-				return ExitUsage
-			case "prompt_empty":
-				fmt.Fprintln(stderr, ae.Error())
-				return ExitUsage
-			}
-		}
-		return writeClientError(err, 0, stderr)
+		return handleSubmitError(err, o, stderr)
 	}
 
 	var created taskItem
@@ -260,6 +312,117 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	return followTask(ctx, client, showOpts{ID: created.ID, JSON: o.JSON, Tail: 40}, stdout, stderr)
 }
 
+// previewSubmit 调用 POST /api/tasks/preview（T510 契约第 2 节）。旧服务没有这个接口时返回 supported=false；
+// 200 但不是预览 JSON（例如测试桩对未知路径回空 200）同样按不支持处理。
+func previewSubmit(ctx context.Context, client *Client, req map[string]any) (*previewInfo, bool, error) {
+	raw, err := client.Post(ctx, "/api/tasks/preview", req)
+	if err != nil {
+		if ae, ok := asAPIErr(err); ok && (ae.Status == http.StatusNotFound || ae.Status == http.StatusMethodNotAllowed) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	var probe map[string]json.RawMessage
+	if json.Unmarshal(raw, &probe) != nil {
+		return nil, false, nil
+	}
+	if _, has := probe["policyDigest"]; !has {
+		if _, hasAgent := probe["agentId"]; !hasAgent {
+			return nil, false, nil
+		}
+	}
+	var info previewInfo
+	if json.Unmarshal(raw, &info) != nil {
+		return nil, false, nil
+	}
+	return &info, true, nil
+}
+
+// handleSubmitError 按 contracts/cli.md 第 5 节把提交（或预览）的错误写到 stderr 并返回退出码。
+func handleSubmitError(err error, o submitOpts, stderr io.Writer) int {
+	if ae, ok := asAPIErr(err); ok && ae.Status == http.StatusUnprocessableEntity {
+		switch ae.Code {
+		case "spec_missing":
+			// 显式传了 --spec 但文件不存在时只打印具体消息；未传 --spec 时打印完整 spec kit 引导（4.1.1）
+			if strings.TrimSpace(o.Spec) != "" {
+				fmt.Fprintln(stderr, ae.Error())
+			} else {
+				fmt.Fprint(stderr, FormatSpecMissing(o.Cwd, ae.Guide))
+			}
+			return ExitUsage
+		case "spec_ambiguous":
+			fmt.Fprint(stderr, FormatSpecAmbiguous(o.Cwd, ae.Candidates))
+			return ExitUsage
+		case "prompt_empty":
+			fmt.Fprintln(stderr, ae.Error())
+			return ExitUsage
+		}
+	}
+	return writeClientError(err, 0, stderr)
+}
+
+// printManagedPreview 把受管任务的最终范围、预算、验收与等待风险写到 stderr（T510 契约第 6 节）。
+func printManagedPreview(w io.Writer, info *previewInfo) {
+	list := func(items []string) string {
+		if len(items) == 0 {
+			return "无"
+		}
+		return strings.Join(items, "、")
+	}
+	fmt.Fprintln(w, "受管执行预览（提交前核对）：")
+	fmt.Fprintf(w, "  最终 agent：#%d\n", info.AgentID)
+	if ex := info.Execution; ex != nil {
+		fmt.Fprintf(w, "  读取范围：%s；写入范围：%s\n", list(ex.ReadRoots), list(ex.WriteRoots))
+		fmt.Fprintf(w, "  免批新建：%s；免批修改：%s\n", list(ex.CreateRoots), list(ex.ModifyRoots))
+		if len(ex.RequiredFiles) > 0 {
+			items := make([]string, 0, len(ex.RequiredFiles))
+			for _, rf := range ex.RequiredFiles {
+				items = append(items, rf.Path+"（"+rf.Change+"）")
+			}
+			fmt.Fprintf(w, "  必交文件：%s\n", strings.Join(items, "、"))
+		} else {
+			fmt.Fprintln(w, "  必交文件：无")
+		}
+		if len(ex.DebugCheckIDs) == 0 {
+			fmt.Fprintln(w, "  调试检查：未授权（默认未选）")
+		} else {
+			items := make([]string, 0, len(ex.DebugCheckIDs))
+			for _, id := range ex.DebugCheckIDs {
+				name := id
+				for _, c := range info.DebugChecks {
+					if c.ID == id && c.Name != "" {
+						name = c.Name + "（" + id + "）"
+					}
+				}
+				items = append(items, name)
+			}
+			fmt.Fprintf(w, "  调试检查：%s\n", strings.Join(items, "、"))
+		}
+	}
+	if info.Budget != nil {
+		fmt.Fprintf(w, "  预算：模型 %d / 工具 %d / 调试 %d\n", info.Budget.Model, info.Budget.Tool, info.Budget.Debug)
+	}
+	if info.Acceptance == nil {
+		fmt.Fprintln(w, "  验收：未设置验收方案")
+	} else {
+		fmt.Fprintf(w, "  验收：方式 %s", info.Acceptance.Mode)
+		if len(info.Acceptance.CheckIDs) > 0 {
+			fmt.Fprintf(w, "；检查 %s", strings.Join(info.Acceptance.CheckIDs, "、"))
+		}
+		if len(info.Acceptance.Criteria) > 0 {
+			fmt.Fprintf(w, "；人工标准 %d 条", len(info.Acceptance.Criteria))
+		}
+		fmt.Fprintln(w)
+	}
+	for _, warning := range info.Warnings {
+		fmt.Fprintf(w, "  提示：%s\n", warning)
+	}
+	fmt.Fprintln(w, "  等待风险：未预授权的写入会逐次暂停等待人工批准；已批准的调用才执行")
+	if info.PolicyDigest != "" {
+		fmt.Fprintf(w, "  预览摘要：%s\n", info.PolicyDigest)
+	}
+}
+
 const submitUsage = `用法：tgw task submit [任务描述] [选项]
 
 选项：
@@ -274,6 +437,7 @@ const submitUsage = `用法：tgw task submit [任务描述] [选项]
   --acceptance <MODE>    manual 人工确认 | auto 自动检查 | both 两者都要，省略则使用项目默认
   --criteria <TEXT>      人工标准，逐行填写或重复指定
   --checks <ID,...>      项目检查预设 ID，逗号分隔
+  --require-file <PATH>  受管任务的必交文件（工作根相对路径，change 按 either），可重复指定
   --follow               提交后跟随执行直到终态
   --json                 以 JSON 输出
   --url <URL>            指定 TGW 地址

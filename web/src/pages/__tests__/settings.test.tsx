@@ -69,6 +69,24 @@ describe('设置页', () => {
     expect(screen.queryByText(/等待重启/)).not.toBeInTheDocument();
   });
 
+  it('桌面窗口显示实际监听端口和桌面专用配置说明', async () => {
+    vi.spyOn(api, 'getSettings').mockResolvedValue(
+      settings({ listenOverridden: true, effective: { address: '127.0.0.1', port: 9000 } }),
+    );
+    const marker = document.createElement('meta');
+    marker.name = 'tgw-desktop';
+    marker.content = '1';
+    document.head.append(marker);
+    try {
+      renderWith('/settings', <Settings />);
+      expect(await screen.findByText('仅本机可访问 · 127.0.0.1:9000')).toBeInTheDocument();
+      expect(screen.getByText(/TGW_DESKTOP_PORT/)).toBeInTheDocument();
+      expect(screen.queryByText(/TGW_LISTEN/)).not.toBeInTheDocument();
+    } finally {
+      marker.remove();
+    }
+  });
+
   it('监听地址改成非回环地址时提示风险', async () => {
     renderWith('/settings', <Settings />);
 

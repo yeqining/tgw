@@ -126,6 +126,9 @@ export function PlanEditor({ value, onChange, config, optional, projectId }: Edi
               disabled: p.disabled,
             }))}
           />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            勾选正式验收检查只用于交付验收，不会授予受管引擎调试权限。
+          </Typography.Text>
           {value.checkIds?.some((id) => !presets.some((p) => p.id === id && !p.disabled)) && (
             <Button size="small" onClick={() => onChange?.({ ...value, checkIds: [] })}>
               移除失效选择并重选

@@ -24,13 +24,15 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
-import type { Task, AcceptanceFilter, TaskPriority, TaskState } from '../api/types';
+import type { Task, AcceptanceFilter, TaskPriority, TaskState, WaitReason } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { TaskDetailDrawer } from '../components/TaskDetail';
 import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
+import { TokenPair } from '../components/TokenCount';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
-import { fmtClock, fmtTokens, taskDurationSummary, truncate } from '../lib/format';
+import { waitReasonLabel } from '../lib/execution';
+import { fmtClock, taskDurationSummary, truncate } from '../lib/format';
 import {
   TASK_KIND_LABEL,
   TASK_PRIORITY_COLOR,
@@ -72,6 +74,13 @@ const acceptanceOptions: { value: AcceptanceFilter; label: string }[] = [
 function positiveId(n: number) {
   return Number.isSafeInteger(n) && n > 0;
 }
+const WAIT_REASONS: WaitReason[] = ['approval', 'question', 'reconcile', 'safety', 'budget'];
+const waitOptions: { value: string; label: string }[] = [
+  { value: 'all', label: '待我处理' },
+  { value: 'approval', label: '待批准' },
+  { value: 'question', label: '待回答' },
+  { value: 'reconcile', label: '待核对（含预算、安全）' },
+];
 function parseFilters(search: string) {
   const params = new URLSearchParams(search);
   const states = TASK_STATE_ORDER.filter((v) => params.getAll('state').includes(v));
@@ -79,6 +88,10 @@ function parseFilters(search: string) {
   const agentIds = params.getAll('agentId').map(Number).filter(positiveId);
   const pid = Number(params.get('projectId'));
   const n = Number(params.get('page'));
+  const waitReasons = params
+    .getAll('waitReason')
+    .filter((v): v is WaitReason => WAIT_REASONS.includes(v as WaitReason));
+  const needsAction = params.get('needsAction') === '1' || params.get('needsAction') === 'true';
   return {
     q: params.get('q') ?? '',
     state: states.length ? states : undefined,
@@ -87,9 +100,23 @@ function parseFilters(search: string) {
     projectId: positiveId(pid) ? pid : undefined,
     acceptance: acceptanceOptions.find((o) => o.value === params.get('acceptance'))?.value,
     includeFinished: params.get('history') === '1',
+    needsAction: needsAction || waitReasons.length > 0 ? true : undefined,
+    waitReason: waitReasons.length ? waitReasons : undefined,
     page: positiveId(n) ? n : 1,
     pageSize: PAGE_SIZE,
   };
+}
+
+/** 当前地址栏待办筛选对应的下拉值：待我处理 / 单一细因 / 待核对三因并集。 */
+function waitFilterValue(waitReasons?: WaitReason[]): string | undefined {
+  if (!waitReasons?.length) return undefined;
+  if (
+    waitReasons.length === 3 &&
+    (['reconcile', 'safety', 'budget'] as WaitReason[]).every((r) => waitReasons.includes(r))
+  ) {
+    return 'reconcile';
+  }
+  return waitReasons.length === 1 ? waitReasons[0] : 'custom';
 }
 
 export default function Tasks() {
@@ -109,15 +136,32 @@ export default function Tasks() {
     projectId,
     includeFinished,
     acceptance,
+    needsAction,
+    waitReason: waitReasons,
     page,
   } = filters;
   const allColumns = params.get('columns') === 'all';
-  const filtered = Boolean(q || states || priorities || agentIds || projectId || includeFinished || acceptance);
+  const waitFilter = waitFilterValue(waitReasons) ?? (needsAction && !waitReasons ? 'all' : undefined);
+  const filtered = Boolean(
+    q || states || priorities || agentIds || projectId || includeFinished || acceptance || needsAction || waitReasons,
+  );
   const update = (key: string, value?: string | number | string[] | number[]) => {
     const next = new URLSearchParams(params);
     if (key !== 'columns') next.delete('page');
     next.delete(key);
     for (const v of Array.isArray(value) ? value : [value]) if (v) next.append(key, String(v));
+    setParams(next, { replace: true });
+  };
+  const updateWait = (value?: string) => {
+    const next = new URLSearchParams(params);
+    next.delete('page');
+    next.delete('needsAction');
+    next.delete('waitReason');
+    if (value === 'all') next.set('needsAction', '1');
+    else if (value === 'approval' || value === 'question') next.append('waitReason', value);
+    else if (value === 'reconcile') {
+      for (const reason of ['reconcile', 'safety', 'budget']) next.append('waitReason', reason);
+    }
     setParams(next, { replace: true });
   };
   const clear = () => setParams(allColumns ? { columns: 'all' } : {}, { replace: true });
@@ -335,6 +379,14 @@ export default function Tasks() {
             value={acceptance}
             onChange={(v) => update('acceptance', v)}
           />
+          <Select
+            allowClear
+            placeholder="全部待办"
+            aria-label="按待办筛选"
+            options={waitOptions}
+            value={waitFilter}
+            onChange={(v) => updateWait(v)}
+          />
         </div>
         <div className="task-filter-meta">
           <Space wrap size={16}>
@@ -480,7 +532,8 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
   const duration = taskDurationSummary(task, now);
   const isTerminal = TERMINAL.has(task.state);
   const canPause = PAUSABLE.has(task.state);
-  const canResume = RESUMABLE.has(task.state);
+  const waiting = Boolean(task.needsAction) || Boolean(task.waitReason);
+  const canResume = RESUMABLE.has(task.state) && !waiting;
   const canRetry = task.state === 'failed' || task.state === 'waiting_quota';
 
   return (
@@ -508,6 +561,16 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
       {/* 优先级、公平性提升、项目、任务种类、无规格警告、agent */}
       <Space size={4} wrap>
         <AcceptanceBadge task={task} />
+        {task.waitReason && (
+          <Tag color="orange" style={{ margin: 0 }}>
+            {waitReasonLabel(task.waitReason)}
+          </Tag>
+        )}
+        {task.needsAction && !task.waitReason && (
+          <Tag color="orange" style={{ margin: 0 }}>
+            待我处理
+          </Tag>
+        )}
         <Tag color={TASK_PRIORITY_COLOR[task.priority]} style={{ margin: 0 }}>
           {TASK_PRIORITY_LABEL[task.priority]}
         </Tag>
@@ -561,7 +624,7 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
       <div style={{ fontSize: 12, color: '#595959', display: 'flex', flexDirection: 'column', gap: 2 }}>
         <div>{duration ? duration.text : `结束于 ${fmtClock(task.stateSince)}`}</div>
         <div>
-          Token {fmtTokens(task.inputTokens)} / {fmtTokens(task.outputTokens)}
+          Token <TokenPair usage={task} />
         </div>
         <div>
           重试：自动 {task.autoRetryCount} · 手动 {task.manualRetryCount}
@@ -604,8 +667,15 @@ function TaskCard({ task, now, busy, onOpen, onPause, onResume, onRetry, onCance
               暂停
             </Button>
           )}
-          {canResume && (
-            <Button type="link" size="small" style={{ padding: '0 4px' }} disabled={busy} onClick={onResume}>
+          {RESUMABLE.has(task.state) && (
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: '0 4px' }}
+              disabled={busy || !canResume}
+              title={waiting ? '有等待人工处理的待办时不能普通继续' : undefined}
+              onClick={onResume}
+            >
               继续
             </Button>
           )}

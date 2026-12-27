@@ -315,6 +315,7 @@ agent 的种类不支持子 agent 配置时（v0.2 只有 Claude Code 支持；C
 | `agent_enabled` | 409 | agent 已启用，需先停用才能删除 |
 | `agent_disabled` | 409 | 对未启用的 agent 设置子 agent 配置 |
 | `group_unchanged` | 409 | 指定的组与当前相同，或两档指定了同一个组 |
+| `pending_decision_required` | 409 | 对有未处理待办的受管任务（v0.4 的 OpenWorker，待批准、待回答、待核对……）做普通的「继续」：待办要先处理，不能被跳过 |
 
 其余错误码与状态码沿用 v0.1。
 
@@ -331,3 +332,7 @@ agent 的扫描、启用、停用、参数修改用 v0.1 已有的 `config.chang
 ## 任务验收扩展（2026-12-16）
 
 受管任务的提交、验收动作、详情与筛选以 [004 契约](../../004-task-acceptance/contracts/dashboard-api.md) 为准。保留八种执行状态，done 表示执行成功。验收通过独立计数。
+
+## v0.4 受管执行
+
+新增 `kind=openworker` 的自检、启用限制、提交策略、待办、事件和取消语义按 [006 执行契约第 5 节](../../006-openworker-execution/contracts/execution.md)。待办仍属 `paused`，普通继续返回 409。其他种类的旧请求和返回保持兼容，显式发送非空的受管策略给其他种类返回 422，避免误以为授权已生效。

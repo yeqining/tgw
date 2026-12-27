@@ -19,6 +19,11 @@ func (s *Scheduler) finish(taskID int64) {
 	if rt == nil || rt.exited {
 		return
 	}
+	if rt.managed != nil {
+		// 受管执行（OpenWorker）：裁决只看终帧、退出码与停止原因，没有输出流解析器（managed_finish.go）
+		s.finishManaged(rt)
+		return
+	}
 	rt.exited = true
 	delete(s.running, taskID)
 	// 进程已退出：它的运行目录不再算「执行中」，.tmp 清理不必再跳过它。
@@ -97,6 +102,8 @@ type finishExtra struct {
 	stopped bool
 	// runDir 是这次执行的运行目录；空串表示没有建（兼容模式或创建失败）。
 	runDir string
+	// managed 非空表示这是受管执行（OpenWorker）的一次收尾：worker_* 的收尾记录与任务迁移在同一个事务里写。
+	managed *managedSettle
 }
 
 // conclude 按判定结果迁移任务并写完执行记录。无论进程有没有起来都走这里。
@@ -153,7 +160,13 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 
 	// 执行收尾前检查规格文档是否在本次执行期间被修改过（US5 场景 9，覆盖单次执行就结束的场景）。
 	// 放在状态迁移之前，使事件记录在 running 阶段且不打断任务完成。
-	s.checkSpecModified(ctx, t)
+	if !t.NoSpec && t.SpecPath != nil && *t.SpecPath != "" {
+		// 规格变更会独立写事件并通知。迟到的旧收尾不能替当前一代记录变更。
+		if stored, err := s.store.GetRun(ctx, run.RunID); err == nil && stored.FinishedAt != nil {
+			return
+		}
+		s.checkSpecModified(ctx, t)
+	}
 
 	// 在事务之前记下单调读数：事务提交本身会耗时数毫秒，若在事务提交之后才读 Mono，
 	// 就会让 quotaEntered 比事务里写的 state_since 晚几毫秒，定时器到期时墙钟已到但单调时长仍差几毫秒。
@@ -169,7 +182,7 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 			InputTokens:  &ex.tokens.In,
 			OutputTokens: &ex.tokens.Out,
 			OutputTail:   ex.tail,
-		}); err != nil && !errors.Is(err, store.ErrRunFinished) {
+		}); err != nil {
 			return err
 		}
 		if _, err := s.store.TransitionTx(ctx, tx, t.ID, next, reason, source); err != nil {
@@ -180,13 +193,33 @@ func (s *Scheduler) conclude(t *model.Task, run *model.TaskRun, v verdict, ex fi
 		}
 		if next == model.TaskDone {
 			var e error
-			evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID)
+			var delivery model.Delivery
+			if ex.managed != nil {
+				delivery = ex.managed.delivery
+			}
+			if ex.managed != nil && (t.TaskKind == model.TaskKindSpecGen || t.TaskKind == model.TaskKindSpecRevise) {
+				if err := s.store.FinishManagedSpecTx(ctx, tx, t, ex.sessionID); err != nil {
+					return err
+				}
+			} else {
+				evidence, e = s.store.BeginAcceptanceTx(ctx, tx, t.ID, run.RunID, delivery)
+			}
 			if e != nil {
 				return e
 			}
 		}
+		if ex.managed != nil {
+			if err := s.settleWorkerTx(ctx, tx, t.ID, run.RunID, ex.managed); err != nil {
+				return err
+			}
+		}
 		return s.writeSessionTx(ctx, tx, t, run, ex)
 	})
+	// FinishRunTx 的条件更新是整个收尾的判重入口。旧代次重放时事务已回滚，
+	// 不能继续结算、归档、启动验收或通知。
+	if errors.Is(err, store.ErrRunFinished) {
+		return
+	}
 	if err != nil {
 		slogErr("结束执行失败", "task", t.ID, "run", run.RunID, "err", err)
 		return

@@ -227,13 +227,19 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     const firstRow = rows.first();
     await expect(firstRow.locator('td', { hasText: /Fake [AB]/ })).toBeVisible();
     await expect(firstRow.getByText('成功').first()).toBeVisible();
-    await firstRow.click();
+    await rows.filter({ hasText: '2.50M / 1' }).click();
     await expect(page.getByText('会话来源与摘要')).toBeVisible();
     await expect(page.getByText('缓存 Token', { exact: true })).toBeVisible();
+    await expect(page.getByRole('dialog')).toContainText('读取 2.00M · 未命中 500K · 写入 未上报');
     await page.keyboard.press('Escape');
     await page.goto('/');
     await expect(page.getByText('缓存分析', { exact: true })).toBeVisible();
     await expect(page.getByText('读取统计覆盖率')).toBeVisible();
+    const cacheRow = page.getByRole('row').filter({ hasText: '500K' });
+    await expect(cacheRow).toContainText('未上报');
+    await expect(page.getByText('500K', { exact: true })).toHaveCount(2);
+    await cacheRow.getByText('2.00M', { exact: true }).hover();
+    await expect(page.getByRole('tooltip')).toHaveText('2,000,000 Token');
   });
 
   await test.step('一个上游故障时调用方无感知：改投另一个成员，故障的上游被下架并说明原因', async () => {

@@ -1,7 +1,7 @@
 # deep-06：上游健康探测、自动下架与恢复 —— 代理/熔断库一手证据笔记
 
 - 调研日期：2026-12-05
-- 本地源码副本（`d:/code/TGW/.research-scratch/repos/`，commit 见 `MANIFEST.txt`）：
+- 本地源码副本（`.research-scratch/repos/`，commit 见 `MANIFEST.txt`）：
   - pingora `4aa2e5ab612c3a488bbc5a5f6f9ff83aa08b94d0`（稀疏克隆 `pingora-load-balancing`）
   - failsafe-go `8a42d572b034766313396da754a151367f1fb611`
   - resilience4j `aa9aacb8cb5333f2dee2590ff07f05c2c942d602`（稀疏克隆：`README.adoc`、`resilience4j-circuitbreaker` 源码；**没有** `documentation/` 目录）

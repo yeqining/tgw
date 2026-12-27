@@ -186,6 +186,16 @@ body {
 .ant-table-wrapper .ant-table {
   font-variant-numeric: tabular-nums;
 }
+.token-value {
+  cursor: help;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+}
+.cache-unreported {
+  color: var(--muted);
+  font-size: 0.9em;
+  white-space: nowrap;
+}
 .ant-table-wrapper .ant-table thead th {
   font-weight: 600;
   white-space: nowrap;
@@ -772,6 +782,29 @@ body {
   }
   .ant-drawer .ant-drawer-body {
     padding: 15px;
+  }
+  .ant-drawer .ant-drawer-content-wrapper {
+    max-width: 100vw;
+  }
+  .exec-detail-head {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
+  .exec-pending-head {
+    margin-bottom: 6px;
+  }
+  .exec-pending {
+    border: 1px solid #f0f0f0;
+    border-radius: 6px;
+    padding: 10px 12px;
+  }
+  .exec-session {
+    margin-top: 6px;
+  }
+  .exec-preview .ant-descriptions-item-content {
+    word-break: break-word;
   }
   .filters-bar.ant-space > .ant-space-item {
     flex: 1 1 124px;

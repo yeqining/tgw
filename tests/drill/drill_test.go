@@ -226,10 +226,15 @@ func startFakeUpstream(bin, name, proto string, port int) (*fake, error) {
 	return f, nil
 }
 
-func startGateway(dir, addr string, port int) (*gateway, error) {
+// startGatewayExe 用指定的可执行文件启动一个 TGW 进程；exe 为空时用共用的 tgwBin。
+// v0.4 的受管引擎按「tgw.exe 同目录的发行清单」发现，受管演练因此要启动放在发行目录里的那一份。
+func startGatewayExe(exe, dir, addr string, port int) (*gateway, error) {
+	if exe == "" {
+		exe = tgwBin
+	}
 	g := &gateway{base: "http://127.0.0.1:" + strconv.Itoa(port), port: port, dataDir: dir,
 		client: &http.Client{Timeout: 60 * time.Second}, log: &bytes.Buffer{}}
-	g.cmd = exec.Command(tgwBin, "--data-dir", dir)
+	g.cmd = exec.Command(exe, "--data-dir", dir)
 	g.cmd.Env = append(os.Environ(),
 		"TGW_LISTEN="+net.JoinHostPort(addr, strconv.Itoa(port)),
 		"TGW_NO_BROWSER=1",
@@ -271,6 +276,10 @@ func startGateway(dir, addr string, port int) (*gateway, error) {
 	// 已退出的旧句柄留在清单里无妨，stopProcess 对它们什么都不做。
 	procs = append(procs, g.cmd)
 	return g, nil
+}
+
+func startGateway(dir, addr string, port int) (*gateway, error) {
+	return startGatewayExe("", dir, addr, port)
 }
 
 func stopProcess(c *exec.Cmd) {

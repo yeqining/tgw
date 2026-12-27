@@ -34,6 +34,33 @@ describe('调用日志页', () => {
     expect(screen.getByText('上游返回 500')).toBeInTheDocument();
   });
 
+  it('调用与每次尝试分别计算缓存未命中量，写入零和未上报分开显示', async () => {
+    const sample = call({
+      routingStrategy: 'cache',
+      routingReason: 'session',
+      inputTokens: 2_500_000,
+      cacheReadTokens: 2_000_000,
+      cacheWriteTokens: null,
+    });
+    const [first, last] = sample.attempts!;
+    sample.attempts = [
+      { ...first, inputTokens: 4, cacheReadTokens: 8, cacheWriteTokens: 0 },
+      { ...last, inputTokens: 2_500_000, cacheReadTokens: 2_000_000, cacheWriteTokens: null },
+    ];
+    vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [sample], total: 1, page: 1, pageSize: 20 });
+    vi.spyOn(api, 'getCall').mockResolvedValue(sample);
+    renderWith('/calls', <Calls />);
+    const pair = await screen.findByText('2.50M / 20');
+    fireEvent.mouseEnter(pair);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('输入 2,500,000 / 输出 20 Token');
+    fireEvent.mouseLeave(pair);
+    fireEvent.click(screen.getByText(sample.requestId));
+    const drawer = within(await screen.findByRole('dialog'));
+    expect(await drawer.findByText(/^读取 .*未命中/)).toHaveTextContent('读取 2.00M · 未命中 500K · 写入 未上报');
+    expect(drawer.getByRole('row', { name: /智谱主号/ })).toHaveTextContent('8 · — · 0');
+    expect(drawer.getByRole('row', { name: /MiniMax 备用/ })).toHaveTextContent('2.00M · 500K · 未上报');
+  });
+
   it('无对外 Key 的 SPEC 调用显示看板来源', async () => {
     vi.spyOn(api, 'listCalls').mockResolvedValue({
       items: [call({ keyId: null, keyName: '看板 · SPEC 辅助编写' })],

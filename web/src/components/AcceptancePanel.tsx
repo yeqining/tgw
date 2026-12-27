@@ -5,6 +5,7 @@ import { api } from '../api';
 import type { AcceptanceAction, AcceptanceStatus, CheckResult, Task, TaskAcceptance, TaskDetail } from '../api/types';
 import { useAction } from '../hooks/useAction';
 import { fmtTime } from '../lib/format';
+import { policySummary } from '../lib/execution';
 import { FORM_MODAL_PROPS } from '../lib/formModal';
 import { acceptanceId, modeNames } from './AcceptanceFields';
 
@@ -95,6 +96,7 @@ function Decision({ a, task, onChanged }: { a: TaskAcceptance; task: TaskDetail;
   const reviewing = a.status === 'reviewing';
   const issue = ['failed', 'error', 'rejected'].includes(a.status);
   const canApprove = reviewing && criteria.length > 0 && checked.length === criteria.length;
+  const ex = task.execution;
   async function decide(action: AcceptanceAction) {
     if (busy) return;
     const success = await run(
@@ -120,7 +122,10 @@ function Decision({ a, task, onChanged }: { a: TaskAcceptance; task: TaskDetail;
   return (
     <section className="acceptance-section" data-status={a.status} aria-label="任务验收">
       <div className="acceptance-line">
-        <Typography.Text strong>第 {a.round} 轮验收</Typography.Text>
+        <Space size={6} wrap>
+          <Typography.Text strong>第 {a.round} 轮验收</Typography.Text>
+          {ex && <Tag color="blue">执行第 {ex.round} 轮</Tag>}
+        </Space>
         <Space wrap>
           <Typography.Text type="secondary">
             {a.source === 'project'
@@ -200,7 +205,11 @@ function Decision({ a, task, onChanged }: { a: TaskAcceptance; task: TaskDetail;
           )}
           <Popconfirm
             title="登记当前工作目录为新交付？"
-            description="将重新验收当前文件，保留原有证据，不启动 agent。"
+            description={
+              ex
+                ? '将重新验收当前文件，保留原有证据，不启动 agent；外部重交不增加执行轮次。'
+                : '将重新验收当前文件，保留原有证据，不启动 agent。'
+            }
             okText="确认重新交付"
             onConfirm={() => decide('redeliver')}
           >
@@ -248,6 +257,13 @@ function Decision({ a, task, onChanged }: { a: TaskAcceptance; task: TaskDetail;
               message="将重新启动 agent 并消耗额度"
               description="本轮原因与检查摘要将作为返工依据。"
             />
+            {ex && (
+              <div className="acceptance-rework" style={{ fontSize: 12 }}>
+                <div>基线：当前交付版本 {a.digest ? a.digest.slice(0, 16) : '—'} 将登记为返工基线。</div>
+                <div>授权：沿用当前执行范围（{policySummary(ex.policy)}）。</div>
+                <div>新预算：第 {ex.round + 1} 轮执行重新分配 模型 32 / 工具 64 / 调试 3；已用量与计时不继承。</div>
+              </div>
+            )}
             <p>{a.reason}</p>
             <Results results={a.results} />
           </>

@@ -12,6 +12,7 @@ import (
 	"tgw/internal/acceptance"
 	"tgw/internal/model"
 	"tgw/internal/store"
+	"tgw/internal/workertools"
 )
 
 // ResolvePlan 把提交时选中的预设固定下来，任务和草稿不能携带可执行程序定义。
@@ -87,6 +88,18 @@ func (s *Scheduler) prepareAcceptance(ctx context.Context, in store.TaskInput, p
 		}
 	}
 	in.Checks = checks
+	// 受管任务的正式验收锁定程序与固定文件（契约 11.5）：程序固定成唯一的绝对路径并记摘要，冻结定义里的
+	// 程序换成锁定的路径；验收前再核对。既有 agent 的任务不变。
+	if in.Execution != nil {
+		for i := range in.Checks {
+			lock, err := workertools.LockCheck(in.Cwd, in.Checks[i])
+			if err != nil {
+				return in, model.Invalid("检查预设 %q 无法锁定程序与固定文件：%v", in.Checks[i].ID, err)
+			}
+			in.Checks[i].Program = lock.Program
+			in.CheckLocks = append(in.CheckLocks, *lock)
+		}
+	}
 	if len(in.Acceptance.Criteria) > 0 {
 		in.FullPrompt += "\n\n交付验收标准：\n- " + strings.Join(in.Acceptance.Criteria, "\n- ")
 	}
@@ -104,6 +117,7 @@ func sameDirectory(a, b string) bool {
 type decision struct {
 	model.AcceptanceAction
 	action, hash, digest string
+	delivery             model.Delivery
 }
 
 // 确认前在调用 goroutine 读取交付摘要，循环只处理证据版本核对和写入。
@@ -114,7 +128,7 @@ func (s *Scheduler) Decide(ctx context.Context, id int64, action string, req mod
 	req.Reason = model.MaskKeyInText(strings.TrimSpace(req.Reason))
 	body, _ := json.Marshal(req)
 	d := decision{AcceptanceAction: req, action: action, hash: fmt.Sprintf("%x", sha256.Sum256(append(body, action...)))}
-	if action == "approve" || action == "review" {
+	if action == "approve" || action == "review" || action == "rerun" || action == "redeliver" || action == "rework" {
 		if replay, err := s.store.AcceptanceReplay(ctx, id, req.RequestID, d.hash); err != nil {
 			return nil, err
 		} else if replay {
@@ -127,9 +141,21 @@ func (s *Scheduler) Decide(ctx context.Context, id int64, action string, req mod
 		if t.State != model.TaskDone {
 			return nil, store.ErrAcceptanceConflict
 		}
-		d.digest, err = acceptance.Fingerprint(ctx, t.Cwd)
+		a, err := s.store.Acceptance(ctx, id)
 		if err != nil {
-			return nil, model.Invalid("无法核对交付版本，请检查目录后重新交付")
+			return nil, err
+		}
+		if a == nil || a.Version != req.Version {
+			return nil, store.ErrAcceptanceConflict
+		}
+		if a.ExecutionRound != 0 || action == "approve" || action == "review" {
+			d.digest, d.delivery, err = s.deliveryFingerprint(ctx, t, a.Delivery, action == "redeliver")
+			if err != nil {
+				if a.ExecutionRound != 0 {
+					return nil, fmt.Errorf("%w，%v", store.ErrAcceptanceConflict, err)
+				}
+				return nil, model.Invalid("无法核对交付版本，请检查目录后重新交付")
+			}
 		}
 	}
 	return s.call(ctx, event{kind: evAcceptance, taskID: id, arg: d})
@@ -200,6 +226,9 @@ func (s *Scheduler) decide(id int64, d decision) (*model.Task, error) {
 		if a.Digest == "" {
 			return nil, model.Invalid("缺少可复核的交付版本，请重新交付")
 		}
+		if a.ExecutionRound != 0 && d.digest != a.Digest {
+			return nil, fmt.Errorf("%w，文件已变更，请重新交付", store.ErrAcceptanceConflict)
+		}
 		a.Status = "checking"
 		a.Results = []model.CheckResult{}
 		a.Reason = "正在重跑检查"
@@ -208,6 +237,9 @@ func (s *Scheduler) decide(id int64, d decision) (*model.Task, error) {
 			return nil, store.ErrAcceptanceConflict
 		}
 		if d.action == "rework" {
+			if a.ExecutionRound != 0 && (a.Digest == "" || a.Digest != d.digest) {
+				return nil, fmt.Errorf("%w，返工基线已变化，请核对并重新交付", store.ErrAcceptanceConflict)
+			}
 			a.Status = "pending"
 			for _, r := range a.Results {
 				if r.Status != "passed" {
@@ -225,6 +257,14 @@ func (s *Scheduler) decide(id int64, d decision) (*model.Task, error) {
 		a.Round++
 		a.Results = []model.CheckResult{}
 		a.Digest = ""
+		if d.action == "redeliver" && a.ExecutionRound != 0 {
+			if d.delivery.ExecutionRound != a.ExecutionRound || d.delivery.DeliverySource != "external" || d.digest == "" {
+				return nil, store.ErrAcceptanceConflict
+			}
+			a.Delivery = d.delivery
+			a.RunID = ""
+			a.Digest = d.digest
+		}
 	default:
 		return nil, model.Invalid("不支持的验收操作")
 	}
@@ -250,7 +290,14 @@ func allPassed(a *model.Acceptance) bool {
 }
 func (s *Scheduler) persistDecision(t *model.Task, a *model.Acceptance, key, hash string) error {
 	ctx := context.Background()
-	err := s.store.InTx(ctx, func(tx *sql.Tx) error { return s.store.SaveAcceptanceTx(ctx, tx, t.ID, a, key, hash) })
+	err := s.store.InTx(ctx, func(tx *sql.Tx) error {
+		if a.Status == "pending" && a.ExecutionRound != 0 {
+			if err := s.beginManagedReworkTx(ctx, tx, t.ID, a); err != nil {
+				return err
+			}
+		}
+		return s.store.SaveAcceptanceTx(ctx, tx, t.ID, a, key, hash)
+	})
 	if err != nil {
 		return err
 	}
@@ -300,7 +347,7 @@ func (s *Scheduler) startChecks(t *model.Task, a *model.Acceptance) {
 
 func (s *Scheduler) collectEvidence(ctx context.Context, t *model.Task, a *model.Acceptance) {
 	a.Status = "error"
-	digest, err := acceptance.Fingerprint(ctx, t.Cwd)
+	digest, _, err := s.deliveryFingerprint(ctx, t, a.Delivery, false)
 	if err != nil {
 		a.Reason = err.Error()
 		return
@@ -330,6 +377,18 @@ func (s *Scheduler) collectEvidence(ctx context.Context, t *model.Task, a *model
 			a.Reason = "检查预设已停用或移除"
 			return
 		}
+		// 受管任务：提交时锁定的程序与固定文件必须原样（契约 11.5）。被替换就不运行，记检查异常。
+		locks, err := s.store.AcceptanceLocks(ctx, t.ID)
+		if err != nil {
+			a.Reason = "无法读取检查的锁定记录"
+			return
+		}
+		for _, lock := range locks {
+			if reason := workertools.VerifyCheckLock(t.Cwd, lock); reason != "" {
+				a.Reason = "检查异常：" + lock.ID + "：" + reason
+				return
+			}
+		}
 		a.Results, err = acceptance.Run(ctx, t.Cwd, a.Digest, checks)
 		if err != nil {
 			a.Reason = err.Error()
@@ -347,7 +406,7 @@ func (s *Scheduler) collectEvidence(ctx context.Context, t *model.Task, a *model
 			}
 			return
 		}
-		if after, err := acceptance.Fingerprint(ctx, t.Cwd); err != nil || after != a.Digest {
+		if after, _, err := s.deliveryFingerprint(ctx, t, a.Delivery, false); err != nil || after != a.Digest {
 			a.Reason = "交付内容在验收时发生变化，请重新交付"
 			return
 		}

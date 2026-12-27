@@ -75,6 +75,44 @@ func TestSpecGenPrompt(t *testing.T) {
 	}
 }
 
+func TestSpecPromptsRequireReuseEvidence(t *testing.T) {
+	for _, prompt := range []string{SpecGenPrompt("specs/001-x", "需求", false), SpecGenPrompt("specs/001-x", "需求", true), SpecRevisePrompt("specs/001-x", "修订")} {
+		for _, want := range []string{"GitHub", "plan.md", "许可", "待核实", "不得上传", "禁止修改"} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("规范提示词缺少 %q", want)
+			}
+		}
+	}
+}
+
+func TestParseMarkdownSkipsExamples(t *testing.T) {
+	input := strings.Join([]string{
+		"## 第一阶段", "### 实施", "- [ ] T001 **保留格式** 与 `code`",
+		"", "~~~md", "## 示例阶段", "- [ ] 围栏代码", "~~~", "",
+		"    - [ ] 缩进代码", "", "> ## 引用标题", "> - [ ] 引用", "",
+		"<!--", "### 注释标题", "- [ ] 注释任务", "-->", "",
+		"* [X] 完成", "* [ ] T002 中文", "  - [ ] 子任务", "  - [x] 已完成",
+		"", "## 下一阶段 ##", "- [ ] T003 [说明](doc.md)", "  仅取首行", "- [ ] ",
+	}, "\r\n")
+	got := ParseTasksMarkdown(input)
+	want := []string{"T001 **保留格式** 与 `code`", "T002 中文", "子任务", "T003 [说明](doc.md)"}
+	if len(got) != len(want) {
+		t.Fatalf("示例混进队列或任务缺失 %+v", got)
+	}
+	for i, title := range want {
+		phase, group := "第一阶段", "实施"
+		if i == 3 {
+			phase, group = "下一阶段", ""
+		}
+		if got[i].Title != title || got[i].UserPrompt != title || got[i].Phase != phase || got[i].Group != group {
+			t.Errorf("第 %d 项 %+v", i, got[i])
+		}
+	}
+	if got := firstHeading("~~~\n# 示例\n~~~\n\n# 正式标题\n"); got != "正式标题" {
+		t.Errorf("兜底标题 %q", got)
+	}
+}
+
 const sampleTasks = `# 任务清单：登录功能
 
 **Feature**: 登录 | **Branch**: v1

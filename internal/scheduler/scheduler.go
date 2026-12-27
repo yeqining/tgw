@@ -50,6 +50,15 @@ type Options struct {
 	BaseURL string
 	// Start 覆盖进程启动（测试里换成不真正起进程的实现）。
 	Start func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	// StartPipe 覆盖受管引擎的启动（v0.4：双向管道的进程，规格 006）。为 nil 时用 taskexec.StartPipe。
+	// 只有 kind = openworker 的 agent 走它；其余种类仍走 Start。
+	StartPipe func(ctx context.Context, spec taskexec.PipeSpec) (taskexec.PipeProcess, error)
+	// ManagedDir 是受管引擎所在目录（发行清单、宿主与 runner）。为空时用 tgw.exe 所在的目录
+	// （agent.ManagedDir）。受管引擎只从这一个固定位置取，不看 agent 的 exePath 之外的任何路径。
+	ManagedDir string
+	// VerifyManaged 覆盖受管任务启动前的发行包核对（测试夹具用）：返回错误则不启动宿主。
+	// 为 nil 时调用 agent.VerifyManagedLaunch：核对三个文件、摘要、协议与宿主 --version 清单一致性。
+	VerifyManaged func(baseDir string) error
 	// AdapterFor 覆盖「按种类选适配器」：返回 ok 为真时用它，否则回落到登记表（agent.NewAdapter）。
 	// 集成测试与演练用它给 kind = claude-code 的 agent 换上假 agent 的适配器（agent.Fake）——
 	// 假 agent 不是第三种种类（规格 data-model 2.2 节的 kind 只有 claude-code 与 codex），
@@ -57,6 +66,9 @@ type Options struct {
 	AdapterFor func(kind model.AgentKind) (agent.Adapter, bool)
 	// Notify 在任务状态变化后被调用（看板推送 tasks.changed）。在循环 goroutine 里调用，不要阻塞。
 	Notify func(taskID int64)
+	// ContextRetriever 是受管资料工具的知识库检索接口（T511 第 3.2 节）：由 cmd/tgw 注入 admin.RAGService
+	// 的适配实现，调度器不导入 admin；只接受已绑定的项目与范围。
+	ContextRetriever model.ContextRetriever
 	// TailLines 是输出末尾保留的行数；0 表示默认 2000。
 	TailLines int
 }
@@ -75,6 +87,7 @@ type Scheduler struct {
 	store      *store.Store
 	clock      model.Clock
 	startFn    func(ctx context.Context, spec taskexec.Spec) (taskexec.Process, error)
+	pipeFn     func(ctx context.Context, spec taskexec.PipeSpec) (taskexec.PipeProcess, error)
 	adapterFn  func(kind model.AgentKind) (agent.Adapter, bool)
 	tailLine   int
 
@@ -121,6 +134,10 @@ type Scheduler struct {
 	// s.running 只属于循环 goroutine，接口线程不能碰，所以另记一份带锁的。
 	runDirMu sync.Mutex
 	runDirs  map[string]int64
+
+	// clearing 记正在本进程里执行文件删除的显式清除（agentID+scope），留存扫描不碰它们（T510）。
+	clearingMu sync.Mutex
+	clearing   map[string]bool
 }
 
 // ActiveRunDirs 返回此刻执行中的任务所占用的运行目录（.tmp/<uuid>/runs/<runId>/）。
@@ -166,15 +183,20 @@ type runningTask struct {
 	buf    *ring
 	// stop 是「调度器主动终止」的原因（stopPause 等）；为空表示进程是自己退出的。
 	stop string
-	// monoAtStart 是启动时的单调时钟读数；deadline 是超时时刻（墙钟毫秒），nil 表示不限。
+	// monoAtStart 是启动时的单调时钟读数；deadline 是超时时刻（墙钟毫秒），nil 表示不限（非受管 agent）。
 	monoAtStart time.Duration
 	deadline    *int64
+	// monoDeadline 是受管执行的单调超时读数（启动时的 Mono() + 剩余时限）；0 表示不限时（契约 9.6）。
+	monoDeadline time.Duration
 	// wasBlocked 表示这次执行启动前任务在阻塞集合里（quota_blocked = 1）：它再次受阻时触发让路的第二步。
 	wasBlocked bool
 	// exited 表示进程退出的报告已经处理过（以第一次为准）。
 	exited bool
 	// runDir 是这次执行的运行目录（.tmp/<uuid>/runs/<runId>/）；没有设置工作区布局时为空。
 	runDir string
+	// managed 非空表示这是受管引擎（OpenWorker）的一次执行：协议在 managed.go 里处理，
+	// proc 是 PipeProcess，parser 不用（受管进程没有「输出流解析器」）。
+	managed *managedRun
 }
 
 // 调度器主动终止进程的原因。
@@ -184,6 +206,8 @@ const (
 	stopYield    = "yielded"
 	stopTimeout  = "timeout"
 	stopShutdown = "restart"
+	// stopRestrict 是策略收紧时对在途一代的停止：按暂停处理（契约 12.6）。
+	stopRestrict = "restricted"
 )
 
 // event 是事件队列里的一项。
@@ -198,6 +222,8 @@ type event struct {
 type reply struct {
 	task *model.Task
 	err  error
+	// snapshot 是执行快照（决定与收紧权限的递交方法返回它）。
+	snapshot *model.ExecutionSnapshot
 }
 
 type eventKind int
@@ -216,9 +242,18 @@ const (
 	// 它一定排在同一个进程的 evExited 之前。
 	evSession
 	evExited // 进程退出报告：taskID 指向执行中的任务
+	// evManagedDone 报告一次受管执行（OpenWorker）的宿主进程已回收，可以裁决了：
+	// taskID 指向执行中的任务。受管执行不走 evExited——它没有「读输出流的三个 goroutine」，
+	// 裁决只看终帧与退出码（见 managed.go）。
+	evManagedDone
 	// evTick 请求跑一轮调度（Tick 递交）：它排在队列里一定被处理，处理完才算空闲
 	evTick
 	evShutdown
+	// evExecutionDecision / evExecutionRestrict 是对受管任务待办的决定与收紧权限（T507，契约第 12 节）。
+	evExecutionDecision
+	evExecutionRestrict
+	// evExecutionClear 是显式清除私有会话（T510 契约第 5 节）。
+	evExecutionClear
 )
 
 // New 创建调度器（不启动）。调用 Start 启动事件循环。
@@ -232,12 +267,16 @@ func New(o Options) *Scheduler {
 	if o.TailLines <= 0 {
 		o.TailLines = DefaultTailLines
 	}
+	if o.StartPipe == nil {
+		o.StartPipe = taskexec.StartPipe
+	}
 	checkCtx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{checkCtx: checkCtx, stopChecks: cancel, checkSlots: make(chan struct{}, 2), checking: map[int64]string{},
 		opts:         o,
 		store:        o.Store,
 		clock:        o.Clock,
 		startFn:      o.Start,
+		pipeFn:       o.StartPipe,
 		adapterFn:    o.AdapterFor,
 		tailLine:     o.TailLines,
 		events:       make(chan event, 256),
@@ -250,6 +289,7 @@ func New(o Options) *Scheduler {
 		quotaEntered: make(map[int64]time.Duration),
 		specModTime:  make(map[int64]time.Time),
 		runDirs:      make(map[string]int64),
+		clearing:     make(map[string]bool),
 	}
 }
 
@@ -354,15 +394,21 @@ func (s *Scheduler) Reconfigure() { s.kickNow() }
 
 // call 递交一个事件并等结果。
 func (s *Scheduler) call(ctx context.Context, ev event) (*model.Task, error) {
+	r, err := s.callRaw(ctx, ev)
+	return r.task, err
+}
+
+// callRaw 递交一个事件并等完整的回执（任务、执行快照、错误）。
+func (s *Scheduler) callRaw(ctx context.Context, ev event) (reply, error) {
 	ev.reply = make(chan reply, 1)
 	if err := s.enqueue(ev); err != nil {
-		return nil, err
+		return reply{}, err
 	}
 	select {
 	case r := <-ev.reply:
-		return r.task, r.err
+		return r, r.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return reply{}, ctx.Err()
 	}
 }
 

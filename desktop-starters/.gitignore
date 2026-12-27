@@ -1,0 +1,7 @@
+/runtime/
+/icons/
+/src-tauri/target/
+/src-tauri/gen/
+/src-tauri/binaries/
+/src-tauri/icons/
+/src-tauri/tauri.local.conf.json

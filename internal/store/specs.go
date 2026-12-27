@@ -173,9 +173,25 @@ func (s *Store) SetSpecRevising(ctx context.Context, id int64, sessionID string,
 
 // SetSpecConfirmed 确认规范：记录确认时刻与 spec.md 的修改时间指纹。
 func (s *Store) SetSpecConfirmed(ctx context.Context, id int64, mtimeNS int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE project_specs SET status = ?, confirmed_at = ?, spec_mtime_ns = ?, updated_at = ? WHERE id = ?",
-		model.SpecConfirmed, s.Now(), mtimeNS, s.Now(), id)
-	return err
+	sp, err := s.GetSpec(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.ConfirmSpecVersion(ctx, sp, mtimeNS)
+}
+
+// ConfirmSpecVersion 避免文件核对期间开始的新修订被旧请求误确认。
+func (s *Store) ConfirmSpecVersion(ctx context.Context, sp *model.ProjectSpec, mtimeNS int64) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE project_specs SET status=?,confirmed_at=?,spec_mtime_ns=?,updated_at=?
+        WHERE id=? AND status=? AND gen_task_id IS ? AND spec_path=? AND status NOT IN ('generating','revising')`,
+		model.SpecConfirmed, s.Now(), mtimeNS, s.Now(), sp.ID, sp.Status, nullInt64(sp.GenTaskID), sp.SpecPath)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
 }
 
 // SpecGenTaskDone 是规范生成任务结束时调度器要读的信息。

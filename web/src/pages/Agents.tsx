@@ -7,7 +7,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api, isRegistered } from '../api';
 import type { AgentFound, AgentProfile, AgentScanResult } from '../api/types';
-import { AgentCard, type TierName } from '../components/AgentCard';
+import { AgentCard, SELF_TEST_LABEL, type TierName } from '../components/AgentCard';
 import { EnableAgentDialog, ParamsDialog, TierDialog } from '../components/AgentDialogs';
 import { useCollection } from '../components/CollectionTools';
 import { PageTitle } from '../components/PageTitle';
@@ -16,7 +16,7 @@ import { useResource } from '../hooks/useResource';
 import { errorMessage } from '../api/client';
 
 export default function Agents() {
-  const { run } = useAction();
+  const { run, busy } = useAction();
   const agents = useResource(() => api.list());
   const groups = useResource(() => api.listGroups(), []);
   const [scan, setScan] = useState<{ result: AgentScanResult; at: number } | null>(null);
@@ -54,6 +54,12 @@ export default function Agents() {
       await api.create({ kind: found.kind, name: found.name, exePath: found.exePath, version: found.version });
       agents.refresh();
     }, '已登记');
+  const registerManaged = () =>
+    run(async () => {
+      // 受管种类的可执行路径与版本由 TGW 从发行包读取，请求体不带路径、命令模板或子组。
+      await api.create({ kind: 'openworker', name: 'OpenWorker' });
+      agents.refresh();
+    }, '已登记受管引擎');
 
   // 写操作成功后立刻重新拉取列表，不等 config.changed 推送（规格 FR-134：5 秒内可见，收到即拉取）。
   const stop = (agent: AgentProfile) =>
@@ -192,6 +198,84 @@ export default function Agents() {
               ),
             }}
           />
+        </Card>
+      )}
+
+      {scan && 'managed' in scan.result && (
+        <Card size="small" title="受管引擎（OpenWorker）" style={{ marginTop: 16 }}>
+          {scan.result.managed ? (
+            (() => {
+              const m = scan.result.managed!;
+              const st = SELF_TEST_LABEL[m.selfTest] ?? { label: m.selfTest, color: 'default' };
+              const registeredManaged = list.find((a) => a.kind === 'openworker');
+              return (
+                <Space direction="vertical" size={8} style={{ width: '100%' }}>
+                  <Space size={8} wrap>
+                    <Tag color={st.color}>{st.label}</Tag>
+                    <span>版本：{m.version || '—'}</span>
+                    <span>受管协议：第 {m.protocol} 版</span>
+                    <span>能力：{m.capabilities?.length ? m.capabilities.join('、') : '—'}</span>
+                  </Space>
+                  {m.selfTest !== 'ok' && (
+                    <Alert
+                      type="error"
+                      showIcon
+                      message={`受管引擎自检未通过：${st.label}`}
+                      description={
+                        <>
+                          {m.reason || '受管引擎当前不可用。'}
+                          <div>
+                            修复：请确认同一发行包里的 tgw-openworker、openworker-harness 与 openworker-manifest.json
+                            完整且版本一致，重新部署后点击「重新扫描」。
+                          </div>
+                        </>
+                      }
+                      action={
+                        <Button size="small" loading={scanning} onClick={doScan}>
+                          重新扫描
+                        </Button>
+                      }
+                    />
+                  )}
+                  {registeredManaged ? (
+                    <Typography.Text type="secondary">
+                      已登记为 #{registeredManaged.id}（{registeredManaged.name}
+                      ），可直接在上方卡片管理已有记录，不需要重复登记。
+                    </Typography.Text>
+                  ) : (
+                    <Space size={8} wrap>
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={busy}
+                        disabled={m.selfTest !== 'ok'}
+                        onClick={() => registerManaged()}
+                      >
+                        登记受管引擎
+                      </Button>
+                      {m.selfTest !== 'ok' && (
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          引擎自检通过后才能登记与启用。
+                        </Typography.Text>
+                      )}
+                    </Space>
+                  )}
+                </Space>
+              );
+            })()
+          ) : (
+            <Alert
+              type="warning"
+              showIcon
+              message="未随包提供受管引擎"
+              description="当前目录没有找到随包引擎的发行文件（openworker-manifest.json、tgw-openworker、openworker-harness）。修复：使用完整发行包，或运行 scripts/build.ps1 重新构建并重启 TGW 后点击「重新扫描」；未安装时仍可使用旧 agent。"
+              action={
+                <Button size="small" loading={scanning} onClick={doScan}>
+                  重新扫描
+                </Button>
+              }
+            />
+          )}
         </Card>
       )}
 

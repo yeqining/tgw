@@ -1,0 +1,4 @@
+{
+  "1": {"kind": "tool", "calls": [{"id": "call-reread", "name": "app__read", "args": {"path": "summary.md"}}]},
+  "2": {"kind": "text", "text": "已读取 a.txt 和 b.txt，覆盖 summary.md 并回读确认，共 5 步。"}
+}

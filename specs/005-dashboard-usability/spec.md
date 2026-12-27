@@ -33,3 +33,9 @@
 Windows amd64，`scripts/check.ps1 -WithDrill` 通过，`tgw/tests/drill` 耗时 589.877 秒。补充组可用性过滤和编辑器适配后复跑 `scripts/check.ps1`，Go 检查、集成测试、看板 lint、格式与 21 个文件的 144 项测试全部通过。SPEC 生成使用假上游，未启用真实上游演练。
 
 `scripts/build.ps1 -Output build/tgw-spec.exe` 后，指定该二进制与 `TGW_E2E_CHANNEL=msedge` 运行 `npm --prefix web run test:e2e`，7 项通过（2.5 分钟）。`web/e2e/tasks.spec.ts` 从空目录触发缺失指引，经组调用、手改草稿、保存和路径回填后提交任务，检查 390 像素宽度下的保存按钮、实际续接输出与原文切换。另在浏览器内用模拟 Claude 事件验证刷新后可见 HTTP 502 和原因。交付文件 SHA-256 为 `36F83CCE97D348D816778625D28D346A33A90BA6F683DC51005AB4F3C5B78F5D`。
+
+## v0.4 的受管执行界面
+
+[006](../006-openworker-execution/spec.md) 沿用八列和 `/tasks/<编号>`。任务详情展示步骤、待办、文件与验收，明确区分允许一次、真实执行、交付核对和独立验收。待办筛选覆盖所有分页，过期版本刷新后才可再次决定。未授权、资料不可用、预算不足和文件漂移各给出原因及可用动作。按[执行契约](../006-openworker-execution/contracts/execution.md)补读事件。390 与 1440 像素宽度均验证差异审阅、键盘操作、断网重连及 CLI 深链。FR-407 的原始输出切换对旧 agent 不变，受管引擎只展示经脱敏投影的输出。
+
+[T511](../006-openworker-execution/contracts/t511.md) 在受管项目任务和每条草稿上分别提供附件选择与知识库开关。预览展示文件版本、资料范围和外发说明，切换执行者或选择后旧预览失效。详情按轮显示工具返回的来源、截断、无命中、降级、失效或撤销，并支持收紧授权。清理结果展示跳过的在用附件数。能力未开放时说明原因并保留旧 agent 的入口。

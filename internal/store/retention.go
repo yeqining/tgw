@@ -21,6 +21,9 @@ func (s *Store) PurgeBefore(ctx context.Context, now, retentionMS int64) (int64,
 	if _, err := s.DeleteEventsBefore(ctx, cutoff); err != nil {
 		return calls, err
 	}
+	if _, err := s.PurgeWorkerEvents(ctx, now, retentionMS); err != nil {
+		return calls, err
+	}
 	_, err = s.DeleteChargesBefore(ctx, now, retentionMS)
 	return calls, err
 }

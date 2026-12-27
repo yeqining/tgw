@@ -70,11 +70,17 @@ export const projectCalls = {
     apiDelete<{ status: string }>(`/projects/${projectId}/drafts/${draftId}`),
   reorderProjectDrafts: (projectId: number, ids: number[]) =>
     apiPost<{ items: TaskDraft[] }>(`/projects/${projectId}/drafts/reorder`, { ids }),
-  dispatchProjectDrafts: (projectId: number, draftIds: number[] = [], acceptance?: AcceptancePlan) =>
+  dispatchProjectDrafts: (
+    projectId: number,
+    draftIds: number[] = [],
+    acceptance?: AcceptancePlan,
+    policyDigests?: Record<string, string>,
+  ) =>
     apiPost<{ items: Task[] }>(`/projects/${projectId}/drafts/dispatch`, {
       draftIds,
       acceptance,
       requireAcceptance: true,
+      ...(policyDigests && Object.keys(policyDigests).length > 0 ? { policyDigests } : {}),
     }),
 
   // 附件（落盘在 .tmp/<uuid>/attachments/）

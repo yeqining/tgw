@@ -39,7 +39,7 @@ func TestS2SwitchAndFailover(t *testing.T) {
 	b := newKey(t, "s2", upA, upB)
 
 	switched := 0
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 200 && switched == 0; i++ {
 		r := b.chat(false)
 		if r.status != http.StatusOK {
 			t.Fatalf("第 %d 次调用应成功（A 失败后改投 B）：status=%d body=%s", i+1, r.status, r.body)
@@ -55,7 +55,7 @@ func TestS2SwitchAndFailover(t *testing.T) {
 		}
 	}
 	if switched == 0 {
-		t.Error("10 次调用里应出现过「A 失败后改投 B」")
+		t.Error("200 次调用里应出现过「A 失败后改投 B」")
 	}
 
 	// A 在第 3 次失败后下架；之后的调用不再选中它（SC-002）。

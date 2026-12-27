@@ -7,6 +7,7 @@ import { ApiError, api } from '../api';
 import type { AgentEnabled, AgentProfile, GroupChoice, TokenGroup } from '../api/types';
 import { errorMessage } from '../api/client';
 import { CopyButton } from './KeyConnectInfo';
+import { SELF_TEST_LABEL } from './AgentCard';
 import type { TierName } from './AgentCard';
 import { FORM_MODAL_PROPS } from '../lib/formModal';
 // ---------------------------------------------------------------------------
@@ -30,18 +31,28 @@ export function EnableAgentDialog({
 }) {
   const [picked, setPicked] = useState<number | null>(null);
   const [acked, setAcked] = useState(false);
+  const [managedAcked, setManagedAcked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; groups?: GroupChoice[] } | null>(null);
   const [enabled, setEnabled] = useState<AgentEnabled | null>(null);
 
-  const ready = picked !== null && acked;
+  const managed = agent.kind === 'openworker';
+  const selfTest = agent.managed?.selfTest;
+  const selfTestOk = !managed || selfTest === 'ok';
+  const ready = picked !== null && acked && (!managed || (managedAcked && selfTestOk));
 
   const submit = async () => {
     if (picked === null) return;
     setBusy(true);
     setError(null);
     try {
-      setEnabled(await api.enable(agent.id, { ackUnattended: true, mainGroupId: picked }));
+      setEnabled(
+        await api.enable(agent.id, {
+          ackUnattended: true,
+          mainGroupId: picked,
+          ...(managed ? { ackManagedRisk: true } : {}),
+        }),
+      );
     } catch (err) {
       // group_invalid 时服务端附带了可用的 token group，列出来让使用者直接看到能选什么
       setError(err instanceof ApiError ? { message: err.message, groups: err.groups } : { message: errorMessage(err) });
@@ -122,9 +133,37 @@ export function EnableAgentDialog({
           </Typography.Text>
         </div>
         <Alert type="warning" showIcon message="无人值守运行的风险" description={UNATTENDED_RISK} />
+        {managed && (
+          <>
+            {!selfTestOk && (
+              <Alert
+                type="error"
+                showIcon
+                message={`引擎自检未通过：${SELF_TEST_LABEL[selfTest ?? '']?.label ?? selfTest ?? '未检测'}`}
+                description={
+                  <>
+                    {agent.managed?.reason || '受管引擎当前不可用，不能启用。'}
+                    <div>修复：请使用同一个完整发行包重新部署后，到「agent」页重新扫描；自检通过后才能启用。</div>
+                  </>
+                }
+              />
+            )}
+            <Alert
+              type="warning"
+              showIcon
+              message="受管引擎（OpenWorker）的风险"
+              description="引擎能读取任务指定的目录；选中的内容会经本网关送往上游模型并消耗费用；它会在授权范围内写入文件（未预授权的写入仍会暂停等你逐次批准）；调试检查会在本机临时副本上以本机用户权限运行项目代码。"
+            />
+          </>
+        )}
         <Checkbox checked={acked} onChange={(e) => setAcked(e.target.checked)}>
           我已了解上述风险，确认启用
         </Checkbox>
+        {managed && (
+          <Checkbox checked={managedAcked} onChange={(e) => setManagedAcked(e.target.checked)}>
+            我已了解受管引擎的读取、上游传输、写入与费用风险
+          </Checkbox>
+        )}
         {error && (
           <Alert
             type="error"
@@ -245,6 +284,7 @@ export function ParamsDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const managed = agent.kind === 'openworker';
   return (
     <Modal
       {...FORM_MODAL_PROPS}
@@ -273,11 +313,16 @@ export function ParamsDialog({
           setBusy(true);
           setError(null);
           try {
-            await api.patch(agent.id, {
-              maxRunMs: v.maxRunMs,
-              maxConcurrent: v.maxConcurrent,
-              cmdTemplate: v.cmdTemplate.trim(),
-            });
+            await api.patch(
+              agent.id,
+              managed
+                ? { maxRunMs: v.maxRunMs, maxConcurrent: v.maxConcurrent }
+                : {
+                    maxRunMs: v.maxRunMs,
+                    maxConcurrent: v.maxConcurrent,
+                    cmdTemplate: v.cmdTemplate.trim(),
+                  },
+            );
             onSaved();
             onClose();
           } catch (err) {
@@ -297,9 +342,16 @@ export function ParamsDialog({
         <Form.Item name="maxConcurrent" label="并发上限" extra="这个 agent 同时执行的任务数上限。留空表示不限。">
           <InputNumber style={{ width: '100%' }} min={1} />
         </Form.Item>
-        <Form.Item name="cmdTemplate" label="命令行模板" extra="覆盖 TGW 默认的启动方式。留空用默认。">
-          <Input className="mono" placeholder="例如 my-claude --fast" />
-        </Form.Item>
+        {!managed && (
+          <Form.Item name="cmdTemplate" label="命令行模板" extra="覆盖 TGW 默认的启动方式。留空用默认。">
+            <Input className="mono" placeholder="例如 my-claude --fast" />
+          </Form.Item>
+        )}
+        {managed && (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            受管引擎由 TGW 按固定的命令行启动，不接受命令模板与子 agent 配置。
+          </Typography.Text>
+        )}
         {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 0 }} />}
       </Form>
     </Modal>

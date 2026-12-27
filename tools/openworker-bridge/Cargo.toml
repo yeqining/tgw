@@ -1,0 +1,39 @@
+[package]
+name = "tgw-openworker"
+version = "0.4.0"
+edition = "2021"
+publish = false
+description = "TGW 的受管执行宿主：内嵌 OpenWorker SDK，由 TGW 启动并按受管进程协议通信"
+license = "Apache-2.0"
+
+# 宿主是独立工程，不在上游 harness workspace 里：SDK 用相对路径引用「上游原文 + 补丁」的合成副本
+# （third_party/openworker/build/，由 scripts/openworker-build.ps1 生成，不入库），锁文件由本工程自己
+# 生成并提交（specs/006-openworker-execution/plan.md 第 2 节第 2、3 条）。
+
+[dependencies]
+openworker-sdk = { path = "../../third_party/openworker/build/harness/harness-sdk", default-features = false }
+# 只为用引擎自己的摘要函数（bundle::digest）：宿主与 runner 的摘要必须与引擎算的逐字节一致，
+# 不另起一套实现。版本与路径都取上游副本，不引入新的包。
+openworker-runtime = { path = "../../third_party/openworker/build/harness/runtime", default-features = false }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+# 只用 serde 的反序列化接口（协议帧拒绝重复键的自定义解析），不用 derive。
+serde = "1"
+# 只为消费 SDK 的事件流（Run::events 是一个 Stream）。与 harness-sdk 用的是同一个版本。
+futures-util = "0.3"
+anyhow = "1"
+
+[features]
+default = []
+# 正式发行包必须打开：引擎对同一次生成只尝试一次，由 TGW 的网关负责切换与重试
+#（third_party/openworker/patches/0001-tgw-single-attempt.patch）。
+tgw-single-attempt = ["openworker-sdk/tgw-single-attempt"]
+# 正式发行包必须打开：每一次模型请求发出前先经发送前闸门向 TGW 预算（契约第 9 节；
+# third_party/openworker/patches/0002-tgw-request-gate.patch）。runtime 侧的特性隐含单次尝试，
+# 这里把宿主自己的 tgw-single-attempt 也带上，两个开关不会各开一半。
+tgw-request-gate = ["openworker-runtime/tgw-request-gate", "tgw-single-attempt"]
+
+[profile.release]
+# 引擎启动时整读宿主、每次续跑整读 runner，各算一次摘要：体积直接变成延迟。
+lto = "thin"
+strip = true

@@ -9,10 +9,10 @@
 - 来源优先级：官方仓库 / pkg.go.dev / Go module proxy > 源码。源码引用给「相对路径：行号」+ 关键片段。
 - 标注：**verified**（读到本地源码或打开官方页面）；**ref-impl**（参考实现源码佐证）；**unverified**（未取到，不凭印象补全）。
 - 本地源码副本（只读，仅用 Read / Grep / Glob；未执行任何脚本或构建）：
-  - `d:/code/TGW/.research-scratch/repos/cliproxyapi`（router-for-me/CLIProxyAPI，MIT，下称 **CPA**）
-  - `d:/code/TGW/.research-scratch/repos/higress/plugins/wasm-go/extensions/ai-proxy`（Alibaba Higress，Apache-2.0，下称 **Higress**）
-  - `d:/code/TGW/.research-scratch/repos/bifrost`（maximhq/bifrost，Apache-2.0，下称 **Bifrost**）
-  - `d:/code/TGW/.research-scratch/repos/new-api/relaykit`（QuantumNous/new-api，AGPL-3.0 + Section 7 附加条款，下称 **RelayKit**）
+  - `.research-scratch/repos/cliproxyapi`（router-for-me/CLIProxyAPI，MIT，下称 **CPA**）
+  - `.research-scratch/repos/higress/plugins/wasm-go/extensions/ai-proxy`（Alibaba Higress，Apache-2.0，下称 **Higress**）
+  - `.research-scratch/repos/bifrost`（maximhq/bifrost，Apache-2.0，下称 **Bifrost**）
+  - `.research-scratch/repos/new-api/relaykit`（QuantumNous/new-api，AGPL-3.0 + Section 7 附加条款，下称 **RelayKit**）
 - 联网工具实录：`webReader` 后端间歇性返回 -500「Network error」（同一 URL 重试多次才成功）；`proxy.golang.org/<module>/@latest` 6 个模块只有 `cloudwego/eino` 成功；`pkg.go.dev` 的 `?tab=versions` 页与包页多数成功；GitHub REST API 恰好用满 5 次（`repos/EinStack/glide`、`repos/maximhq/bifrost/releases/latest`、`repos/labring/aiproxy`（失败）、`repos/router-for-me/CLIProxyAPI`、`repos/cloudwego/eino-ext/releases/latest`）；WebFetch 被域名校验拦截（`Unable to verify if domain … is safe`）；WebSearch 可用。
 - **对任务前提的一处修正**：任务把 CLIProxyAPI 归入「不能直接 import」一类。核实后，它有公开入口 `github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin`，外部模块可以直接 import 并拿到全部内置转换器（含 OpenAI ↔ Claude 两个方向），无需复制代码。详见 §2.1。
 
@@ -294,7 +294,7 @@
 
 ## 来源
 
-- 本地源码：`d:/code/TGW/.research-scratch/repos/{cliproxyapi,higress,bifrost,new-api}`（路径与行号见正文）。
+- 本地源码：`.research-scratch/repos/{cliproxyapi,higress,bifrost,new-api}`（路径与行号见正文）。
 - pkg.go.dev：[relaykit](https://pkg.go.dev/github.com/QuantumNous/new-api/relaykit)（及 `?tab=versions`）、[CLIProxyAPI/v8 versions](https://pkg.go.dev/github.com/router-for-me/CLIProxyAPI/v8?tab=versions)、[bifrost/core versions](https://pkg.go.dev/github.com/maximhq/bifrost/core?tab=versions)、[eino/components/model](https://pkg.go.dev/github.com/cloudwego/eino/components/model)、[eino-ext/components/model/openai](https://pkg.go.dev/github.com/cloudwego/eino-ext/components/model/openai)、[eino-ext/components/model/claude](https://pkg.go.dev/github.com/cloudwego/eino-ext/components/model/claude)、[langchaingo versions](https://pkg.go.dev/github.com/tmc/langchaingo?tab=versions)、[langchaingo/llms/anthropic](https://pkg.go.dev/github.com/tmc/langchaingo/llms/anthropic)、[anthropic-to-openai-go](https://pkg.go.dev/github.com/shaharia-lab/anthropic-to-openai-go)、[anthropify](https://pkg.go.dev/github.com/pejash666/anthropify)、[llm-api-converter](https://pkg.go.dev/github.com/ginuerzh/llm-api-converter)、[aiproxy/core](https://pkg.go.dev/github.com/labring/aiproxy/core)。
 - Go module proxy：[cloudwego/eino @latest](https://proxy.golang.org/github.com/cloudwego/eino/@latest)。
 - GitHub API（5 次）：`repos/router-for-me/CLIProxyAPI`、`repos/EinStack/glide`、`repos/maximhq/bifrost/releases/latest`、`repos/cloudwego/eino-ext/releases/latest`、`repos/labring/aiproxy`（失败）。

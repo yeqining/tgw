@@ -210,3 +210,5 @@ export const apiPatch = <T>(path: string, body?: unknown) => request<T>('PATCH',
 export const apiPut = <T>(path: string, body?: unknown) => request<T>('PUT', path, { body });
 
 export const apiDelete = <T>(path: string, query?: Record<string, QueryValue>) => request<T>('DELETE', path, { query });
+
+export const apiDeleteBody = <T>(path: string, body: unknown) => request<T>('DELETE', path, { body });

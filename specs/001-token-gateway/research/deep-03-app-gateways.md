@@ -1,7 +1,7 @@
 # deep-03：应用层 LLM 网关深读笔记（llmgateway / bifrost / portkey-gateway / litellm）
 
 - 调研日期：2026-12-05
-- 源码副本：`d:/code/TGW/.research-scratch/repos/`，commit 见 `.research-scratch/repos/MANIFEST.txt`：
+- 源码副本：`.research-scratch/repos/`，commit 见 `.research-scratch/repos/MANIFEST.txt`：
   - `llmgateway` ← theopenco/llmgateway `a3ba74ac42e06b188e963b3332207fd870cdbd3d`（TypeScript monorepo，pnpm + Drizzle/Postgres + Redis）
   - `bifrost` ← maximhq/bifrost `8907f9b61401a9be14608acd1d480430e22366be`（Go 多模块 workspace；`ui/` 为 React + Vite）
   - `portkey-gateway` ← Portkey-AI/gateway `669825cbe89ee51569918b8f78a9db486fd69dd4`

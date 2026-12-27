@@ -169,6 +169,18 @@
 
 [调度器](../../../internal/scheduler/acceptance.go)串行处理验收决定与检查回报。检查协程生成证据，任务写入、版本比较和放行使用同库事务。`TestAcceptanceBatchDependencies` 验证全局暂停下的放行，`TestAcceptanceCancelledPrerequisite` 验证重启后的阻塞。见[004 方案](../../004-task-acceptance/plan.md)。
 
+## v0.4 复核补充
+
+2026-12-18 复核时，原有让路证据只覆盖历史测试的断言：`TestBlockingSetMembership` 明确排除带标记的运行任务，与 FR-142 的重试期间保持让路要求冲突。
+
+2026-12-20 由 [T504a](../../006-openworker-execution/tasks.md) 修复。调度器与存储层有四处与 `data-model.md` 3.1、3.3 及第 5 节不符：`queued → running` 时清零 `quota_blocked`；[阻塞集合](../../../internal/scheduler/yield.go)不收 `running`；`yield_pause_done` 从不清零；已停用 agent 的任务没有退出有效集合。后果是阻塞任务一启动，低优先级任务就被解除让路并启动，等它再次受阻时又回到让路中，最终状态看起来正常。
+
+修复后：阻塞集合为 `quota_blocked = 1` 且状态属于 `{waiting_quota, queued, running}` 且 agent 未停用；标记只在执行终态清零，与升级标记一起由[状态迁移](../../../internal/store/tasks.go)写回。验证分三层：单元（修复前先确认旧断言失败）；演练 `TestV2DrillFR142YieldPersistsDuringRetry` 在修复前的 `78ef15b` 上失败、修复后通过；`TestV2DrillSC111HighPriorityYieldsLowFiveRounds` 复跑通过（121.95 秒）。两份清单的 FR-142 与 SC-111 已同步。
+
+2026-12-24 [T508 混合队列演练](../../../tests/drill/v4_mixed_test.go)补测 `TestV4DrillManagedMixedYield`。高优先级 OpenWorker 收到 429，额度重试进入运行后仍有空闲执行位。两次调整低优先级旧任务的优先级，均保持让路且执行记录为零。高优先级转为等人回答后，旧任务自动完成。`TestV4DrillManagedStopInFlight` 验证暂停、停用、取消和超时后旧适配器均可取得唯一执行位。
+
+[收尾判重](../../../internal/scheduler/managed_replay_test.go)的 `TestManagedLateFinishCannotSettleNextGeneration` 复现过旧代次的完成消息把正在运行的下一代标为完成、重复累计用量并通知。共用收尾与启动恢复现在遇到 `ErrRunFinished` 均回滚整个收尾事务，不再继续后续步骤。
+
 ### v0.3 会话与项目选路补充
 
 网关不依赖调度器。缓存优先模式下由存储层按活动执行和当前 Key 查询项目，查询不到时继续普通选路。`TestCacheProjectPreference` 核对 Key 和项目隔离，`TestSessionSourcesAndIndexOrdering` 核对会话来源和过期。
