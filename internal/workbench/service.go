@@ -20,6 +20,10 @@ import (
 type Service struct {
 	// Calls 按执行标识读网关的调用记录（含每次尝试），按开始时间升序。只读。
 	Calls func(ctx context.Context, execution string) ([]*model.Call, error)
+	// Check 是冻结检查证据（kind:"check"）的只读依赖（T735）；为 nil 时回答 501 not_wired。
+	Check *CheckService
+	// Project 是项目资料证据（kind:"project"）的只读依赖（T736）；为 nil 时回答 501 not_wired。
+	Project *ProjectService
 }
 
 const (
@@ -60,8 +64,8 @@ func (m *Manager) InternalHandler(svc Service) http.Handler {
 			writeInternalError(w, reason)
 			return
 		}
-		// 日志只记操作名、类型、动作号与条数，不记正文。
-		slog.Debug("工作台内部服务：evidence", "kind", req.Kind, "action", req.Action, "count", len(res.Calls),
+		// 日志只记操作名、类型、动作号与耗时，不记正文。
+		slog.Debug("工作台内部服务：evidence", "kind", req.Kind, "action", req.Action,
 			"ms", time.Since(started).Milliseconds())
 		writeInternalJSON(w, http.StatusOK, res)
 	})
@@ -136,6 +140,8 @@ func writeInternalError(w http.ResponseWriter, reason *Error) {
 		status = http.StatusMethodNotAllowed
 	case CodeNotFound:
 		status = http.StatusNotFound
+	case CodeDigestMismatch:
+		status = http.StatusConflict
 	case CodeNotWired:
 		status = http.StatusNotImplemented
 	}

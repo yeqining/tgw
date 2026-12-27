@@ -84,10 +84,8 @@ func ParseDebugManifest(text string) (*DebugManifest, error) {
 }
 
 // DefinitionDigest 是预设定义的摘要：与 acceptance.Run 记的版本同一算法（定义 JSON 的 SHA-256）。
-func DefinitionDigest(p model.CheckPreset) string {
-	definition, _ := json.Marshal(p)
-	return digestBytes(definition)
-}
+// 实现已迁到 internal/acceptance（008 T735），这里保留同名入口给调度器与旧测试。
+func DefinitionDigest(p model.CheckPreset) string { return acceptance.DefinitionDigest(p) }
 
 // DebugContext 是调试检查在执行前需要的外部事实（契约 11.3）。
 type DebugContext struct {
@@ -343,57 +341,15 @@ func BuildDebugManifest(ctx context.Context, root string, presets []model.CheckP
 
 // LockCheck 锁定一项正式检查预设（004 检查边界第 5 点、006 契约 11.5）：程序固定成唯一的绝对路径并记摘要，
 // 声明的固定文件逐个记摘要；没有声明固定文件时只锁程序。锁定的程序路径就是正式验收要运行的那个。
+// 实现已迁到 internal/acceptance（008 T735），这里保留同名入口给调度器与旧测试。
 func LockCheck(root string, p model.CheckPreset) (*model.CheckLock, error) {
-	eng, err := Open(root, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer eng.Close()
-	protected, _, err := normalizeDebugPaths(p)
-	if err != nil {
-		return nil, err
-	}
-	program, digest, err := resolveProgram(p.Program)
-	if err != nil {
-		return nil, err
-	}
-	lock := &model.CheckLock{ID: p.ID, Program: program, ProgramDigest: digest}
-	for _, path := range protected {
-		sum, f := eng.digestManaged(path)
-		if f != nil {
-			return nil, fmt.Errorf("固定文件 %s：%s", path, f.Summary)
-		}
-		lock.Protected = append(lock.Protected, model.LockedFile{Path: path, Digest: sum})
-	}
-	return lock, nil
+	return acceptance.LockCheck(root, p)
 }
 
 // VerifyCheckLock 核对提交时锁定的事实是否仍然成立；返回空串表示成立，否则是给使用者看的原因。
+// 实现已迁到 internal/acceptance（008 T735）。
 func VerifyCheckLock(root string, lock model.CheckLock) string {
-	if err := verifyProgramFile(lock.Program); err != nil {
-		return "检查程序已替换或不可用：" + err.Error()
-	}
-	if sum, err := digestOfFile(lock.Program); err != nil || sum != lock.ProgramDigest {
-		return "检查程序已被替换"
-	}
-	if len(lock.Protected) == 0 {
-		return ""
-	}
-	eng, err := Open(root, nil)
-	if err != nil {
-		return "工作根不可用：" + err.Error()
-	}
-	defer eng.Close()
-	for _, p := range lock.Protected {
-		cur, f := eng.digestManaged(p.Path)
-		if f != nil {
-			return "固定文件缺失或不可读：" + p.Path + "（" + f.Summary + "）"
-		}
-		if cur != p.Digest {
-			return "固定文件已变化：" + p.Path
-		}
-	}
-	return ""
+	return acceptance.VerifyCheckLock(root, lock)
 }
 
 // prepareCheck 是调试检查的启动前核对（契约 11.3）：程序身份、固定文件、变更范围，然后算交付摘要。
@@ -553,20 +509,10 @@ func checkDiff(spec CheckSpec, status string, exitCode int, durationMS int64) st
 	return string(b)
 }
 
-// CheckEvidence 是调试检查动作行 `diff` 里的证据。
-type CheckEvidence struct {
-	Kind       string `json:"kind"`
-	Preset     string `json:"preset"`
-	Status     string `json:"status"`
-	ExitCode   int    `json:"exitCode"`
-	DurationMS int64  `json:"durationMs"`
-}
+// CheckEvidence 是调试检查动作行 `diff` 里的证据。类型已迁到 internal/acceptance（008 T735），这里是别名。
+type CheckEvidence = acceptance.CheckEvidence
 
-// ParseCheckEvidence 解析调试检查的证据；不是调试检查的 diff 时返回 nil。
+// ParseCheckEvidence 解析调试检查的证据；不是调试检查的 diff 时返回 nil（实现在 internal/acceptance）。
 func ParseCheckEvidence(diff string) *CheckEvidence {
-	var ev CheckEvidence
-	if err := json.Unmarshal([]byte(diff), &ev); err != nil || ev.Kind != "check" {
-		return nil
-	}
-	return &ev
+	return acceptance.ParseCheckEvidence(diff)
 }

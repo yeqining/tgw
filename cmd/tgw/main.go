@@ -208,8 +208,57 @@ func run() int {
 	mux.Handle("/v1/", gw)
 	mux.Handle("/api/", api.Handler())
 	mux.Handle("/workbench/", api.WorkbenchHandler())
-	// 侧车回调 TGW 的无状态服务（排序与让路建议、网关调用记录等证据）：只认本机回环上带本次启动令牌的请求。
-	mux.Handle("/internal/workbench/", wb.InternalHandler(workbench.Service{Calls: st.CallsForRun}))
+	// 侧车回调 TGW 的无状态服务（排序与让路建议、网关调用记录、冻结检查证据与项目资料）：
+	// 只认本机回环上带本次启动令牌的请求，全部只读（008 T706、T735、T736）。
+	projectLookup := func(ctx context.Context, id int64) (*model.Project, error) { return st.GetProject(ctx, id) }
+	memoryIndex := func(ctx context.Context, uuid string) (string, error) {
+		return workspace.ReadMemoryIndex(layout, uuid)
+	}
+	taskMemoryList := func(ctx context.Context, uuid string) ([]string, error) {
+		infos, err := workspace.ListTaskMemoryInfos(layout, uuid)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(infos))
+		for _, info := range infos {
+			names = append(names, info.Name)
+		}
+		return names, nil
+	}
+	taskMemoryRead := func(ctx context.Context, uuid, name string) (string, error) {
+		return workspace.ReadTaskMemory(layout, uuid, name)
+	}
+	acceptanceStatus := func(ctx context.Context, taskID int64) (string, bool, error) {
+		a, err := st.Acceptance(ctx, taskID)
+		if err != nil || a == nil {
+			return "", false, err
+		}
+		return a.Status, true, nil
+	}
+	internalSvc := workbench.Service{
+		Calls: st.CallsForRun,
+		Check: &workbench.CheckService{
+			Project:          projectLookup,
+			ProjectByCwd:     st.ProjectByCwd,
+			AcceptanceConfig: st.AcceptanceConfig,
+			TaskProject:      wb.TaskProject,
+		},
+		Project: &workbench.ProjectService{
+			Project: projectLookup,
+			ProjectByUUID: func(ctx context.Context, uuid string) (*model.Project, error) {
+				return st.ProjectByUUID(ctx, uuid)
+			},
+			TaskProject:      wb.TaskProject,
+			MemoryIndex:      memoryIndex,
+			TaskMemoryList:   taskMemoryList,
+			TaskMemoryRead:   taskMemoryRead,
+			AcceptanceStatus: acceptanceStatus,
+			SearchRAG: func(ctx context.Context, projectID int64, query string, limit int) ([]*model.RAGSearchHit, error) {
+				return st.SearchRAG(ctx, store.RAGQuery{ProjectID: &projectID, Q: query, Limit: limit, ExcludeGlobal: true})
+			},
+		},
+	}
+	mux.Handle("/internal/workbench/", wb.InternalHandler(internalSvc))
 	if *desktop {
 		mux.Handle("/", web.DesktopHandler())
 	} else {
