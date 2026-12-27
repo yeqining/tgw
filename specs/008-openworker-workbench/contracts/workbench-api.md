@@ -14,7 +14,7 @@
 
 未启用工作台时：`/workbench/` 可打开，返回 TGW 的「工作台未启用」说明页并链接回看板的工作台入口（`/workbench`，看板的路由）；`/workbench/api/*` 与 `/workbench/ws/*` 返回 503，不伪装成空结果。错误码按原因区分（FR-702）：未启用 `workbench_disabled`，启动中 `not_ready`（带 `Retry-After`），组件缺失、版本不符、摘要不符、启动失败、状态目录被占、进程已退出各用[侧车契约](sidecar.md)第 1 节对应的码。看板顶栏与导航始终可达。
 
-**页面集成（2026-12-26 确认，2026-12-27 修订）**：`/workbench/` 是上游 GUI 的独立文档，与 TGW 看板同源、同窗口整页切换；两边共用同一条 TGW 顶栏与「网关管理」「任务工作台」模式切换器（看板侧栏不再列任务工作台，工作台账号菜单不再放「返回网关管理」）。从看板进入工作台时把来源页面（路径与查询串）记在 `sessionStorage` 的 `tgw.workbench.return`；工作台顶栏的「网关管理」回到该页面（没有记录或记录无效时为 `/`），「项目」仍去 `/projects`。看板在任务工作台就绪时直接整页打开 `/workbench/`，未启用、启动中或不可用时进入看板路由 `/workbench` 的启用与修复页。上游 hash 路由原样保留（`#/s/<sessionId>`、`#/settings/<page>?m=<id>`、`#/activity/<log|usage>`、`#/approve/<code>`），另加 `#/task/<taskId>`（补丁 `0009-gui-extensions`）读取 `GET /api/workbench/tasks/{taskId}` 展示 TGW 扩展面板。项目、规范、草稿、验收、记忆、知识库页面留在 TGW 看板；侧车维护任务号与会话号的对应关系 供深链互跳。
+**页面集成（2026-12-26 确认，2026-12-27 修订）**：`/workbench/` 是上游 GUI 的独立文档，与 TGW 看板同源、同窗口整页切换；两边共用同一条 TGW 顶栏与「网关管理」「任务工作台」模式切换器（看板侧栏不再列任务工作台，工作台账号菜单不再放「返回网关管理」）。从看板进入工作台时把来源页面（路径与查询串）记在 `sessionStorage` 的 `tgw.workbench.return`；工作台顶栏的「网关管理」回到该页面（没有记录或记录无效时为 `/`），「项目」仍去 `/projects`。看板在任务工作台就绪时直接整页打开 `/workbench/`，未启用、启动中或不可用时进入看板路由 `/workbench` 的启用与修复页。上游 hash 路由原样保留（`#/s/<sessionId>`、`#/settings/<page>?m=<id>`、`#/activity/<log|usage>`、`#/approve/<code>`），另加 `#/task/<taskId>`（补丁 `0009-gui-extensions`）读取 `GET /api/workbench/tasks/{taskId}` 展示 TGW 扩展面板。项目、规范、草稿、验收、记忆、知识库页面留在 TGW 看板；侧车维护任务号与会话号的对应关系 供深链互跳。项目页「任务与验收」从 `GET /api/workbench/tasks?projectId=<项目号>` 读该项目的任务汇总与列表（每 5 秒重读，可打开 `#/task/<taskId>`）；工作台侧栏的「TGW 任务」分区从 `GET /api/workbench/tasks?limit=12` 读最近任务。
 
 **代理拒绝清单（封死绕过）**　`/workbench/api/*` 默认拒绝，分三层，被拦下的一律 403 `bypass_forbidden`：① 关闭的能力任何方法都不转发——计划与自动化（`/v1/automations` 的 8 条路由：创建、修改、删除、立即运行、finalize、已读等）、提供方与凭据（`/v1/providers*`，设置里的 `model-key`、`default-model`、`models`、`model-config`，`/v1/llamacpp*`）、云账户与 OAuth broker 与遥测（`/v1/cloud*`、`/v1/wallet`）、连接器、远程与机器、消息通道与订阅、MCP、浏览器自动化、联网搜索、团队看板、可观测性导出、侧车自己的 `/v1/chat/completions` 与 `_debug`、权限类设置（`auto-approve*`、`sandbox`、`worktrees`、`scratch-base`、`onboarded`、`experimental-connectors`）、收件箱路由；② 读取（GET、HEAD）只放行对话要用的路径族：会话、收件箱、记忆、偏好设置、角色、技能、最近目录、活动、审计、系统信息（含只读探活 `/v1/health`，界面启动时用来读取默认模型）；③ 写操作只放行普通对话需要的：会话的改名、置顶、归档与删除，思考与推理力度，问题已读，反馈，PDF 附件的本地检查，偏好记忆与界面偏好。放行的路由按上游路由表（`coworker/server/app.py` 与 `remote/acceptor.py`）逐条核对后固定在 `internal/workbench/testdata/allowed_routes.txt`，由 `TestProxyRouteTableCoversUpstream` 比对——上游新增一条读取默认是拒绝的，核对后才登记。计划与任务的创建、修改只能经 `/api/workbench/*`（由 TGW 校验后调用侧车）；上游提供方只指向网关，不可从界面修改。
 
@@ -44,10 +44,10 @@
 | `POST /api/workbench/enable` | `{groupId, confirm:true}` | `201 {enabled:true}`；已启用幂等 200；缺组件 409 `component_missing`；未确认 400；组不存在或空 404/422 |
 | `POST /api/workbench/disable` | — | `202 {enabled:false}`：停止新受理、在途安全暂停、回收侧车 |
 | `POST /api/workbench/retry` | — | 重新核对组件并拉起侧车；失败返回原因 |
-| `POST /api/workbench/plans` | `{projectId?, kind, cron?/tz?/onceAt?, instruction, priority?, acceptance, budget?, confirm:true}` | 侧车创建计划，instant 在同一事务生成任务，201 返回 `{planId, taskId?}`。校验失败 422，未确认 400 |
-| `PATCH /api/workbench/plans/{id}`、`DELETE /api/workbench/plans/{id}` | 变更内容或 enabled，删除只停未来调度 | 返回新版本或 204，冲突 409，不删运行历史 |
+| `POST /api/workbench/plans` | `{projectId?, kind, cron?/tz?/onceAt?, instruction, priority?, acceptance, budget?, confirm:true}`（TGW 按 `projectId` 注入可见项目的 `cwd` 作为任务工作目录） | 侧车创建计划，instant 在同一事务生成任务，201 返回 `{planId, taskId?}`。校验失败 422，未确认 400 |
+| `PATCH /api/workbench/plans/{id}`、`DELETE /api/workbench/plans/{id}` | 变更内容或 enabled（正文带 `projectId` 时 TGW 注入该项目的 `cwd`，`projectId: null` 写 `cwd: null` 清掉目录绑定），删除只停未来调度 | 返回新版本或 204，冲突 409，不删运行历史；改计划只影响未来任务 |
 | `POST /api/workbench/plans/{id}/run` | `{requestId,version}` | 返回新任务或未收尾的现有任务，手动运行不推进定时游标 |
-| `GET /api/workbench/tasks?state=&projectId=&after=&needsAction=` | — | 侧车任务视图分页。`needsAction=1` 汇总批准、回答、核对、验收、预算不足和依赖阻塞。Inbox 与看板读取同一份结果 |
+| `GET /api/workbench/tasks?state=&projectId=&after=&needsAction=` | — | 侧车任务视图分页（含 `workdir`）。`needsAction=1` 汇总批准、回答、核对、验收、预算不足和依赖阻塞。Inbox、看板项目页任务汇总与工作台侧栏任务分区读取同一份结果 |
 | `GET /api/workbench/tasks/{taskId}` | — | 含轮次、预算、待办、依赖、验收摘要与事件游标 |
 | `POST /api/workbench/tasks/{taskId}/decisions` | `{inboxItemId, version, decision, answer?}` | `200` 或 `409`（`version_conflict`、`decision_superseded`、`digest_mismatch`）；同一决定只生效一次 |
 | `POST /api/workbench/tasks/{taskId}/acceptance` | `{round, action:"rerun"\|"confirm"\|"reject", reason?, version}` | `200` 或 `409`（轮次/证据漂移）；仅重检不启动模型，退回需原因，供工作台扩展面板与看板项目汇总共用 |

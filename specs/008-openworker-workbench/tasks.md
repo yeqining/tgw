@@ -98,6 +98,10 @@
 
 - [x] T754 冷启动就绪等待与文案（FR-701、FR-702）：首次冷启动解包加载侧车时 20 秒内常未就绪，网关把仍在启动的进程结束并显示成「任务工作台不可用 / 工作台正在启动，还没有就绪」，用户要手动点重试。改为默认 60 秒就绪上限（contracts/sidecar.md 第 1 节已同步），入口页对 `error + not_ready` 显示后端给出的超时原因而不是「正在启动」文案，顶栏在启动中每 1.5 秒重读状态以便就绪后直接整页进入。完成判据：Go 默认超时用例、入口页与顶栏组件测试通过；重新打包。　**完成（2026-12-27）**：`internal/workbench/lifecycle.go` 默认 `ReadyTimeout` 60 秒，新增 `TestLifecycleDefaultReadyTimeout`（`go test ./internal/workbench -run 'TestLifecycleDefaultReadyTimeout|TestLifecycleHandshakeFailures'` 通过）；`web/src/pages/Workbench.tsx` 的 `describeIssue` 对 `state=error + not_ready` 返回后端原因（缺省「工作台启动超时，请点「重试」。」），启动中提示「通常需要十几秒；首次启动加载较慢，可能需要几十秒」；`web/src/App.tsx` 在状态 `starting` 时每 `STARTING_POLL_MS` 重读 `getWorkbench`，就绪后顶栏入口直接指向 `/workbench/`。看板：`npx vitest run src/__tests__/navigation.test.tsx src/pages/__tests__/workbench.test.tsx src/lib/__tests__/workbenchNav.test.ts` 3 文件 28 项通过（新增顶栏启动中轮询用例）；`npx tsc -b`、`eslint`、Prettier 通过。
 
+- [x] T755 任务绑定项目目录（FR-703 修订）：草稿派发、计划创建与修改、手动运行和到点领取把所属项目的目录写进任务 `workdir`，任务在项目目录里执行；没有绑定项目或目录为空时仍用独立任务工作区。依赖 T724、T733、T734、T752。完成判据：侧车迁移、计划/派发/领取测试与 TGW 转发注入测试通过；补丁 `0019-workbench-task-dir` 重放与清单核对通过。　**完成（2026-12-27）**：侧车补丁 `third_party/openworker/app/patches/0019-workbench-task-dir.patch`（SHA-256 `59adb54ac22891852ce29837cdcb0bc1648a464fba55fefc33f424d4f2461a4e`，3 个文件：`coworker/tgw_workbench.py`、`tests/test_tgw_draft_dispatch.py`、新增 `tests/test_tgw_workdir.py`；规则见 [patches.md](contracts/patches.md) 的 0019 节）：迁移 3 给 `tgw_plans` 加 `workdir`，`_normalize_cwd` 校验绝对路径，计划创建/修改、`run_plan`、`claim_due`、`dispatch_drafts` 与 `_insert_task_tx` 写入任务 `workdir`，`ensure_workdir` 不覆盖已绑定目录，`plan_view` 返回 `workdir`。TGW `internal/admin/workbench_plans.go` 的 `injectPlanCwd` 在 POST/PATCH `/api/workbench/plans` 转发前按可见 `projectId` 注入项目 `cwd`（`null`/空串写 `cwd: null`），`workbench_drafts.go` 在批量派发里带批次项目的 `cwd`。测试：`tests/test_tgw_workdir.py` 4 项与 `tests/test_tgw_draft_dispatch.py` 通过（侧车 `test_tgw_*.py` + `test_automation.py` + `test_shell_env_isolation.py` 192 通过、1 跳过）；`go test ./internal/admin -run 'TestWorkbenchDraftsDispatch|TestWorkbenchPlanWriteInjectsProjectCwd'` 与 `go test ./internal/admin` 通过；`scripts/workbench-build.ps1 -CheckManifest` 通过。
+- [x] T756 任务在工作台与项目页可见（FR-701、FR-715 修订）：项目列表卡片与项目页「任务与验收」的任务统计改读工作台任务（`GET /api/workbench/tasks`），项目页列出该项目的任务（标题、状态、待处理、轮次/尝试、时间与结果摘要），条目链接到 `/workbench/#/task/<taskId>`，工作台不可用时给出提示；工作台侧栏增加「TGW 任务」分区列出最近任务并可打开任务面板（补丁 `0020-gui-sidebar-tasks`）。依赖 T735a、T752、T755。完成判据：看板与工作台组件测试、工作台外壳 e2e 通过；补丁重放与清单核对通过。　**完成（2026-12-27）**：看板 `web/src/api/types.ts` 增加 `WorkbenchTask` / `WorkbenchTaskList`，`web/src/api/workbench.ts` 增加 `listWorkbenchTasks`（`projectId`、`state`、`needsAction`、`after`、`limit`）；`web/src/lib/workbenchTasks.ts` 提供状态标签、颜色、进行中判定与任务深链（`workbenchTaskUrl`），配套 `web/src/lib/__tests__/workbenchTasks.test.ts` 3 项；`web/src/pages/ProjectDetail.tsx` 的「任务与验收」每 5 秒读该项目任务（`limit=50`），汇总卡片改为「进行中 / 总数」（未到终态计入进行中），新增「工作台任务」列表（空状态、失败提示、刷新按钮），页签数量同步；`web/src/pages/Projects.tsx` 卡片任务统计改读工作台任务（`limit=200`，读不到时退回项目自带字段）；`web/src/pages/__tests__/projects.test.tsx` 新增任务汇总/列表/链接/不可用提示与列表统计 2 项用例（12 项通过），`web/src/test/fixtures.ts` 增加 `workbenchTask`。工作台侧补丁 `third_party/openworker/app/patches/0020-gui-sidebar-tasks.patch`（SHA-256 `346220164f72bff0e560cd52245e4cf4ae62ef34a3c6c061723ef2f202e7edc1`，6 个文件：新增 `surfaces/gui/src/components/TgwSidebarTasks.tsx`；改 `surfaces/gui/src/components/Sidebar.tsx`、`src/locales/{zh,en}.json`、`src/tgwShell.test.tsx`、`e2e/tgw-shell.spec.ts`；规则见 [patches.md](contracts/patches.md) 的 0020 节）。工作台：合成副本 `tsc --noEmit` 通过；Vitest 10 文件 77 项通过（`tgwShell.test.tsx` 18 项）；Playwright `e2e/tgw-shell.spec.ts` 6 项通过；清单 20 条补丁、`afterPatch` 86 条，`scripts/workbench-build.ps1 -CheckManifest` 通过。
+- [x] T757 重新构建并打包 v0.5 候选（FR-701、FR-703、FR-715）：把 T754–T756 的改动重新构建工作台（界面 + 冻结侧车）、`tgw.exe` 与桌面便携包到 `dist/v0.5/` 和 `desktop-starters/dist/v0.5/`，更新摘要并跑解包冒烟。完成判据：产物清单、SHA-256 与冒烟结果记入本文件。　**完成（2026-12-27）**：`scripts/workbench-build.ps1 -Offline -Output dist\v0.5\workbench` 通过（20 条补丁；界面 15 文件摘要 `b5a229c9aacbbd4a0571e3e8348a7a39af3075c954f20848a379399e8e2329f9`，侧车 1157 文件摘要 `936120aee55ddf29f03c23494b243e4429969a08326dc0648de225ab4306c0aa`）；`scripts/build.ps1 -Output dist\v0.5\tgw.exe` 通过（34,966,016 字节，SHA-256 `39dc97feddf97bbbb136ce0fb6598ce9028ae18c74e96c9b3c14bf12234a6b6d`）；`TGW_WORKBENCH_DIST=dist/v0.5/workbench npm --prefix desktop-starters run prepare:desktop` 与 electron-builder portable 打包到 `desktop-starters/dist/v0.5/`：`TGW Desktop.exe` 166,083,180 字节，SHA-256 `b971521e2dd66c83f8af47792c5044bf19be346305a6ca035fc240418ae240a3`（`win-unpacked/` 与 `TGW Desktop.exe.sha256` 同步更新）；解包版桌面冒烟 `TGW_SMOKE_APP=…\win-unpacked\TGW Desktop.exe npm --prefix desktop-starters run smoke` 通过（端口冲突、工作台随包组件、真实看板与导航隔离、窗口尺寸与重开恢复、正常退出）。根目录 `TGW Desktop.exe` 与运行中的 8787 实例没有覆盖。
+
 ## 依赖与阶段门槛
 
 | 阶段 | 任务 | 门槛（SC） | 可独立交付 |
@@ -125,9 +129,9 @@
 
 | FR | 承接任务 | 验收项 |
 | --- | --- | --- |
-| FR-701 | T707、T710、T713、T716、T717、T735a、T753、T754 | SC-701、SC-703、SC-717 |
+| FR-701 | T707、T710、T713、T716、T717、T735a、T753、T754、T756 | SC-701、SC-703、SC-717 |
 | FR-702 | T712、T713、T716、T754 | SC-701、SC-713 |
-| FR-703 | T705、T709、T713、T714、T728、T751 | SC-701、SC-702 |
+| FR-703 | T705、T709、T713、T714、T728、T751、T755 | SC-701、SC-702 |
 | FR-704 | T709、T712、T714、T715 | SC-701、SC-702、SC-703 |
 | FR-705 | T715、T717 | SC-702、SC-703 |
 | FR-706 | T718、T719、T721、T724、T725 | SC-704、SC-705 |
@@ -139,7 +143,7 @@
 | FR-712 | T729、T735a、T737 | SC-708 |
 | FR-713 | T730、T731、T735a、T737 | SC-709、SC-711 |
 | FR-714 | T732、T737 | SC-709 |
-| FR-715 | T733、T734、T736、T735a、T752 | SC-710、SC-711 |
+| FR-715 | T733、T734、T736、T735a、T752、T755、T756 | SC-710、SC-711 |
 | FR-716 | T734、T735、T737 | SC-710 |
 | FR-717 | T720、T735、T735a | SC-711 |
 | FR-718 | T724、T739、T742、T743 | SC-712、SC-714 |

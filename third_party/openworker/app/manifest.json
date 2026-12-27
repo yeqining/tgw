@@ -106,6 +106,16 @@
    "file": "patches/0018-gui-tgw-topbar.patch",
    "sha256": "abee7e401f5902b03eef40f0de9a2ddffd720146e68ea07a7c6990c47f894022",
    "purpose": "统一顶栏：工作台顶部加与看板同一条 TGW 顶栏（品牌、版本、网关管理与任务工作台模式切换），网关管理返回看板来源页面，侧栏去掉重复字标与账号菜单里的返回网关管理（FR-701）"
+  },
+  {
+   "file": "patches/0019-workbench-task-dir.patch",
+   "sha256": "59adb54ac22891852ce29837cdcb0bc1648a464fba55fefc33f424d4f2461a4e",
+   "purpose": "任务绑定项目目录：计划、手动运行、到点领取与草稿派发把 cwd 写入任务 workdir，tgw_plans 增加 workdir 列（迁移 3）"
+  },
+  {
+   "file": "patches/0020-gui-sidebar-tasks.patch",
+   "sha256": "346220164f72bff0e560cd52245e4cf4ae62ef34a3c6c061723ef2f202e7edc1",
+   "purpose": "工作台侧栏增加 TGW 任务分区：读取最近工作台任务（含执行中、等待与待处理），点击打开任务面板"
   }
  ],
  "files": {
@@ -1495,7 +1505,7 @@
   "coworker/tgw_outbound.py": "ba0fb6fe0dd5739317c6930d12d9a306e7bf6b75f9c7a7ca68cb702623122ea6",
   "coworker/tgw_recovery.py": "774155543f584350176534fa86bc341be888da95212115768f69a49bab25eca9",
   "coworker/tgw_scheduler.py": "de4eee0b54dd49a4ae9cc65d86bee181da7d0de14fb5c0956546e75231b5d3cb",
-  "coworker/tgw_workbench.py": "c3d2f49bfc845f150346945a54795b25d0b94daf3153d9a3ae629fe2bf3ec9e1",
+  "coworker/tgw_workbench.py": "74e757f254cf99ba8e0a3553ced646fe384064cbc6c1216e0c5cd4ca371cbe2a",
   "coworker/toolchain.py": "6b441ea2c92cc5a6d29b987b0a538c3ee179b23be10e58aad0fd62e24f197ffd",
   "coworker/tools/agent_tasks.py": "a10c55bd26f238c1dd03fb0824f4779df6ecf9f091294614f5da8bde37e40ae9",
   "coworker/tools/shell.py": "abba6e5b7eba2517e45d94236b9b320057eeeac61e5dc5a2eaf26b874d745de5",
@@ -1505,7 +1515,7 @@
   "coworker/web/tool.py": "a48c5e28ab8f55b60be5a3e1735f9f8c06266d5c956a17e2b3ee3326b862131e",
   "surfaces/gui/e2e/boot.spec.ts": "10385efcd32a0157d1a72fcefd1e95853e56fe695bb0bffdd7c133c42362672b",
   "surfaces/gui/e2e/skills-settings.spec.ts": "b791d625723d3bd6ca02072df61d76dce9886dc8e3cd0f64101dd72f7d1ecbef",
-  "surfaces/gui/e2e/tgw-shell.spec.ts": "722e7974d9166960265d9643a8c9556b168ea7ebbff3137429b1ccf63093554a",
+  "surfaces/gui/e2e/tgw-shell.spec.ts": "ee181af217a19a8de7bfb60c29bd3209875a73dc9071b4f05397ecdaa412bfa7",
   "surfaces/gui/e2e/toolreq.spec.ts": "5e192c5c2a8b0b1a149ad012e0429dfbbb8dc3e6387c1857fd56001c8b6fb833",
   "surfaces/gui/index.html": "002d95877268145ffd8e892fd65555b9f9beea146a23744c0ce30ce56acc663e",
   "surfaces/gui/src/App.tsx": "de3acb7fd3338bd35ace1687636b77774cdf92152f91b64cd2455f53e73be319",
@@ -1515,33 +1525,35 @@
   "surfaces/gui/src/components/ScheduledView.tsx": "6ee843385195681695cabd2001723a0ab867df99627d1d8c0f38c76ea3f0a967",
   "surfaces/gui/src/components/SessionIntro.tsx": "c180be461566fc7115748d6e91f563a05b23ee9e0106304d605cfea87a9ce214",
   "surfaces/gui/src/components/SettingsView.tsx": "b844a79f1a5826d477262715718f394ebc5eba549d0db5d853722f95f50269d9",
-  "surfaces/gui/src/components/Sidebar.tsx": "c1a743c73ae11e43fc147607640cfcd24c0c6130cfe22985e0f79fe370d0fade",
+  "surfaces/gui/src/components/Sidebar.tsx": "d7f890ba3195dac57590af861773d5d620dff1f07aa4d0499e5b0374ed6b8acc",
   "surfaces/gui/src/components/TgwAbout.tsx": "d5c85b340f86b60801fec8f35fbe10211ec69bfc5d5a5d00ada766a467d8ed79",
   "surfaces/gui/src/components/TgwProjectStart.tsx": "99627737d55b63679a4b0939d59a9059f322528952fb79beb890bc1aa38bc40d",
+  "surfaces/gui/src/components/TgwSidebarTasks.tsx": "2bbf8a38c360f0ff9909697a90a779f59c988ac85adf28003ad286ee819d56da",
   "surfaces/gui/src/components/TgwTaskPanel.tsx": "131c1d29e83c5426f47024f8a13f2274a7a1c29e9507951b2e51fd8393c81b20",
   "surfaces/gui/src/components/TgwTodos.tsx": "441359cedb42cb83a6d48ee7ee5b3a487ae225452b0730bb7dc5e1a5fdc604ae",
   "surfaces/gui/src/components/TgwTopBar.tsx": "069f09662850d07ab451d3ae25ad83c449801766d54d8b695adf161f463a6248",
   "surfaces/gui/src/i18n.ts": "6e2643b11af0b88b06dfa5d19be0e121438bd4f21187cf37ae3314ece202111f",
-  "surfaces/gui/src/locales/en.json": "2930f97b28b621c02a916fd1146885845a869c98039dc83c5b3ec83b04f90495",
-  "surfaces/gui/src/locales/zh.json": "82a73427c8f9b8a7e5c97bfa644437592067b8e974c7ae0d56f9a921a86cee5f",
+  "surfaces/gui/src/locales/en.json": "6c0049edffd2fda7897ecdd55ad462fb8503b70790955ce034c2fd014594e53a",
+  "surfaces/gui/src/locales/zh.json": "0996414ef1615b67e0597572b2de0fa9dca184bd5c44aa2bb267efe268af8280",
   "surfaces/gui/src/routes.ts": "a202387097a52d6eb6d35a6f23c7a8925230a053ff3922e99b047780571a9034",
   "surfaces/gui/src/styles.css": "2b2568906d222cccf60081af5ec74c79e77362968bdb5580e5f0e701183ec49b",
   "surfaces/gui/src/tgw.ts": "012a0c021f2c7d4db61c54c924060899ff1117e1566a048a47beab0cfb500ff0",
   "surfaces/gui/src/tgwExt.ts": "a9d8ff5a97fe29e71c5c6ed6d3d7cd1b27ab5e2b53157f60c89ea924f27a37b5",
   "surfaces/gui/src/tgwExtensions.test.tsx": "3e75557a0fdefd75d4045b171314ef3c9e673a354bafc986cdf3fb6dbe87ba03",
   "surfaces/gui/src/tgwProjectStart.test.tsx": "1101499c9a53e0a04b0e49de67b292307e518596c90c34d16db7876b0670283d",
-  "surfaces/gui/src/tgwShell.test.tsx": "f2db7d82646665aadcb7c94ab0e6b6eac27be557b1f50caccb900782ab106355",
+  "surfaces/gui/src/tgwShell.test.tsx": "cf493dc515c6a9f42dae7ac12dcd9d738f92dede672e2b9220dec16e8129b51a",
   "tests/test_automation.py": "bf1ccf15e7947230794b0e853c414fc40e99f80b80e5f8c2f4d37fe398365051",
   "tests/test_standing_approvals.py": "50df32386d6f127c9e84ba42aa9d1d6df8db998144453fb5a2efff8a5b6145ab",
   "tests/test_tgw_approval.py": "26055847288586f33f26f3dd51b5411ba025bee96da67b191b2f2aa8c9462133",
   "tests/test_tgw_budget.py": "6252a557fa2fcf727b3a63bf1423913e1b2814754c7be568ce54f0cd602540fc",
   "tests/test_tgw_closeout.py": "0a0baafea1b4d85620f629a6e1a035be6a27d639302a2363c5f4b992cf55de5e",
-  "tests/test_tgw_draft_dispatch.py": "b16819acad110564d811aa480d641b368f0a803fd3c96e871b202a43c6eada80",
+  "tests/test_tgw_draft_dispatch.py": "de530b9eb2197d3effd2de8860ba0d3d92c95d68395da391d57e4acbd0612a95",
   "tests/test_tgw_durable_claim.py": "18f604d85e6a62d10e6cb9acd5a9190e8679b3d9f4e270c0fe77ee0480f28cb4",
   "tests/test_tgw_manual_run.py": "074395110ef0cda403d2b47e0a7d57d1a47fa0f9bbeae2c507c1bdae54dc3f6d",
   "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f",
   "tests/test_tgw_outbound.py": "165cc6a25830166dc65d86a037f9edcee0f7f9b73ee28ed82d4e41eaa5314d08",
   "tests/test_tgw_result_truth.py": "5016e8538758500fc354fa8fdbe134ed3ee926fbf71ed19e2b284238878e78d1",
-  "tests/test_tgw_scheduler.py": "87639695760799d4842f5da1c1c3147846dc306d323461be6e9b52051579766e"
+  "tests/test_tgw_scheduler.py": "87639695760799d4842f5da1c1c3147846dc306d323461be6e9b52051579766e",
+  "tests/test_tgw_workdir.py": "2ac25ad34845a25158386b2cfdb7b5ac4b54240b7fa475f713786ecd26286035"
  }
 }

@@ -451,7 +451,7 @@ func TestWorkbenchDraftsDispatch(t *testing.T) {
 	ctx := context.Background()
 
 	// 两个工作台项目 + 一个旧项目。
-	p1, _ := createWBProject(t, e, "批次项目一")
+	p1, p1Cwd := createWBProject(t, e, "批次项目一")
 	p2, _ := createWBProject(t, e, "批次项目二")
 	legacy, err := e.st.CreateProject(ctx, store.ProjectInput{Name: "旧项目", Cwd: t.TempDir()})
 	if err != nil {
@@ -630,6 +630,7 @@ func TestWorkbenchDraftsDispatch(t *testing.T) {
 		Confirm   bool    `json:"confirm"`
 		RequestID string  `json:"requestId"`
 		ProjectID int64   `json:"projectId"`
+		Cwd       string  `json:"cwd"`
 		DraftIDs  []int64 `json:"draftIds"`
 		Drafts    []struct {
 			DraftID     string          `json:"draftId"`
@@ -653,6 +654,9 @@ func TestWorkbenchDraftsDispatch(t *testing.T) {
 	}
 	if !sent.Confirm || sent.RequestID != "req-good" || sent.ProjectID != p1 || len(sent.Drafts) != 2 || sent.Drafts[0].ProjectUUID != proj1.UUID || sent.Drafts[1].ProjectUUID == proj2.UUID {
 		t.Fatalf("派发请求外层不对：%+v", sent)
+	}
+	if sent.Cwd != p1Cwd || sent.Cwd == "" {
+		t.Fatalf("派发应把项目目录作为 cwd 交给侧车：got %q want %q", sent.Cwd, p1Cwd)
 	}
 	f0, f1 := sent.Drafts[0], sent.Drafts[1]
 	if f0.DraftID != strconv.FormatInt(d1, 10) || f0.Version != 2 || f0.Title != "任务一" || f0.Prompt != "完成 任务一" ||

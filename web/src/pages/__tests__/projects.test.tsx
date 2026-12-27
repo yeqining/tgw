@@ -11,6 +11,7 @@ import {
   ragDocumentDetail,
   taskAttachment,
   taskDraft,
+  workbenchTask,
 } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import ProjectDetailPage from '../ProjectDetail';
@@ -22,11 +23,22 @@ describe('项目列表页（T220 / T222）', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(api, 'list').mockResolvedValue([agent()]);
+    vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({ tasks: [], nextCursor: null, hasMore: false });
   });
 
   it('展示项目卡片的目录、探测徽标、并发上限与统计信息', async () => {
     vi.spyOn(api, 'listProjects').mockResolvedValue({
       items: [project({ id: 1, name: '订单中心', runningTasks: 1, totalTasks: 5, draftCount: 3, tmpBytes: 2048 })],
+    });
+    vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({
+      tasks: [
+        workbenchTask({ taskId: 'ow-a', projectId: '1', state: 'running' }),
+        workbenchTask({ taskId: 'ow-b', projectId: '1', state: 'waiting_review' }),
+        workbenchTask({ taskId: 'ow-c', projectId: '1', state: 'done' }),
+        workbenchTask({ taskId: 'ow-d', projectId: '2', state: 'running' }),
+      ],
+      nextCursor: null,
+      hasMore: false,
     });
 
     renderWith('/projects', <Projects />);
@@ -37,6 +49,8 @@ describe('项目列表页（T220 / T222）', () => {
     expect(screen.getByText('Spec Kit')).toBeInTheDocument();
     expect(screen.getByText('并发上限 1')).toBeInTheDocument();
     expect(screen.getByText('2.0 KB')).toBeInTheDocument();
+    // 任务统计来自工作台任务：进行中（未到终态）2 条、总数 3 条；别的项目不计入。
+    await waitFor(() => expect(screen.getByText('任务（进行/总）').parentElement).toHaveTextContent('2 / 3'));
   });
 
   it('等待探测时更换目录，旧结果不会覆盖新路径或建议名称', async () => {
@@ -159,6 +173,7 @@ describe('项目详情工作台（T220 / T222）', () => {
     vi.spyOn(api, 'listProjectAttachments').mockResolvedValue({ items: [taskAttachment({ draftId: 101 })] });
     vi.spyOn(api, 'getProjectMemory').mockResolvedValue(projectMemory());
     vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({ items: [ragDocument()] });
+    vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({ tasks: [], nextCursor: null, hasMore: false });
   });
 
   it('Spec Kit 审阅与修订：未确认前禁用生成队列，提交修订意见调用 reviseProjectSpec', async () => {
@@ -286,6 +301,47 @@ describe('项目详情工作台（T220 / T222）', () => {
     expect(links.length).toBeGreaterThan(0);
     for (const link of links) expect(link).toHaveAttribute('href', '/workbench');
     expect(listTasks).not.toHaveBeenCalled();
+  });
+
+  it('任务与验收页签读取工作台任务：进行中/总数与任务列表来自侧车任务，并可打开任务详情', async () => {
+    vi.spyOn(api, 'getProject').mockResolvedValue(projectDetail({ runningTasks: 0, totalTasks: 0 }));
+    const listWb = vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({
+      tasks: [
+        workbenchTask({ taskId: 'ow-run1', title: '推送一次git', state: 'running', queuedAt: 1_760_000_000_000 }),
+        workbenchTask({
+          taskId: 'ow-review1',
+          title: '整理发布说明',
+          state: 'waiting_review',
+          needsAction: true,
+          attempt: 2,
+          result: { status: 'ok', summary: '工作区里没有 git 仓库' },
+        }),
+        workbenchTask({ taskId: 'ow-done1', title: '旧任务', state: 'done' }),
+      ],
+      hasMore: false,
+    });
+    renderWith('/projects/1?tab=tasks', <ProjectDetailPage />, '/projects/:id');
+
+    expect(await screen.findByText('推送一次git')).toBeInTheDocument();
+    expect(listWb).toHaveBeenCalledWith({ projectId: 1, limit: 50 });
+    expect(screen.getByText('任务与验收（3）')).toBeInTheDocument();
+    expect(screen.getByText('进行中 / 总数').parentElement).toHaveTextContent('2 / 3');
+    expect(screen.getByTestId('workbench-task-ow-review1')).toHaveTextContent('待验收');
+    expect(screen.getByTestId('workbench-task-ow-review1')).toHaveTextContent('待处理');
+    expect(screen.getByTestId('workbench-task-ow-review1')).toHaveTextContent('工作区里没有 git 仓库');
+    expect(screen.getByTestId('workbench-task-ow-done1')).toHaveTextContent('已完成');
+    expect(screen.getByRole('link', { name: '推送一次git' })).toHaveAttribute('href', '/workbench/#/task/ow-run1');
+    expect(screen.getAllByRole('link', { name: '在任务工作台打开' })).toHaveLength(3);
+  });
+
+  it('工作台不可用时任务页签给出提示而不是假装没有任务', async () => {
+    vi.spyOn(api, 'getProject').mockResolvedValue(projectDetail({ runningTasks: 0, totalTasks: 0 }));
+    vi.spyOn(api, 'listWorkbenchTasks').mockRejectedValue(new ApiError(503, 'workbench_disabled', '工作台未启用'));
+    renderWith('/projects/1?tab=tasks', <ProjectDetailPage />, '/projects/:id');
+
+    expect(await screen.findByText('暂时无法读取工作台任务')).toBeInTheDocument();
+    expect(screen.getByText(/工作台未启用/)).toBeInTheDocument();
+    expect(screen.getByText('暂无任务可显示')).toBeInTheDocument();
   });
 
   it('记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG', async () => {

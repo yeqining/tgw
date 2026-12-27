@@ -26,7 +26,7 @@ import {
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '../api';
-import type { AgentProfile, MemoryFileInfo, ProjectDetail, TaskPriority } from '../api/types';
+import type { AgentProfile, MemoryFileInfo, ProjectDetail, TaskPriority, WorkbenchTask } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { ProjectSpecTab } from '../components/ProjectSpecTab';
 import { RagManager } from '../components/RagManager';
@@ -35,6 +35,18 @@ import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime } from '../lib/format';
 import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
+import {
+  isWorkbenchTaskActive,
+  workbenchTaskStateColor,
+  workbenchTaskStateLabel,
+  workbenchTaskUrl,
+} from '../lib/workbenchTasks';
+
+/** 项目页任务汇总的刷新间隔：任务由侧车保存，看板没有它的实时推送，定时重读保持准实时。 */
+const WORKBENCH_TASKS_POLL_MS = 5000;
+
+/** 项目页一次读取的工作台任务条数（足够覆盖一个小项目的全部任务；超过时显示「N+」）。 */
+const WORKBENCH_TASKS_LIMIT = 50;
 
 export default function ProjectDetailPage() {
   const { id } = useParams();
@@ -48,6 +60,16 @@ export default function ProjectDetailPage() {
     ['projects.changed', 'tasks.changed', 'system.changed', 'reconnected'],
   );
   const agentsRes = useResource(() => api.list(), [], ['config.changed', 'reconnected']);
+  // 工作台任务（008 T756）：项目页的任务汇总与列表直接读侧车任务，不再依赖已退役的旧任务字段。
+  const wbTasksRes = useResource(
+    () =>
+      validId
+        ? api.listWorkbenchTasks({ projectId, limit: WORKBENCH_TASKS_LIMIT })
+        : Promise.resolve({ tasks: [], hasMore: false }),
+    [projectId, validId],
+    ['projects.changed', 'tasks.changed', 'system.changed', 'reconnected'],
+    WORKBENCH_TASKS_POLL_MS,
+  );
   const [params, setParams] = useSearchParams();
   const requestedTab = params.get('tab') ?? '';
   const activeTab = ['tasks', 'memory', 'rag', 'settings'].includes(requestedTab) ? requestedTab : 'specs';
@@ -85,6 +107,10 @@ export default function ProjectDetailPage() {
 
   const project = projectRes.data!;
   const agents = agentsRes.data ?? [];
+  const wbTasks = wbTasksRes.data?.tasks ?? null;
+  const wbHasMore = wbTasksRes.data?.hasMore === true;
+  // 任务页签上的数量跟汇总卡片一致：工作台任务读到了用它的条数，读不到时沿用项目自带的计数。
+  const taskTabCount = wbTasks ? `${wbTasks.length}${wbHasMore ? '+' : ''}` : String(project.totalTasks);
 
   return (
     <div>
@@ -122,8 +148,17 @@ export default function ProjectDetailPage() {
           },
           {
             key: 'tasks',
-            label: `任务与验收（${project.totalTasks}）`,
-            children: <ProjectAcceptanceSummaryTab project={project} />,
+            label: `任务与验收（${taskTabCount}）`,
+            children: (
+              <ProjectAcceptanceSummaryTab
+                project={project}
+                tasks={wbTasks}
+                hasMore={wbHasMore}
+                loading={wbTasksRes.loading}
+                error={wbTasksRes.error}
+                onRefresh={wbTasksRes.refresh}
+              />
+            ),
           },
           {
             key: 'memory',
@@ -154,58 +189,149 @@ export default function ProjectDetailPage() {
 }
 
 // ---------------------------------------------------------------------------
-// 页签 2：项目任务与验收汇总（008 T738）
+// 页签 2：项目任务与验收汇总（008 T738、T756）
 // ---------------------------------------------------------------------------
 // 旧任务看板已退役：这里不读取旧任务列表、不再提交旧任务；任务与验收动作在 OpenWorker 任务工作台。
-// 项目页只保留项目维度的汇总数字与入口。
+// 任务汇总与列表直接读工作台任务（GET /api/workbench/tasks?projectId=…），不再依赖旧任务计数字段。
 
-function ProjectAcceptanceSummaryTab({ project }: { project: ProjectDetail }) {
+function ProjectAcceptanceSummaryTab({
+  project,
+  tasks,
+  hasMore,
+  loading,
+  error,
+  onRefresh,
+}: {
+  project: ProjectDetail;
+  tasks: WorkbenchTask[] | null;
+  hasMore: boolean;
+  loading: boolean;
+  error: string | null;
+  onRefresh: () => void;
+}) {
+  const list = tasks ?? [];
+  const activeCount = list.filter((t) => isWorkbenchTaskActive(t.state)).length;
+  const totalText = tasks ? `${list.length}${hasMore ? '+' : ''}` : String(project.totalTasks);
   return (
-    <Card size="small" title="项目任务与验收汇总">
-      <Space direction="vertical" size={12} style={{ width: '100%' }}>
-        <Alert
-          type="info"
-          showIcon
-          message="任务由 OpenWorker 任务工作台受理"
-          description="旧看板任务列表、提交表单、暂停/重试与验收决定已随旧调度器退役删除。新任务、对话、审批与验收请前往任务工作台；项目资料、规范与记忆仍在本页维护。"
+    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+      <Card size="small" title="项目任务与验收汇总">
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message="任务由 OpenWorker 任务工作台受理"
+            description="旧看板任务列表、提交表单、暂停/重试与验收决定已随旧调度器退役删除。新任务、对话、审批与验收请前往任务工作台；项目资料、规范与记忆仍在本页维护。"
+          />
+          <Row gutter={[16, 16]}>
+            <Col xs={12} md={6}>
+              <Card size="small">
+                <Typography.Text type="secondary">进行中 / 总数</Typography.Text>
+                <div>
+                  <Typography.Text strong={activeCount > 0} style={{ color: activeCount > 0 ? '#1677ff' : undefined }}>
+                    {activeCount}
+                  </Typography.Text>{' '}
+                  / {totalText}
+                </div>
+              </Card>
+            </Col>
+            <Col xs={12} md={6}>
+              <Card size="small">
+                <Typography.Text type="secondary">待调度草稿</Typography.Text>
+                <div>
+                  <Typography.Text strong={project.draftCount > 0}>{project.draftCount}</Typography.Text> 条
+                </div>
+              </Card>
+            </Col>
+            <Col xs={12} md={6}>
+              <Card size="small">
+                <Typography.Text type="secondary">记忆 / 知识库</Typography.Text>
+                <div>
+                  {project.memoryCount} / {project.ragCount}
+                </div>
+              </Card>
+            </Col>
+            <Col xs={12} md={6}>
+              <Card size="small">
+                <Typography.Text type="secondary">.tmp 缓存</Typography.Text>
+                <div>{fmtBytes(project.tmpBytes)}</div>
+              </Card>
+            </Col>
+          </Row>
+          <Link to="/workbench">
+            <Button type="primary">前往任务工作台</Button>
+          </Link>
+        </Space>
+      </Card>
+      <Card
+        size="small"
+        title={`工作台任务${tasks ? `（${list.length}${hasMore ? '+' : ''}）` : ''}`}
+        extra={
+          <Button size="small" onClick={onRefresh} loading={loading && !tasks}>
+            刷新
+          </Button>
+        }
+      >
+        {error && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="暂时无法读取工作台任务"
+            description={`${error}（工作台未启用或正在启动时看不到任务；可到任务工作台重试或稍后再刷新。）`}
+          />
+        )}
+        <List
+          size="small"
+          loading={loading}
+          dataSource={list}
+          locale={{ emptyText: error ? '暂无任务可显示' : '这个项目还没有任务' }}
+          renderItem={(task) => {
+            const title = task.title || task.instruction || task.taskId;
+            const meta: string[] = [task.taskId];
+            if (typeof task.round === 'number' && task.round > 1) meta.push(`第 ${task.round} 轮`);
+            if (typeof task.attempt === 'number' && task.attempt > 1) meta.push(`第 ${task.attempt} 次尝试`);
+            const at = task.startedAt ?? task.queuedAt;
+            if (at) meta.push(fmtTime(at));
+            const summary = task.result?.summary?.trim();
+            return (
+              <List.Item
+                key={task.taskId}
+                data-testid={`workbench-task-${task.taskId}`}
+                actions={[
+                  <a key="open" href={workbenchTaskUrl(task.taskId)}>
+                    在任务工作台打开
+                  </a>,
+                ]}
+              >
+                <List.Item.Meta
+                  title={
+                    <Space size={8} wrap>
+                      <a href={workbenchTaskUrl(task.taskId)}>{title}</a>
+                      <Tag color={workbenchTaskStateColor(task.state)}>{workbenchTaskStateLabel(task.state)}</Tag>
+                      {task.needsAction && <Tag color="orange">待处理</Tag>}
+                    </Space>
+                  }
+                  description={
+                    <div>
+                      <div className="mono">{meta.join(' · ')}</div>
+                      {summary && (
+                        <Typography.Paragraph
+                          type="secondary"
+                          ellipsis={{ rows: 2 }}
+                          style={{ marginBottom: 0, marginTop: 2 }}
+                        >
+                          {summary}
+                        </Typography.Paragraph>
+                      )}
+                    </div>
+                  }
+                />
+              </List.Item>
+            );
+          }}
         />
-        <Row gutter={[16, 16]}>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Typography.Text type="secondary">运行中 / 总数</Typography.Text>
-              <div>
-                <Typography.Text strong>{project.runningTasks}</Typography.Text> / {project.totalTasks}
-              </div>
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Typography.Text type="secondary">待调度草稿</Typography.Text>
-              <div>
-                <Typography.Text strong={project.draftCount > 0}>{project.draftCount}</Typography.Text> 条
-              </div>
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Typography.Text type="secondary">记忆 / 知识库</Typography.Text>
-              <div>
-                {project.memoryCount} / {project.ragCount}
-              </div>
-            </Card>
-          </Col>
-          <Col xs={12} md={6}>
-            <Card size="small">
-              <Typography.Text type="secondary">.tmp 缓存</Typography.Text>
-              <div>{fmtBytes(project.tmpBytes)}</div>
-            </Card>
-          </Col>
-        </Row>
-        <Link to="/workbench">
-          <Button type="primary">前往任务工作台</Button>
-        </Link>
-      </Space>
-    </Card>
+      </Card>
+    </Space>
   );
 }
 

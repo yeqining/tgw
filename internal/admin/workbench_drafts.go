@@ -333,6 +333,12 @@ func (a *API) dispatchDraftsCore(w http.ResponseWriter, r *http.Request, req *wb
 		"projectId": batchProjectID,
 		"drafts":    frozen,
 	}
+	// 项目目录绑定（008 T755）：派发出的任务以所属项目的工作目录执行，不再落到空的临时任务目录。
+	if proj := projectIDs[batchProjectID]; proj != nil {
+		if cwd := strings.TrimSpace(proj.Cwd); cwd != "" {
+			payload["cwd"] = cwd
+		}
+	}
 	payloadRaw, err := json.Marshal(payload)
 	if err != nil {
 		fail(w, err)

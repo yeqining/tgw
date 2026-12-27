@@ -1,0 +1,332 @@
+diff --git a/surfaces/gui/e2e/tgw-shell.spec.ts b/surfaces/gui/e2e/tgw-shell.spec.ts
+index 4648199d6733d684628366608c55c429ec0a9254..8a895181fc7203f78592ecbd5027c70a4963b619 100644
+--- a/surfaces/gui/e2e/tgw-shell.spec.ts
++++ b/surfaces/gui/e2e/tgw-shell.spec.ts
+@@ -20,6 +20,19 @@ const GROUPS = [
+   { id: 1, name: "主组", models: ["gw-a", "gw-b"] },
+   { id: 2, name: "备用组", models: ["gw-b", "gw-c"] },
+ ];
++const TASKS = [
++  { taskId: "ow-run1", title: "推送一次git", state: "running", needsAction: false, instruction: "推送一次git" },
++  {
++    taskId: "ow-rev1",
++    title: "整理发布说明",
++    state: "waiting_review",
++    needsAction: true,
++    instruction: "整理发布说明",
++    round: 1,
++    attempt: 1,
++    priority: "medium",
++  },
++];
+ 
+ const TYPES: Record<string, string> = {
+   ".html": "text/html; charset=utf-8",
+@@ -90,6 +103,15 @@ async function mockTgw(page: Page, seen: Seen[]) {
+   await page.route("**/api/workbench/ws-ticket", (route) =>
+     route.fulfill({ status: 201, json: { ticket: "t-1", expiresInSeconds: 30 } }),
+   );
++  // Sidebar TGW task band (patch 0020): list and single-task routes.
++  await page.route(/\/api\/workbench\/tasks(\?|$)/, (route) =>
++    route.fulfill({ json: { tasks: TASKS, nextCursor: null, hasMore: false } }),
++  );
++  await page.route(/\/api\/workbench\/tasks\/[^/?]+$/, (route) => {
++    const id = route.request().url().split("/").pop() || "";
++    const task = TASKS.find((t) => t.taskId === id) ?? TASKS[0];
++    return route.fulfill({ json: task });
++  });
+   await page.route("**/workbench/api/**", (route) => {
+     const u = route.request().url();
+     if (u.includes("/v1/health")) return route.fulfill({ json: { status: "ok", default_workspace: null, model: "gw-a" } });
+@@ -172,6 +194,28 @@ test("the top bar's gateway entry returns to the dashboard page we came from", a
+   await expect(page.getByTestId("tgw-brand")).toHaveAttribute("href", "/calls?range=7d");
+ });
+ 
++test("the sidebar lists the latest TGW tasks and opens a task panel from one", async ({ page }) => {
++  const seen: Seen[] = [];
++  await mockTgw(page, seen);
++  await openShell(page);
++
++  const band = page.getByTestId("tgw-tasks-band");
++  await expect(band).toBeVisible();
++  await expect(band).toContainText("TGW 任务");
++  const running = band.getByTestId("tgw-task-ow-run1");
++  await expect(running).toContainText("推送一次git");
++  await expect(running).toContainText("执行中");
++  const review = band.getByTestId("tgw-task-ow-rev1");
++  await expect(review).toContainText("整理发布说明");
++  await expect(review).toContainText("待验收");
++  await expect(review).toContainText("待处理");
++  expect(seen.some((r) => r.url.includes("/api/workbench/tasks?limit=12"))).toBe(true);
++
++  await running.click();
++  await expect(page).toHaveURL(/#\/task\/ow-run1$/);
++  await expect(page.getByTestId("tgw-task-panel")).toBeVisible();
++});
++
+ test("every call stays same-origin on TGW's proxy, carries the dashboard session and a bound ticket", async ({ page }) => {
+   const seen: Seen[] = [];
+   await mockTgw(page, seen);
+diff --git a/surfaces/gui/src/components/Sidebar.tsx b/surfaces/gui/src/components/Sidebar.tsx
+index edd28325d7c7de0fca0df5cdaf0a510744e3c500..176ba51c25fa6b92d278b366fdea1704b5d48ba2 100644
+--- a/surfaces/gui/src/components/Sidebar.tsx
++++ b/surfaces/gui/src/components/Sidebar.tsx
+@@ -30,6 +30,7 @@ import { SearchModal } from "./SearchModal";
+ import { baseName } from "../paths";
+ import { PROJECTS_URL, isWorkbench } from "../tgw";
+ import { TgwAbout } from "./TgwAbout";
++import { TgwSidebarTasks } from "./TgwSidebarTasks";
+ 
+ // Session surfaces shown as accordions, in display order. The surfaced personas drive this list
+ // (so third-party / Ops personas appear); the hardcoded set is the fallback before personas load.
+@@ -1160,6 +1161,7 @@ export function Sidebar(props: Props) {
+         <div className="space-y-5">
+           {pinnedBand()}
+           {scheduledBand()}
++          {wb && <TgwSidebarTasks />}
+           <div>
+             {recentHeader()}
+             {layout === "grouped" ? (
+diff --git a/surfaces/gui/src/components/TgwSidebarTasks.tsx b/surfaces/gui/src/components/TgwSidebarTasks.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7a1e7e9327ebf18dd0f74b5e21897a72a3b08e7
+--- /dev/null
++++ b/surfaces/gui/src/components/TgwSidebarTasks.tsx
+@@ -0,0 +1,108 @@
++// 侧栏的 TGW 任务分区（补丁 0020-gui-sidebar-tasks，FR-701、FR-715）。
++//
++// 任务运行产生的会话（__run__ 开头）不进「最近」对话列表，任务本身只在计划、收件箱或深链里出现；
++// 这里直接读同源 TGW 接口 GET /api/workbench/tasks?limit=12，把最近的工作台任务（含执行中、
++// 等待与待处理）列在侧栏，点击打开 #/task/<taskId> 任务面板。每 5 秒重读一次。
++import { useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { tgwJson } from "../tgwExt";
++
++type TaskRow = { taskId: string; title: string; state: string; needsAction: boolean };
++
++const LIMIT = 12;
++const POLL_MS = 5000;
++
++function toRows(body: unknown): TaskRow[] {
++  const raw = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
++  const list = Array.isArray(raw.tasks) ? raw.tasks : Array.isArray(raw.items) ? raw.items : [];
++  const out: TaskRow[] = [];
++  for (const item of list) {
++    if (!item || typeof item !== "object") continue;
++    const t = item as Record<string, unknown>;
++    const taskId = typeof t.taskId === "string" ? t.taskId : typeof t.id === "string" ? t.id : "";
++    if (!taskId) continue;
++    const title =
++      (typeof t.title === "string" && t.title.trim()) ||
++      (typeof t.instruction === "string" && t.instruction.trim()) ||
++      taskId;
++    out.push({
++      taskId,
++      title,
++      state: typeof t.state === "string" ? t.state : "",
++      needsAction: t.needsAction === true,
++    });
++  }
++  return out;
++}
++
++export function TgwSidebarTasks() {
++  const { t } = useTranslation();
++  const [rows, setRows] = useState<TaskRow[] | null>(null);
++  const [failed, setFailed] = useState(false);
++
++  useEffect(() => {
++    let live = true;
++    const load = async () => {
++      try {
++        const body = await tgwJson<unknown>(`/workbench/tasks?limit=${LIMIT}`);
++        if (!live) return;
++        setRows(toRows(body));
++        setFailed(false);
++      } catch {
++        if (!live) return;
++        // 读不到时保留上一次列表（若有），只标出失败；轮询继续，恢复后自动清掉提示。
++        setFailed(true);
++      }
++    };
++    void load();
++    const timer = setInterval(load, POLL_MS);
++    return () => {
++      live = false;
++      clearInterval(timer);
++    };
++  }, []);
++
++  const stateLabel = (state: string) => {
++    if (!state) return "—";
++    const key = `tgw_ext.task_state_${state}`;
++    const text = t(key);
++    return text === key ? state : text;
++  };
++
++  return (
++    <div data-testid="tgw-tasks-band">
++      <div className="px-1.5 text-label text-faint font-medium mb-1">{t("tgw_ext.tasks_title")}</div>
++      {failed && (
++        <div className="px-2 py-1.5 text-meta text-faint leading-snug" data-testid="tgw-tasks-error">
++          {t("tgw_ext.tasks_error")}
++        </div>
++      )}
++      {rows !== null && rows.length === 0 && !failed && (
++        <div className="px-2 py-1.5 text-meta text-faint leading-snug" data-testid="tgw-tasks-empty">
++          {t("tgw_ext.tasks_empty")}
++        </div>
++      )}
++      {rows !== null && (
++        <div className="space-y-0.5">
++          {rows.map((row) => (
++            <a
++              key={row.taskId}
++              href={`#/task/${encodeURIComponent(row.taskId)}`}
++              className="w-full flex items-start gap-2 px-1.5 py-1 rounded-lg text-left hover:bg-chromeHover"
++              data-testid={`tgw-task-${row.taskId}`}
++              title={row.title}
++            >
++              <div className="flex-1 min-w-0">
++                <div className="text-ui text-ink truncate">{row.title}</div>
++                <div className="text-label text-faint truncate">
++                  {stateLabel(row.state)}
++                  {row.needsAction ? ` · ${t("tgw_ext.task_needs_action")}` : ""}
++                </div>
++              </div>
++            </a>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/surfaces/gui/src/locales/en.json b/surfaces/gui/src/locales/en.json
+index 855762a86804f7ba52eb489beeb2cccd72ebbf11..c5d46e4ab4ff357802641d3f728aa9e9f2d1f2af 100644
+--- a/surfaces/gui/src/locales/en.json
++++ b/surfaces/gui/src/locales/en.json
+@@ -4453,6 +4453,21 @@
+     "start_sub": "Ordinary chat has no access to project folders and runs in a temporary space. To read or write a project folder, dispatch tasks from a TGW project or create a plan bound to it.",
+     "start_task": "Dispatch tasks",
+     "start_title": "Start from a TGW project",
++    "task_needs_action": "Needs you",
++    "task_state_cancelled": "Cancelled",
++    "task_state_done": "Done",
++    "task_state_failed": "Failed",
++    "task_state_paused": "Paused",
++    "task_state_queued": "Queued",
++    "task_state_running": "Running",
++    "task_state_waiting_dep": "Waiting for prerequisites",
++    "task_state_waiting_pending": "Needs review",
++    "task_state_waiting_quota": "Waiting for quota",
++    "task_state_waiting_review": "Awaiting acceptance",
++    "task_state_yielded": "Yielded",
++    "tasks_empty": "No tasks yet",
++    "tasks_error": "Could not load tasks",
++    "tasks_title": "TGW tasks",
+     "todo_answer_placeholder": "Write an answer",
+     "todo_answer_submit": "Submit answer",
+     "todo_approve": "Approve",
+diff --git a/surfaces/gui/src/locales/zh.json b/surfaces/gui/src/locales/zh.json
+index 405ef7d49e9a15cb5011bff7a56743f1853f13a9..f18bd78366e19784f47301eedd45ec4fc2a7811e 100644
+--- a/surfaces/gui/src/locales/zh.json
++++ b/surfaces/gui/src/locales/zh.json
+@@ -4373,6 +4373,21 @@
+     "start_sub": "普通对话没有项目访问权，只在临时空间里进行。要读写项目目录，请在 TGW 项目里派发任务，或新建绑定该项目的计划。",
+     "start_task": "派发任务",
+     "start_title": "从 TGW 项目开始",
++    "task_needs_action": "待处理",
++    "task_state_cancelled": "已取消",
++    "task_state_done": "已完成",
++    "task_state_failed": "失败",
++    "task_state_paused": "已暂停",
++    "task_state_queued": "排队中",
++    "task_state_running": "执行中",
++    "task_state_waiting_dep": "等待前置",
++    "task_state_waiting_pending": "待核对",
++    "task_state_waiting_quota": "额度等待",
++    "task_state_waiting_review": "待验收",
++    "task_state_yielded": "已让路",
++    "tasks_empty": "还没有任务",
++    "tasks_error": "任务读取失败",
++    "tasks_title": "TGW 任务",
+     "todo_answer_placeholder": "填写回答",
+     "todo_answer_submit": "提交回答",
+     "todo_approve": "批准",
+diff --git a/surfaces/gui/src/tgwShell.test.tsx b/surfaces/gui/src/tgwShell.test.tsx
+index 4633fd926df12c2f899920c81b43213934b587a0..2dd55bdefc6d96a3731cec3bde6b2f3f72d1a583 100644
+--- a/surfaces/gui/src/tgwShell.test.tsx
++++ b/surfaces/gui/src/tgwShell.test.tsx
+@@ -296,6 +296,72 @@ describe("workbench shell chrome", () => {
+     await waitFor(() => expect(screen.getByTestId("nav-automations")).toBeTruthy());
+   });
+ 
++  it("lists the latest TGW tasks in the sidebar and links each one to its task panel", async () => {
++    toWorkbench();
++    const taskCalls: string[] = [];
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL, init: RequestInit = {}) => {
++        const url = String(input);
++        if (url.endsWith("/api/session")) return Promise.resolve(json({ token: "tok", version: "0.5.0" }));
++        if (url.endsWith("/v1/personas") || url.endsWith("/v1/automations")) return Promise.resolve(json([]));
++        if (url.includes("/api/workbench/tasks?limit=12")) {
++          taskCalls.push(new Headers(init.headers).get("X-TGW-Session") || "");
++          return Promise.resolve(
++            json({
++              tasks: [
++                { taskId: "ow-run1", title: "推送一次git", state: "running", needsAction: false },
++                { taskId: "ow-rev1", title: "整理发布说明", state: "waiting_review", needsAction: true },
++                { taskId: "ow-done1", state: "done", instruction: "只有指令时用指令作标题" },
++              ],
++              hasMore: false,
++            }),
++          );
++        }
++        return Promise.resolve(json({}));
++      }),
++    );
++    render(<Sidebar {...sidebarProps()} />);
++
++    expect(await screen.findByTestId("tgw-tasks-band")).toBeTruthy();
++    await waitFor(() => expect(screen.getByTestId("tgw-task-ow-run1").textContent).toContain("Running"));
++    expect(screen.getByTestId("tgw-tasks-band").textContent).toContain("TGW tasks");
++    const running = screen.getByTestId("tgw-task-ow-run1");
++    expect(running.getAttribute("href")).toBe("#/task/ow-run1");
++    expect(running.textContent).toContain("推送一次git");
++    const review = screen.getByTestId("tgw-task-ow-rev1");
++    expect(review.textContent).toContain("Awaiting acceptance");
++    expect(review.textContent).toContain("Needs you");
++    expect(screen.getByTestId("tgw-task-ow-done1").textContent).toContain("只有指令时用指令作标题");
++    expect(screen.getByTestId("tgw-task-ow-done1").textContent).toContain("Done");
++    expect(taskCalls).toEqual(["tok"]);
++  });
++
++  it("shows the empty and failed hints in the sidebar task band without hiding the rest of the sidebar", async () => {
++    toWorkbench();
++    let fail = true;
++    vi.stubGlobal(
++      "fetch",
++      vi.fn((input: RequestInfo | URL) => {
++        const url = String(input);
++        if (url.endsWith("/api/session")) return Promise.resolve(json({ token: "tok", version: "0.5.0" }));
++        if (url.endsWith("/v1/personas") || url.endsWith("/v1/automations")) return Promise.resolve(json([]));
++        if (url.includes("/api/workbench/tasks?limit=12")) {
++          if (fail) return Promise.resolve(json({ error: { code: "not_ready", message: "starting" } }, 503));
++          return Promise.resolve(json({ tasks: [], hasMore: false }));
++        }
++        return Promise.resolve(json({}));
++      }),
++    );
++    const { unmount } = render(<Sidebar {...sidebarProps()} />);
++    expect((await screen.findByTestId("tgw-tasks-error")).textContent).toContain("Could not load tasks");
++    unmount();
++
++    fail = false;
++    render(<Sidebar {...sidebarProps()} />);
++    expect((await screen.findByTestId("tgw-tasks-empty")).textContent).toContain("No tasks yet");
++  });
++
+   it("offers only the settings pages TGW forwards, and keeps them all upstream", () => {
+     const keys = (groups: ReturnType<typeof visibleSettingsGroups>) =>
+       groups.flatMap((g) => g.tabs.map((tb) => tb.key));

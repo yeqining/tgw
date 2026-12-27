@@ -1687,3 +1687,49 @@ export interface WorkbenchModels {
 export interface WorkbenchToggleResult {
   enabled: boolean;
 }
+
+/** 工作台任务的交付结果（GET /api/workbench/tasks 的 result 字段，008 T756）。 */
+export interface WorkbenchTaskResult {
+  status?: string;
+  summary?: string;
+  error?: string;
+  confirmed?: boolean;
+}
+
+/**
+ * 工作台任务视图（GET /api/workbench/tasks 的单项；008 contracts/workbench-api.md 第 2 节）。
+ * 任务由侧车保存，看板只读取用于项目页汇总与列表。
+ */
+export interface WorkbenchTask {
+  taskId: string;
+  planId?: string | null;
+  kind?: string;
+  trigger?: string;
+  state: string;
+  blockedReason?: string | null;
+  priority?: string;
+  projectId?: string | null;
+  workdir?: string;
+  instruction?: string;
+  title?: string;
+  queuedAt?: number;
+  since?: number;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  round?: number;
+  attempt?: number;
+  sessionId?: string;
+  needsAction?: boolean;
+  result?: WorkbenchTaskResult | null;
+  error?: string | null;
+  version?: number;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** GET /api/workbench/tasks 的响应（按项目/状态/待办筛选后的分页列表）。 */
+export interface WorkbenchTaskList {
+  tasks: WorkbenchTask[];
+  nextCursor?: string | null;
+  hasMore?: boolean;
+}

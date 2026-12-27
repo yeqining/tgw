@@ -132,8 +132,12 @@ export type {
   WorkbenchModels,
   WorkbenchState,
   WorkbenchStatus,
+  WorkbenchTask,
+  WorkbenchTaskList,
+  WorkbenchTaskResult,
   WorkbenchToggleResult,
 } from './types';
+export type { WorkbenchTaskListQuery } from './workbench';
 
 /** 时间常量（毫秒）。 */
 export const HOUR_MS = 3_600_000;

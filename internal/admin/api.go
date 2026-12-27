@@ -119,10 +119,10 @@ func (a *API) Handler() http.Handler {
 		a.workbenchForward(w, r, sub)
 	})
 	mux.HandleFunc("POST /api/workbench/plans", func(w http.ResponseWriter, r *http.Request) {
-		a.workbenchForward(w, r, "plans")
+		a.workbenchPlanWrite(w, r, "plans")
 	})
 	mux.HandleFunc("PATCH /api/workbench/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
-		a.workbenchForward(w, r, "plans/"+r.PathValue("id"))
+		a.workbenchPlanWrite(w, r, "plans/"+r.PathValue("id"))
 	})
 	mux.HandleFunc("DELETE /api/workbench/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
 		a.workbenchForward(w, r, "plans/"+r.PathValue("id"))
