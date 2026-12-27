@@ -86,6 +86,11 @@
    "file": "patches/0014-project-acceptance.patch",
    "sha256": "8e3ffa93f2947c6793d0d1d3b252911c1b3b443ac1e7ba8776f97dfabed17bf9",
    "purpose": "按项目与任务核对预设证据并自动执行自动和双重验收"
+  },
+  {
+   "file": "patches/0015-workbench-no-shell.patch",
+   "sha256": "f31235255ea49dc6cf41b4f8b81fa31e4be054c092e1f3d5815fcacb439bdf20",
+   "purpose": "工作台不启动通用命令执行器，空白系统 PATH 也能运行文本任务"
   }
  ],
  "files": {
@@ -1439,7 +1444,7 @@
   "tests/test_ws_guard.py": "0e93409bcbe3ac4320eea92377af95003c167ad2e60275c19c340d038c0d0c0c"
  },
  "afterPatch": {
-  "coworker/agent.py": "a6ab4d6a9ad0bce20b7c37d763010fe859e8fd078f284e97b5f2e0ea02dd8cce",
+  "coworker/agent.py": "6568f6d4b555ec040a6a4486c9ca73386b092b4369a3f7da4c9b223bd9002cb6",
   "coworker/automation/scheduler.py": "5ff42c822785a9f065b6e4d7bf7ee9c51c7c614a2d2b2a06565539e79a307c77",
   "coworker/catalog.py": "c06b08b1e350ea7fb68424adab6b3aa2d6553d915da8ca1c4bf669e9aae0ec4d",
   "coworker/cloud.py": "9b747d8cbb07c67ce448de6ee4c85fe77064c238b84ef37c109d7b5f0a7e3ee1",
@@ -1509,7 +1514,7 @@
   "tests/test_standing_approvals.py": "50df32386d6f127c9e84ba42aa9d1d6df8db998144453fb5a2efff8a5b6145ab",
   "tests/test_tgw_approval.py": "7d0bcb9062cc54f3a37cf5c547a6f42b33cddb22de17767ecec501b3b1c561db",
   "tests/test_tgw_budget.py": "6252a557fa2fcf727b3a63bf1423913e1b2814754c7be568ce54f0cd602540fc",
-  "tests/test_tgw_closeout.py": "848b2f86923ffd0887223f1fdf696275eda3b0ac1f0c2cc5299c6bb52653f043",
+  "tests/test_tgw_closeout.py": "0a0baafea1b4d85620f629a6e1a035be6a27d639302a2363c5f4b992cf55de5e",
   "tests/test_tgw_draft_dispatch.py": "b16819acad110564d811aa480d641b368f0a803fd3c96e871b202a43c6eada80",
   "tests/test_tgw_durable_claim.py": "18f604d85e6a62d10e6cb9acd5a9190e8679b3d9f4e270c0fe77ee0480f28cb4",
   "tests/test_tgw_manual_run.py": "074395110ef0cda403d2b47e0a7d57d1a47fa0f9bbeae2c507c1bdae54dc3f6d",

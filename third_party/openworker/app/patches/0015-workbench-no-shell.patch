@@ -1,0 +1,51 @@
+diff --git a/coworker/agent.py b/coworker/agent.py
+index 663665bee6900542c66cdd264a64cad7c530ca68..19a12126b36c3558b59a4c5e83ff07ec30bf3904 100644
+--- a/coworker/agent.py
++++ b/coworker/agent.py
+@@ -365,6 +365,9 @@ def build_engine(
+         model_settings = {**(model_settings or {}), "reasoning_effort": config.reasoning_effort}
+     # The session's workspace decides where commands run: in this process (`direct`, the
+     # default, today's behaviour) or in a tool runner behind a sandbox provider.
++    # TGW 不提供通用 shell。沿用上游无执行器的工具筛选，不为文本任务启动命令解释器。
++    from . import tgw
++
+     sandbox_workspace = (
+         open_workspace(
+             cwd=ws,
+@@ -378,7 +381,7 @@ def build_engine(
+             start=False,  # made when the first turn needs it, not when the session opens
+             toolchains=config.sandbox_toolchains,
+         )
+-        if ws is not None
++        if ws is not None and not tgw.enabled()
+         else None
+     )
+     executor = sandbox_workspace.executor if sandbox_workspace is not None else None
+diff --git a/tests/test_tgw_closeout.py b/tests/test_tgw_closeout.py
+index 4f66e26ee79bca7fadc0662ed94c864a86c641b6..533d21f700136b370231cb7d6fd3dcd959693ece 100644
+--- a/tests/test_tgw_closeout.py
++++ b/tests/test_tgw_closeout.py
+@@ -172,3 +172,23 @@ def test_project_check_list_must_be_unambiguous():
+         with pytest.raises(InvalidRequest):
+             normalize_acceptance({"checkIds": bad})
+     assert normalize_acceptance({"checks": ["test"]})["checkIds"] == ["test"]
++
++
++def test_workbench_without_external_shell(tmp_path, monkeypatch):
++    from uuid import uuid4
++    from coworker import agent
++    from coworker.agents import get_agent
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", "http://127.0.0.1:1/v1")
++    monkeypatch.setenv("TGW_WORKBENCH_KEY", uuid4().hex)
++    monkeypatch.setenv("PATH", str(tmp_path))
++
++    def forbidden(**kwargs):
++        pytest.fail("不应初始化通用命令执行器")
++
++    monkeypatch.setattr(agent, "open_workspace", forbidden)
++    engine = agent.build_engine(agent=get_agent("code"), workspace=tmp_path, model="m")
++    assert engine.executor is None
++    assert engine.registry.get("run_shell") is None
++    assert engine.registry.get("read_file") is not None

@@ -48,3 +48,7 @@
 ### 0014 项目预设与自动验收
 
 沿用 004 的验收执行器、T735 的 check 证据及侧车 InternalClient。0013 可重现传入 checkIds 后仍只核对文件和推理。补丁保留预设编号、检查回执与摘要，主动发起自动和双重检查。使用已有 TaskStore 锁和线程池等待，避免阻塞事件循环中反向查询任务归属的请求。无需新增执行器或依赖。
+
+### 0015 工作台不启动通用命令解释器
+
+单文件便携版在只保留 Windows 系统目录的 PATH 下可启动，首个文本任务在模型请求前报 WinError 2。源码复现定位到 build_engine 经 DirectWorkspace 创建 LocalExecutor 时直接启动 powershell.exe。复用上游的可选执行器和 catalog 中 executor 前置条件，在 TGW 模式跳过命令运行器，保留工作目录和只读工具。项目可信检查继续由 TGW 的冻结副本执行。非 TGW 模式保留原配置。
