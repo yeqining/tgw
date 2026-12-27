@@ -1,7 +1,7 @@
 {
   "name": "tgw-desktop",
   "productName": "TGW Desktop",
-  "version": "0.4.0-dev.1",
+  "version": "0.5.0",
   "description": "TGW 本机网关与任务看板",
   "author": "TGW contributors",
   "private": true,

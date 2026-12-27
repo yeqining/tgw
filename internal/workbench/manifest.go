@@ -55,6 +55,10 @@ type Components struct {
 // 侧车启动前（VerifyPackage）与状态接口（Inspect）用的是同一套判断。
 func checkPackage(dir, version string) (Components, *PackageManifest) {
 	c := Components{Missing: []string{}}
+	if dir == "" {
+		c.Code, c.Message = CodeComponentMissing, "无法定位网关程序旁的工作台组件"
+		return c, nil
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, ManifestFile))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {

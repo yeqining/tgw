@@ -802,10 +802,12 @@ func v5WaitWorkbenchReady(t *testing.T, g *gateway, timeout time.Duration) {
 // 「启用后新任务才出现；停用再启用与重启后仍保留；旧数字编号不会命中新任务」（T741、T743、SC-712）。
 // 假侧车不是真实 OpenWorker，只模拟工作台的任务读写与持久化；真实侧车的任务执行见阶段二、三演练。
 func TestV5DrillWorkbenchEnabledWithFakeSidecarKeepsNewTasks(t *testing.T) {
-	// --data-dir 兼容布局下，侧车包目录取数据目录的同级 workbench/（legacy resolveCompat）。
+	// 模拟便携版解包，程序旁有组件，数据目录旁没有组件。
 	root := t.TempDir()
 	pkgDir := filepath.Join(root, "workbench")
-	stateData := filepath.Join(root, "data")
+	exe := filepath.Join(root, filepath.Base(tgwBin))
+	copyExecutable(t, tgwBin, exe)
+	stateData := filepath.Join(root, "user", "data")
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -831,7 +833,7 @@ func TestV5DrillWorkbenchEnabledWithFakeSidecarKeepsNewTasks(t *testing.T) {
 		}
 	})
 
-	g, err := startGatewayExe("", stateData, "127.0.0.1", freePort())
+	g, err := startGatewayExe(exe, stateData, "127.0.0.1", freePort())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1001,7 +1003,7 @@ func TestV5DrillWorkbenchEnabledWithFakeSidecarKeepsNewTasks(t *testing.T) {
 			c.Close()
 		}
 	}
-	g2, err := startGatewayExe("", stateData, "127.0.0.1", port)
+	g2, err := startGatewayExe(exe, stateData, "127.0.0.1", port)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -182,9 +182,14 @@ func run() int {
 	}
 	wbEnabled := wbStateErr == nil && wbState != nil && wbState.Enabled
 	var listen model.ListenSettings
+	// 桌面工作区、兼容数据目录及便携版解包目录可能各不相同，不能从工作区加载程序。
+	packageDir := ""
+	if executable, err := os.Executable(); err == nil {
+		packageDir = filepath.Join(filepath.Dir(executable), "workbench")
+	}
 	wb := workbench.New(workbench.Options{
 		Version:    Version,
-		PackageDir: filepath.Join(layout.ExeDir, "workbench"),
+		PackageDir: packageDir,
 		StateDir:   filepath.Join(layout.TgwDir, workbench.StateDirName),
 		BaseURL:    func() string { return dashboardURL(listen.Address, listen.Port) },
 		Key: func() (string, error) {

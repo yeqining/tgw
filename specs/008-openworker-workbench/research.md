@@ -8,6 +8,10 @@
 
 以下行号均以新基线快照为准（`D:\tmp\gw-go-temp\ow-v05\src-main\`，临时目录，不入库）。
 
+### 2026-12-27 收尾复核
+
+继续使用已核对的 [OpenWorker 固定快照](https://github.com/andrewyng/openworker/tree/388767af406ce95e714aff6b99e2c2ff0a481066)，本轮不切换基线。上游调度与任务运行的差异见第 4 节。已锁定的 [python-dateutil](https://github.com/dateutil/dateutil/blob/master/src/dateutil/tz/tz.py) 4.0.0 提供 datetime_exists、datetime_ambiguous，结合 [Python 3.12 zoneinfo](https://github.com/python/cpython/blob/3.12/Lib/zoneinfo/_zoneinfo.py) 和包内 tzdata 2026.6 校验跳时与重时。复现为纽约春季 02:30 与秋季 01:30，无偏移时直接附加时区会静默选定一个时间。[Electron webRequest](https://github.com/electron/electron/blob/main/docs/api/web-request.md) 能区分 webSocket 资源，沿用已锁定 Electron 45.8.2 的请求钩子及 Node URL，以独立测试验证端口和路径。以上均在本机运行，沿用已有依赖、许可与离线分发方式。
+
 ## 1. 基线与版本
 
 - **新基线** `388767af406ce95e714aff6b99e2c2ff0a481066`（main，2026-12-22，PR #1090「sdk-beta10-typescript-services」）。旧基线 `5cc16c2`（2026-12-16）之后的 107 个提交里：`harness/` 42、`workerbots/` 16、`coworker/` 14、`surfaces/gui/` 8、`skills/` 5、`tests/` 36、`packaging/` 1。

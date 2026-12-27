@@ -23,6 +23,19 @@ export function allowed(origin, value) {
   }
 }
 
+// 只在网络请求过滤器里允许同一网关的两种 WS。窗口跳转与权限检查仍使用 allowed。
+export function allowedRequest(origin, value, resourceType) {
+  if (resourceType !== 'webSocket') return allowed(origin, value);
+  try {
+    const url = new URL(value);
+    const base = new URL(origin);
+    return url.protocol === 'ws:' && url.host === base.host && !url.username && !url.password &&
+      /^\/workbench\/ws\/(?:events|session\/[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 // 就绪前不打开窗口，也不探测或接管已有服务。父进程退出时标准输入管道会自动关闭。
 export function startGateway(executable, onLost) {
   if (!isAbsolute(executable)) throw new Error('请检查随包网关的安装位置。');
