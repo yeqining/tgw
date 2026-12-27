@@ -68,7 +68,8 @@ if (-not $SkipGui) {
     $vitestFiles = @('src/tgwShell.test.tsx')
     foreach ($rel in 'src/api.auth.test.ts', 'src/i18n.test.ts', 'src/components/Composer.model.test.tsx',
       'src/components/Composer.draft.test.tsx', 'src/components/Sidebar.test.tsx',
-      'src/components/SettingsView.worktrees.test.tsx', 'src/components/SettingsView.sandbox.test.tsx', 'src/locales.test.ts') {
+      'src/components/SettingsView.worktrees.test.tsx', 'src/components/SettingsView.sandbox.test.tsx', 'src/locales.test.ts',
+      'src/tgwExtensions.test.tsx') {
       if (Test-Path -LiteralPath (Join-Path $gui ($rel -replace '/', '\'))) { $vitestFiles += $rel }
     }
     Push-Location $gui
