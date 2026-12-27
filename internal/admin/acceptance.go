@@ -16,7 +16,7 @@ func (a *API) acceptanceConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := a.Store.GetProject(ctx, id); err != nil {
+	if _, err := a.getVisibleProject(ctx, id); err != nil {
 		fail(w, err)
 		return
 	}

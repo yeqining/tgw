@@ -177,7 +177,7 @@ func (a *API) loadProjectStats(ctx context.Context) (
 // listProjects 处理 GET /api/projects。
 func (a *API) listProjects(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	projects, err := a.Store.ListProjects(ctx)
+	projects, err := a.listVisibleProjects(ctx)
 	if err != nil {
 		fail(w, err)
 		return
@@ -208,6 +208,9 @@ func (a *API) createProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if a.workbenchProjectsOnly() {
+		req.DefaultAgentID = nil
+	}
 	if req.DefaultAgentID != nil {
 		if *req.DefaultAgentID <= 0 {
 			req.DefaultAgentID = nil
@@ -220,6 +223,12 @@ func (a *API) createProject(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	space := store.ProjectSpaceLegacy
+	if a.workbenchProjectsOnly() {
+		space = store.ProjectSpaceWorkbench
+		// v0.5 不提供本机 agent 执行器（FR-718），新项目不绑定旧 agent。
+		req.DefaultAgentID = nil
+	}
 	p, err := a.Store.CreateProject(ctx, store.ProjectInput{
 		Name:           req.Name,
 		Cwd:            req.Cwd,
@@ -228,6 +237,7 @@ func (a *API) createProject(w http.ResponseWriter, r *http.Request) {
 		Priority:       req.DefaultPriority,
 		MaxConcurrent:  req.MaxConcurrent,
 		DefaultPrompt:  req.DefaultPrompt,
+		Space:          space,
 	})
 	if err != nil {
 		fail(w, err)
@@ -253,7 +263,7 @@ func (a *API) getProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	p, err := a.Store.GetProject(ctx, id)
+	p, err := a.getVisibleProject(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
@@ -265,6 +275,11 @@ func (a *API) getProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if specs == nil {
 		specs = []*model.ProjectSpec{}
+	}
+	if a.workbenchProjectsOnly() {
+		for _, sp := range specs {
+			a.refreshWorkbenchSpec(ctx, p, sp)
+		}
 	}
 	tc, dc, rc, tmp := a.loadProjectStats(ctx)
 	v, insp := a.buildProjectView(ctx, p, tc, dc, rc, tmp)
@@ -296,6 +311,14 @@ func (a *API) patchProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if _, err := a.getVisibleProject(ctx, id); err != nil {
+		fail(w, err)
+		return
+	}
+	if a.workbenchProjectsOnly() {
+		// FR-718：v0.5 不提供本机 agent 执行器，忽略旧 agent 绑定。
+		req.DefaultAgentID.set = false
+	}
 	patch := store.ProjectPatch{
 		Name:          req.Name,
 		Cwd:           req.Cwd,
@@ -338,15 +361,18 @@ func (a *API) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	p, err := a.Store.GetProject(ctx, id)
+	p, err := a.getVisibleProject(ctx, id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	active, err := a.Store.ActiveTaskCountByProject(ctx, id)
-	if err != nil {
-		fail(w, err)
-		return
+	active := 0
+	if !a.workbenchProjectsOnly() {
+		active, err = a.Store.ActiveTaskCountByProject(ctx, id)
+		if err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	if active > 0 {
 		writeError(w, http.StatusConflict, "project_has_active_tasks",

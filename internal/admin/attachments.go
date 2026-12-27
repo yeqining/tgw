@@ -56,7 +56,7 @@ func (a *API) listProjectAttachments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := a.Store.GetProject(ctx, projectID); err != nil {
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
 		fail(w, err)
 		return
 	}
@@ -94,7 +94,7 @@ func (a *API) uploadProjectAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -202,6 +202,10 @@ func (a *API) deleteProjectAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
+		fail(w, err)
+		return
+	}
 	att, err := a.Store.GetAttachment(ctx, attID)
 	if err != nil {
 		fail(w, err)

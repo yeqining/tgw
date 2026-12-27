@@ -103,6 +103,81 @@ func adminHelperSidecar() int {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
+		logRequest := func() {
+			if p := os.Getenv("TGW_ADMIN_TEST_REQUESTS_FILE"); p != "" {
+				if f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+					line, _ := json.Marshal(map[string]string{"method": r.Method, "uri": r.URL.RequestURI(), "body": string(body)})
+					_, _ = f.Write(append(line, '\n'))
+					_ = f.Close()
+				}
+			}
+		}
+		// T733：规范生成/修订由侧车建即时任务；返回 ow-spec-* 任务号，任务详情读状态文件。
+		if r.Method == http.MethodPost && r.URL.Path == "/internal/tgw/plans" {
+			var pb struct {
+				Title     string `json:"title"`
+				RequestID string `json:"requestId"`
+			}
+			_ = json.Unmarshal(body, &pb)
+			if strings.HasPrefix(pb.Title, "生成规范：") || strings.HasPrefix(pb.Title, "修订规范：") {
+				logRequest()
+				taskID := "ow-spec-1"
+				if strings.Contains(pb.RequestID, "-rev-") {
+					taskID = "ow-spec-2"
+				}
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"planId": "plan-" + taskID, "taskId": taskID})
+				return
+			}
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/internal/tgw/tasks/ow-spec-") {
+			if p := os.Getenv("TGW_ADMIN_TEST_SPEC_STATE_FILE"); p != "" {
+				if raw, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					_, _ = w.Write(raw)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write([]byte(`{"id":"ow-spec-1","state":"running"}`))
+			return
+		}
+		// T734：草稿批量派发；默认按 drafts[].draftId 返回 ow-<draftId>，控制文件可注入失败状态。
+		if r.Method == http.MethodPost && r.URL.Path == "/internal/tgw/drafts/dispatch" {
+			logRequest()
+			if p := os.Getenv("TGW_ADMIN_TEST_DISPATCH_FILE"); p != "" {
+				if raw, err := os.ReadFile(p); err == nil {
+					var ctl struct {
+						Status int             `json:"status"`
+						Body   json.RawMessage `json:"body"`
+					}
+					if json.Unmarshal(raw, &ctl) == nil && ctl.Status >= 400 {
+						w.Header().Set("Content-Type", "application/json; charset=utf-8")
+						w.WriteHeader(ctl.Status)
+						if len(ctl.Body) > 0 {
+							_, _ = w.Write(ctl.Body)
+						} else {
+							_, _ = w.Write([]byte(`{"error":{"code":"not_wired","message":"批量派发还没有接通"}}`))
+						}
+						return
+					}
+				}
+			}
+			var db struct {
+				Drafts []struct {
+					DraftID string `json:"draftId"`
+				} `json:"drafts"`
+			}
+			_ = json.Unmarshal(body, &db)
+			items := make([]map[string]string, 0, len(db.Drafts))
+			for _, d := range db.Drafts {
+				items = append(items, map[string]string{"draftId": d.DraftID, "taskId": "ow-" + d.DraftID})
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			return
+		}
 		if strings.Contains(r.URL.Path, "ow-conflict") {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusConflict)

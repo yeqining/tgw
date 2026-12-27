@@ -114,6 +114,13 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workbench/features/{feature}/{action}", a.workbenchFeatureAction)
 	// v0.5（008 T721、T724）：计划、任务与草稿派发接口。TGW 只做路径参数与守卫接线，
 	// 校验与转发在 internal/workbench.Forward；任务只由侧车保存，不落 TGW 库。
+	mux.HandleFunc("GET /api/workbench/plans", func(w http.ResponseWriter, r *http.Request) {
+		sub := "plans"
+		if q := r.URL.RawQuery; q != "" {
+			sub += "?" + q
+		}
+		a.workbenchForward(w, r, sub)
+	})
 	mux.HandleFunc("POST /api/workbench/plans", func(w http.ResponseWriter, r *http.Request) {
 		a.workbenchForward(w, r, "plans")
 	})
@@ -145,9 +152,8 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workbench/tasks/{taskId}/budget/append", func(w http.ResponseWriter, r *http.Request) {
 		a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId")+"/budget/append")
 	})
-	mux.HandleFunc("POST /api/workbench/drafts/dispatch", func(w http.ResponseWriter, r *http.Request) {
-		a.workbenchForward(w, r, "drafts/dispatch")
-	})
+	// v0.5（T734）：草稿批量派发在 admin 校验并冻结后交给侧车；成功才在一个事务里标记本地草稿。
+	mux.HandleFunc("POST /api/workbench/drafts/dispatch", a.workbenchDraftsDispatch)
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)
 	mux.HandleFunc("GET /api/stats/series", a.series)

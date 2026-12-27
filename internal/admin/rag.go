@@ -45,7 +45,7 @@ type createRAGReq struct {
 
 func (a *API) projectNameMap(ctx context.Context) map[int64]string {
 	out := map[int64]string{}
-	if list, err := a.Store.ListProjects(ctx); err == nil {
+	if list, err := a.listVisibleProjects(ctx); err == nil {
 		for _, p := range list {
 			out[p.ID] = p.Name
 		}
@@ -60,7 +60,7 @@ func (a *API) toRAGDocView(ctx context.Context, d *model.RAGDocument, names map[
 		scope = "project"
 		projName = names[*d.ProjectID]
 		if projName == "" {
-			if p, err := a.Store.GetProject(ctx, *d.ProjectID); err == nil {
+			if p, err := a.getVisibleProject(ctx, *d.ProjectID); err == nil {
 				projName = p.Name
 			}
 		}
@@ -112,11 +112,29 @@ func (a *API) listRAGDocuments(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bad_id", "projectId 无效")
 			return
 		}
+		if _, vErr := a.getVisibleProject(ctx, pid); vErr != nil {
+			if errors.Is(vErr, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "项目不存在")
+				return
+			}
+			fail(w, vErr)
+			return
+		}
 		docs, err = a.Store.ListRAGDocuments(ctx, &pid)
 	case scope == "global":
 		docs, err = a.Store.ListRAGDocuments(ctx, nil)
 	default:
 		docs, err = a.Store.ListAllRAGDocuments(ctx)
+		if err == nil && a.workbenchProjectsOnly() {
+			visible := a.visibleProjectIDs(ctx)
+			filtered := docs[:0]
+			for _, d := range docs {
+				if d.ProjectID == nil || visible[*d.ProjectID] {
+					filtered = append(filtered, d)
+				}
+			}
+			docs = filtered
+		}
 	}
 	if err != nil {
 		fail(w, err)
@@ -209,7 +227,7 @@ func (a *API) createRAGDocument(w http.ResponseWriter, r *http.Request) {
 	}
 	uuid := workspace.GlobalRAG
 	if req.ProjectID != nil {
-		p, err := a.Store.GetProject(ctx, *req.ProjectID)
+		p, err := a.getVisibleProject(ctx, *req.ProjectID)
 		if err != nil {
 			fail(w, err)
 			return
@@ -314,6 +332,12 @@ func (a *API) getRAGDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if doc.ProjectID != nil && a.workbenchProjectsOnly() {
+		if _, err := a.getVisibleProject(ctx, *doc.ProjectID); err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "知识库文档不存在")
+			return
+		}
+	}
 	v := a.toRAGDocView(ctx, doc, a.projectNameMap(ctx), ragPreview(doc.Content), a.isEmbeddingConfigured(ctx))
 	writeJSON(w, http.StatusOK, &ragDocDetailView{ragDocView: v, Content: doc.Content})
 }
@@ -330,8 +354,14 @@ func (a *API) deleteRAGDocument(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if doc.ProjectID != nil && a.workbenchProjectsOnly() {
+		if _, err := a.getVisibleProject(ctx, *doc.ProjectID); err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "知识库文档不存在")
+			return
+		}
+	}
 	uuid := ragFileScope(doc, func(pid int64) (string, bool) {
-		p, err := a.Store.GetProject(ctx, pid)
+		p, err := a.getVisibleProject(ctx, pid)
 		if err != nil {
 			return "", false
 		}
@@ -362,6 +392,14 @@ func (a *API) searchRAG(w http.ResponseWriter, r *http.Request) {
 		pid, err := strconv.ParseInt(rawPID, 10, 64)
 		if err != nil || pid <= 0 {
 			writeError(w, http.StatusBadRequest, "bad_id", "projectId 无效")
+			return
+		}
+		if _, vErr := a.getVisibleProject(ctx, pid); vErr != nil {
+			if errors.Is(vErr, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "项目不存在")
+				return
+			}
+			fail(w, vErr)
 			return
 		}
 		query.ProjectID = &pid

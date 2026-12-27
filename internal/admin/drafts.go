@@ -19,6 +19,7 @@ import (
 // 本文件是项目的草稿任务队列与「开始调度」接口（contracts/dashboard-api.md 第 3 节；tasks.md T216）。
 
 type createDraftReq struct {
+	Budget        json.RawMessage        `json:"budget"`
 	Execution     *model.ExecutionPolicy `json:"execution"`
 	AttachmentIDs *[]int64               `json:"attachmentIds"`
 	Acceptance    *model.AcceptancePlan  `json:"acceptance"`
@@ -34,6 +35,7 @@ type createDraftReq struct {
 }
 
 type patchDraftReq struct {
+	Budget        json.RawMessage    `json:"budget"`
 	Execution     json.RawMessage    `json:"execution"`
 	AttachmentIDs json.RawMessage    `json:"attachmentIds"`
 	Acceptance    json.RawMessage    `json:"acceptance"`
@@ -63,7 +65,7 @@ func (a *API) listProjectDrafts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := a.Store.GetProject(ctx, projectID); err != nil {
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
 		fail(w, err)
 		return
 	}
@@ -103,7 +105,7 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -120,6 +122,10 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 	if agentID == nil {
 		agentID = proj.DefaultAgentID
 	} else if *agentID <= 0 {
+		agentID = nil
+	}
+	if a.workbenchProjectsOnly() {
+		// FR-718：v0.5 不提供本机 agent 执行器。
 		agentID = nil
 	}
 	var generation *int64
@@ -146,6 +152,10 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 				generation = sp.GenTaskID
 			}
 		}
+	}
+	if raw := strings.TrimSpace(string(req.Budget)); raw != "" && raw != "null" && !json.Valid([]byte(raw)) {
+		fail(w, model.Invalid("预算格式无效"))
+		return
 	}
 	if err := validateDraftOptions(req.Acceptance, req.DependsOn); err != nil {
 		fail(w, err)
@@ -178,6 +188,16 @@ func (a *API) createProjectDraft(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if raw := strings.TrimSpace(string(req.Budget)); raw != "" && raw != "null" {
+		if !json.Valid([]byte(raw)) {
+			fail(w, model.Invalid("预算格式无效"))
+			return
+		}
+		if err := a.Store.SetDraftBudget(ctx, d.ID, json.RawMessage(raw)); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	a.NotifyProjects()
 	writeJSON(w, http.StatusCreated, d)
 }
@@ -197,6 +217,10 @@ func (a *API) patchProjectDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
+		fail(w, err)
+		return
+	}
 	cur, err := a.Store.GetDraft(ctx, draftID)
 	if err != nil {
 		fail(w, err)
@@ -251,6 +275,10 @@ func (a *API) patchProjectDraft(w http.ResponseWriter, r *http.Request) {
 	if req.DependsOn != nil {
 		cur.DependsOn = req.DependsOn
 	}
+	if raw := strings.TrimSpace(string(req.Budget)); raw != "" && raw != "null" && !json.Valid([]byte(raw)) {
+		fail(w, model.Invalid("预算格式无效"))
+		return
+	}
 	if err := validateDraftOptions(cur.Acceptance, cur.DependsOn); err != nil {
 		fail(w, err)
 		return
@@ -284,6 +312,17 @@ func (a *API) patchProjectDraft(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if len(req.Budget) > 0 {
+		raw := strings.TrimSpace(string(req.Budget))
+		if raw != "null" && !json.Valid([]byte(raw)) {
+			fail(w, model.Invalid("预算格式无效"))
+			return
+		}
+		if err := a.Store.SetDraftBudget(ctx, draftID, json.RawMessage(raw)); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	a.NotifyProjects()
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -299,6 +338,10 @@ func (a *API) deleteProjectDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
+		fail(w, err)
+		return
+	}
 	cur, err := a.Store.GetDraft(ctx, draftID)
 	if err != nil {
 		fail(w, err)
@@ -327,7 +370,7 @@ func (a *API) reorderProjectDrafts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := a.Store.GetProject(ctx, projectID); err != nil {
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
 		fail(w, err)
 		return
 	}
@@ -356,6 +399,10 @@ func (a *API) reorderProjectDrafts(w http.ResponseWriter, r *http.Request) {
 func (a *API) dispatchProjectDrafts(w http.ResponseWriter, r *http.Request) {
 	projectID, ok := parseID(w, r, "id")
 	if !ok {
+		return
+	}
+	if a.workbenchProjectsOnly() {
+		a.dispatchProjectDraftsWorkbench(w, r, projectID)
 		return
 	}
 	if a.Scheduler == nil {

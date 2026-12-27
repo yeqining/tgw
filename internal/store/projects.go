@@ -20,6 +20,8 @@ type ProjectInput struct {
 	Priority       model.TaskPriority
 	MaxConcurrent  int
 	DefaultPrompt  string
+	// Space 是项目空间：空或 legacy 为旧项目，workbench 为 v0.5 工作台项目（008 T733）。
+	Space string
 }
 
 // ProjectPatch 是修改项目的输入：指针为 nil 表示这一项不改。
@@ -77,11 +79,15 @@ func (s *Store) CreateProject(ctx context.Context, in ProjectInput) (*model.Proj
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
+	space := strings.TrimSpace(in.Space)
+	if space == "" {
+		space = "legacy"
+	}
 	res, err := s.db.ExecContext(ctx, `INSERT INTO projects (uuid, name, cwd, description, default_agent_id,
-		default_priority, max_concurrent, default_prompt, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		default_priority, max_concurrent, default_prompt, created_at, updated_at, space)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.UUID, p.Name, p.Cwd, p.Description, nullInt64(p.DefaultAgentID), p.DefaultPriority, p.MaxConcurrent,
-		p.DefaultPrompt, p.CreatedAt, p.UpdatedAt)
+		p.DefaultPrompt, p.CreatedAt, p.UpdatedAt, space)
 	if err != nil {
 		return nil, mapErr(err)
 	}

@@ -25,7 +25,7 @@ func (a *API) getProjectMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -70,7 +70,7 @@ func (a *API) putProjectMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -96,7 +96,7 @@ func (a *API) getProjectMemoryFile(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return

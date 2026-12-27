@@ -38,6 +38,9 @@ func (m *Manager) Forward(ctx context.Context, method, sub string, raw []byte) (
 	parts := strings.Split(path, "/")
 	body := raw
 	switch {
+	case len(parts) == 1 && parts[0] == "plans" && method == http.MethodGet:
+		// 计划列表（T733 扩展面板）：只读，无正文；查询串原样转给侧车 GET /internal/tgw/plans。
+		body = nil
 	case len(parts) == 1 && parts[0] == "plans" && method == http.MethodPost:
 		// 创建计划（含即时任务）：{projectId?, kind, cron?/tz?/onceAt?, instruction, priority?, acceptance, budget?, confirm:true}。
 		if reason := requireConfirm(raw); reason != nil {

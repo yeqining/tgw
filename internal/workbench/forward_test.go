@@ -29,6 +29,7 @@ func TestForwardRoutesAndRawBodies(t *testing.T) {
 		{"改计划", "PATCH", "plans/p-1", `{"version":2,"enabled":false}`, "/internal/tgw/plans/p-1", 200, ""},
 		{"删除计划", "DELETE", "plans/p-1", "", "/internal/tgw/plans/p-1", 204, ""},
 		{"立即运行", "POST", "plans/p-1/run", `{"requestId":"r1","version":3}`, "/internal/tgw/plans/p-1/run", 200, ""},
+		{"计划列表带查询", "GET", "plans?limit=10", "", "/internal/tgw/plans?limit=10", 200, ""},
 		{"任务列表带查询", "GET", "tasks?state=queued&projectId=3&after=ow-1&needsAction=1", "",
 			"/internal/tgw/tasks?state=queued&projectId=3&after=ow-1&needsAction=1", 200, ""},
 		{"任务详情", "GET", "tasks/ow-1", "", "/internal/tgw/tasks/ow-1", 200, ""},
@@ -98,7 +99,7 @@ func TestForwardValidationAndErrors(t *testing.T) {
 		{"非 ow- 任务号动作", "POST", "tasks/42/pause", `{}`, CodeNotFound},
 		{"ow- 后为空", "POST", "tasks/ow-/pause", `{}`, CodeNotFound},
 		{"未知任务动作", "POST", "tasks/ow-1/approve", `{}`, CodeNotFound},
-		{"未知路由", "GET", "plans", ``, CodeNotFound},
+		{"未知路由", "GET", "plans/p-1", ``, CodeNotFound},
 		{"路径段含斜杠编码", "GET", "tasks/ow-1%2F..", ``, CodeNotFound},
 	} {
 		t.Run(c.name, func(t *testing.T) {
