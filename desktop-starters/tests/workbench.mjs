@@ -22,6 +22,8 @@ const model = 'local-test';
 const marker = randomUUID();
 const exerciseFailover = process.argv.includes('--switch');
 const attempts = [];
+const receivedAnswers = [];
+let questionOffered;
 const upstream = createServer(async (req, res) => {
   let raw = '';
   for await (const chunk of req) raw += chunk;
@@ -44,6 +46,15 @@ const upstream = createServer(async (req, res) => {
   const slow = last.includes('WAIT_OUTPUT');
   const content = slow ? 'STARTED_STREAM' : last.includes('FOLLOWUP') ? 'ANSWER_TWO' : 'ANSWER_ONE';
   count++;
+  const isQuestion = last.includes('ASK_HUMAN_');
+  const replies = body.messages.filter((m) => m.role === 'tool');
+  const ask = isQuestion && !replies.length;
+  if (ask) questionOffered = Boolean(body.tools?.some((t) => t.function?.name === 'ask_user'));
+  if (isQuestion && replies.length) receivedAnswers.push(JSON.stringify(replies).includes('LOCAL_REPLY'));
+  const call = { id: 'call_local_question', type: 'function',
+    function: { name: 'ask_user', arguments: JSON.stringify({ question: '使用哪个名称？' }) } };
+  const reply = ask ? { role: 'assistant', content: null, tool_calls: [call] } : { role: 'assistant', content };
+  const finish = ask ? 'tool_calls' : 'stop';
   if (slow) slowStarted = true;
   const base = { id: 'chatcmpl-loop', model: body.model, created: Math.floor(Date.now() / 1000) };
   const usage = { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 };
@@ -52,7 +63,7 @@ const upstream = createServer(async (req, res) => {
     if (res.destroyed) return;
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
       ...base, object: 'chat.completion', usage,
-      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+      choices: [{ index: 0, message: reply, finish_reason: finish }],
     }));
     return;
   }
@@ -61,13 +72,13 @@ const upstream = createServer(async (req, res) => {
     const data = { ...base, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] };
     res.write('data: ' + JSON.stringify(data) + '\n\n');
   };
-  send({ role: 'assistant', content });
+  send(ask ? { role: 'assistant', tool_calls: [{ ...call, index: 0 }] } : reply);
   if (slow) {
     await Promise.race([once(res, 'close'), wait(15000, null, { ref: false })]);
     if (res.destroyed) return;
     send({ content: 'MISSED_STOP' });
   }
-  send({}, 'stop');
+  send({}, finish);
   res.end('data: ' + JSON.stringify({ ...base, object: 'chat.completion.chunk', usage, choices: [] }) + '\n\ndata: [DONE]\n\n');
 });
 let count = 0, slowStarted = false;
@@ -306,6 +317,7 @@ try {
   let id;
   if (page) id = await uiRoundTrip();
   else if (process.argv.includes('--projects')) id = await projects();
+  else if (process.argv.includes('--questions')) id = await exerciseQuestions();
   else if (process.argv.includes('--measure')) id = await measure();
   else if (process.argv.includes('--interrupt')) id = await interruptClaimed();
   else if (process.argv.includes('--presets')) id = await testPresets();
@@ -495,6 +507,38 @@ async function interruptClaimed() {
   const done = await wb('/plans', instant('after-recovery'));
   await confirm(await review(done.taskId));
   return done.taskId;
+}
+
+async function exerciseQuestions() {
+  let lastId;
+  for (const kind of ['instant', 'once']) {
+    const plan = await wb('/plans', instant('ASK_HUMAN_' + kind, kind === 'once'
+      ? { kind, onceAt: new Date(Date.now() + 4000).toISOString(), tz: 'UTC' } : {}));
+    const id = plan.taskId || (await poll(async () =>
+      (await wb('/plans')).items.find((row) => row.planId === plan.planId), (v) => v?.lastTaskId, 42000)).lastTaskId;
+    const pending = async () => (await wb('/tasks?needsAction=1')).pendingDecisions.find((v) => v.taskId === id);
+    const item = await poll(pending, (v) => {
+      assert.notEqual(questionOffered, false, '本轮任务未提供提问工具');
+      return Boolean(v);
+    });
+    assert.equal(questionOffered, true);
+    questionOffered = undefined;
+    assert.equal(item.action, 'question');
+    assert.equal(item.round, 1);
+    const decision = { inboxItemId: item.inboxItemId, version: item.version, decision: 'answer', answer: 'LOCAL_REPLY' };
+    await post(id, 'decisions', { ...decision, version: item.version + 1 }, 409);
+    assert.equal((await pending()).inboxItemId, item.inboxItemId);
+    assert.equal(receivedAnswers.length, 0);
+    const deny = { inboxItemId: item.inboxItemId, version: item.version, decision: 'deny' };
+    await post(id, 'decisions', kind === 'instant' ? decision : deny, 200);
+    await post(id, 'decisions', kind === 'instant' ? deny : decision, 409);
+    await confirm(await review(id));
+    assert.deepEqual(receivedAnswers.splice(0), [kind === 'instant']);
+    assert.equal(await pending(), undefined);
+    console.log('SC-708', kind, '提问待办 1 条，旧版本和重复决定均为 409，生效 1 次');
+    lastId = id;
+  }
+  return lastId;
 }
 
 async function measure() {
