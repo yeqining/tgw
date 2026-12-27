@@ -1,5 +1,7 @@
 # TGW 开发与验证
 
+> **v0.5 说明**　本文的旧任务调度、agent 扫描和受管 Rust 引擎章节仅供旧版本查阅。新版工作台请看[使用和升级说明](../README.md#提交任务)及[构建与验证](../specs/008-openworker-workbench/quickstart.md)。
+
 [返回首页](../README.md) · [验证](#验证) · [验证记录](#验证记录) · [文档入口](#文档入口) · [Spec Kit](#继续使用-spec-kit)
 
 ## 开发环境

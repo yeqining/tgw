@@ -1,4 +1,4 @@
-# TGW Desktop · v0.4 开发版
+# TGW Desktop · v0.5 发行候选版
 
 桌面程序启动随包的本机网关并打开 TGW 看板。安装包用户无需另开终端、启动服务器或在浏览器找地址。Electron 自带 Chromium，Tauri 使用系统 WebView。两者运行同一份 React 看板和 Go 服务，保留浏览器与命令行入口。选其中一种使用，切换时先退出另一种。
 
@@ -8,7 +8,7 @@
 
 根目录的程序正在运行时，最后一步复制会失败。这时分两步执行：先 `npm --prefix desktop-starters run prepare:desktop`，再在 `desktop-starters` 目录运行 `npx electron-builder --config electron-builder.json --win portable --publish never`，产物留在 `desktop-starters/dist/electron/`。
 
-启动器把运行库、网关和随包引擎临时解压到系统临时目录，正常退出后自动清理。请预留解压空间。用户配置和任务仍保存在下方的工作区，不随 EXE 移动。仓库忽略根目录的便携程序及 NSIS 临时目录，解包版目录中的同名 EXE 仍需其配套资源。
+启动器把运行库、网关和工作台侧车临时解压到系统临时目录，正常退出后自动清理。请预留解压空间。用户配置和任务仍保存在下方的工作区，不随 EXE 移动。仓库忽略根目录的便携程序及 NSIS 临时目录，解包版目录中的同名 EXE 仍需其配套资源。
 
 ## 日常操作
 
@@ -33,7 +33,7 @@
 
 ## 从源码运行
 
-在仓库根目录操作。准备 Go 1.26.11+、Node.js 22.12+ 与 npm，在目标系统上使用架构一致的 x64 或 arm64 工具链。第一次需要联网下载依赖和运行时，打开已经打好的应用无需在线下载看板。系统代理、模型调用和实际任务的联网要求沿用 TGW。
+在仓库根目录操作。Windows x64 的 Electron 构建需要先用 Python 3.12 运行 `.\scripts\workbench-build.ps1`，默认从 `dist/workbench/` 取组件。自定义产物目录时设置 `TGW_WORKBENCH_DIST` 指向该工作台目录。准备 Go 1.26.11+、Node.js 22.12+ 与 npm，在目标系统上使用架构一致的 x64 或 arm64 工具链。第一次需要联网下载依赖和运行时，打开已经打好的应用无需在线下载看板。系统代理、模型调用和实际任务的联网要求沿用 TGW。
 
 ```sh
 npm --prefix desktop-starters ci
@@ -65,4 +65,10 @@ Electron 产物在 `desktop-starters/dist/electron/`，Windows、macOS、Linux �
 
 不能联网下载 Electron 运行时时，给 electron-builder 加 `--config.electronDist=<已解压的 Electron 目录>`，版本须与 `package.json` 的 electron 一致；本机不签名时加 `--config.win.signExecutable=false`。
 
-这里提供桌面开发入口和打包模板。默认随包提供 TGW 网关，看板顶栏版本来自网关本身。Windows 的 Electron 包另随包 OpenWorker 受管宿主、runner 和发行清单，与 [T512](../specs/006-openworker-execution/contracts/t512.md) 发行包是同一组文件，可以在桌面版里启用受管任务；Tauri、macOS 和 Linux 暂不随包引擎，agent 页会说明未随包提供。桌面版打入引擎不等于 T512 的发行签核，包未签名。正式分发前须在目标平台核验依赖许可、安装和卸载、系统运行库、签名和公证。参考[实现选型](../specs/006-openworker-execution/plan.md)与[桌面契约](../specs/006-openworker-execution/contracts/desktop.md)。
+Windows x64 Electron 包在 `resources/gateway/workbench/` 随附工作台，在 `resources/licenses/workbench/` 随附许可。Tauri、macOS 和 Linux 暂不随包提供该侧车。旧任务与旧项目不迁移。请先备份工作区，详见[升级说明](../README.md#工作台与升级)。
+
+### 工作台闭环验证
+
+设置 `TGW_BIN` 指向 `resources/gateway/tgw.exe`、`TGW_SMOKE_APP` 指向解包目录的 `TGW Desktop.exe`。先运行 `npm --prefix desktop-starters run smoke`，再运行 `node desktop-starters/tests/workbench.mjs --desktop`。测试使用空数据目录、临时端口与回环假上游。系统浏览器可改用 `--browser`，设置 `TGW_E2E_CHANNEL=msedge` 或 `chrome`。
+
+候选包未签名。正式分发前需在目标平台核验运行库、安装与卸载、签名及离线运行。详见[工作台验证指引](../specs/008-openworker-workbench/quickstart.md)。

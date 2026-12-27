@@ -4,7 +4,7 @@
 
 <h1 align="center">TGW · Token &amp; Task Gateway</h1>
 
-TGW 在本机运行，把多家大模型 API 接到一个地址，也能调度 Claude Code、Codex 与随包受管引擎 OpenWorker 在本地项目中执行任务。你可以只用网关，也可以在同一个看板里管理任务、查看调用记录和验收交付。
+TGW 在本机运行，把多家大模型 API 接到一个地址，提供统一的模型名、调用计量和可选的任务工作台。v0.5 的任务由随包 OpenWorker 侧车保存和调度。你可以只用网关，也可以在同一个看板里管理任务、查看调用记录和验收交付。
 
 [快速开始](#快速开始) · [接入客户端](#接入客户端) · [提交任务](#提交任务) · [使用指南](docs/usage.md) · [开发与验证](docs/development.md) · [Apache-2.0](LICENSE)
 
@@ -17,7 +17,9 @@ TGW 在本机运行，把多家大模型 API 接到一个地址，也能调度 C
 
 ## 快速开始
 
-准备好 Git、Go 1.26.11 或更高版本，以及带 npm 的 Node.js（推荐 22.13+ 的 22.x 或 24.x）。按系统选择 [Windows](#windows) 或 [macOS](#macos) 的命令。已有源码时，在仓库根目录跳过前两行。
+Windows x64 发行候选版可直接运行便携程序，或完整解压独立 ZIP 后运行 `tgw.exe`。请保留同级的 `workbench/` 和 `licenses/`。首次使用或从旧版升级前，请先阅读[工作台与升级](#工作台与升级)。
+
+从源码构建网关需准备 Git、Go 1.26.11 或更高版本，以及带 npm 的 Node.js（推荐 22.13+ 的 22.x 或 24.x）。按系统选择 [Windows](#windows) 或 [macOS](#macos) 的命令。已有源码时，在仓库根目录跳过前两行。
 
 ### Windows
 
@@ -45,9 +47,9 @@ go build -ldflags '-s -w' -o ./tgw ./cmd/tgw
 
 看板已嵌入可执行文件，下次在仓库根目录运行 `./tgw` 即可。若只想启动服务，使用 `./tgw --no-browser`。
 
-### 使用桌面窗口（v0.4 开发版）
+### 使用桌面窗口（v0.5）
 
-Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应用会启动本机网关，支持窗口恢复、快速跳转、复制 API 地址和最小化继续运行。桌面版使用独立工作区，默认端口也是 8787。切换前请先停止原服务，或用 `TGW_DESKTOP_PORT` 为桌面版另选端口。首次使用需在桌面工作区配置上游和项目。Windows 单文件便携版另随包 OpenWorker 引擎，可以在桌面版里启用受管任务；它未签名，不代替发行包验收。
+Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应用会启动本机网关，支持窗口恢复、快速跳转、复制 API 地址和最小化继续运行。桌面版使用独立工作区，默认端口也是 8787。切换前请先停止原服务，或用 `TGW_DESKTOP_PORT` 为桌面版另选端口。首次使用需在桌面工作区配置上游和项目。Windows x64 的 Electron 便携版随附工作台。本地候选包未签名，验收进度见[验证记录](specs/008-openworker-workbench/checklists/requirements.md)。
 
 ### 打开看板
 
@@ -61,7 +63,7 @@ Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应
 
 1. 打开 **上游 → 新增上游**，填写服务商的 API 根地址、协议、Key 和模型。例如 `https://api.openai.com/v1`，无需附加 `/chat/completions`。
 2. 打开 **Token组**，创建一个组并加入上游模型。给组取一个对外模型名，例如 `my-model`。
-3. 选择下一步。已有客户端可[创建对外 Key](#接入客户端)。要让 TGW 启动本机 agent，可直接[提交任务](#提交任务)，TGW 会为启用的 agent 创建专属 Key。
+3. 为外部客户端[创建对外 Key](#接入客户端)，或在[任务工作台](#提交任务)选择该组并启用工作台专属 Key。
 
 ## 接入客户端
 
@@ -94,38 +96,39 @@ Windows、macOS 和 Linux 可选 [TGW Desktop](desktop-starters/README.md)。应
 
 ## 提交任务
 
-> [!CAUTION]
-> **无人值守的 agent 会跳过权限确认，可以执行命令、修改或删除文件。** 请只在可信、可回退的项目中启用，先备份重要数据，并在隔离环境中以最小权限运行。
+1. 打开看板的 **任务工作台**，选择可用的 Token 组，阅读费用和授权说明后确认启用。空工作区需要先配置上游与 Token 组。
+2. 在工作台对话、查看待办或安排计划。调用模型会消耗所选组的额度。只授权可信项目和检查预设，检查在副本中执行，仍具有当前用户的系统权限。
+3. 从任务详情查看执行轮次、预算与验收记录。退回时填写原因，再提交返工。仅重检不重新调用模型。前置任务验收通过后，依赖它的任务才能开始。
 
-1. **启用 agent**。安装 Claude Code 或 Codex 后，在看板打开 **agent → 扫描本机**，选择可执行文件，配置 Token 组并启用。
-2. **准备规范**。在目标项目中准备 `specs/<编号-名称>/spec.md`，或在 **提交任务 → 辅助编写 SPEC** 中生成、审阅并保存。生成和修订会把输入内容发往所选上游，并消耗额度。
-3. **提交并验收**。可直接在看板提交，也可在 TGW 根目录另开 PowerShell，按下面的示例提交。请将项目目录和规范路径换成你的实际路径。
+在 Windows 独立目录中也可使用命令行。将示例地址换成运行中看板的地址，将任务号换成提交返回的 `ow-` 编号。
 
 ```powershell
-.\tgw.exe task submit "按规范实现 CSV 导出" `
-  --cwd "D:\code\demo" `
-  --spec "D:\code\demo\specs\001-export\spec.md" `
-  --acceptance manual --criteria "导出的 CSV 包含表头，中文内容可正常读取" `
-  --follow
+.\tgw.exe task submit "列出本轮交付前需要确认的问题" --no-spec --request-id review-001 --url http://127.0.0.1:8787
+.\tgw.exe task list --all --url http://127.0.0.1:8787
+.\tgw.exe task show ow-示例编号 --url http://127.0.0.1:8787
 ```
 
-`--follow` 跟踪到执行结束。上例选择了人工验收，还需在 **总览 → 任务待办** 核对文件并确认通过或退回。按 `Ctrl+C` 仅停止跟踪，任务会继续运行。
+重发同一请求可沿用原请求号。需要人工处理时，打开命令行给出的工作台链接。退出桌面应用会停止本机服务，后台运行可选择最小化。
 
-## 受管引擎 OpenWorker 与发行包（v0.4）
+## 工作台与升级
 
-完整 v0.4 发行包在 `tgw.exe` 同目录附带受管宿主 `tgw-openworker.exe`、runner `openworker-harness.exe` 与发行清单 `openworker-manifest.json`，并随附 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`licenses/`、`软件物料清单.md` 与 `使用说明.md`。
+- 先退出旧服务，保留旧程序，备份整个工作区及配套加密材料。在工作区副本上试用新版，避免新旧进程同时打开同一数据库。
+- 沿用同一工作区可保留网关设置和调用历史。桌面版默认使用独立目录。旧任务、计划、待办和项目不会自动进入新版工作台，旧数字任务号不能操作新任务。需要回退时使用旧程序和升级前的备份。
+- 工作台未启用或组件损坏时，网关仍可使用。请完整解压匹配版本，确认 `workbench/manifest.json` 和 `openworker-server.exe` 位于工作台目录，再重试启用。停用后重新启用可查看原 v0.5 任务。
+- 在源码目录仅执行 `scripts/build.ps1` 可单独构建网关。Windows x64 完整版还需要 Python 3.12 和工作台构建依赖，首次构建会下载依赖。在仓库根目录按下面顺序运行，确保 Go 编译时能嵌入工作台界面。
 
-- **启用与费用**：看板「agent」页扫描/登记 `openworker` 并确认风险后启用；引擎的每次推理经本机 TGW 回环网关记账并扣执行预算，工具结果、附件文本与知识库命中会经 TGW 发往推理上游；开启知识库时查询词/候选片段可能发往已配置的嵌入或重排服务（未配置嵌入时只走本地关键词）。停用后不再启动新受管进程，旧任务不改派。
-- **资料范围**：只有项目普通任务与草稿能选择本项目未分配的文本附件（≤4 MiB UTF-8）和本项目/全局知识库；上传与授权分开，预览确认后冻结，可收紧授权（无法撤回已外发内容）；缓存清理跳过被使用的受保护附件；旧 agent 附件行为不变。
-- **发行物检查与回退**：运行 `tgw.exe --version`（0.4.0）、`tgw-openworker.exe --version` 与 `--self-test`，并核对 `openworker-manifest.json` 中两个引擎文件的 SHA-256 与包外 `.zip.sha256`。升级前停止并备份 `.tgw/`（含 `master.key`）与 `.tmp/`；迁移只向前，回退时在空目录恢复旧程序与升级前备份，勿让旧程序直接打开新库。详见[使用指南的受管引擎一节](docs/usage.md#受管引擎-openworker-v04)与[包内使用说明模板](docs/release-usage.md)。
-- **当前验证范围**：完整包已在 Windows amd64 本机用回环假上游、真实受管宿主与浏览器核对；真实付费上游与全新干净机器安装尚未验证。
+```powershell
+.\scripts\workbench-build.ps1
+.\scripts\build.ps1 -Output dist\tgw.exe
+.\scripts\package.ps1
+```
 
 ## 常用文档
 
 | 场景 | 入口 |
 | --- | --- |
 | 配置网关 | [启动选项与监听地址](docs/usage.md#启动选项) · [网关 API](specs/001-token-gateway/contracts/gateway-api.md) · [Responses API](specs/002-task-scheduler/contracts/gateway-responses.md) |
-| 管理任务 | [命令行参数](specs/002-task-scheduler/contracts/cli.md) · [让路与重试](docs/usage.md#让路与重试的规则) · [验收与返工](docs/usage.md#如何验收交付) |
+| 管理任务 | [工作台与升级](#工作台与升级) · [接口与命令行](specs/008-openworker-workbench/contracts/workbench-api.md) · [验收记录](specs/008-openworker-workbench/checklists/requirements.md) |
 | 管理项目 | [数据目录、升级与备份](docs/usage.md#项目工作区与系统配置) · [Spec Kit 与草稿队列](docs/usage.md#项目规范与草稿队列) · [项目记忆与知识库](docs/usage.md#项目记忆与知识库) |
 | 参与开发 | [开发环境](docs/development.md#开发环境) · [测试与演练](docs/development.md#验证) · [设计与接口文档](docs/development.md#文档入口) · [协作约定](AGENTS.md) |
 
@@ -135,7 +138,7 @@ Copyright 2026 yeqining
 
 TGW 采用 [Apache License 2.0](LICENSE)，允许在遵守许可条款的前提下商用、修改和再分发。第三方组件及资料按各自的许可条款使用，详见[第三方组件与版权声明](THIRD_PARTY_NOTICES.md)。
 
-构建脚本只生成可执行文件。打包发布时，请将 `LICENSE`、`THIRD_PARTY_NOTICES.md` 和完整的 [licenses/](licenses/) 目录与 `tgw.exe` 一起分发。
+再分发时，请将 `LICENSE`、`THIRD_PARTY_NOTICES.md` 和完整的 [licenses/](licenses/) 目录与 `tgw.exe` 一起分发。随附工作台时还需包含[上游 MIT 声明和依赖许可](third_party/openworker/app/licenses/README.md)。
 
 > **软件按现状提供，不提供担保。除适用法律要求或另有书面约定外，作者及其他贡献者不对使用或无法使用本软件造成的直接、间接或其他损失承担赔偿责任。**
 >
