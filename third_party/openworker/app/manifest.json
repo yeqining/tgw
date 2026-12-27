@@ -81,6 +81,11 @@
    "file": "patches/0013-workbench-runtime.patch",
    "sha256": "b9681b7e19cc42798a418ff39d39b974bf40a24870e92a8694fd7e47e5e2202e",
    "purpose": "修复真实任务的中文环境、夏令时校验、实际预算、返工归属、待办与验收版本"
+  },
+  {
+   "file": "patches/0014-project-acceptance.patch",
+   "sha256": "8e3ffa93f2947c6793d0d1d3b252911c1b3b443ac1e7ba8776f97dfabed17bf9",
+   "purpose": "按项目与任务核对预设证据并自动执行自动和双重验收"
   }
  ],
  "files": {
@@ -1461,16 +1466,16 @@
   "coworker/sandbox/providers/runner_local.py": "8b8bc910ef342f52ffddb1abb880c85553698e1c167a8b12f7fdf93a55f4468a",
   "coworker/sandbox/setup_cmd.py": "6c52fa641beabbe010e8ced25bdc785d53b241c83ec0549934a2de5bf8f5bfce",
   "coworker/server/app.py": "7ef541d7936f30d48218265542064319934f370b0ceb7131b6bc75eb6258d275",
-  "coworker/server/manager.py": "59f31708964236608d2cb7418e330c8b0a00228662790777dacd82a3375b8c82",
+  "coworker/server/manager.py": "6656ea6c4e93bceeab373fd2beb67018897c9cb0bfd6f4be30d3105c249cc407",
   "coworker/server/tgw_routes.py": "cc16d7b58abf1b29415cd7c3f3ff1aaa8103cb5430b0c4db48764d094775d5b5",
-  "coworker/server/tgw_workbench_routes.py": "b2be2cc5988b05da178ccec0630a9f565d9ca2debf6b81d04c0f4ff79e6ba815",
+  "coworker/server/tgw_workbench_routes.py": "7143aa758efefdf75470e65087dcb7f54c63563d294db0889ad979ceebfdb305",
   "coworker/tgw.py": "81b92241f7527ef7f08c0eb081838dda1d8ce9556a31c3e070acd471de5618bf",
   "coworker/tgw_approval.py": "f02b3b67389fde44efba132e73aa8008f4f149f79358332bdfe489324b170b72",
   "coworker/tgw_budget.py": "89626e64dfb70f32a9eccbe2ecd9dde5a055edb276048f2826f391ab227342b0",
   "coworker/tgw_outbound.py": "ba0fb6fe0dd5739317c6930d12d9a306e7bf6b75f9c7a7ca68cb702623122ea6",
   "coworker/tgw_recovery.py": "774155543f584350176534fa86bc341be888da95212115768f69a49bab25eca9",
   "coworker/tgw_scheduler.py": "de4eee0b54dd49a4ae9cc65d86bee181da7d0de14fb5c0956546e75231b5d3cb",
-  "coworker/tgw_workbench.py": "306dd16dd5c1a015da4f63118762b2539ecb3c59a1cd3ffc068e6af6d427c6ae",
+  "coworker/tgw_workbench.py": "c3d2f49bfc845f150346945a54795b25d0b94daf3153d9a3ae629fe2bf3ec9e1",
   "coworker/toolchain.py": "6b441ea2c92cc5a6d29b987b0a538c3ee179b23be10e58aad0fd62e24f197ffd",
   "coworker/tools/agent_tasks.py": "a10c55bd26f238c1dd03fb0824f4779df6ecf9f091294614f5da8bde37e40ae9",
   "coworker/tools/shell.py": "abba6e5b7eba2517e45d94236b9b320057eeeac61e5dc5a2eaf26b874d745de5",
@@ -1504,13 +1509,13 @@
   "tests/test_standing_approvals.py": "50df32386d6f127c9e84ba42aa9d1d6df8db998144453fb5a2efff8a5b6145ab",
   "tests/test_tgw_approval.py": "7d0bcb9062cc54f3a37cf5c547a6f42b33cddb22de17767ecec501b3b1c561db",
   "tests/test_tgw_budget.py": "6252a557fa2fcf727b3a63bf1423913e1b2814754c7be568ce54f0cd602540fc",
-  "tests/test_tgw_closeout.py": "609b16aaaa8802600a01330c84439a30c8a6144ccb908424eecc881faf5d594e",
+  "tests/test_tgw_closeout.py": "848b2f86923ffd0887223f1fdf696275eda3b0ac1f0c2cc5299c6bb52653f043",
   "tests/test_tgw_draft_dispatch.py": "b16819acad110564d811aa480d641b368f0a803fd3c96e871b202a43c6eada80",
   "tests/test_tgw_durable_claim.py": "18f604d85e6a62d10e6cb9acd5a9190e8679b3d9f4e270c0fe77ee0480f28cb4",
   "tests/test_tgw_manual_run.py": "074395110ef0cda403d2b47e0a7d57d1a47fa0f9bbeae2c507c1bdae54dc3f6d",
   "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f",
   "tests/test_tgw_outbound.py": "165cc6a25830166dc65d86a037f9edcee0f7f9b73ee28ed82d4e41eaa5314d08",
-  "tests/test_tgw_result_truth.py": "8b20d89f6d9c4c4db0e9dccc256107a29bd53d1c6e87058b452b42a15060578a",
+  "tests/test_tgw_result_truth.py": "5016e8538758500fc354fa8fdbe134ed3ee926fbf71ed19e2b284238878e78d1",
   "tests/test_tgw_scheduler.py": "87639695760799d4842f5da1c1c3147846dc306d323461be6e9b52051579766e"
  }
 }

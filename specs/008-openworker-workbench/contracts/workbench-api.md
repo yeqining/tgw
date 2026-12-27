@@ -25,6 +25,8 @@
 
 **桌面与任务扩展复核（2026-12-27）**　验收的 version 取任务详情里的 acceptance.version，任务控制才使用顶层 version。拒绝后的 waiting_pending/rejected 显示返工，不能再次确认。needsAction=1 应答的 pendingDecisions 按 taskId 并入对应待办，保留每个子请求的编号与版本。projectId 兼容正整数和字符串。即时任务的 requiredFiles 与 acceptance.requiredFiles 指向同一组必交文件。
 
+**交付检查（FR-717）**　acceptance.checkIds 为项目检查预设编号列表，兼容原 checks 字符串列表。侧车保存选择并使用内部 check 证据服务，按当前任务号、项目号和轮次核对。只接受工作台项目，预设不存在、证据不完整或不匹配均记为检查异常。执行成功后 auto 与 both 主动检查，确认前核对交付、定义及锁定摘要，时间戳与耗时不参与比较。退回不启动检查。命令行待办遇到受管运行会话时链接任务面板。
+
 **规范生成重发（SC-704）**　POST /api/projects/{id}/specs 的 generate 模式接受可选 requestId。项目内同号、同标题和需求返回同一规范及当前工作台引用，不新建任务。更换标题或需求须使用新号，否则返回 409。没有请求号时维持每次新建。CLI 只发送用户指定的 requests、tools、checks 预算，其余维度沿用侧车默认值。
 
 ## 2. 管理接口（TGW `internal/admin`，JSON）

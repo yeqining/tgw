@@ -47,6 +47,23 @@ func (s *Store) ProjectSpaceOf(ctx context.Context, id int64) (string, error) {
 	return space, nil
 }
 
+// 工作台内部证据服务按编号、项目 UUID 或目录定位时都必须隔离旧项目。
+func (s *Store) WorkbenchProject(ctx context.Context, id int64) (*model.Project, error) {
+	return s.getProject(ctx, s.db, "id = ? AND space = ?", id, ProjectSpaceWorkbench)
+}
+
+func (s *Store) WorkbenchProjectByUUID(ctx context.Context, uuid string) (*model.Project, error) {
+	return s.getProject(ctx, s.db, "uuid = ? AND space = ?", uuid, ProjectSpaceWorkbench)
+}
+
+func (s *Store) WorkbenchProjectByCwd(ctx context.Context, cwd string) (*model.Project, error) {
+	abs, err := model.NormalizeCwd(cwd)
+	if err != nil {
+		return nil, err
+	}
+	return s.getProject(ctx, s.db, "cwd = ? AND space = ?", abs, ProjectSpaceWorkbench)
+}
+
 // ---- 规范会话的侧车任务引用与版本 ----
 
 // CreateWorkbenchSpec 将请求号和目标目录与规范一次写入。重发时取回原记录，

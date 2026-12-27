@@ -44,3 +44,7 @@
 - 2026-12-27 实测（`-SourceSidecar`，输出目录 `D:/tmp/wb-audit-t746`）：合成测试 63 passed（outbound 19 + model 37 + shell 环境 7），标记 0 命中；源码侧车握手成功（`protocol=1`，源码签出版本 `0.0.0`），无令牌 401，九项默认全关，两个固定动作 403 `outbound_disabled`，状态目录/日志/应答标记 0 命中；退出码 0。
 - 当时冻结产物 `D:/tmp/gw-go-temp/tgw-workbench/dist/openworker-server/openworker-server.exe` 是 2026-12-26 16:17 的旧构建（`last-manifest.json` 的 `patches: []`），不含 0005/0007/0008 等，不能作为 v0.5 证据；重建后用 `-SidecarExe` 复跑。
 - 尚需真实冻结侧车与整机验证：默认配置整机抓包/连接审计下出站 0 次与逐项开启只发起该项；对话/任务/计划/审批/验收全流程的会话、导出、错误与日志脱敏扫描。
+
+### 0014 项目预设与自动验收
+
+沿用 004 的验收执行器、T735 的 check 证据及侧车 InternalClient。0013 可重现传入 checkIds 后仍只核对文件和推理。补丁保留预设编号、检查回执与摘要，主动发起自动和双重检查。使用已有 TaskStore 锁和线程池等待，避免阻塞事件循环中反向查询任务归属的请求。无需新增执行器或依赖。

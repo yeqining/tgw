@@ -215,7 +215,6 @@ func run() int {
 	mux.Handle("/workbench/", api.WorkbenchHandler())
 	// 侧车回调 TGW 的无状态服务（排序与让路建议、网关调用记录、冻结检查证据与项目资料）：
 	// 只认本机回环上带本次启动令牌的请求，全部只读（008 T706、T735、T736）。
-	projectLookup := func(ctx context.Context, id int64) (*model.Project, error) { return st.GetProject(ctx, id) }
 	memoryIndex := func(ctx context.Context, uuid string) (string, error) {
 		return workspace.ReadMemoryIndex(layout, uuid)
 	}
@@ -243,16 +242,14 @@ func run() int {
 	internalSvc := workbench.Service{
 		Calls: st.CallsForRun,
 		Check: &workbench.CheckService{
-			Project:          projectLookup,
-			ProjectByCwd:     st.ProjectByCwd,
+			Project:          st.WorkbenchProject,
+			ProjectByCwd:     st.WorkbenchProjectByCwd,
 			AcceptanceConfig: st.AcceptanceConfig,
 			TaskProject:      wb.TaskProject,
 		},
 		Project: &workbench.ProjectService{
-			Project: projectLookup,
-			ProjectByUUID: func(ctx context.Context, uuid string) (*model.Project, error) {
-				return st.ProjectByUUID(ctx, uuid)
-			},
+			Project:          st.WorkbenchProject,
+			ProjectByUUID:    st.WorkbenchProjectByUUID,
 			TaskProject:      wb.TaskProject,
 			MemoryIndex:      memoryIndex,
 			TaskMemoryList:   taskMemoryList,
