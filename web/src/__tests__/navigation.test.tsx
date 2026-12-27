@@ -4,9 +4,12 @@ import { App as AntApp, ConfigProvider } from 'antd';
 import App from '../App';
 import { api } from '../api';
 import type { Session, WorkbenchStatus } from '../api/types';
+import { WORKBENCH_RETURN_KEY } from '../lib/workbenchNav';
 
-// 008 T707：主导航有「任务工作台」入口，/workbench 是看板里的入口页（带斜杠的 /workbench/ 是工作台界面，另一份文档）。
-// 宽屏（1440）用侧栏导航，窄屏（390）用抽屉导航，两种宽度下入口都在、都能进出。
+// 008 T753（FR-701 修订）：网关管理与任务工作台共用同一条顶栏——品牌与「网关管理」「任务工作台」模式切换器；
+// 侧栏只列网关管理的页面（不再有任务工作台）；就绪时点顶栏入口直接整页进入 /workbench/，未启用时进看板的入口页；
+// 进入工作台前记住来源页面，供工作台的「网关管理」返回。
+// 宽屏（1440）用侧栏导航，窄屏（390）用抽屉导航，两种宽度下顶栏与导航都可用。
 
 const session: Session = {
   token: 't',
@@ -22,6 +25,7 @@ const stopped: WorkbenchStatus = {
   message: '工作台未启用',
   components: { ok: true, version: '0.5.0', missing: [] },
 };
+const ready: WorkbenchStatus = { ...stopped, state: 'ready', code: undefined, message: undefined };
 const nativeMatchMedia = window.matchMedia;
 const nativeLocation = Object.getOwnPropertyDescriptor(window, 'location');
 
@@ -53,7 +57,7 @@ function stubNavigation() {
     },
   });
   Object.defineProperty(window, 'location', { configurable: true, get: () => stub });
-  return replace;
+  return { replace, assign };
 }
 
 /** 当前的地址（不含查询串）。 */
@@ -70,71 +74,99 @@ function mount(path: string) {
   );
 }
 
-describe('主导航里的任务工作台入口', () => {
+const topbar = () => screen.getByTestId('tgw-topbar');
+
+describe('统一顶栏与模式切换', () => {
   beforeEach(() => {
     vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined); // jsdom 没有实现；导航后会滚回页首
     vi.spyOn(api, 'session').mockResolvedValue(session);
     vi.spyOn(api, 'getWorkbench').mockResolvedValue(stopped);
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     window.matchMedia = nativeMatchMedia;
     Object.defineProperty(window, 'location', nativeLocation!);
+    sessionStorage.clear();
     vi.restoreAllMocks();
   });
 
-  it('1440：侧栏导航里有入口，进入后是未启用页，能回到看板', async () => {
+  it('1440：顶栏有品牌与两个模式入口，侧栏只列网关管理的页面', async () => {
     viewport(true);
     mount('/');
 
-    const nav = await screen.findByRole('navigation', { name: '主导航' });
-    const entry = await screen.findByRole('menuitem', { name: '任务工作台' });
-    expect(nav).toContainElement(entry);
+    const bar = await screen.findByTestId('tgw-topbar');
+    expect(within(bar).getByTestId('tgw-brand')).toHaveTextContent('TGW');
+    const gateway = within(bar).getByRole('link', { name: '网关管理' });
+    const workbench = within(bar).getByRole('link', { name: '任务工作台' });
+    expect(gateway).toHaveAttribute('aria-current', 'page');
+    expect(workbench).not.toHaveAttribute('aria-current');
+    expect(workbench).toHaveAttribute('href', '/workbench');
 
-    fireEvent.click(entry);
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    expect(within(nav).queryByRole('menuitem', { name: '任务工作台' })).toBeNull();
+    expect(within(nav).getByRole('menuitem', { name: '总览' })).toBeInTheDocument();
+    expect(within(nav).getByRole('menuitem', { name: '项目' })).toBeInTheDocument();
+  });
+
+  it('未启用时点顶栏「任务工作台」进看板的启用页，再点「网关管理」回看板', async () => {
+    viewport(true);
+    mount('/');
+
+    fireEvent.click(await within(await screen.findByTestId('tgw-topbar')).findByRole('link', { name: '任务工作台' }));
     await waitFor(() => expect(location()).toBe('/workbench'));
     expect(await screen.findByText('任务工作台未启用')).toBeInTheDocument();
-    expect(entry).toHaveClass('ant-menu-item-selected');
+    expect(within(topbar()).getByRole('link', { name: '任务工作台' })).toHaveAttribute('aria-current', 'page');
+    expect(within(topbar()).getByRole('link', { name: '网关管理' })).not.toHaveAttribute('aria-current');
 
-    fireEvent.click(screen.getByRole('button', { name: '返回看板' }));
+    fireEvent.click(within(topbar()).getByRole('link', { name: '网关管理' }));
     await waitFor(() => expect(location()).toBe('/'));
     expect(screen.getByRole('menuitem', { name: '总览' })).toHaveClass('ant-menu-item-selected');
   });
 
-  it('390：抽屉导航里有入口，点击后关上抽屉并进入未启用页，还能再导航回去', async () => {
+  it('390：抽屉导航只列网关页面，顶栏的模式切换仍可用', async () => {
     viewport(false);
     mount('/');
 
-    await screen.findByRole('button', { name: '打开导航' });
-    expect(screen.queryByRole('navigation', { name: '主导航' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '打开导航' }));
+    const bar = await screen.findByTestId('tgw-topbar');
+    fireEvent.click(within(bar).getByRole('button', { name: '打开导航' }));
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    expect(within(nav).queryByRole('menuitem', { name: '任务工作台' })).toBeNull();
+    expect(within(nav).getByRole('menuitem', { name: '项目' })).toBeInTheDocument();
 
-    fireEvent.click(await screen.findByRole('menuitem', { name: '任务工作台' }));
+    fireEvent.click(within(bar).getByRole('link', { name: '任务工作台' }));
     await waitFor(() => expect(location()).toBe('/workbench'));
     expect(await screen.findByText('任务工作台未启用')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '返回看板' }));
+    fireEvent.click(within(topbar()).getByRole('link', { name: '网关管理' }));
     await waitFor(() => expect(location()).toBe('/'));
     fireEvent.click(screen.getByRole('button', { name: '打开导航' }));
-    // 回到看板首页后：抽屉导航里高亮的是「总览」，入口仍在。
     expect(await screen.findByRole('menuitem', { name: '总览' })).toHaveClass('ant-menu-item-selected');
-    expect(screen.getByRole('menuitem', { name: '任务工作台' })).not.toHaveClass('ant-menu-item-selected');
   });
 
-  it('工作台就绪时，从入口页整页进入工作台界面', async () => {
+  it('工作台就绪时，顶栏入口直接整页进入工作台界面，并记住来源页面', async () => {
     viewport(true);
-    const replace = stubNavigation();
-    vi.spyOn(api, 'getWorkbench').mockResolvedValue({
-      ...stopped,
-      state: 'ready',
-      code: undefined,
-      message: undefined,
-    });
-    mount('/keys');
+    const { assign, replace } = stubNavigation();
+    vi.spyOn(api, 'getWorkbench').mockResolvedValue(ready);
+    mount('/calls?range=7d');
 
-    fireEvent.click(await screen.findByRole('menuitem', { name: '任务工作台' }));
-    await waitFor(() => expect(location()).toBe('/workbench'));
-    await waitFor(() => expect(replace).toHaveBeenCalledWith('/workbench/'));
+    const bar = await screen.findByTestId('tgw-topbar');
+    await waitFor(() =>
+      expect(within(bar).getByRole('link', { name: '任务工作台' })).toHaveAttribute('href', '/workbench/'),
+    );
+    expect(sessionStorage.getItem(WORKBENCH_RETURN_KEY)).toBe('/calls?range=7d');
+    fireEvent.click(within(bar).getByRole('link', { name: '任务工作台' }));
+    await waitFor(() => expect(assign).toHaveBeenCalledWith('/workbench/'));
+    expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('从看板子页面进入工作台后按后退等入口不受影响：侧栏仍可切到其它看板页面', async () => {
+    viewport(true);
+    mount('/keys');
+    expect(await screen.findByRole('menuitem', { name: '对外 Key' })).toHaveClass('ant-menu-item-selected');
+    fireEvent.click(screen.getByRole('menuitem', { name: '项目' }));
+    await waitFor(() => expect(location()).toBe('/projects'));
+    expect(sessionStorage.getItem(WORKBENCH_RETURN_KEY)).toBe('/projects');
   });
 });
 
@@ -151,14 +183,15 @@ describe('旧任务地址退役提示（008 T738）', () => {
     vi.restoreAllMocks();
   });
 
-  it('主导航里不再有旧任务与 agent 入口', async () => {
+  it('主导航里不再有旧任务、agent 与工作台入口', async () => {
     viewport(true);
     mount('/');
     const nav = await screen.findByRole('navigation', { name: '主导航' });
     expect(within(nav).queryByRole('menuitem', { name: '任务' })).toBeNull();
     expect(within(nav).queryByRole('menuitem', { name: 'agent' })).toBeNull();
-    expect(within(nav).getByRole('menuitem', { name: '任务工作台' })).toBeInTheDocument();
+    expect(within(nav).queryByRole('menuitem', { name: '任务工作台' })).toBeNull();
     expect(within(nav).getByRole('menuitem', { name: '项目' })).toBeInTheDocument();
+    expect(within(topbar()).getByRole('link', { name: '任务工作台' })).toBeInTheDocument();
   });
 
   it('/tasks/<旧编号> 只显示退役说明，不读取旧任务、不重定向到工作台', async () => {

@@ -1,4 +1,7 @@
-// 应用外壳：左侧菜单、顶部状态条、各页面路由。
+// 应用外壳：统一顶栏（品牌、网关管理/任务工作台模式切换、连接状态）、左侧菜单、各页面路由。
+//
+// 顶栏与任务工作台（/workbench/，另一份同源文档）共用同一套外观与模式入口（008 T753 / FR-701）：
+// 网关管理与工作台两份文档各自渲染同一条 48px 顶栏，看板侧在这里，工作台侧由补丁 0018 渲染。
 
 import { Alert, App as AntApp, Button, ConfigProvider, Drawer, Grid, Layout, Menu, Tag } from 'antd';
 import {
@@ -15,15 +18,17 @@ import {
   MessageOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import zhCN from 'antd/locale/zh_CN';
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { api } from './api';
 import { useStreamStatus } from './api/stream';
+import type { WorkbenchStatus } from './api/types';
 import tgwLogoUrl from './assets/tgw-logo.svg';
 import { useResource } from './hooks/useResource';
 import { DesktopToolbar } from './components/DesktopToolbar';
 import { isDesktopShell } from './desktop';
+import { WORKBENCH_ENTRY, WORKBENCH_URL, rememberGatewayPath } from './lib/workbenchNav';
 import Calls from './pages/Calls';
 import Events from './pages/Events';
 import Groups from './pages/Groups';
@@ -43,8 +48,6 @@ const sections = [
     label: '工作空间',
     items: [
       { key: '/', label: '总览', icon: <DashboardOutlined /> },
-      // v0.5（008 T707）：任务工作台的看板入口。工作台界面本身是另一份文档（/workbench/），就绪后从这个页面整页进入。
-      { key: '/workbench', label: '任务工作台', icon: <MessageOutlined /> },
       { key: '/projects', label: '项目', icon: <FolderOpenOutlined /> },
     ],
   },
@@ -71,7 +74,9 @@ const MENU = sections.map(({ label, items }) => ({
   label,
   children: items.map(({ icon, ...entry }) => ({ ...entry, icon: <span aria-hidden="true">{icon}</span> })),
 }));
-const destinations = sections.flatMap((section) => section.items);
+// 任务工作台不在侧栏里（顶栏的模式切换器负责进出，008 T753）；桌面工具栏的快速跳转仍保留它。
+const workbenchEntry = { key: WORKBENCH_ENTRY, label: '任务工作台', icon: <MessageOutlined /> };
+const destinations = [...sections.flatMap((section) => section.items), workbenchEntry];
 
 const STREAM_STATUS: Record<string, { color: string; text: string }> = {
   idle: { color: 'default', text: '未连接' },
@@ -80,24 +85,62 @@ const STREAM_STATUS: Record<string, { color: string; text: string }> = {
   reconnecting: { color: 'warning', text: '重连中' },
 };
 
+/** 带修饰键或非左键的点击交给浏览器（新标签、新窗口等），不拦截。 */
+function isPlainClick(event: ReactMouseEvent<HTMLAnchorElement>): boolean {
+  return !(event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0);
+}
+
 function Shell() {
   const navigate = useNavigate();
   const location = useLocation();
   const stream = useStreamStatus();
   // 网关重启后会话令牌会变，重连或配置变更后重新读取会话信息与重启提示。
   const session = useResource(() => api.session(), [], ['reconnected', 'config.changed', 'system.changed']);
+  // 顶栏的模式切换器要知道任务工作台是否就绪：就绪时直接整页打开工作台，否则进看板的启用与修复页。
+  // 每次看板路由变化都重读一次，停用或启用后不会拿旧状态决定去向。
+  const workbench = useResource<WorkbenchStatus>(
+    () => api.getWorkbench(),
+    [location.pathname],
+    ['reconnected', 'config.changed', 'system.changed'],
+  );
+  const workbenchReady = workbench.data?.state === 'ready';
+  const inWorkbenchMode = location.pathname.startsWith(WORKBENCH_ENTRY);
+  // 记住最近一个看板页面：从任何入口进入工作台后，工作台的「网关管理」都回到这里。
+  useEffect(() => {
+    rememberGatewayPath(location);
+  }, [location.pathname, location.search, location.hash]);
+
   const selected = destinations.find((m) => m.key !== '/' && location.pathname.startsWith(m.key)) ?? destinations[0];
-  const desktop = Grid.useBreakpoint().lg;
+  const wide = Grid.useBreakpoint().lg;
   const [open, setOpen] = useState(false);
   useEffect(() => {
     document.title = selected.label + ' · TGW';
   }, [selected.label]);
+
+  function onGatewayMode(event: ReactMouseEvent<HTMLAnchorElement>) {
+    if (!isPlainClick(event)) return;
+    event.preventDefault();
+    setOpen(false);
+    navigate('/');
+    window.scrollTo({ top: 0 });
+  }
+
+  function onWorkbenchMode(event: ReactMouseEvent<HTMLAnchorElement>) {
+    if (!isPlainClick(event)) return;
+    event.preventDefault();
+    setOpen(false);
+    if (workbenchReady) {
+      // 就绪时整页进入工作台文档（另一份 HTML）；来源页面已由上面的 effect 记下。
+      window.location.assign(WORKBENCH_URL);
+      return;
+    }
+    // 未启用、启动中、不可用或还读不到状态：进看板的入口页（说明、启用与修复入口）。
+    navigate(WORKBENCH_ENTRY);
+    window.scrollTo({ top: 0 });
+  }
+
   const navigation = (
     <nav className="site-nav" aria-label="主导航">
-      <div className="brand">
-        <img src={tgwLogoUrl} alt="" className="brand-logo" />
-        <span>TGW</span>
-      </div>
       <Menu
         mode="inline"
         inlineIndent={15}
@@ -114,89 +157,112 @@ function Shell() {
   const status = STREAM_STATUS[stream] ?? STREAM_STATUS.idle;
   const info = session.data;
 
-  return (
-    <Layout style={{ minHeight: '100vh' }}>
-      {desktop ? (
-        <Layout.Sider className="sidebar" width={206} theme="light">
-          {navigation}
-        </Layout.Sider>
-      ) : (
-        <Drawer
-          width={248}
-          title="页面导航"
-          placement="left"
-          open={open}
-          onClose={() => setOpen(false)}
-          styles={{ body: { padding: 0 } }}
+  const topbar = (
+    <header className="tgw-topbar" data-testid="tgw-topbar">
+      {!wide && <Button aria-label="打开导航" type="text" icon={<MenuOutlined />} onClick={() => setOpen(true)} />}
+      <a className="tgw-brand" href="/" data-testid="tgw-brand" onClick={onGatewayMode}>
+        <img src={tgwLogoUrl} alt="" className="tgw-brand-logo" />
+        <span>TGW</span>
+      </a>
+      <nav className="tgw-modes" aria-label="模式切换">
+        <a className="tgw-mode" href="/" aria-current={inWorkbenchMode ? undefined : 'page'} onClick={onGatewayMode}>
+          网关管理
+        </a>
+        <a
+          className="tgw-mode"
+          href={workbenchReady ? WORKBENCH_URL : WORKBENCH_ENTRY}
+          aria-current={inWorkbenchMode ? 'page' : undefined}
+          onClick={onWorkbenchMode}
         >
-          {navigation}
-        </Drawer>
-      )}
-      <Layout>
-        <header className="topbar">
-          {!desktop && (
-            <Button aria-label="打开导航" type="text" icon={<MenuOutlined />} onClick={() => setOpen(true)} />
-          )}
-          {isDesktopShell() ? (
-            <DesktopToolbar destinations={destinations} />
-          ) : (
-            <span className="top-name">Token &amp; Task Gateway</span>
-          )}
-          {info && <span className="top-version">v{info.version}</span>}
-          <div className="top-connection">
-            {info && (
-              <span className="mono">
-                <CloudServerOutlined aria-hidden /> {info.listenAddress}:{info.listenPort}
-              </span>
-            )}
-            {info && !info.isLoopback && <Tag color="warning">监听地址不是回环地址</Tag>}
-            {session.error ? (
-              <Tag color="error">网关未连接</Tag>
-            ) : (
-              <span role="status" className={'stream-state stream-' + stream}>
-                {status.text}
-              </span>
-            )}
-          </div>
-        </header>
-        {info?.restartRequired && (
-          <Alert
-            type="warning"
-            showIcon
-            message={
-              info.restartReasons && info.restartReasons.length > 0
-                ? info.restartReasons.join('；')
-                : '监听地址或端口已修改，重启 TGW 后生效'
-            }
-            banner
-          />
+          任务工作台
+        </a>
+      </nav>
+      <div className="tgw-topbar-meta">
+        {isDesktopShell() ? (
+          <DesktopToolbar destinations={destinations} />
+        ) : (
+          <span className="top-name">Token &amp; Task Gateway</span>
         )}
-        <Layout.Content className="site-content">
-          <Routes>
-            <Route path="/" element={<Overview />} />
-            <Route path="/projects" element={<Projects />} />
-            <Route path="/projects/:id" element={<ProjectDetailPage />} />
-            {/* 不带斜杠的 /workbench 是看板里的入口页；带斜杠的 /workbench/ 是工作台界面（另一份文档，由网关直接提供） */}
-            <Route path="/workbench" element={<Workbench />} />
-            {/* 008 T738：旧任务页与 agent 页已退役。旧地址只显示静态退役说明，不读取旧内容、不重定向到新任务。 */}
-            <Route path="/tasks" element={<Retired />} />
-            <Route path="/tasks/:id" element={<Retired />} />
-            <Route path="/agents" element={<Retired />} />
-            <Route path="/upstreams" element={<Upstreams />} />
-            <Route path="/groups" element={<Groups />} />
-            <Route path="/groups/:id" element={<Groups />} />
-            <Route path="/keys" element={<Keys />} />
-            <Route path="/thresholds" element={<Thresholds />} />
-            <Route path="/calls" element={<Calls />} />
-            <Route path="/events" element={<Events />} />
-            <Route path="/settings" element={<Settings />} />
-            {/* 旧地址：系统配置已并入系统设置（FR-237），保留重定向让收藏夹与旧链接继续可用。 */}
-            <Route path="/system" element={<Navigate to="/settings" replace />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Layout.Content>
+        {info && <span className="tgw-version">v{info.version}</span>}
+        <div className="top-connection">
+          {info && (
+            <span className="mono">
+              <CloudServerOutlined aria-hidden /> {info.listenAddress}:{info.listenPort}
+            </span>
+          )}
+          {info && !info.isLoopback && <Tag color="warning">监听地址不是回环地址</Tag>}
+          {session.error ? (
+            <Tag color="error">网关未连接</Tag>
+          ) : (
+            <span role="status" className={'stream-state stream-' + stream}>
+              {status.text}
+            </span>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+
+  return (
+    <div className="app-shell">
+      {topbar}
+      <Layout className="app-shell-body">
+        {wide ? (
+          <Layout.Sider className="sidebar" width={206} theme="light">
+            {navigation}
+          </Layout.Sider>
+        ) : (
+          <Drawer
+            width={248}
+            title="页面导航"
+            placement="left"
+            open={open}
+            onClose={() => setOpen(false)}
+            styles={{ body: { padding: 0 } }}
+          >
+            {navigation}
+          </Drawer>
+        )}
+        <Layout>
+          {info?.restartRequired && (
+            <Alert
+              type="warning"
+              showIcon
+              message={
+                info.restartReasons && info.restartReasons.length > 0
+                  ? info.restartReasons.join('；')
+                  : '监听地址或端口已修改，重启 TGW 后生效'
+              }
+              banner
+            />
+          )}
+          <Layout.Content className="site-content">
+            <Routes>
+              <Route path="/" element={<Overview />} />
+              <Route path="/projects" element={<Projects />} />
+              <Route path="/projects/:id" element={<ProjectDetailPage />} />
+              {/* 不带斜杠的 /workbench 是看板里的入口页；带斜杠的 /workbench/ 是工作台界面（另一份文档，由网关直接提供） */}
+              <Route path="/workbench" element={<Workbench />} />
+              {/* 008 T738：旧任务页与 agent 页已退役。旧地址只显示静态退役说明，不读取旧内容、不重定向到新任务。 */}
+              <Route path="/tasks" element={<Retired />} />
+              <Route path="/tasks/:id" element={<Retired />} />
+              <Route path="/agents" element={<Retired />} />
+              <Route path="/upstreams" element={<Upstreams />} />
+              <Route path="/groups" element={<Groups />} />
+              <Route path="/groups/:id" element={<Groups />} />
+              <Route path="/keys" element={<Keys />} />
+              <Route path="/thresholds" element={<Thresholds />} />
+              <Route path="/calls" element={<Calls />} />
+              <Route path="/events" element={<Events />} />
+              <Route path="/settings" element={<Settings />} />
+              {/* 旧地址：系统配置已并入系统设置（FR-237），保留重定向让收藏夹与旧链接继续可用。 */}
+              <Route path="/system" element={<Navigate to="/settings" replace />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Layout.Content>
+        </Layout>
       </Layout>
-    </Layout>
+    </div>
   );
 }
 

@@ -10,9 +10,9 @@ import { api, errorMessage } from '../api';
 import type { WorkbenchComponents, WorkbenchModels, WorkbenchStatus } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { useResource } from '../hooks/useResource';
+import { WORKBENCH_URL } from '../lib/workbenchNav';
 
-/** 工作台界面的地址：与看板同源。 */
-export const WORKBENCH_URL = '/workbench/';
+export { WORKBENCH_URL };
 
 /** 启动中每隔多久重新读取一次状态（毫秒）。 */
 export const STARTING_POLL_MS = 1500;

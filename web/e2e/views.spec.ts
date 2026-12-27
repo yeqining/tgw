@@ -33,12 +33,20 @@ test('看板各入口在桌面与窄屏均可访问，窄屏可从顶栏切换�
       expect.soft(overflow, path + ' @ ' + width).toBeLessThanOrEqual(1);
     }
   }
-  await page.getByRole('button', { name: '打开导航' }).click();
-  await page.getByRole('menuitem', { name: '任务工作台' }).click();
+  // 顶栏是网关管理与任务工作台的共用外壳：窄屏下也能直接点「任务工作台」进入看板的入口页。
+  const topbar = page.getByTestId('tgw-topbar');
+  await expect(topbar.getByRole('link', { name: '网关管理' })).toHaveAttribute('aria-current', 'page');
+  await topbar.getByRole('link', { name: '任务工作台' }).click();
   await expect(page).toHaveURL(/\/workbench$/);
   await expect(page.getByRole('heading', { name: /任务工作台/ })).toBeVisible();
+  await expect(topbar.getByRole('link', { name: '任务工作台' })).toHaveAttribute('aria-current', 'page');
   await page.reload();
   await expect(page).toHaveURL(/\/workbench$/);
   await expect(page.getByRole('heading', { name: /任务工作台/ })).toBeVisible();
+  // 窄屏的抽屉导航里只有网关管理的页面，不再列任务工作台。
+  await page.getByRole('button', { name: '打开导航' }).click();
+  const nav = page.getByRole('navigation', { name: '主导航' });
+  await expect(nav.getByRole('menuitem', { name: '总览' })).toBeVisible();
+  await expect(nav.getByRole('menuitem', { name: '任务工作台' })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
