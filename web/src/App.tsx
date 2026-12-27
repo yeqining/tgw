@@ -40,7 +40,7 @@ import Retired from './pages/Retired';
 import Settings from './pages/Settings';
 import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
-import Workbench from './pages/Workbench';
+import Workbench, { STARTING_POLL_MS } from './pages/Workbench';
 import './styles.css';
 
 const sections = [
@@ -104,6 +104,13 @@ function Shell() {
     ['reconnected', 'config.changed', 'system.changed'],
   );
   const workbenchReady = workbench.data?.state === 'ready';
+  const workbenchState = workbench.data?.state;
+  // 启动中跟着入口页的节奏重读状态：就绪后顶栏的模式入口直接指向 /workbench/，不必先落到入口页再跳一次。
+  useEffect(() => {
+    if (workbenchState !== 'starting') return;
+    const timer = setInterval(workbench.refresh, STARTING_POLL_MS);
+    return () => clearInterval(timer);
+  }, [workbenchState, workbench.refresh]);
   const inWorkbenchMode = location.pathname.startsWith(WORKBENCH_ENTRY);
   // 记住最近一个看板页面：从任何入口进入工作台后，工作台的「网关管理」都回到这里。
   useEffect(() => {

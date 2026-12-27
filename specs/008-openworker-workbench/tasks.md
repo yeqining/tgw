@@ -96,6 +96,10 @@
 
 - [x] T753 [US1] 统一顶栏与模式切换（FR-701 修订）：网关管理与任务工作台共用同一条 TGW 顶栏（品牌、版本与「网关管理」「任务工作台」模式切换器，位置、样式与当前模式高亮一致）；看板侧栏不再列「任务工作台」，工作台侧栏品牌行与账号菜单里的「返回网关管理」移除；看板进入工作台时把来源页面记在 `sessionStorage` 的 `tgw.workbench.return`，工作台顶栏「网关管理」返回该页（没有记录或无效时回总览）；任务工作台就绪时入口直接打开 `/workbench/`，不经过 `/workbench` 中间页。依赖 T707、T713、T751。完成判据：看板与工作台两侧的顶栏标记、样式与入口行为有组件测试；看板 1440/390 宽度可用；工作台 e2e 与 Vitest 按新位置更新并通过；补丁 `0018-gui-tgw-topbar` 重放、清单核对与界面构建通过。　**完成（2026-12-27）**：看板 `web/src/App.tsx` 增加与工作台共用的 48px 顶栏（`data-testid="tgw-topbar"`：品牌、版本、监听地址与实时状态、桌面工具栏，以及「网关管理」「任务工作台」模式切换器，当前模式 `aria-current="page"`）；侧栏去掉 TGW 字标与「任务工作台」菜单项（桌面工具栏的快速跳转仍保留），旧 `.topbar` 样式删除，`web/src/styles.css` 换成 `.tgw-topbar` 一套值与移动端规则。新增 `web/src/lib/workbenchNav.ts`（`WORKBENCH_RETURN_KEY = 'tgw.workbench.return'`、`isGatewayPath`、`rememberGatewayPath`、`gatewayReturnPath`）；Shell 每次路由变化记住最近一个看板页面，就绪时顶栏入口 `window.location.assign('/workbench/')`，未启用、启动中或不可用时进 `/workbench` 入口页。工作台侧补丁 `third_party/openworker/app/patches/0018-gui-tgw-topbar.patch`（SHA-256 `abee7e401f5902b03eef40f0de9a2ddffd720146e68ea07a7c6990c47f894022`，9 个文件：新增 `surfaces/gui/src/components/TgwTopBar.tsx`；改 `surfaces/gui/src/App.tsx`（`TgwFrame` 包裹启动、未授权与主界面）、`src/components/Sidebar.tsx`（去掉重复字标与账号菜单里的「返回网关管理」）、`src/tgw.ts`（`GATEWAY_RETURN_KEY`、`isGatewayPath`、`gatewayReturnUrl`）、`src/styles.css`、`src/locales/{zh,en}.json`、`src/tgwShell.test.tsx`、`e2e/tgw-shell.spec.ts`；规则见 [patches.md](contracts/patches.md) 的 0018 节）。清单登记 18 条补丁、`afterPatch` 84 条；`scripts/workbench-build.ps1 -CheckManifest` 通过（1348 个上游文件）；`python -I scripts/workbench-release.py --check-source` 通过（完整重放 18 条补丁、1378 个文件）。看板：`npx vitest run src/__tests__/navigation.test.tsx src/lib/__tests__/workbenchNav.test.ts src/pages/__tests__/workbench.test.tsx` 3 文件 26 项通过；`npx tsc -b`、`eslint`、Prettier 通过；`npm --prefix web run test:e2e` 6 项通过（`views.spec.ts` 改为点顶栏「任务工作台」，并核对窄屏抽屉不再列工作台）。工作台：合成副本 `tsc --noEmit` 通过；Vitest `tgwShell.test.tsx` 16 项等 4 文件 37 项通过；`scripts/workbench-tests.ps1 -SkipSidecar` 的界面 Vitest 与 Playwright 9 文件 30 项通过（含新增顶栏与返回来源页 e2e）。产物：`dist/v0.5/workbench`（18 条补丁；界面 15 文件摘要 `aacd9d8d7506a7db1cfcd966354d525b66ef2384db0f0c6e97d21210e2b5d1e3`、侧车 1157 文件摘要 `98f5a60542b943151930c07a435563ed67e311e7b67fc9f047dd8f506622bc00`）；`dist/v0.5/tgw.exe`（34,956,288 字节，SHA-256 `025576c80dd12c3b3605d7ecc2ba8a0797451a5480b964f54d1dcab99a899199`）；`desktop-starters/dist/v0.5/TGW Desktop.exe`（166,088,147 字节，SHA-256 `5ddd2227ccc110e8638f8f9ef45c28878e7e906df7dd96a3473df1eeefda28c9`，`win-unpacked/` 与 `.sha256` 同步更新）；解包版桌面冒烟 `npm --prefix desktop-starters run smoke` 通过。
 
+- [x] T754 冷启动就绪等待与文案（FR-701、FR-702）：首次冷启动解包加载侧车时 20 秒内常未就绪，网关把仍在启动的进程结束并显示成「任务工作台不可用 / 工作台正在启动，还没有就绪」，用户要手动点重试。改为默认 60 秒就绪上限（contracts/sidecar.md 第 1 节已同步），入口页对 `error + not_ready` 显示后端给出的超时原因而不是「正在启动」文案，顶栏在启动中每 1.5 秒重读状态以便就绪后直接整页进入。完成判据：Go 默认超时用例、入口页与顶栏组件测试通过；重新打包。　**完成（2026-12-27）**：`internal/workbench/lifecycle.go` 默认 `ReadyTimeout` 60 秒，新增 `TestLifecycleDefaultReadyTimeout`（`go test ./internal/workbench -run 'TestLifecycleDefaultReadyTimeout|TestLifecycleHandshakeFailures'` 通过）；`web/src/pages/Workbench.tsx` 的 `describeIssue` 对 `state=error + not_ready` 返回后端原因（缺省「工作台启动超时，请点「重试」。」），启动中提示「通常需要十几秒；首次启动加载较慢，可能需要几十秒」；`web/src/App.tsx` 在状态 `starting` 时每 `STARTING_POLL_MS` 重读 `getWorkbench`，就绪后顶栏入口直接指向 `/workbench/`。看板：`npx vitest run src/__tests__/navigation.test.tsx src/pages/__tests__/workbench.test.tsx src/lib/__tests__/workbenchNav.test.ts` 3 文件 28 项通过（新增顶栏启动中轮询用例）；`npx tsc -b`、`eslint`、Prettier 通过。
+
+## 依赖与阶段门槛
+
 | 阶段 | 任务 | 门槛（SC） | 可独立交付 |
 | --- | --- | --- | --- |
 | 基础 | T701–T708 | — | 否 |
@@ -121,8 +125,8 @@
 
 | FR | 承接任务 | 验收项 |
 | --- | --- | --- |
-| FR-701 | T707、T710、T713、T716、T717、T735a、T753 | SC-701、SC-703、SC-717 |
-| FR-702 | T712、T713、T716 | SC-701、SC-713 |
+| FR-701 | T707、T710、T713、T716、T717、T735a、T753、T754 | SC-701、SC-703、SC-717 |
+| FR-702 | T712、T713、T716、T754 | SC-701、SC-713 |
 | FR-703 | T705、T709、T713、T714、T728、T751 | SC-701、SC-702 |
 | FR-704 | T709、T712、T714、T715 | SC-701、SC-702、SC-703 |
 | FR-705 | T715、T717 | SC-702、SC-703 |

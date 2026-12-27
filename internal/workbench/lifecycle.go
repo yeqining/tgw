@@ -46,7 +46,8 @@ type Options struct {
 	Models func() (names []string, defaultModel string, err error)
 	// OnExit 在就绪后的侧车进程退出时被调用（接口层据此推送状态）。
 	OnExit func(Status)
-	// ReadyTimeout 是就绪握手的上限，默认 20 秒（contracts/sidecar.md 第 1 节）。
+	// ReadyTimeout 是就绪握手的上限，默认 60 秒：首次冷启动解包加载侧车较慢，20 秒会把仍在启动的进程结束掉
+	// （contracts/sidecar.md 第 1 节）。
 	ReadyTimeout time.Duration
 	// SidecarArgs 与 ExtraEnv 只供测试换上假侧车（假侧车是测试程序自己的副本，要带 -test.run 参数与标记环境变量）；
 	// 生产装配不设它们，用默认的 --host/--port 与最小环境。
@@ -118,7 +119,7 @@ func (m *Manager) CheckComponents() Components {
 
 func New(opt Options) *Manager {
 	if opt.ReadyTimeout <= 0 {
-		opt.ReadyTimeout = 20 * time.Second
+		opt.ReadyTimeout = 60 * time.Second
 	}
 	if opt.startPipe == nil {
 		opt.startPipe = taskexec.StartPipe

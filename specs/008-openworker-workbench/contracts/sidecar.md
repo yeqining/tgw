@@ -14,7 +14,7 @@
   - `TGW_GATEWAY_BASE_URL=http://127.0.0.1:<网关端口>/v1`、`TGW_WORKBENCH_KEY=<TGW 专属对外 Key 明文>`（只在环境里，补丁后的提供方从环境读取，不写入 `secrets.json`）
   - 侧车里发往网关的 HTTP 客户端直连，不读环境变量与系统设置里的代理；侧车回调 TGW 内部服务的客户端同样直连
   - `TGW_WORKBENCH_MODELS=<逗号分隔的对外模型名>`、`TGW_WORKBENCH_MODEL=<默认模型>`（专属 Key 可用的模型，由 TGW 启动时按授权组算出；侧车的模型选择器与默认模型取自这里，界面上的选择器另由 TGW 的组即时生成）
-- 就绪先核对清单摘要。上游 `GET /v1/health` 只有存活状态可供探测，不提供版本号。补丁 0008 增设仅内部可用的 `GET /internal/ready`，校验本次启动令牌后返回 `{version, protocol, pid}`：`version` 是侧车构建版本（`coworker.__version__`，构建时写进清单的 `sidecarVersion`），`protocol` 是 TGW 与侧车之间的内部协议版本（当前 1），`pid` 是侧车进程号。TGW 在 `/v1/capabilities` 之后带令牌调用它，与清单的 `sidecarVersion`、这个 TGW 认识的协议号（1）及拉起子进程的进程号逐项核对；不一致、401，或没有这个接口（不带补丁 0008 的旧侧车返回 404）时以 `not_ready` 结束进程；清单缺 `sidecarVersion` 按组件缺失处理。默认 20 秒超时，失败可重试。下游工具和检查进程从最小环境启动，不传递侧车令牌、内部令牌或专属 Key（`TGW_*` 变量一并去掉：shell 命令经 `coworker/tools/shell.py`，runner-local 守护与 attach 经 `coworker/sandbox/providers/runner_local.py`）。
+- 就绪先核对清单摘要。上游 `GET /v1/health` 只有存活状态可供探测，不提供版本号。补丁 0008 增设仅内部可用的 `GET /internal/ready`，校验本次启动令牌后返回 `{version, protocol, pid}`：`version` 是侧车构建版本（`coworker.__version__`，构建时写进清单的 `sidecarVersion`），`protocol` 是 TGW 与侧车之间的内部协议版本（当前 1），`pid` 是侧车进程号。TGW 在 `/v1/capabilities` 之后带令牌调用它，与清单的 `sidecarVersion`、这个 TGW 认识的协议号（1）及拉起子进程的进程号逐项核对；不一致、401，或没有这个接口（不带补丁 0008 的旧侧车返回 404）时以 `not_ready` 结束进程；清单缺 `sidecarVersion` 按组件缺失处理。默认 60 秒超时（首次冷启动加载侧车较慢，不能把仍在启动的进程提前结束掉），失败可重试；启动中显示启动中，只有超时或确定失败后才报不可用并给出原因。下游工具和检查进程从最小环境启动，不传递侧车令牌、内部令牌或专属 Key（`TGW_*` 变量一并去掉：shell 命令经 `coworker/tools/shell.py`，runner-local 守护与 attach 经 `coworker/sandbox/providers/runner_local.py`）。
 - 单实例：状态目录锁 + 进程核对；发现遗留侧车（上次异常退出）先回收再启动。
 
 ## 2. 状态目录

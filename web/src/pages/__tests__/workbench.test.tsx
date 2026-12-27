@@ -142,6 +142,11 @@ describe('任务工作台入口页', () => {
         text: /另一个工作台进程正在使用这个工作台的数据目录/,
       },
       { code: 'start_failed', message: '读不到工作台专属 Key：x', text: /工作台没能启动。读不到工作台专属 Key：x/ },
+      {
+        code: 'not_ready',
+        message: '工作台在 1m0s 内没有就绪',
+        text: /工作台在 1m0s 内没有就绪/,
+      },
     ];
     for (const c of cases) {
       const spy = vi
@@ -397,6 +402,10 @@ describe('工作台原因的说明文字', () => {
     expect(describeIssue({ state: 'error', code: 'weird', message: '具体原因', components })).toBe('具体原因');
     expect(describeIssue({ state: 'starting', code: 'not_ready', message: '多余', components })).toBe(
       '工作台正在启动，还没有就绪。',
+    );
+    expect(describeIssue({ state: 'error', code: 'not_ready', components })).toBe('工作台启动超时，请点「重试」。');
+    expect(describeIssue({ state: 'error', code: 'not_ready', message: '工作台在 1m0s 内没有就绪', components })).toBe(
+      '工作台在 1m0s 内没有就绪',
     );
     expect(describeIssue({ state: 'error', code: 'unauthorized', components })).toMatch(/专属 Key 未授权或不可用/);
     expect(describeIssue({ state: 'error', code: 'version_mismatch', message: '版本是 0.4.0', components })).toMatch(

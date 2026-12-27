@@ -14,6 +14,13 @@ import (
 	"time"
 )
 
+// 冷启动加载侧车较慢：默认就绪上限是 60 秒（contracts/sidecar.md 第 1 节），不能把仍在启动的进程提前结束掉。
+func TestLifecycleDefaultReadyTimeout(t *testing.T) {
+	if got := New(Options{}).opt.ReadyTimeout; got != 60*time.Second {
+		t.Fatalf("默认就绪上限应是 60 秒，实际 %s", got)
+	}
+}
+
 // T704：就绪握手分两步（存活、鉴权），侧车只拿到白名单里的系统变量与本次注入的变量，令牌与专属 Key 不进日志，
 // 重复启动幂等，停止后没有遗留进程。
 func TestLifecycleReadyHandshake(t *testing.T) {

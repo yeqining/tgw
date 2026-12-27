@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App as AntApp, ConfigProvider } from 'antd';
 import App from '../App';
 import { api } from '../api';
 import type { Session, WorkbenchStatus } from '../api/types';
 import { WORKBENCH_RETURN_KEY } from '../lib/workbenchNav';
+import { STARTING_POLL_MS } from '../pages/Workbench';
 
 // 008 T753（FR-701 修订）：网关管理与任务工作台共用同一条顶栏——品牌与「网关管理」「任务工作台」模式切换器；
 // 侧栏只列网关管理的页面（不再有任务工作台）；就绪时点顶栏入口直接整页进入 /workbench/，未启用时进看板的入口页；
@@ -85,6 +86,7 @@ describe('统一顶栏与模式切换', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     window.matchMedia = nativeMatchMedia;
     Object.defineProperty(window, 'location', nativeLocation!);
     sessionStorage.clear();
@@ -158,6 +160,32 @@ describe('统一顶栏与模式切换', () => {
     fireEvent.click(within(bar).getByRole('link', { name: '任务工作台' }));
     await waitFor(() => expect(assign).toHaveBeenCalledWith('/workbench/'));
     expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('启动中定时重读状态：就绪后顶栏入口直接指向工作台界面', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    viewport(true);
+    const get = vi
+      .spyOn(api, 'getWorkbench')
+      .mockResolvedValueOnce({
+        ...stopped,
+        state: 'starting',
+        code: 'not_ready',
+        message: '工作台正在启动',
+        enabled: true,
+      })
+      .mockResolvedValue(ready);
+    mount('/');
+
+    const bar = await screen.findByTestId('tgw-topbar');
+    const entry = within(bar).getByRole('link', { name: '任务工作台' });
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+    expect(entry).toHaveAttribute('href', '/workbench');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STARTING_POLL_MS);
+    });
+    await waitFor(() => expect(entry).toHaveAttribute('href', '/workbench/'));
   });
 
   it('从看板子页面进入工作台后按后退等入口不受影响：侧栏仍可切到其它看板页面', async () => {

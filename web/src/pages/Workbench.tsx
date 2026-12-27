@@ -39,7 +39,10 @@ export function describeIssue(status: WorkbenchStatus): string {
     case 'workbench_disabled':
       return '工作台未启用。';
     case 'not_ready':
-      return '工作台正在启动，还没有就绪。';
+      // 启动中由单独的启动中视图显示；到这里是启动超时等失败，后端给出的原因更准确。
+      return status.state === 'error'
+        ? status.message?.trim() || '工作台启动超时，请点「重试」。'
+        : '工作台正在启动，还没有就绪。';
     case 'component_missing':
       return `工作台组件缺失或不完整，请重新安装完整的 TGW（tgw.exe 旁需要 workbench/ 目录）。${detail}`;
     case 'version_mismatch':
@@ -298,7 +301,7 @@ export default function Workbench() {
             <Spin size="small" />
             <Typography.Text>任务工作台正在启动，就绪后会自动进入。</Typography.Text>
           </Space>
-          <Typography.Text type="secondary">通常需要十几秒。</Typography.Text>
+          <Typography.Text type="secondary">通常需要十几秒；首次启动加载较慢，可能需要几十秒。</Typography.Text>
           {componentsAlert}
           {canDisable && <div>{disableButton}</div>}
           {back}
