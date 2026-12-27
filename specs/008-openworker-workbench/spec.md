@@ -250,9 +250,22 @@ SC-710 非法批次新增 0，四项按前置验收解锁，无提前启动
 SC-711 项目预设缺失阻断、自动通过、双重等待、项目内容变化 409、复核新增推理 0
 ```
 
+补丁 0016 与打包同时运行时出现侧车冷启动超时。打包完成后单独运行 `node desktop-starters/tests/workbench.mjs --questions` 通过，原任务在停用恢复、重启后可查，无重复执行。没有在 0016 重测整套单文件退出流程。
+
+```text
+SC-708 instant 提问待办 1 条，旧版本和重复决定均为 409，生效 1 次
+SC-708 once 提问待办 1 条，旧版本和重复决定均为 409，生效 1 次
+SC-716 工作台状态目录 20 个文件，合成上游与客户端凭据命中 0
+```
+
 #### 发行物核对
 
-`scripts/workbench-build.ps1 -CheckManifest` 核对 1348 个上游文件，16 条补丁对应 78 个差异文件。`python -I scripts/workbench-release.py --check-source` 完整重放 1375 个文件，模拟冲突后更换基线 0 次。ZIP 与 Electron 输出需要独立校验许可和文件摘要。
+`scripts/workbench-build.ps1 -CheckManifest` 核对 1348 个上游文件，16 条补丁对应 78 个差异文件。`python -I scripts/workbench-release.py --check-source` 完整重放 1375 个文件，模拟冲突后更换基线 0 次。ZIP 与桌面解包目录均核对了 15 个界面资源、中英文各 3931 个有效键、MIT 原文与 82 项 Python、355 项 npm 许可。两个本地候选包未签名，最终构建的 SHA-256 如下。
+
+| Windows x64 0.5.0 | SHA-256 |
+| --- | --- |
+| TGW Desktop.exe | `eac926271a7b20c4cbf49e038d5cabe5530cf5024f2fa0e6672000c714bbab2a` |
+| tgw-0.5.0-windows-amd64.zip | `93e126075f9d7bd046794e32deae8334d175542acef5c026304435372848ef16` |
 
 单文件 EXE 在开发机的中文空格路径中运行，PATH 只含 Windows 与 System32。补丁 0015 计时从启动解包器到网关就绪为 58.0 秒。通过回环模型交付、人工验收及原生“退出网关”确认，遗留进程 0，测试端口释放。未断开宿主网络，也未在干净系统快照重验。实际整机外联、审批和父子调用的剩余场景见验收矩阵。**尚未正式验收。**
 

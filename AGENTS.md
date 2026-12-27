@@ -1,7 +1,7 @@
 # TGW：给代理的工作说明
 
 TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关与任务网关（Go + React）——既是词元网关，更是任务网关。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
-目前有八个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度，已在 v0.5 阶段四退役，代码删除，规格留作历史）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，已在 v0.5 阶段四退役）、`specs/007-desktop-continuity/`（v0.5 配套·首次使用引导）、`specs/008-openworker-workbench/`（v0.5 主规格·OpenWorker 任务工作台，实施中、尚未验收）。
+目前有八个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度，已在 v0.5 阶段四退役，代码删除，规格留作历史）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，已在 v0.5 阶段四退役）、`specs/007-desktop-continuity/`（v0.5 配套·首次使用引导）、`specs/008-openworker-workbench/`（v0.5 主规格·OpenWorker 任务工作台，已构建发行候选版、尚未正式验收）。
 
 ## 先查 GitHub，再决定是否自研
 
@@ -71,7 +71,7 @@ OpenWorker 执行引擎（v0.4，已在 v0.5 阶段四退役：提交 `2edf301` 
 | 上游源码事实与每个结论的行号 | `specs/001-token-gateway/research/openworker-2026-12-18.md`；Phase 1 在真实引擎上的实测数字与证据位置在 `specs/006-openworker-execution/research/2026-12-18-engine-probe.md` |
 | 单次尝试补丁、假上游与核对脚本 | `specs/006-openworker-execution/research/probe/` |
 
-OpenWorker 任务工作台（v0.5，实施中、尚未验收；008 为主规格、007 为配套，旧任务系统已在阶段四退役）：
+OpenWorker 任务工作台（v0.5，已构建发行候选版、尚未正式验收；008 为主规格、007 为配套，旧任务系统已在阶段四退役）：
 
 阶段四退役（提交 `2edf301`）已删除旧任务页与任务执行组件、`internal/scheduler`、`internal/agent`、`internal/workerproto`、`internal/workertools`、受管 OpenWorker Rust 引擎及相关脚本/发行物。任务只由 OpenWorker 侧车保存与调度（`third_party/openworker/app/`），旧任务不迁移、不查询；工作台停用或未启用不影响 Token 网关。当前各任务做到哪、哪些未验收见 `specs/008-openworker-workbench/tasks.md` 与[验收矩阵](specs/008-openworker-workbench/checklists/requirements.md)。
 
@@ -95,12 +95,12 @@ OpenWorker 任务工作台（v0.5，实施中、尚未验收；008 为主规格�
 | `internal/workbench/` | v0.5 工作台宿主层：侧车生命周期与组件核对、`/workbench/` 静态托管与同源代理/WS 票据（受管会话只订阅）、外联设置与固定动作、任务类接口校验转发、evaluate 准入与额度让路纯计算、网关调用证据、冻结检查证据与项目资料证据（脱敏记忆/RAG）；不保存任务状态或任务表 | `model`、`store`、`workspace`、`acceptance`、`taskexec`、`crypto` |
 | `internal/taskexec/` | 启动与终止子进程（整棵进程树）、读它的输出、等它结束。验收检查副本与工作台侧车生命周期使用；不知道任务状态机 | 无 |
 | `internal/acceptance/` | v0.3/v0.5 交付验收执行器：计算工作目录的交付摘要、列出快照范围内的文件与摘要、在独立副本上运行冻结的检查预设；v0.5 迁入检查锁定与漂移复核（原 `workertools/check.go`）、执行策略路径与附件核对。只返回证据，不写任务状态，也没有操作系统级的隔离 | `model`、`taskexec` |
-| `internal/store/` | 存储层。v0.1/v0.2 的网关表，v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引，以及 v0.5 迁移 020–022（工作台专属 Key 密文、调用记录工作台归属列、项目空间 `space` 隔离）——**全部共用同一个 SQLite 文件与事务**；不建工作台任务表 | `crypto`、`model` |
+| `internal/store/` | 存储层。v0.1/v0.2 的网关表，v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引，以及 v0.5 迁移 020–023（工作台专属 Key 密文、调用记录工作台归属列、项目空间 `space` 隔离、规范生成请求去重）——**全部共用同一个 SQLite 文件与事务**；不建工作台任务表 | `crypto`、`model` |
 | `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录（含工作台任务/轮次/会话筛选），v0.3 的项目、Spec 三步闭环、草稿、附件、记忆、RAG、系统目录与清理，v0.5 的工作台启停/专属 Key/模型清单、任务类接口校验转发、工作台项目空间/规范生成修订/草稿批量派发 | 依赖 `workbench` 管理侧车与转发，依赖 `workspace` 做文件操作；不直接改任务状态 |
 | `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读执行标识与 v0.5 `X-TGW-Workbench-Session/Task/Round` 写入调用记录；不依赖任务组件 | 不依赖 `workbench` |
 | `internal/convert/` | 协议转换。v0.2 加了 Responses 与另外两种协议互转的格式映射、14 份 golden 样本（`testdata/`），以及用官方 SDK 消费转换结果的测试 | `model` |
 | `internal/cli/` | `tgw task` 子命令；v0.5 起是工作台接口的普通客户端（提交、列表、详情、跟随、控制、验收，旧数字编号退出 4，不代用户批准）。先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`store`、`workspace` |
-| `third_party/openworker/app/` | v0.5 上游 OpenWorker 桌面应用固定快照（最小集，`upstream/` 原文不改）、补丁 `patches/`（12 条，0001–0012）、`manifest.json`、依赖许可 `licenses/`；合成副本 `build/` 被 git 忽略、不入库。构建与核对脚本：`scripts/workbench-manifest.py`、`workbench-build.ps1`、`workbench-tests.ps1`、`workbench-audit.ps1`、`workbench-licenses.py` | —（构建期依赖 Python 3.12/PyInstaller 与 Node/Vite） |
+| `third_party/openworker/app/` | v0.5 上游 OpenWorker 桌面应用固定快照（最小集，`upstream/` 原文不改）、补丁 `patches/`（16 条，0001–0016）、`manifest.json`、依赖许可 `licenses/`；合成副本 `build/` 被 git 忽略、不入库。构建与核对脚本：`scripts/workbench-manifest.py`、`workbench-build.ps1`、`workbench-tests.ps1`、`workbench-audit.ps1`、`workbench-licenses.py`、`workbench-release.py` | —（构建期依赖 Python 3.12/PyInstaller 与 Node/Vite） |
 | `desktop-starters/` | Electron 桌面壳；`scripts/prepare.mjs` 与 `workbench-package.mjs` 把 `dist/workbench` 复制并核对到 `resources/gateway/workbench`，许可随包到 `licenses/workbench` | — |
 | `tools/fakeupstream/` | 假上游；网关协议与演练里扮演上游 | — |
 | `tests/integration/` | 进程内的集成测试（网关、鉴权、转换、workspace 等；旧任务与验收演练随阶段四删除或改写） | — |
@@ -117,7 +117,7 @@ OpenWorker 任务工作台（v0.5，实施中、尚未验收；008 为主规格�
 | --- | --- | --- |
 | 任何 Go 代码或看板代码 | `scripts/check.ps1` | 格式、vet、单元与集成测试、看板的 lint 与组件测试；约 4 到 6 分半 |
 | 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，覆盖网关与 v5 工作台演练（旧调度/受管引擎演练已删，时长以实际为准） |
-| 工作台（`internal/workbench`、`third_party/openworker/app` 补丁、项目空间） | `scripts/workbench-build.ps1 -CheckManifest`；`scripts/workbench-tests.ps1`（侧车 pytest 12 文件、界面 Vitest、Playwright 子集）；`scripts/workbench-audit.ps1`（外联与凭据审计）；再加 `scripts/check.ps1 -WithDrill` | `check.ps1` 在 Go/看板检查后执行工作台清单与补丁重放及工作台测试子集（`-Changed` 时仅工作台相关改动触发，`-Short` 跳过 Playwright）；构建侧车与界面用 `scripts/workbench-build.ps1`（Python 3.12、PyInstaller、Node/Vite），产物在 `dist/workbench/` 与 `internal/workbench/ui/dist/` |
+| 工作台（`internal/workbench`、`third_party/openworker/app` 补丁、项目空间） | `scripts/workbench-build.ps1 -CheckManifest`；`scripts/workbench-tests.ps1`（侧车 pytest 13 文件、界面 Vitest、Playwright 子集）；`scripts/workbench-audit.ps1`（外联与凭据审计）；再加 `scripts/check.ps1 -WithDrill` | `check.ps1` 在 Go/看板检查后执行工作台清单与补丁重放及工作台测试子集（`-Changed` 时仅工作台相关改动触发，`-Short` 跳过 Playwright）；构建侧车与界面用 `scripts/workbench-build.ps1`（Python 3.12、PyInstaller、Node/Vite），产物在 `dist/workbench/` 与 `internal/workbench/ui/dist/` |
 | 看板页面 | 再加 `web` 下的 `npm run test:e2e` | 真实浏览器里的冒烟测试；**不在 `check.ps1` 里**，要单独运行。先运行 `scripts/build.ps1` |
 | 看板的路由或地址栏 | 必须跑 `npm run test:e2e` | 组件测试用的是内存路由，查不出「真实浏览器里这个地址打不开」的问题。命令行打印的看板链接曾因此带着打不开的 `#/tasks/<编号>` 上线 |
 | 默认值或成功标准 | 重跑演练并把结果记到 `spec.md` 的 Success Criteria 下方 | 记录写明日期、机器与命令 |

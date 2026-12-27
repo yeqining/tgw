@@ -1,6 +1,6 @@
 # v0.5 验收矩阵
 
-[主规格](../spec.md) · [调研](../research.md)　｜　状态：实施中（2026-12-27），**尚未验收**。下表定义应提交的证据；空白项均未执行。每份证据记录候选版本、系统与架构、运行入口、脱敏输入、复现命令、期望、实际结果和结论。配套 007 的验收见 [007 验收矩阵](../../007-desktop-continuity/checklists/requirements.md)。
+[主规格](../spec.md) · [调研](../research.md)　｜　状态：0.5.0 发行候选版（2026-12-27），**尚未验收**。下表定义应提交的证据；空白项均未执行。每份证据记录候选版本、系统与架构、运行入口、脱敏输入、复现命令、期望、实际结果和结论。配套 007 的验收见 [007 验收矩阵](../../007-desktop-continuity/checklists/requirements.md)。
 
 | 验收项 | 用户故事 | 功能要求 | 优先级 | 必交证据 |
 | --- | --- | --- | --- | --- |
@@ -22,38 +22,36 @@
 | SC-716 | US6 | FR-723 | P1（阶段四） | 出站请求记录、凭据标记扫描、工作台数据目录归属 |
 | SC-717 | US1 | FR-701 | P1 | 中英文键集比对、界面品牌扫描、许可声明位置 |
 
-## 局部证据与缺口（2026-12-27）
+## 候选包核对结果（2026-12-27）
 
-以下只记录仓库提交、测试名与可核对日志里的已有结果；**不表示对应验收项通过**。完整复现与命令见 [quickstart.md](../quickstart.md) 与 [tasks.md](../tasks.md)。
+以下记录适用于 Windows x64 0.5.0，基于 `388767a` 和 16 个补丁。核对入口、环境与包摘要见[实测记录](../spec.md#候选包实测2026-12-27)，命令见[复核发行候选版](../quickstart.md#复核发行候选版)。网关演练、计时、三种验收与便携冷启动在补丁 0015 上测量。补丁 0016 只为工作台任务接入人工提问，新增证据和对最终包的复核见实测记录。下表中的命令选项均属于 `node desktop-starters/tests/workbench.mjs`。带 `test_` 的用例来自重放后的侧车测试，带 `Test` 的用例来自 Go 测试。分层测试通过只说明该层的行为。
 
-| 验收项 | 当前状态 | 已有局部证据 | 仍缺 |
+| 验收项 | 结论 | 已取得的证据 | 仍需验证 |
 | --- | --- | --- | --- |
-| SC-701 | 部分 | 启用/停用接口与启用页组件测试（`TestWorkbenchEnableDisableReenableAndModels`、`web/src/pages/__tests__/workbench.test.tsx`）；2026-12-27 真实冒烟（`.local/v05_workbench_smoke.py`，报告 `.local/v05-smoke/workbench-smoke-report.json`，日志 `/d/tmp/v05-smoke7.log`，EXIT 0、required 失败 0）：中文空格目录启用前推理 0 次、浏览器打开 `/workbench/`（标题 TGW 任务工作台、品牌、返回网关管理入口）、回环假上游对话成功、停用/再启用复用同一专属 Key、侧车进程回收。首次冷启动启用遇 20 秒超时返回 503 `not_ready`，重试后成功（17.52 秒） | 桌面端操作记录；提问、停止、追问、回看全流程；停用后三协议各一次独立调用 |
-| SC-702 | 部分 | 三协议调用归属（`TestWorkbenchHeadersRecordedOnAllProtocols`）、调用筛选（`TestWorkbenchCallFilters`、`TestListCallsWorkbenchFilters`）；源码树合成凭据标记 0（`/d/tmp/wb-audit-t746.out`）；真实冒烟浏览器对话两次调用均归属同一会话 `s-<session>`，按会话/轮次筛选命中且错误轮次不命中（`/d/tmp/v05-smoke7.log`） | 真实对话/任务/计划/摘要/子 agent 的合成标记全链路；非预期外联与串账计数 |
-| SC-703 | 未验证 | 仅模型补丁的单元测试（关闭 SDK 重试、4xx 修参一次、不重放） | 输出前切换、输出后中断、全不可用、人工下架、限流、窗口耗尽与恢复逐项演练 |
-| SC-704 | 部分 | CLI 幂等请求号（`TestSubmitIdempotentRetryReusesRequestID`）与侧车幂等测试 | 工作台/批次/规范/CLI/立即运行各 10 次重复；提交 P95 2 秒与状态 5 秒可见计时 |
-| SC-705 | 部分 | 侧车 `test_tgw_durable_claim.py`、`test_tgw_scheduler.py` 覆盖计划校验、重叠、暂停恢复、错过、强停遗留 | 到期 35 秒入队、补跑/重叠计数计时与独立场景记录；夏令时完整矩阵 |
-| SC-706 | 部分 | `TestEvaluateMatrixSC706`、`TestEvaluateOrderAndLimitsSC706`、侧车 `test_sc706_matrix_high_medium_low_two_slots_five_rounds`（高中低各 10、两执行位、5 轮）等通过 | 真实进程演练记录（T737/T747） |
-| SC-707 | 部分 | 侧车两阶段让路、重启、12/13 小时、自动重试、无压力对照测试通过；`TestEvaluateLowPromotionAndYieldSC706SC707` | 单列 5 轮循环、真实进程演练 |
-| SC-708 | 部分 | 侧车审批/决定测试（单次生效、版本、摘要、过期、撤权、超时拒绝、重启保持、`needsAction=1` 汇总）与转发测试通过 | 双窗口相反决定冲突、父任务取消、两个并行子 agent 待办独立核对 |
-| SC-709 | 部分 | 侧车恢复断点测试（扣减/写入/回执/取消中止不重复副作用）、预算预扣/追加判重/父子共享测试通过 | 真实进程断点演练与逐笔预算/计时/文件核对 |
-| SC-710 | 部分 | `TestWorkbenchSpecGenerateReviseConfirm`、`TestWorkbenchDraftsDispatch`（假侧车）、`test_tgw_draft_dispatch.py` 四项依赖与整批回滚测试通过 | 真实侧车全链路与跨项目计数记录 |
-| SC-711 | 部分 | `TestEvidenceCheck`、`TestLockCheckAndVerify`、侧车 `test_acceptance_rerun_confirm_drift_and_auto`、`test_reject_requires_reason_and_rework_keeps_evidence` 通过 | 三种验收完整走通、缺交付/引擎报错/模型报错/检查异常/版本漂移/退回/返工轮次真实链路与仅重检推理增量 |
-| SC-712 | 部分 | `TestV5DrillUpgradeSc712GatewayParity`、`TestV5DrillUpgradeKeepsGatewayDataOnly`、`TestV5DrillCLIOldNumericIDsRetired`、`TestV5DrillWorkbenchEnabledWithFakeSidecarKeepsNewTasks` 通过（`/d/tmp/tgw-merge-drill-v5b.log`） | 真实侧车与浏览器 UI 各见一次新任务；干净机完整升级记录 |
-| SC-713 | 部分 | 打包校验单测 2 项通过；真实冒烟覆盖独立目录（中文空格路径）首启、浏览器对话、停用回收、再启用、退出无残留（`.local/v05-smoke/workbench-smoke-report.json`） | 干净 Windows x64 离线便携启动、组件损坏、端口冲突、重复启动聚焦、中断、退出重开与桌面安装包（T744） |
-| SC-714 | 部分 | `git ls-files` 旧组件/旧调度器/旧引擎计数 0；旧任务路径 503 `scheduler_unavailable`、旧号 404；假侧车停用再启用与重启留存通过 | 三协议与计量回归、项目/验收扩展回归、真实侧车留存与整轮集中验证（T747） |
-| SC-715 | 部分 | 12 条补丁 `synthesize`/清单核对（`patches=12, afterPatch=76`）；许可 82 Python/355 NPM 与 MIT 原文核对；冲突停止记录（当时 6 条补丁，`/d/tmp/wb-conflict-check.out`） | 最终 12 条补丁上的冲突模拟与干净树复核 |
-| SC-716 | 部分 | 源码树审计 63 pytest 通过、合成凭据标记 0；源码侧车九项外联默认全关、固定动作 403、状态目录/日志/应答标记 0（`/d/tmp/wb-audit-t746.out`）；2026-12-27 冻结侧车 `-SidecarExe dist/workbench/openworker-server.exe` 审计通过（`/d/tmp/wb-audit-t746-final.log`：63 passed、握手成功、无令牌 401、九项默认全关、web_search/search 与 cloud_account/sign_in 403 `outbound_disabled`、合成标记 0） | 默认配置全流程整机出站 0 次与逐项开启只发起该项 |
-| SC-717 | 部分 | T710 记录的 2571 有效键 0 缺失、en/zh 各余 54 处上游名只在隐藏页面/上游模式文案；`web` 组件测试 21 文件 142 项与 lint 通过；真实浏览器冒烟核对标题与品牌、中文 `lang=zh-CN`、无上游产品名（`/d/tmp/v05-smoke7.log` 的 `browser-shell`）；工作台 Playwright `tgw-shell.spec.ts` 通过中文默认、TGW 名称、模型选择器与设置页（`/d/tmp/v05-check-final2.log`） | 最终包内复跑键集/品牌扫描与许可声明位置核对 |
+| SC-701 | 通过 | `--browser --switch` 和 `--desktop` 分别以空工作区启用，额外推理均为 0。提问、停止、追问、回看与返回通过，各观察到 4 条同源 WS。停用后三协议各调用成功 1 次 | 无 |
+| SC-702 | 部分 | 真实会话按会话号核对切换。`--all` 按任务和轮次核对首轮与返工各 1 次、定时调用 1 次。`test_spawn_agent_child_requests_carry_the_parents_execution` 和 `test_explore_helper_requests_carry_the_parents_execution` 核对继承 | 真实摘要与并行子 agent 的全链路归属、出站和串账计数 |
+| SC-703 | 通过 | `--browser --switch` 在输出前返回 503，1 条切换记录、2 个不同上游、最终 200。`test_stream_cut_after_output_not_ok_keeps_partial_only`、`test_provider_errors_not_ok_and_not_replayed` 验证侧车失败处理。`TestS2SwitchAndFailover`、`TestS6MidstreamFailure`、`TestS7AllDown`、`TestS4ManualPin`、`TestS5RateLimitAndQuota`、`TestSC005WindowReset`、`TestSC004ConcurrentLastQuota` 覆盖网关故障和额度，流中重放 0 次。`TestUS3CountedOncePerCall` 20 次调用计 20 次 | 无 |
+| SC-704 | 通过 | `--all` 即时、CLI、计划立即运行、规范、批次各重发 10 次，每组唯一结果 1。`--measure` 的 100 次提交 P95 为 1001.9 ms，取消至 API 可见最多 335.7 ms | 无 |
+| SC-705 | 通过 | `--all` 到期 26004 ms 入队，删除后原任务可查。周期计划重叠新增 0，暂停、修改与恢复后原历史可查。`test_due_claim_creates_task_and_advances_in_one_tx` 错过 3 次只补 1 次。`test_once_rejects_dst_gap_and_fold_on_create_and_edit`、`test_plan_validation_rejects_bad_tz_cron_and_past_once` 验证时区与非法计划。`--interrupt` 领取后中断，重启待核对，领取 1 次、推理重放 0 次 | 无 |
+| SC-706 | 分层通过 | `TestEvaluateMatrixSC706`、`TestEvaluateOrderAndLimitsSC706`、`test_sc706_matrix_high_medium_low_two_slots_five_rounds`、`test_default_global_three_then_two_with_evaluate_version`、`test_project_and_executor_limits_workdir_exclusive_and_paused` 覆盖顺序、执行位和上限 | T737 的真实进程准入、提权和暂停记录 |
+| SC-707 | 部分 | `TestEvaluateLowPromotionAndYieldSC706SC707`、`test_quota_retry_restart_resume_and_yield_time_excluded`、`test_thirteen_hours_yield_not_counted_toward_quota_wait_cap`、`test_no_pressure_and_same_priority_never_preempt`、`test_auto_retry_once_and_no_retry_for_uncertain_interrupted_rejected` | 真实进程连续 5 轮让路、重启、再次耗尽与误抢占计数 |
+| SC-708 | 部分 | `test_opposite_windows_child_pending_and_parent_cancel` 两客户端并发决定返回 200、409，取消清空另一子请求，重开核对落库。`test_decisions_are_single_use_and_validate_version_digest_expiry_revoke`、`test_inherit_approval_timeout_is_refused_never_auto_approved`、`test_scheduled_run_write_parks_for_human_and_deny_changes_nothing` 覆盖拒绝与有效期。0016 的 `--questions` 实测即时回答和一次性计划拒绝，旧版本与反向决定均返回 409 | 即时和定时真实双窗口及越界，逐项核对写入和泄露 |
+| SC-709 | 部分 | `test_two_subagents_compete_for_last_unit_exactly_one_wins`、`test_old_attempt_late_is_rejected_without_charge`、`test_active_time_accumulates_per_attempt_and_is_idempotent`、`test_recovery_abort_stages_receipts_and_no_duplicate_side_effects`。`--all` 首轮计费 1 次，`--browser` 追加预算成功 | 实际写入和回执前后的进程中断、文件与逐笔扣减对账 |
+| SC-710 | 部分 | `--all` 提交规范、修订、确认、拆出 2 项，非法批次新增 0，四项任务按验收解锁，无提前启动。`TestWorkbenchDraftsDispatch`、`TestWorkbenchEvidenceProjectSpace`、`TestEvidenceProject` 验证冻结引用、空间隔离及资料来源 | 三份规范文件由夹具提供。仍需验证受控写入和真实会话检索溯源 |
+| SC-711 | 通过 | `--all` 人工、自动、双重验收及项目预设实测。缺件或预设缺失不放行，内容变更与过期版本返回 409，仅重检新增推理 0，重复返工新增 1 轮。`test_project_presets_check_ownership_errors_and_drift`、`test_tgw_evidence_errors_do_not_claim_success`、`test_manual_run_failure_is_not_recorded_ok`、`test_provider_errors_not_ok_and_not_replayed` 验证异常 | 看板与工作台的待办一致性另见 T735a |
+| SC-712 | 通过 | `TestV5DrillUpgradeSc712GatewayParity` 与 `TestV5DrillUpgradeKeepsGatewayDataOnly` 比对旧网关配置、权限、窗口、历史和沿用 Key，核对旧表逐行摘要。`TestV5DrillCLIOldNumericIDsRetired` 验证旧号。 `TestOldNumericIDsRetiredExit4ZeroRequests` 旧数字编号退出 4。实际浏览器和桌面版都从任务面板确认并经 CLI 核对，重新启用与退出重开后原任务可查，新增执行 0 | 无 |
+| SC-713 | 部分 | 单文件从中文空格路径和最小 PATH 冷启动 58.0 秒，回环模型交付、人工确认、原生对话框退出通过，网关与侧车遗留 0。解包版验证端口冲突、再启动聚焦、重开、停用与恢复。`TestLifecycleComponentChecks`、`TestLifecycleUnexpectedExit` 验证故障处理 | 断网的干净 Windows x64 快照，损坏组件与中断情景须在该环境重做 |
+| SC-714 | 通过 | 旧页面、组件、调度器、agent 适配器、Rust 引擎与包内旧发行物检索为 0。`--all` 停用后新建返回 503，三协议各成功 1 次，重新启用后旧有 v0.5 任务可查且未重跑。项目和验收实测见 SC-710、SC-711 | 无 |
+| SC-715 | 通过 | `python -I scripts/workbench-release.py --check-source` 重放 16 条补丁，1375 个文件与预期一致，模拟冲突后更换基线 0 次。ZIP 与桌面目录核对 OpenWorker MIT、Python 82 项、npm 355 项。基线没有升级 | 下一次实际升级仍需重新核对和验收 |
+| SC-716 | 部分 | `scripts/workbench-audit.ps1` 合成测试 63 项通过。冻结侧车无令牌访问 401，九项外联默认全关，搜索和云账户返回 403，状态、日志与应答文件三种合成标记 0 命中。`--interrupt` 扫描 18 个、`--all` 扫描 33 个工作台文件，浏览器及桌面各 19 个，`--measure` 扫描 117 个，上游及客户端凭据命中均为 0 | 完整流程的出站流量记录、逐项开启的请求范围、错误与导出扫描 |
+| SC-717 | 通过 | ZIP 与桌面各比对 15 个内嵌资源，中英文各 3931 个有效键。`tgw-shell.spec.ts` 验证导航、关于和品牌。真实浏览器和 Electron 核对中文标题、`zh-CN`、会话正文不含上游名。许可文件位于 `licenses/workbench/OpenWorker-MIT.txt`，桌面版在 `resources/` 下 | 无 |
 
-## 实施时核对（无需产品决策）
+## 实施时核对
 
-已确认（2026-12-26）：只沿用 Token 网关数据，任务不交接。本机 agent 执行器不纳入 v0.5；保留 TGW 项目记忆与知识库扩展，上游记忆只作个人偏好；上游联网能力默认关闭，设置中逐项留开关。
-
-- [ ] 上游维护重心与停更风险的重新评估触发条件。（2026-12-27 未重新评估，基线仍为 `388767a`）
-- [ ] 按计划核对阶段四删除清单。只退役程序与发行物，不删除用户数据。（2026-12-27：git 跟踪的旧组件计数 0；`third_party/openworker/{build,dist}` 仍有本机忽略缓存，新包未验证）
-- [ ] 取值待验证：到期入队 35 秒、提交 P95 2 秒、状态可见 5 秒。（2026-12-27 尚未测量）
+- [x] 已定义上游维护风险的重评触发条件，见[规格](../spec.md#实施与发布时核对)。未切换上游提交。
+- [x] 核对跟踪文件、独立目录、ZIP 与桌面解包目录。旧组件及受管引擎发行物数均为 0。历史规格与用户数据保留。
+- [x] 到期入队、提交 P95 和状态可见延迟均达到本机目标，详见 SC-704 和 SC-705。
 
 ## 验收结论
 
-**未验收。** 截至 2026-12-27 已运行并通过 `scripts/check.ps1 -WithDrill`（24 项端到端演练与工作台/看板子集全部通过，`/d/tmp/v05-check-withdrill.log`）、全量看板 e2e 6 项（`/d/tmp/v05-web-e2e2.log`）、真实进程冒烟与冻结侧车审计；但 SC-701 至 SC-717 均未取得完整必交证据（各行的「仍缺」列），T744 干净 Windows x64 离线便携完整验证未做，v0.5 四阶段门槛未全部满足。按主规格「四个阶段与完成门槛」，四个阶段的适用项全部通过才算 v0.5 完成；本版本不得写成验收通过。
+**0.5.0 已产出本地发行候选包，尚未正式验收。** 本机冒烟、分层测试和合成上游演练不能代替干净离线环境、整机出站记录或未覆盖的真实父子任务场景。正式验收前按“仍需验证”列和[未完成任务](../tasks.md)补齐证据。未签名、未上传或发布。
