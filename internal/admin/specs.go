@@ -35,6 +35,7 @@ type specDetailView struct {
 }
 
 type createSpecReq struct {
+	RequestID   string `json:"requestId"`
 	Mode        string `json:"mode"`
 	Title       string `json:"title"`
 	Requirement string `json:"requirement"`

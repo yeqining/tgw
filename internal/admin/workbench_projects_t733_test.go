@@ -227,7 +227,7 @@ func TestWorkbenchSpecGenerateReviseConfirm(t *testing.T) {
 	_ = cwd
 
 	// 1. 生成规范：接受任务 → generating，带 workbench_task_ref。
-	rw := e.do(http.MethodPost, fmt.Sprintf("/api/projects/%d/specs", projID), `{"mode":"generate","title":"登录","requirement":"支持登录"}`, true)
+	rw := e.do(http.MethodPost, fmt.Sprintf("/api/projects/%d/specs", projID), `{"mode":"generate","title":"登录","requirement":"支持登录","requestId":"spec-1"}`, true)
 	if rw.Code != http.StatusAccepted {
 		t.Fatalf("生成规范应 202：%d %s", rw.Code, rw.Body.String())
 	}
@@ -252,6 +252,20 @@ func TestWorkbenchSpecGenerateReviseConfirm(t *testing.T) {
 	specID := detail.ID
 	if detail.Status != "generating" || detail.WorkbenchTaskRef != "ow-spec-1" || detail.Version != 1 || detail.SpecDir == "" {
 		t.Fatalf("生成受理后的规范状态不对：%+v", detail)
+	}
+	for i := 1; i < 10; i++ {
+		again := e.do(http.MethodPost, fmt.Sprintf("/api/projects/%d/specs", projID), `{"mode":"generate","title":"登录","requirement":"支持登录","requestId":"spec-1"}`, true)
+		var item struct {
+			ID  int64  `json:"id"`
+			Ref string `json:"workbenchTaskRef"`
+		}
+		if again.Code != http.StatusAccepted || json.Unmarshal(again.Body.Bytes(), &item) != nil || item.ID != specID || item.Ref != detail.WorkbenchTaskRef {
+			t.Fatalf("重发第 %d 次返回不同规范：%d %s", i, again.Code, again.Body.String())
+		}
+	}
+	conflict := e.do(http.MethodPost, fmt.Sprintf("/api/projects/%d/specs", projID), `{"mode":"generate","title":"其他","requirement":"异内容","requestId":"spec-1"}`, true)
+	if conflict.Code != 409 {
+		t.Fatalf("同号异内容应 409，得到 %d", conflict.Code)
 	}
 	logs := readSidecarLog(t, reqLog)
 	if len(logs) != 1 || logs[0].URI != "/internal/tgw/plans" {

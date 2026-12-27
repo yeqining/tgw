@@ -25,6 +25,8 @@
 
 **桌面与任务扩展复核（2026-12-27）**　验收的 version 取任务详情里的 acceptance.version，任务控制才使用顶层 version。拒绝后的 waiting_pending/rejected 显示返工，不能再次确认。needsAction=1 应答的 pendingDecisions 按 taskId 并入对应待办，保留每个子请求的编号与版本。projectId 兼容正整数和字符串。即时任务的 requiredFiles 与 acceptance.requiredFiles 指向同一组必交文件。
 
+**规范生成重发（SC-704）**　POST /api/projects/{id}/specs 的 generate 模式接受可选 requestId。项目内同号、同标题和需求返回同一规范及当前工作台引用，不新建任务。更换标题或需求须使用新号，否则返回 409。没有请求号时维持每次新建。CLI 只发送用户指定的 requests、tools、checks 预算，其余维度沿用侧车默认值。
+
 ## 2. 管理接口（TGW `internal/admin`，JSON）
 
 沿用看板错误体 `{error:{code,message}}`。写操作要求 `X-TGW-Session`。TGW 只管理组件启停和网关授权。任务类接口校验后调用侧车，在同一请求内返回其结果，不向 TGW 库写任务或设重发队列。所有工作台业务写请求携带 `requestId`，变更已有对象带当前版本。任务号形如 `ow-<id>`。

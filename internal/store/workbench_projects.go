@@ -49,6 +49,36 @@ func (s *Store) ProjectSpaceOf(ctx context.Context, id int64) (string, error) {
 
 // ---- 规范会话的侧车任务引用与版本 ----
 
+// CreateWorkbenchSpec 将请求号和目标目录与规范一次写入。重发时取回原记录，
+// 即使最初的进程在侧车响应返回前退出，重发也沿用相同规范编号和派发请求号。
+func (s *Store) CreateWorkbenchSpec(ctx context.Context, in SpecInput, dir, requestID string) (*model.ProjectSpec, error) {
+	if err := model.ValidateSpecRequirement(in.Title, in.Requirement); err != nil {
+		return nil, err
+	}
+	now := s.Now()
+	title := strings.TrimSpace(in.Title)
+	var id int64
+	err := s.db.QueryRowContext(ctx, `INSERT INTO project_specs
+      (project_id, title, requirement, status, spec_dir, generate_request_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?)
+      ON CONFLICT(project_id, generate_request_id) DO NOTHING RETURNING id`,
+		in.ProjectID, title, in.Requirement, model.SpecGenerating, dir, requestID, now, now).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, `SELECT id FROM project_specs WHERE project_id=? AND generate_request_id=?`, in.ProjectID, requestID).Scan(&id)
+	}
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	sp, err := s.GetSpec(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if sp.Title != title || sp.Requirement != in.Requirement {
+		return nil, ErrConflict
+	}
+	return sp, nil
+}
+
 // WorkbenchSpecMeta 是规范会话在工作台里的扩展列。
 type WorkbenchSpecMeta struct {
 	WorkbenchTaskRef *string

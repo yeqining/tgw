@@ -70,23 +70,35 @@ func (a *API) generateProjectSpecWorkbench(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	ctx := r.Context()
-	hasSpecKit := false
-	if info, err := workspace.InspectProjectDir(proj.Cwd); err == nil {
-		hasSpecKit = info.HasSpecKit
+	id := strings.TrimSpace(req.RequestID)
+	if len(id) > 128 || (req.RequestID != "" && id == "") {
+		writeError(w, http.StatusBadRequest, "invalid_request", "规范生成请求号应为 1 到 128 字节")
+		return
 	}
-	specDir := filepath.ToSlash(workspace.NextSpecDirName(proj.Cwd, req.Title))
-	prompt := workspace.SpecGenPrompt(specDir, req.Requirement, hasSpecKit)
-
-	sp, err := a.Store.CreateSpec(ctx, store.SpecInput{ProjectID: proj.ID, Title: req.Title, Requirement: req.Requirement})
+	dir := filepath.ToSlash(workspace.NextSpecDirName(proj.Cwd, req.Title))
+	sp, err := a.Store.CreateWorkbenchSpec(ctx, store.SpecInput{ProjectID: proj.ID, Title: req.Title, Requirement: req.Requirement}, dir, id)
+	if err == store.ErrConflict {
+		writeError(w, http.StatusConflict, "conflict", "同一请求号已用于不同的规范内容")
+		return
+	}
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	if err := a.Store.SetSpecDir(ctx, sp.ID, specDir); err != nil {
+	meta, err := a.Store.GetSpecWorkbenchMeta(ctx, sp.ID)
+	if err != nil {
 		fail(w, err)
 		return
 	}
-	sp.SpecDir = specDir
+	if meta.WorkbenchTaskRef != nil || sp.Status != model.SpecGenerating {
+		writeJSON(w, http.StatusAccepted, a.buildSpecDetail(ctx, proj, sp))
+		return
+	}
+	hasSpecKit := false
+	if info, err := workspace.InspectProjectDir(proj.Cwd); err == nil {
+		hasSpecKit = info.HasSpecKit
+	}
+	prompt := workspace.SpecGenPrompt(sp.SpecDir, req.Requirement, hasSpecKit)
 
 	priority := proj.DefaultPriority
 	if priority == "" {
@@ -262,6 +274,7 @@ func (a *API) refreshWorkbenchSpec(ctx context.Context, proj *model.Project, sp 
 		WaitReason    string `json:"waitReason"`
 		Acceptance    *struct {
 			Status string `json:"status"`
+			State  string `json:"state"`
 		} `json:"acceptance"`
 	}
 	if json.Unmarshal(body, &task) != nil {
@@ -278,6 +291,9 @@ func (a *API) refreshWorkbenchSpec(ctx context.Context, proj *model.Project, sp 
 	case "waiting_review", "done", "completed", "success":
 		// 交付完成：若侧车验收明确失败则不视为可审阅。
 		if task.Acceptance != nil {
+			if task.Acceptance.State != "" {
+				task.Acceptance.Status = task.Acceptance.State
+			}
 			switch strings.ToLower(strings.TrimSpace(task.Acceptance.Status)) {
 			case "failed", "error", "rejected":
 				reason := "工作台验收未通过"
