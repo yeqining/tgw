@@ -25,3 +25,21 @@
 - 升级（FR-722）：取新上游提交 → 新快照 → 依次重放补丁 → `git apply --check` 与清单摘要核对 → 跑上游测试与 TGW 工作台用例 → 通过才更换 `manifest.json`；冲突时停止并保留旧基线。
 - 第二阶段按 [调研](../research.md) 第 4 节的行号核对每个挂点；文件在这些基线之间若有变化，先重定位再生成补丁。
 - 许可：随包保留 `LICENSE`（MIT）与依赖许可清单（`licenses/`），由构建脚本从锁定依赖生成并核对。
+
+## 审计命令与证据（T745、T746）
+
+### T745 · 补丁重放与随包许可（SC-715）
+
+- 清单与重放（在仓库根目录）：`python -I scripts/workbench-manifest.py verify`、`python -I scripts/workbench-manifest.py synthesize --full`、`pwsh -NoProfile -File scripts/workbench-build.ps1 -CheckManifest`。`verify` 逐文件核对 `upstream/` 与 `manifest.json`（1348 个文件、摘要、LF、未被忽略的跟踪文件）；`synthesize --full` 从原文整份重放清单里的每条补丁（先 `git apply --check`，打完再反向 `--reverse --check`），并核对补丁后摘要与 `afterPatch` 一致。
+- 2026-12-27 记录（清单当时登记 6 条：`0005-tgw-model`、`0007-gui-tgw-shell`、`0008-outbound-off`、`0001-durable-claim`、`0002-manual-run`、`0003-result-truth`；`afterPatch` 54 条）：`verify` 退出 0（`checked=1348, ok=true, tracked=1348, ignored=[]`）；`synthesize --full` 退出 0（`resynthesized=true, patches=6, afterPatch=54`）；`-CheckManifest` 退出 0。验证时 `patches/0009-gui-extensions.patch` 已在磁盘但尚未登记进清单，等全部补丁落定后需按同一组命令复跑。
+- 模拟上游新提交导致冲突：把 `scripts/workbench-manifest.py`、`third_party/openworker/app/{manifest.json,patches,upstream}` 复制到临时目录，用一行内容覆盖 `upstream/coworker/automation/scheduler.py`（被 `0001-durable-claim` 修改）；`verify` 退出 1 并列出 `bad: ["coworker/automation/scheduler.py"]`，`synthesize --full` 退出 1（`0001-durable-claim.patch` 的 `coworker/automation/scheduler.py:4` 上下文不匹配，`patch does not apply`），重放在冲突处停止，后续 0002/0003 新建文件未生成；`manifest.json` 内容与 `commit` 不变（不更换基线）。
+- 随包许可（见 [third_party/openworker/app/licenses/README.md](../../../../third_party/openworker/app/licenses/README.md) 与根目录 [THIRD_PARTY_NOTICES.md](../../../../THIRD_PARTY_NOTICES.md)「OpenWorker 任务工作台（v0.5）」小节；v0.4 小节保留）：上游 MIT 原文 `upstream/LICENSE` 与 `licenses/OpenWorker-MIT.txt` 逐字节相同（SHA-256 `b874c49d0408b72b87638e9cab1349c12d9525e924d2e625525095430b88f449`）；`licenses/python.md` 82 条 = `requirements-lock.txt` 82 条 = `licenses/python/` 82 个目录；`licenses/npm.md` 355 条 = `licenses/npm/` 355 个目录（`package-lock.json` 的 packages 表含根与链接共 430 项）；`licenses/`、README 与 `THIRD_PARTY_NOTICES.md` 无 CRLF；PDF 附件沿用 BSD 许可的 `pypdfium2`（pdfium；不用 AGPL 的 PyMuPDF），该包未附全文、以清单元数据声明为准。
+
+### T746 · 外联与合成凭据审计（SC-716）
+
+- 脚本：[scripts/workbench-audit.ps1](../../../../scripts/workbench-audit.ps1)。
+  - 合成测试：`pwsh -NoProfile -File scripts/workbench-audit.ps1 [-Python <装好锁定依赖的 python> -ExtraPath <只有 pytest 的 site-packages>]`。在 `third_party/openworker/app/build/src` 上跑 `tests/test_tgw_outbound.py`、`tests/test_tgw_model.py`、`tests/test_shell_env_isolation.py`，并在 pytest 临时目录与日志里扫描合成凭据标记 `tgw-dedicated-key`、`sidecar-launch-token`、`tgw-internal-token`（期望 0）。
+  - 侧车审计：再加 `-SourceSidecar -Python <侧车 venv 的 python>`（当前合成树源码启动）或 `-SidecarExe <冻结的 openworker-server.exe>`。用回环临时端口、临时状态目录与随机合成标记启动侧车，核对 `/internal/ready` 受保护握手（protocol 1、版本与进程号）、不带令牌读设置 401、`/internal/tgw/settings` 九项外联默认全关（version 0）、关闭时 `web_search/search` 与 `cloud_account/sign_in` 返回 403 `outbound_disabled`，并扫描状态目录（含 SQLite 库）、stdout/stderr 与 HTTP 应答里的三个合成标记（期望 0）。输出 `audit-summary.json` 与日志在 `-OutputDir`（默认 `$env:TEMP\tgw-workbench-audit-<时间>`）。
+- 2026-12-27 实测（`-SourceSidecar`，输出目录 `D:/tmp/wb-audit-t746`）：合成测试 63 passed（outbound 19 + model 37 + shell 环境 7），标记 0 命中；源码侧车握手成功（`protocol=1`，源码签出版本 `0.0.0`），无令牌 401，九项默认全关，两个固定动作 403 `outbound_disabled`，状态目录/日志/应答标记 0 命中；退出码 0。
+- 当时冻结产物 `D:/tmp/gw-go-temp/tgw-workbench/dist/openworker-server/openworker-server.exe` 是 2026-12-26 16:17 的旧构建（`last-manifest.json` 的 `patches: []`），不含 0005/0007/0008 等，不能作为 v0.5 证据；重建后用 `-SidecarExe` 复跑。
+- 尚需真实冻结侧车与整机验证：默认配置整机抓包/连接审计下出站 0 次与逐项开启只发起该项；对话/任务/计划/审批/验收全流程的会话、导出、错误与日志脱敏扫描。
