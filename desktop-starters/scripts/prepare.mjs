@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { copyWorkbenchPackage } from './workbench-package.mjs';
 
 const desktop = resolve(import.meta.dirname, '..');
 const root = resolve(desktop, '..');
@@ -64,6 +65,18 @@ if (goOS === 'windows' && arch === 'amd64') {
   console.log('已复制并核对随包的 OpenWorker 引擎：' + engineFiles.join('、'));
 } else {
   for (const name of engineFiles) rmSync(join(runtime, name), { force: true });
+}
+// Windows x64 的 Electron 包随包 TGW 任务工作台（侧车 Python 运行时与 manifest）。
+// 独立目录布局与这里一致：tgw.exe 旁放 workbench/；桌面便携版由 extraResources 复制到 resources/gateway/workbench/。
+const workbenchRuntime = join(runtime, 'workbench');
+if (goOS === 'windows' && arch === 'amd64') {
+  const workbenchDist = process.env.TGW_WORKBENCH_DIST
+    ? resolve(root, process.env.TGW_WORKBENCH_DIST)
+    : join(root, 'dist', 'workbench');
+  copyWorkbenchPackage(workbenchDist, workbenchRuntime);
+  console.log('已复制并核对随包的任务工作台：' + workbenchDist + ' → ' + workbenchRuntime);
+} else {
+  rmSync(workbenchRuntime, { recursive: true, force: true });
 }
 if (withTauri) {
   mkdirSync(join(tauri, 'binaries'), { recursive: true });

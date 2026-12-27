@@ -5,10 +5,12 @@
   "files": ["electron/**", "package.json"],
   "extraResources": [
     { "from": "runtime", "to": "gateway", "filter": ["tgw", "tgw.exe", "tgw-openworker.exe", "openworker-harness.exe", "openworker-manifest.json"] },
+    { "from": "runtime/workbench", "to": "gateway/workbench", "filter": ["**/*"] },
     { "from": "src-tauri/icons/icon.png", "to": "tgw.png" },
     { "from": "../LICENSE", "to": "LICENSE" },
     { "from": "../THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" },
-    { "from": "../licenses", "to": "licenses" }
+    { "from": "../licenses", "to": "licenses" },
+    { "from": "../third_party/openworker/app/licenses", "to": "licenses/workbench", "filter": ["**/*"] }
   ],
   "mac": { "target": ["dmg"], "category": "public.app-category.developer-tools", "icon": "src-tauri/icons/icon.icns" },
   "portable": { "artifactName": "TGW Desktop.exe", "unpackDirName": true },

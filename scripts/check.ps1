@@ -328,7 +328,7 @@ try {
         # v0.5：工作台的上游副本、来源清单与补丁重放（specs/008 T702、T708）。几秒钟；
         # 改动了 third_party/openworker/app 或清单脚本时也跑。没有 Python 的机器上跳过并提示。
         $wbChanged = (-not $Changed) -or (@($files | Where-Object {
-            $_ -match '^(third_party/openworker/app/|scripts/workbench-manifest\.py$)' -and $_ -notmatch '/build/'
+            $_ -match '^(third_party/openworker/app/|scripts/workbench-manifest\.py$|scripts/workbench-tests\.ps1$)' -and $_ -notmatch '/build/'
         }).Count -gt 0)
         if (-not $GoOnly -and $wbChanged) {
             if (Get-Command python -ErrorAction SilentlyContinue) {
@@ -337,6 +337,14 @@ try {
                     if ($LASTEXITCODE -ne 0) { throw '上游副本与来源清单不符（python -I scripts/workbench-manifest.py verify）' }
                     python -I scripts/workbench-manifest.py synthesize
                     if ($LASTEXITCODE -ne 0) { throw '补丁重放后与来源清单不符（python -I scripts/workbench-manifest.py synthesize）' }
+                }
+                # v0.5（008 T715）：上游侧车 pytest、工作台界面 Vitest 与 Playwright 子集（-Short 跳过浏览器用例）。
+                if (-not $failed) {
+                    $shellExe = Join-Path $PSHOME 'pwsh.exe'
+                    if (-not (Test-Path -LiteralPath $shellExe)) { $shellExe = Join-Path $PSHOME 'powershell.exe' }
+                    $wbArgs = @('-NoProfile', '-File', (Join-Path $root 'scripts\workbench-tests.ps1'))
+                    if ($Short) { $wbArgs += '-SkipPlaywright' }
+                    Step '工作台侧车与界面测试子集' { & $shellExe @wbArgs }
                 }
             } else {
                 Write-Output '==> 跳过工作台清单检查（找不到 python；构建工作台需要 Python 3.12）'
