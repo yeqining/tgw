@@ -5,7 +5,6 @@ import {
   ApartmentOutlined,
   ApiOutlined,
   BarsOutlined,
-  CheckSquareOutlined,
   CloudServerOutlined,
   ControlOutlined,
   DashboardOutlined,
@@ -14,7 +13,6 @@ import {
   KeyOutlined,
   MenuOutlined,
   MessageOutlined,
-  RobotOutlined,
   SettingOutlined,
 } from '@ant-design/icons';
 import { useEffect, useState } from 'react';
@@ -26,7 +24,6 @@ import tgwLogoUrl from './assets/tgw-logo.svg';
 import { useResource } from './hooks/useResource';
 import { DesktopToolbar } from './components/DesktopToolbar';
 import { isDesktopShell } from './desktop';
-import Agents from './pages/Agents';
 import Calls from './pages/Calls';
 import Events from './pages/Events';
 import Groups from './pages/Groups';
@@ -34,8 +31,8 @@ import Keys from './pages/Keys';
 import Overview from './pages/Overview';
 import ProjectDetailPage from './pages/ProjectDetail';
 import Projects from './pages/Projects';
+import Retired from './pages/Retired';
 import Settings from './pages/Settings';
-import Tasks from './pages/Tasks';
 import Thresholds from './pages/Thresholds';
 import Upstreams from './pages/Upstreams';
 import Workbench from './pages/Workbench';
@@ -49,8 +46,6 @@ const sections = [
       // v0.5（008 T707）：任务工作台的看板入口。工作台界面本身是另一份文档（/workbench/），就绪后从这个页面整页进入。
       { key: '/workbench', label: '任务工作台', icon: <MessageOutlined /> },
       { key: '/projects', label: '项目', icon: <FolderOpenOutlined /> },
-      { key: '/tasks', label: '任务', icon: <CheckSquareOutlined /> },
-      { key: '/agents', label: 'agent', icon: <RobotOutlined /> },
     ],
   },
   {
@@ -183,10 +178,10 @@ function Shell() {
             <Route path="/projects/:id" element={<ProjectDetailPage />} />
             {/* 不带斜杠的 /workbench 是看板里的入口页；带斜杠的 /workbench/ 是工作台界面（另一份文档，由网关直接提供） */}
             <Route path="/workbench" element={<Workbench />} />
-            <Route path="/tasks" element={<Tasks />} />
-            {/* 带任务编号时页面自己弹出该任务的详情抽屉；命令行提交后打印的看板链接用的是这个地址 */}
-            <Route path="/tasks/:id" element={<Tasks />} />
-            <Route path="/agents" element={<Agents />} />
+            {/* 008 T738：旧任务页与 agent 页已退役。旧地址只显示静态退役说明，不读取旧内容、不重定向到新任务。 */}
+            <Route path="/tasks" element={<Retired />} />
+            <Route path="/tasks/:id" element={<Retired />} />
+            <Route path="/agents" element={<Retired />} />
             <Route path="/upstreams" element={<Upstreams />} />
             <Route path="/groups" element={<Groups />} />
             <Route path="/groups/:id" element={<Groups />} />

@@ -1,42 +1,34 @@
-// Package taskexec 负责启动与终止 agent 进程：把一次执行的可执行文件、参数、工作目录、环境变量
-// 变成一个受控的进程，能读它的标准输出、等它结束、按需终止。
+// Package taskexec 负责启动与终止受控子进程：验收检查的独立进程（RunCheck）与工作台侧车的双向管道进程
+// （StartPipe，见 pipe.go）。终止必须是「整个进程树」：Windows 用 Job Object，类 Unix 用进程组，
+// 平台实现见 proc_windows.go 与 proc_other.go。
 //
-// 终止必须是「整个进程树」：agent（尤其是 npm 包装出来的 .cmd）会派生子进程，只杀父进程会留下残留。
-// Windows 用 Job Object（终止时结束整个 Job，且本进程异常退出时操作系统也会收尾）；
-// 类 Unix 用进程组（终止时 kill(-pgid)）。平台实现见 proc_windows.go 与 proc_other.go。
+// 008 阶段四（T739）：旧任务系统的本机 agent 进程管理（按适配器拼命令行、一次性标准输入、输出按行分帧）
+// 已随旧调度器删除；本包只保留 internal/acceptance 与 internal/workbench 仍需要的进程执行部分。
 package taskexec
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"strings"
 	"sync"
 )
 
-// Spec 是启动一个进程所需的全部信息。
+// Spec 是启动一次独立检查所需的全部信息。
 type Spec struct {
 	// Exe 是可执行文件；Args 是参数（不含 Exe 本身）。
 	Exe  string
 	Args []string
 	// Cwd 是工作目录；为空时用当前目录。
 	Cwd string
-	// Env 是要在本进程环境之上追加或覆盖的环境变量（KEY=VALUE），同名时以这里的为准；
-	// 为空时子进程原样继承本进程的环境。
-	// 追加由执行器负责：适配器给出的环境变量里只有 Key、模型名这类必须设置的项，没有 PATH 之类的
-	// 基础项，调用方若把它当成完整列表传给系统，agent 会因为找不到 node 等依赖而起不来。
+	// Env 是完整白名单：检查进程不继承父进程环境，同名时以这里的为准。
 	Env []string
-	// Stdin 是标准输入的内容；子进程读完（或为空时立刻）读到 EOF。
-	Stdin string
 }
 
-// Process 是一个已启动的进程。
+// Process 是一个已启动的进程（PipeProcess 在它之上增加标准输入写入端与标准错误尾部缓冲）。
 type Process interface {
-	// Stdout 返回标准输出的读取器（逐行读 agent 的输出流）。
+	// Stdout 返回标准输出的读取器。
 	Stdout() io.Reader
 	// Stderr 返回标准错误的读取器。
 	Stderr() io.Reader
@@ -52,29 +44,6 @@ type Process interface {
 
 // ErrStartFailed 是启动失败时包裹的错误。
 var ErrStartFailed = errors.New("启动进程失败")
-
-// Start 按 spec 启动进程。进程启动后不受 ctx 约束，由调用方决定何时 Terminate；
-// ctx 只用来在启动阶段取消（实际实现在平台文件里，这里保留参数是为了调用方统一）。
-func Start(_ context.Context, spec Spec) (Process, error) {
-	if spec.Exe == "" {
-		return nil, fmt.Errorf("%w：可执行文件为空", ErrStartFailed)
-	}
-	cmd := exec.Command(spec.Exe, spec.Args...)
-	cmd.Dir = spec.Cwd
-	cmd.Env = appendEnv(os.Environ(), spec.Env)
-	// 子进程的标准输入接一个空的输入：读一次就 EOF（Codex 不给提示词参数时会去读标准输入）
-	cmd.Stdin = strings.NewReader(spec.Stdin)
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		stdoutPipe.Close()
-		return nil, fmt.Errorf("%w：%v", ErrStartFailed, err)
-	}
-	return start(cmd, stdoutPipe, stderrPipe)
-}
 
 // RunCheck 执行一次独立检查。Env 是完整白名单，不继承父进程环境。
 // 标准流均接空设备，进程产生的文本不会进入任务输出或日志。
@@ -104,7 +73,7 @@ func start(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser) (Process, error)
 }
 
 // startGated 与 start 相同，但等待协程要等 gate 关闭（若 gate 非 nil）之后才调 cmd.Wait()。
-// 受管进程的管道用它保证「读端读到 EOF 之后才关管道」，见 StartPipe。
+// 侧车管道用它保证「读端读到 EOF 之后才关管道」，见 StartPipe。
 func startGated(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser, gate <-chan struct{}) (Process, error) {
 	configureCmd(cmd)
 	if err := cmd.Start(); err != nil {
@@ -129,13 +98,6 @@ func startGated(cmd *exec.Cmd, stdoutPipe, stderrPipe io.ReadCloser, gate <-chan
 func (p *proc) waitWithGateBypass() {
 	p.waitGate = nil
 	p.wait()
-}
-
-// appendEnv 把 extra 追加到 base 之后，同名时后者生效（Go 的 exec 只取每个名字最后一次出现的值）。
-func appendEnv(base, extra []string) []string {
-	env := make([]string, 0, len(base)+len(extra))
-	env = append(env, base...)
-	return append(env, extra...)
 }
 
 // proc 是平台无关的部分；平台相关的收尾放在 afterStart / terminateTree。
@@ -207,18 +169,4 @@ func (p *proc) wait() {
 	} else {
 		p.exitCode = code
 	}
-}
-
-// Lines 把一个读取器按行读成通道（适配器消费输出流用）。行很长（工具结果）时也要能读完。
-func Lines(r io.Reader) <-chan string {
-	out := make(chan string, 64)
-	go func() {
-		defer close(out)
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-		for sc.Scan() {
-			out <- sc.Text()
-		}
-	}()
-	return out
 }

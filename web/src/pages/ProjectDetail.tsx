@@ -19,38 +19,22 @@ import {
   Select,
   Space,
   Spin,
-  Table,
   Tabs,
   Tag,
   Typography,
 } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '../api';
-import type { AgentProfile, MemoryFileInfo, ProjectDetail, Task, TaskPriority, TaskState } from '../api/types';
+import type { AgentProfile, MemoryFileInfo, ProjectDetail, TaskPriority } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { ProjectSpecTab } from '../components/ProjectSpecTab';
 import { RagManager } from '../components/RagManager';
 import { AcceptanceSettings } from '../components/AcceptanceSettings';
-import { AcceptanceBadge } from '../components/AcceptancePanel';
-import { TaskSubmitDrawer } from '../components/TaskSubmitDrawer';
-import { TokenPair } from '../components/TokenCount';
 import { useAction } from '../hooks/useAction';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes, fmtTime } from '../lib/format';
-import {
-  TASK_KIND_LABEL,
-  TASK_PRIORITY_COLOR,
-  TASK_PRIORITY_LABEL,
-  TASK_PRIORITY_OPTIONS,
-  TASK_STATE_COLOR,
-  TASK_STATE_LABEL,
-} from '../lib/labels';
-
-const PAUSABLE = new Set<TaskState>(['queued', 'running', 'waiting_quota', 'yielding']);
-const RESUMABLE = new Set<TaskState>(['paused', 'yielding']);
-const TERMINAL = new Set<TaskState>(['done', 'failed', 'cancelled']);
+import { TASK_PRIORITY_OPTIONS } from '../lib/labels';
 
 export default function ProjectDetailPage() {
   const { id } = useParams();
@@ -118,9 +102,9 @@ export default function ProjectDetailPage() {
             {project.inspect.hasAgentsMd && <Tag color="blue">AGENTS.md</Tag>}
             {project.inspect.hasSpecify && <Tag color="green">Spec Kit</Tag>}
             <Tag>.tmp {fmtBytes(project.tmpBytes)}</Tag>
-            <Button size="small" onClick={() => navigate(`/tasks?projectId=${project.id}`)}>
-              在看板查看任务
-            </Button>
+            <Link to="/workbench">
+              <Button size="small">前往任务工作台</Button>
+            </Link>
           </Space>
         }
       />
@@ -138,8 +122,8 @@ export default function ProjectDetailPage() {
           },
           {
             key: 'tasks',
-            label: `任务（${project.totalTasks}）`,
-            children: <ProjectTasksTab project={project} agents={agents} onChanged={() => projectRes.refresh()} />,
+            label: `任务与验收（${project.totalTasks}）`,
+            children: <ProjectAcceptanceSummaryTab project={project} />,
           },
           {
             key: 'memory',
@@ -170,262 +154,57 @@ export default function ProjectDetailPage() {
 }
 
 // ---------------------------------------------------------------------------
-// 页签 2：项目任务列表
+// 页签 2：项目任务与验收汇总（008 T738）
 // ---------------------------------------------------------------------------
+// 旧任务看板已退役：这里不读取旧任务列表、不再提交旧任务；任务与验收动作在 OpenWorker 任务工作台。
+// 项目页只保留项目维度的汇总数字与入口。
 
-function ProjectTasksTab({
-  project,
-  agents,
-  onChanged,
-}: {
-  project: ProjectDetail;
-  agents: AgentProfile[];
-  onChanged: () => void;
-}) {
-  const navigate = useNavigate();
-  const { run, busy } = useAction();
-  const [submitOpen, setSubmitOpen] = useState(false);
-  const [params, setParams] = useSearchParams();
-  const pageNumber = Number(params.get('taskPage'));
-  const page = Number.isSafeInteger(pageNumber) && pageNumber > 0 ? pageNumber : 1;
-  const tasksRes = useResource(
-    () => api.listTasks({ projectId: project.id, includeFinished: true, pageSize: 20, page }),
-    [project.id, page],
-    ['tasks.changed', 'reconnected'],
-  );
-  const items = tasksRes.data?.items ?? [];
-  // 由服务端统计整项目的验收数，不能只对当前页的 20 条记录求和。
-  const indicators = [
-    ['reviewing', '待我确认'],
-    ['issues', '未通过与异常'],
-    ['blocked', '等待前置'],
-    ['passed', '验收通过'],
-  ] as const;
-  const progress = useResource(
-    () =>
-      Promise.all(
-        indicators.map(async ([acceptance]) => {
-          const result = await api.listTasks({ projectId: project.id, acceptance, pageSize: 1 });
-          return result.total;
-        }),
-      ),
-    [project.id],
-    ['tasks.changed', 'reconnected'],
-  );
-
-  const columns: ColumnsType<Task> = [
-    {
-      title: '任务',
-      key: 'title',
-      render: (_, t) => (
-        <Space size={6} wrap>
-          <Link to={`/tasks/${t.id}?projectId=${project.id}`}>
-            #{t.id} {t.title}
-          </Link>
-          {t.taskKind && t.taskKind !== 'normal' && (
-            <Tag color="purple" style={{ margin: 0 }}>
-              {TASK_KIND_LABEL[t.taskKind]}
-            </Tag>
-          )}
-          {t.noSpec && t.taskKind === 'normal' && (
-            <Tag color="warning" style={{ margin: 0 }}>
-              无规格
-            </Tag>
-          )}
-        </Space>
-      ),
-    },
-    {
-      title: '状态',
-      dataIndex: 'state',
-      key: 'state',
-      width: 100,
-      render: (s: TaskState, t) => (
-        <Space size={4} wrap>
-          <Tag color={TASK_STATE_COLOR[s]}>{s === 'done' ? '执行成功' : TASK_STATE_LABEL[s]}</Tag>
-          <AcceptanceBadge task={t} />
-        </Space>
-      ),
-    },
-    {
-      title: '优先级',
-      dataIndex: 'priority',
-      key: 'priority',
-      width: 80,
-      render: (p: TaskPriority) => <Tag color={TASK_PRIORITY_COLOR[p]}>{TASK_PRIORITY_LABEL[p]}</Tag>,
-    },
-    {
-      title: 'agent',
-      key: 'agent',
-      width: 120,
-      render: (_, t) => t.agent?.name ?? (t.agentId ? `#${t.agentId}` : '默认'),
-    },
-    {
-      title: 'Token（入/出）',
-      key: 'tokens',
-      width: 130,
-      render: (_, t) => <TokenPair usage={t} />,
-    },
-    {
-      title: '创建时间',
-      dataIndex: 'createdAt',
-      key: 'createdAt',
-      width: 165,
-      render: (v: number) => fmtTime(v),
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 180,
-      render: (_, t) => (
-        <Space size={4} wrap>
-          <Link to={`/tasks/${t.id}?projectId=${project.id}`}>详情</Link>
-          {PAUSABLE.has(t.state) && (
-            <Button
-              type="link"
-              size="small"
-              style={{ padding: '0 4px' }}
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await api.pauseTask(t.id);
-                  tasksRes.refresh();
-                  onChanged();
-                }, `任务 #${t.id} 已暂停`)
-              }
-            >
-              暂停
-            </Button>
-          )}
-          {RESUMABLE.has(t.state) && (
-            <Button
-              type="link"
-              size="small"
-              style={{ padding: '0 4px' }}
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await api.resumeTask(t.id);
-                  tasksRes.refresh();
-                  onChanged();
-                }, `任务 #${t.id} 已继续`)
-              }
-            >
-              继续
-            </Button>
-          )}
-          {(t.state === 'failed' || t.state === 'waiting_quota') && (
-            <Button
-              type="link"
-              size="small"
-              style={{ padding: '0 4px' }}
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await api.retryTask(t.id);
-                  tasksRes.refresh();
-                  onChanged();
-                }, `任务 #${t.id} 已发起重试`)
-              }
-            >
-              重试
-            </Button>
-          )}
-          {!TERMINAL.has(t.state) && (
-            <Popconfirm
-              title={`取消任务 #${t.id}`}
-              okText="确认取消"
-              okButtonProps={{ danger: true }}
-              onConfirm={() =>
-                void run(async () => {
-                  await api.cancelTask(t.id);
-                  tasksRes.refresh();
-                  onChanged();
-                }, `任务 #${t.id} 已取消`)
-              }
-            >
-              <Button type="link" size="small" danger style={{ padding: '0 4px' }} disabled={busy}>
-                取消
-              </Button>
-            </Popconfirm>
-          )}
-        </Space>
-      ),
-    },
-  ];
-
+function ProjectAcceptanceSummaryTab({ project }: { project: ProjectDetail }) {
   return (
-    <Card
-      size="small"
-      title={`项目任务（共 ${tasksRes.data?.total ?? items.length} 条）`}
-      extra={
-        <Button size="small" type="primary" onClick={() => setSubmitOpen(true)}>
-          提交项目任务
-        </Button>
-      }
-    >
-      <div className="project-progress" aria-label="项目验收进度">
-        {indicators.map(([value, label], i) => (
-          <Link key={value} to={`/tasks?projectId=${project.id}&acceptance=${value}`}>
-            <span>{label}</span>
-            <strong>{progress.data?.[i] ?? '—'}</strong>
-          </Link>
-        ))}
-      </div>
-      {progress.error && (
+    <Card size="small" title="项目任务与验收汇总">
+      <Space direction="vertical" size={12} style={{ width: '100%' }}>
         <Alert
-          type="warning"
-          message="无法读取验收进度"
-          action={
-            <Button size="small" onClick={progress.refresh}>
-              重试
-            </Button>
-          }
-        />
-      )}
-      {tasksRes.error && (
-        <Alert
-          type="error"
+          type="info"
           showIcon
-          style={{ marginBottom: 12 }}
-          message="无法加载任务列表"
-          description={tasksRes.error}
+          message="任务由 OpenWorker 任务工作台受理"
+          description="旧看板任务列表、提交表单、暂停/重试与验收决定已随旧调度器退役删除。新任务、对话、审批与验收请前往任务工作台；项目资料、规范与记忆仍在本页维护。"
         />
-      )}
-      <Table<Task>
-        rowKey="id"
-        size="small"
-        loading={tasksRes.loading}
-        columns={columns}
-        dataSource={items}
-        scroll={{ x: 1060 }}
-        pagination={{
-          pageSize: 20,
-          current: page,
-          total: tasksRes.data?.total ?? 0,
-          hideOnSinglePage: true,
-          showSizeChanger: false,
-          onChange: (p) => {
-            const next = new URLSearchParams(params);
-            next.set('taskPage', String(p));
-            setParams(next, { replace: true });
-          },
-        }}
-        locale={{ emptyText: '该项目还没有任务；请在「规范与队列」生成并调度草稿，或点击右上角「提交项目任务」。' }}
-      />
-      <TaskSubmitDrawer
-        open={submitOpen}
-        agents={agents}
-        projects={[project]}
-        defaultProjectId={project.id}
-        onClose={() => setSubmitOpen(false)}
-        onCreated={(created) => {
-          setSubmitOpen(false);
-          tasksRes.refresh();
-          onChanged();
-          navigate(`/tasks/${created.id}?projectId=${project.id}`);
-        }}
-      />
+        <Row gutter={[16, 16]}>
+          <Col xs={12} md={6}>
+            <Card size="small">
+              <Typography.Text type="secondary">运行中 / 总数</Typography.Text>
+              <div>
+                <Typography.Text strong>{project.runningTasks}</Typography.Text> / {project.totalTasks}
+              </div>
+            </Card>
+          </Col>
+          <Col xs={12} md={6}>
+            <Card size="small">
+              <Typography.Text type="secondary">待调度草稿</Typography.Text>
+              <div>
+                <Typography.Text strong={project.draftCount > 0}>{project.draftCount}</Typography.Text> 条
+              </div>
+            </Card>
+          </Col>
+          <Col xs={12} md={6}>
+            <Card size="small">
+              <Typography.Text type="secondary">记忆 / 知识库</Typography.Text>
+              <div>
+                {project.memoryCount} / {project.ragCount}
+              </div>
+            </Card>
+          </Col>
+          <Col xs={12} md={6}>
+            <Card size="small">
+              <Typography.Text type="secondary">.tmp 缓存</Typography.Text>
+              <div>{fmtBytes(project.tmpBytes)}</div>
+            </Card>
+          </Col>
+        </Row>
+        <Link to="/workbench">
+          <Button type="primary">前往任务工作台</Button>
+        </Link>
+      </Space>
     </Card>
   );
 }

@@ -47,10 +47,9 @@ type gateway struct {
 }
 
 var (
-	tgwBin       string
-	fakeBin      string
-	fakeAgentBin string
-	dataDir      string
+	tgwBin  string
+	fakeBin string
+	dataDir string
 
 	// 演练共用的四个上游：A、B 是假上游，Dead 连不上，C 是 Anthropic 协议的假上游。
 	upA, upB, upDead, upC int64
@@ -109,11 +108,9 @@ func runAll(m *testing.M) int {
 	}
 	tgwBin = filepath.Join(binDir, "tgw"+suffix)
 	fakeBin = filepath.Join(binDir, "fakeupstream"+suffix)
-	fakeAgentBin = filepath.Join(binDir, "fakeagent"+suffix)
 	for _, b := range []struct{ out, pkg string }{
 		{tgwBin, "./cmd/tgw"},
 		{fakeBin, "./tools/fakeupstream"},
-		{fakeAgentBin, "./tools/fakeagent"},
 	} {
 		if err := build(root, b.out, b.pkg); err != nil {
 			fmt.Fprintln(os.Stderr, "演练：构建失败：", err)
@@ -697,11 +694,4 @@ func percentile(samples []time.Duration, p float64) time.Duration {
 		idx = len(sorted) - 1
 	}
 	return sorted[idx]
-}
-
-// skipLegacyScheduler 用在依赖旧任务调度器的用例开头。v0.5 起主程序不再装配旧调度器（008 T703、FR-719）：
-// 旧任务零启动、零写入，这些用例失去了被测对象，随 008 阶段四（T739）与旧调度器一起删除。被跳过的用例不算证据。
-func skipLegacyScheduler(t *testing.T) {
-	t.Helper()
-	t.Skip("旧任务调度器自 v0.5 起不再由主程序启动（008 T703）；用例随阶段四删除")
 }

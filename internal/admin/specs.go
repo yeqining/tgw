@@ -29,8 +29,7 @@ type specFileContent struct {
 
 type specDetailView struct {
 	*model.ProjectSpec
-	Files   []specFileContent `json:"files"`
-	GenTask *taskView         `json:"genTask"`
+	Files []specFileContent `json:"files"`
 }
 
 type createSpecReq struct {
@@ -407,11 +406,6 @@ func (a *API) buildSpecDetail(ctx context.Context, proj *model.Project, sp *mode
 	v := &specDetailView{
 		ProjectSpec: sp,
 		Files:       readSpecFiles(proj.Cwd, sp),
-	}
-	if sp.GenTaskID != nil {
-		if t, err := a.Store.GetTask(ctx, *sp.GenTaskID); err == nil {
-			v.GenTask = a.taskView(ctx, t)
-		}
 	}
 	return v
 }

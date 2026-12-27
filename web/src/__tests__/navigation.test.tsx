@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App as AntApp, ConfigProvider } from 'antd';
 import App from '../App';
@@ -135,5 +135,49 @@ describe('主导航里的任务工作台入口', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: '任务工作台' }));
     await waitFor(() => expect(location()).toBe('/workbench'));
     await waitFor(() => expect(replace).toHaveBeenCalledWith('/workbench/'));
+  });
+});
+
+describe('旧任务地址退役提示（008 T738）', () => {
+  beforeEach(() => {
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    vi.spyOn(api, 'session').mockResolvedValue(session);
+    vi.spyOn(api, 'getWorkbench').mockResolvedValue(stopped);
+  });
+
+  afterEach(() => {
+    window.matchMedia = nativeMatchMedia;
+    Object.defineProperty(window, 'location', nativeLocation!);
+    vi.restoreAllMocks();
+  });
+
+  it('主导航里不再有旧任务与 agent 入口', async () => {
+    viewport(true);
+    mount('/');
+    const nav = await screen.findByRole('navigation', { name: '主导航' });
+    expect(within(nav).queryByRole('menuitem', { name: '任务' })).toBeNull();
+    expect(within(nav).queryByRole('menuitem', { name: 'agent' })).toBeNull();
+    expect(within(nav).getByRole('menuitem', { name: '任务工作台' })).toBeInTheDocument();
+    expect(within(nav).getByRole('menuitem', { name: '项目' })).toBeInTheDocument();
+  });
+
+  it('/tasks/<旧编号> 只显示退役说明，不读取旧任务、不重定向到工作台', async () => {
+    viewport(true);
+    const listTasks = vi.spyOn(api, 'listTasks');
+    const list = vi.spyOn(api, 'list');
+    mount('/tasks/42');
+    expect(await screen.findByText('旧任务系统已退役')).toBeInTheDocument();
+    expect(screen.getByText(/旧任务编号 42 已不再提供详情/)).toBeInTheDocument();
+    expect(location()).toBe('/tasks/42');
+    expect(listTasks).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+    expect(screen.getByRole('link', { name: '前往任务工作台' })).toHaveAttribute('href', '/workbench');
+  });
+
+  it('/agents 也只显示退役说明', async () => {
+    viewport(true);
+    mount('/agents');
+    expect(await screen.findByText('旧任务系统已退役')).toBeInTheDocument();
+    expect(location()).toBe('/agents');
   });
 });
