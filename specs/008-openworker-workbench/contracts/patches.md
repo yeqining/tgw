@@ -56,3 +56,7 @@
 ### 0016 任务提问与人工答复
 
 在 0015 的即时任务或一次性计划中要求模型先提问。`SessionManager._build_task_engine` 只传入了审批处理函数。`coworker/agent.py` 以 `question_asker` 是否存在决定是否注册 `ask_user`，因此任务不能像普通会话那样提问。复用固定基线的 `inbox_question_asker` 和已经接入审批账本的 `_tgw_attach_item`。只对有工作台任务编号的运行启用，保留原有按任务、轮次、版本核验和单次回答规则。答复不授予文件、命令或目录权限。
+
+### 0017 项目入口与普通对话的文件夹边界
+
+TGW 模式下代理按设计拒绝 `POST /workbench/api/workspaces/pick`、`workspaces/open` 等目录写操作（403 `bypass_forbidden`），而上游新建会话页仍显示文件夹选择，前端把拒绝当成取消（返回 `null`），点击无反应；TGW 看板创建的项目也没有进入工作台的入口。本补丁按 FR-703 把普通对话的目录边界做在界面上：`isWorkbench()` 时 `SessionSetupRow` 不再显示文件夹选择（`showFolder` 由 App 传入 false），`SessionIntro` 与其它角色的空状态改用新的 `TgwProjectStart` 面板列出 TGW 项目（`GET /api/projects`，含工作目录 `cwd`）：每项可跳到 TGW 项目页派发任务（`/projects/{id}`），或打开计划页的新建表单并预选该项目（`ScheduledView` 的 `initialNewProject` → 表单的 `initialProjectId`）；设置区「给文件夹授权」换成同样的说明与项目入口。需要工作目录的角色（`requires_folder`，如 Code）不出现在工作台的新会话选择器、侧栏新会话面和搜索里（`chatPersonas` 过滤），草稿若停在需要工作目录的角色上（无工作目录）自动切回普通 coworker；已有会话仍可查看。上游模式（不在 `/workbench/` 下）全部保持原样。

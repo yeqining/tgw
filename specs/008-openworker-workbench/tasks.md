@@ -91,6 +91,7 @@
 - [x] T748 文档回填：`specs/008-openworker-workbench/spec.md` 成功标准下记实测结果（日期、机器、命令）；`research.md` 未核实项更新；`AGENTS.md` 代码结构表移除退役目录、加入 `internal/workbench` 与 `third_party/openworker/app`。依赖 T747。完成判据：文档链接与命名核对通过；`git diff --check`。　**完成（2026-12-27）**　更新实测记录、调研、开箱说明、桌面打包入口和 AGENTS.md。集中检查与演练按实际执行顺序记录，验收缺口独立保留。
 - [x] T749 [P] 验收矩阵与清单：`specs/008-openworker-workbench/checklists/requirements.md` 按证据勾选，记证据位置；`quickstart.md` 按实际命令与脚本更新。依赖 T747。完成判据：17 条 SC 都有实测记录或明确的未通过原因。　**完成（2026-12-27）**　[验收矩阵](checklists/requirements.md) 的 17 项已逐项区分正式达标、分层通过与仍缺证据。复现命令见 [quickstart.md](quickstart.md)。
 - [x] T750 [P] 覆盖核对：逐条核对 FR-701 至 FR-723 与任务/验收的对应表（写进本文件末尾或验收矩阵），确认没有无任务承接的 FR；记 `.local/NOTES.md`。依赖 T747。完成判据：23 条 FR 全部有任务与证据。　**完成（2026-12-27 12:20）**：`tasks.md` 末尾 FR-701 至 FR-723 覆盖表把 23 条 FR 逐条对应到承接任务与验收项，无无任务承接的 FR；验收证据与缺口见 `checklists/requirements.md` 的 17 条 SC 矩阵。已记入 `.local/NOTES.md`。勾选表示覆盖核对完成，不表示各 SC 已验收通过。
+- [x] T751 [US1] 补丁 `0017-gui-project-start`（FR-703 修订）：工作台普通对话不再显示被代理拒绝的文件夹选择（新建会话的文件夹 chip、介绍页目录任务卡、设置区给文件夹授权），需要工作目录的角色不出现在普通对话的 coworker 选择器与侧栏新会话面，草稿停在需要工作目录的角色时自动切回普通 coworker；新建会话页与其它角色的空状态改为 TGW 项目入口（列出项目与目录，可跳项目页派发任务或打开计划表单并预选该项目）。依赖 T710、T713、T724。完成判据：上游模式不变；工作台界面用例与新入口用例通过；补丁重放与清单核对通过。　**完成（2026-12-27）**：补丁 `third_party/openworker/app/patches/0017-gui-project-start.patch`（SHA-256 `f10b3c04892eb24ad1934590bc79ec6437dbd3be9a15ac64dde761697d2765ce`，11 个文件：新增 `surfaces/gui/src/components/TgwProjectStart.tsx`、`src/tgwProjectStart.test.tsx`；改 `src/App.tsx`、`src/components/SessionIntro.tsx`、`src/components/ScheduledView.tsx`、`src/components/Sidebar.tsx`、`src/components/AccessSection.tsx`、`src/tgw.ts`、`src/tgwExt.ts`、`src/locales/{zh,en}.json`；规则见 [patches.md](contracts/patches.md) 的 0017 节）。`python -I scripts/workbench-manifest.py synthesize --full --record` 重放 17 条补丁、`afterPatch` 82 条；`pwsh -NoProfile -File scripts/workbench-build.ps1 -CheckManifest` 退出 0（1348 个上游文件核对通过）；合成副本 `tsc --noEmit` 通过；Vitest 新增 `src/tgwProjectStart.test.tsx` 5 项与 `tgwShell.test.tsx`、`tgwExtensions.test.tsx`、`i18n.test.ts` 共 34 项通过；相关组件子集 14 个文件 77 项通过；`pwsh -NoProfile -File scripts/workbench-tests.ps1 -SkipSidecar -SkipPlaywright` 10 个文件 72 项通过（新增用例已加入该脚本）。代理仍按 `TestProxyGateDeniesClosedPaths` 拒绝 `workspaces/pick` 等目录写操作（未放宽权限）。
 
 ## 依赖与阶段门槛
 
@@ -121,7 +122,7 @@
 | --- | --- | --- |
 | FR-701 | T707、T710、T713、T716、T717、T735a | SC-701、SC-703、SC-717 |
 | FR-702 | T712、T713、T716 | SC-701、SC-713 |
-| FR-703 | T705、T709、T713、T714、T728 | SC-701、SC-702 |
+| FR-703 | T705、T709、T713、T714、T728、T751 | SC-701、SC-702 |
 | FR-704 | T709、T712、T714、T715 | SC-701、SC-702、SC-703 |
 | FR-705 | T715、T717 | SC-702、SC-703 |
 | FR-706 | T718、T719、T721、T724、T725 | SC-704、SC-705 |

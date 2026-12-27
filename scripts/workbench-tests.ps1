@@ -66,7 +66,7 @@ if (-not $SkipGui) {
   if (-not (Test-Path -LiteralPath (Join-Path $gui 'node_modules\vitest\vitest.mjs'))) {
     Write-Host '==> 跳过工作台界面测试（合成副本没有 node_modules；先运行 scripts/workbench-build.ps1）'
   } else {
-    $vitestFiles = @('src/tgwShell.test.tsx')
+    $vitestFiles = @('src/tgwShell.test.tsx', 'src/tgwProjectStart.test.tsx')
     foreach ($rel in 'src/api.auth.test.ts', 'src/i18n.test.ts', 'src/components/Composer.model.test.tsx',
       'src/components/Composer.draft.test.tsx', 'src/components/Sidebar.test.tsx',
       'src/components/SettingsView.worktrees.test.tsx', 'src/components/SettingsView.sandbox.test.tsx', 'src/locales.test.ts',

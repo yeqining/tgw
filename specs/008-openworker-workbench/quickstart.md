@@ -10,7 +10,7 @@
 2. 上游快照、补丁与构建：
    ```sh
    python -I scripts/workbench-manifest.py verify          # 1348 个上游文件与 manifest 摘要一致
-   python -I scripts/workbench-manifest.py synthesize --full  # 从原文重放 16 条补丁并核对 afterPatch
+   python -I scripts/workbench-manifest.py synthesize --full  # 从原文重放 17 条补丁并核对 afterPatch
    pwsh -NoProfile -File scripts/workbench-build.ps1 -CheckManifest   # 几秒，复核清单与补丁
    pwsh -NoProfile -File scripts/workbench-build.ps1       # 合成 → 界面 Vite → 侧车 PyInstaller onedir → 写清单
    scripts/build.ps1                                       # 构建 tgw.exe（嵌入看板与工作台界面）
