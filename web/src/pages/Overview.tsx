@@ -15,12 +15,7 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import {
-  ArrowRightOutlined,
-  CheckCircleFilled,
-  CheckSquareOutlined,
-  QuestionCircleOutlined,
-} from '@ant-design/icons';
+import { ArrowRightOutlined, CheckCircleFilled, CheckSquareOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
@@ -180,7 +175,9 @@ function ConnectGuide() {
             收起指引
           </Button>
         ) : (
-          <span className="guide-progress">已配置 {Number(status.upstream) + Number(status.group) + Number(status.keyReady)} / 3</span>
+          <span className="guide-progress">
+            已配置 {Number(status.upstream) + Number(status.group) + Number(status.keyReady)} / 3
+          </span>
         )
       }
     >
