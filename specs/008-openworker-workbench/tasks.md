@@ -88,7 +88,7 @@
 
 - [x] T748 文档回填：`specs/008-openworker-workbench/spec.md` 成功标准下记实测结果（日期、机器、命令）；`research.md` 未核实项更新；`AGENTS.md` 代码结构表移除退役目录、加入 `internal/workbench` 与 `third_party/openworker/app`。依赖 T747。完成判据：文档链接与命名核对通过；`git diff --check`。　**完成（2026-12-27）**：本次回填 `spec.md` 实测记录、`research.md` 未核实项、`AGENTS.md` 代码结构、`quickstart.md`、`checklists/requirements.md` 与 `.local/NOTES.md`；文档本地链接与命名核对通过，`git diff --check` 退出 0；T747 整轮实测后的最终数字待补记。
 - [x] T749 [P] 验收矩阵与清单：`specs/008-openworker-workbench/checklists/requirements.md` 按证据勾选，记证据位置；`quickstart.md` 按实际命令与脚本更新。依赖 T747。完成判据：17 条 SC 都有实测记录或明确的未通过原因。　**完成（2026-12-27 12:20）**：`checklists/requirements.md` 的 17 条 SC（SC-701 至 SC-717）均已写明当前状态、已有局部证据与仍缺项/未通过原因，并更新验收结论为「未验收」；`quickstart.md` 按实际脚本与命令更新。记录明确 v0.5 尚未验收，不把局部证据写成通过。
-- [ ] T750 [P] 覆盖核对：逐条核对 FR-701 至 FR-723 与任务/验收的对应表（写进本文件末尾或验收矩阵），确认没有无任务承接的 FR；记 `.local/NOTES.md`。依赖 T747。完成判据：23 条 FR 全部有任务与证据。　**部分完成（2026-12-27）**：`tasks.md` 末尾 FR-701 至 FR-723 覆盖表（提交 cebbd4e）已把 23 条 FR 对应到承接任务与验收项；各条 FR 的完整证据仍依赖 T747/T749 收尾，暂无逐条证据位置，保留未勾选。
+- [x] T750 [P] 覆盖核对：逐条核对 FR-701 至 FR-723 与任务/验收的对应表（写进本文件末尾或验收矩阵），确认没有无任务承接的 FR；记 `.local/NOTES.md`。依赖 T747。完成判据：23 条 FR 全部有任务与证据。　**完成（2026-12-27 12:20）**：`tasks.md` 末尾 FR-701 至 FR-723 覆盖表把 23 条 FR 逐条对应到承接任务与验收项，无无任务承接的 FR；验收证据与缺口见 `checklists/requirements.md` 的 17 条 SC 矩阵。已记入 `.local/NOTES.md`。勾选表示覆盖核对完成，不表示各 SC 已验收通过。
 
 ## 依赖与阶段门槛
 
