@@ -50,6 +50,17 @@ func requireFileArgs(files []string) []string {
 	return args
 }
 
+func TestManagedRunPendingLinkAndBudget(t *testing.T) {
+	task, err := decodeWbTask([]byte(`{"taskId":"ow-7","sessionId":"__run__ow-7","state":"waiting_review","budget":{"limit":{"requests":2,"tools":4,"checks":3},"used":{"requests":1}},"acceptance":{"state":"pending"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workbenchLink("http://localhost", task) != "http://localhost/workbench/#/task/ow-7" ||
+		budgetText(task.Budget) != "模型 2 / 工具 4 / 检查 3" || task.Usage.Requests != 1 || task.Acceptance.Status != "pending" {
+		t.Fatalf("任务待办或预算未对齐：%+v", task)
+	}
+}
+
 func TestSubmitWorkbenchRequestBody(t *testing.T) {
 	var submitBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -176,12 +176,14 @@ type wbEvent struct {
 }
 
 type wbBudget struct {
-	Model    int `json:"model"`
-	Tool     int `json:"tool"`
-	Debug    int `json:"debug"`
-	Requests int `json:"requests"`
-	Tools    int `json:"tools"`
-	Checks   int `json:"checks"`
+	Limit    *wbBudget `json:"limit,omitempty"`
+	Used     *wbUsage  `json:"used,omitempty"`
+	Model    int       `json:"model"`
+	Tool     int       `json:"tool"`
+	Debug    int       `json:"debug"`
+	Requests int       `json:"requests"`
+	Tools    int       `json:"tools"`
+	Checks   int       `json:"checks"`
 }
 
 type wbUsage struct {
@@ -266,6 +268,13 @@ func decodeWbTask(raw []byte) (*wbTask, error) {
 	}
 	if t.State == "" {
 		t.State = t.Status
+	}
+	if t.Budget != nil && t.Budget.Limit != nil {
+		t.Usage = t.Budget.Used
+		t.Budget = t.Budget.Limit
+	}
+	if t.Acceptance != nil && t.Acceptance.Status == "" {
+		t.Acceptance.Status = t.Acceptance.State
 	}
 	if t.Acceptance == nil && t.AcceptanceStatus != "" {
 		t.Acceptance = &wbAcceptance{Status: t.AcceptanceStatus, Round: t.Round}
@@ -631,9 +640,9 @@ func workbenchSessionURL(baseURL, sessionID string) string {
 	return strings.TrimRight(baseURL, "/") + "/workbench/#/s/" + url.PathEscape(sessionID)
 }
 
-// workbenchLink 返回任务的首选深链：有会话时用会话深链，否则用任务扩展面板深链。
+// 受管运行会话只允许订阅，待办操作在任务面板完成。普通会话仍可直达。
 func workbenchLink(baseURL string, t *wbTask) string {
-	if t != nil && t.displaySessionID() != "" {
+	if t != nil && t.displaySessionID() != "" && !strings.HasPrefix(t.displaySessionID(), "__run__") {
 		return workbenchSessionURL(baseURL, t.displaySessionID())
 	}
 	if t != nil && t.taskID() != "" {
