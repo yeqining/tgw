@@ -91,6 +91,11 @@
    "file": "patches/0015-workbench-no-shell.patch",
    "sha256": "f31235255ea49dc6cf41b4f8b81fa31e4be054c092e1f3d5815fcacb439bdf20",
    "purpose": "工作台不启动通用命令执行器，空白系统 PATH 也能运行文本任务"
+  },
+  {
+   "file": "patches/0016-task-questions.patch",
+   "sha256": "d2adcd77b92c2a330aa05d302475943b9de87bf48418c66a2c05c3d43f03ea1d",
+   "purpose": "即时和定时任务提问复用人工收件箱，核对版本及单次答复并保留拒绝路径"
   }
  ],
  "files": {
@@ -1471,7 +1476,7 @@
   "coworker/sandbox/providers/runner_local.py": "8b8bc910ef342f52ffddb1abb880c85553698e1c167a8b12f7fdf93a55f4468a",
   "coworker/sandbox/setup_cmd.py": "6c52fa641beabbe010e8ced25bdc785d53b241c83ec0549934a2de5bf8f5bfce",
   "coworker/server/app.py": "7ef541d7936f30d48218265542064319934f370b0ceb7131b6bc75eb6258d275",
-  "coworker/server/manager.py": "6656ea6c4e93bceeab373fd2beb67018897c9cb0bfd6f4be30d3105c249cc407",
+  "coworker/server/manager.py": "c388d0435160a67c0e5afdfa5a407f967bdec93c4d18c1d2f915fc84d0cacce4",
   "coworker/server/tgw_routes.py": "cc16d7b58abf1b29415cd7c3f3ff1aaa8103cb5430b0c4db48764d094775d5b5",
   "coworker/server/tgw_workbench_routes.py": "7143aa758efefdf75470e65087dcb7f54c63563d294db0889ad979ceebfdb305",
   "coworker/tgw.py": "81b92241f7527ef7f08c0eb081838dda1d8ce9556a31c3e070acd471de5618bf",
@@ -1512,7 +1517,7 @@
   "surfaces/gui/src/tgwShell.test.tsx": "67a558feacaf663768be07fd557f4540fa61bd9589774d489f7086a8abfdf3ee",
   "tests/test_automation.py": "bf1ccf15e7947230794b0e853c414fc40e99f80b80e5f8c2f4d37fe398365051",
   "tests/test_standing_approvals.py": "50df32386d6f127c9e84ba42aa9d1d6df8db998144453fb5a2efff8a5b6145ab",
-  "tests/test_tgw_approval.py": "7d0bcb9062cc54f3a37cf5c547a6f42b33cddb22de17767ecec501b3b1c561db",
+  "tests/test_tgw_approval.py": "26055847288586f33f26f3dd51b5411ba025bee96da67b191b2f2aa8c9462133",
   "tests/test_tgw_budget.py": "6252a557fa2fcf727b3a63bf1423913e1b2814754c7be568ce54f0cd602540fc",
   "tests/test_tgw_closeout.py": "0a0baafea1b4d85620f629a6e1a035be6a27d639302a2363c5f4b992cf55de5e",
   "tests/test_tgw_draft_dispatch.py": "b16819acad110564d811aa480d641b368f0a803fd3c96e871b202a43c6eada80",

@@ -52,3 +52,7 @@
 ### 0015 工作台不启动通用命令解释器
 
 单文件便携版在只保留 Windows 系统目录的 PATH 下可启动，首个文本任务在模型请求前报 WinError 2。源码复现定位到 build_engine 经 DirectWorkspace 创建 LocalExecutor 时直接启动 powershell.exe。复用上游的可选执行器和 catalog 中 executor 前置条件，在 TGW 模式跳过命令运行器，保留工作目录和只读工具。项目可信检查继续由 TGW 的冻结副本执行。非 TGW 模式保留原配置。
+
+### 0016 任务提问与人工答复
+
+在 0015 的即时任务或一次性计划中要求模型先提问。`SessionManager._build_task_engine` 只传入了审批处理函数。`coworker/agent.py` 以 `question_asker` 是否存在决定是否注册 `ask_user`，因此任务不能像普通会话那样提问。复用固定基线的 `inbox_question_asker` 和已经接入审批账本的 `_tgw_attach_item`。只对有工作台任务编号的运行启用，保留原有按任务、轮次、版本核验和单次回答规则。答复不授予文件、命令或目录权限。
