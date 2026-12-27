@@ -26,6 +26,47 @@ import (
 // maxRequestBody 是调用方请求体的上限。
 const maxRequestBody = 64 << 20
 
+// 工作台执行标识请求头（008 FR-704、T714）：普通对话总是带会话，计划运行再带任务号与轮次。
+// 它们只用于调用记录的归属与筛选，不参与鉴权、选路、阈值或执行配置。
+const (
+	workbenchSessionHeader = "X-TGW-Workbench-Session"
+	workbenchTaskHeader    = "X-TGW-Workbench-Task"
+	workbenchRoundHeader   = "X-TGW-Workbench-Round"
+	maxWorkbenchHeaderLen  = 128
+)
+
+// workbenchIdentity 是从请求头读出的工作台调用归属。
+type workbenchIdentity struct {
+	Session string
+	Task    string
+	Round   string
+}
+
+// workbenchHeaderValue 只保留安全字符（ASCII 字母、数字与 _ . : -），至多 128 个字符。
+// 与侧车补丁 0005-tgw-model 的写法一致；服务端再过滤一次，防止异常请求把控制字符或其他内容写进记录。
+func workbenchHeaderValue(value string) string {
+	var b strings.Builder
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '_' || r == '.' || r == ':' || r == '-' {
+			b.WriteRune(r)
+			if b.Len() >= maxWorkbenchHeaderLen {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+// parseWorkbenchIdentity 从请求头读取工作台调用归属；缺失或全是非法字符时为空串。
+func parseWorkbenchIdentity(header http.Header) workbenchIdentity {
+	return workbenchIdentity{
+		Session: workbenchHeaderValue(header.Get(workbenchSessionHeader)),
+		Task:    workbenchHeaderValue(header.Get(workbenchTaskHeader)),
+		Round:   workbenchHeaderValue(header.Get(workbenchRoundHeader)),
+	}
+}
+
 // Handler 处理 /v1 下的网关端点。
 type Handler struct {
 	Snap      *model.Holder
@@ -138,6 +179,17 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	snap := h.Snap.Load()
 	call := &model.Call{RequestID: reqID, StartedAt: h.now(), FinishedAt: h.now(),
 		ModelName: "(模型列表)", InboundProtocol: protocol.ModelsResponseFormat(r.Header)}
+	if wb := parseWorkbenchIdentity(r.Header); wb.Session != "" || wb.Task != "" || wb.Round != "" {
+		if wb.Session != "" {
+			call.WorkbenchSession = &wb.Session
+		}
+		if wb.Task != "" {
+			call.WorkbenchTask = &wb.Task
+		}
+		if wb.Round != "" {
+			call.WorkbenchRound = &wb.Round
+		}
+	}
 	finish := func(status int) {
 		call.HTTPStatus = status
 		if err := h.Store.RecordCall(context.Background(), call); err != nil {
@@ -191,6 +243,8 @@ type meta struct {
 	// TaskRunID 是请求头 X-TGW-Task-Run 的值（v0.2，data-model.md 2.6 节）：调度器发起的调用所属的任务执行。
 	// 三个入站端点读的是同一个请求头；不带时为空（使用者自己用 Key、主动探测）。
 	TaskRunID string
+	// Workbench 是工作台调用归属（008 FR-704、T714），来自 X-TGW-Workbench-Session/Task/Round。
+	Workbench workbenchIdentity
 }
 
 // parseMeta 读取 model、stream 与会话标识。TGW 不校验请求体的其他字段，那是上游的事。
@@ -206,7 +260,8 @@ func parseMeta(proto model.Protocol, body []byte, header http.Header) (meta, err
 	if err := json.Unmarshal(body, &m); err != nil {
 		return meta{}, errBadRequest("请求体不是合法的 JSON")
 	}
-	mm := meta{Model: strings.TrimSpace(m.Model), Stream: m.Stream, TaskRunID: strings.TrimSpace(header.Get("X-TGW-Task-Run"))}
+	mm := meta{Model: strings.TrimSpace(m.Model), Stream: m.Stream, TaskRunID: strings.TrimSpace(header.Get("X-TGW-Task-Run")),
+		Workbench: parseWorkbenchIdentity(header)}
 	if mm.Model == "" {
 		return mm, errBadRequest("请求体缺少 model 字段")
 	}
@@ -284,8 +339,35 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, proto model.Prot
 		return
 	}
 	call.ModelName = m.Model
-	if m.TaskRunID != "" {
+	// 执行标识（沿用 calls.task_run_id 机制，T714）：工作台计划运行记 ow-<任务号>/<轮次>，
+	// 普通对话记 s-<会话号>；没有工作台请求头时沿用旧的 X-TGW-Task-Run。
+	if m.Workbench.Task != "" {
+		exec := m.Workbench.Task
+		if !strings.HasPrefix(exec, "ow-") {
+			exec = "ow-" + exec
+		}
+		if m.Workbench.Round != "" {
+			exec += "/" + m.Workbench.Round
+		}
+		call.TaskRunID = &exec
+	} else if m.Workbench.Session != "" {
+		exec := m.Workbench.Session
+		if !strings.HasPrefix(exec, "s-") {
+			exec = "s-" + exec
+		}
+		call.TaskRunID = &exec
+	} else if m.TaskRunID != "" {
 		call.TaskRunID = &m.TaskRunID
+	}
+	// 工作台归属只记录，不影响下面的鉴权、授权组、阈值与选路。
+	if v := m.Workbench.Session; v != "" {
+		call.WorkbenchSession = &v
+	}
+	if v := m.Workbench.Task; v != "" {
+		call.WorkbenchTask = &v
+	}
+	if v := m.Workbench.Round; v != "" {
+		call.WorkbenchRound = &v
 	}
 
 	key, apiErr := authenticate(snap, r, h.now())

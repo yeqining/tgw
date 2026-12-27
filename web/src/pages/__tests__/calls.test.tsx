@@ -189,6 +189,91 @@ describe('调用日志页', () => {
     expect(from).toBeLessThanOrEqual(Date.now() - DAY * 7);
   });
 
+  it('按工作台任务、轮次与会话筛选，列表与详情显示归属（URL 可复现）', async () => {
+    const sample = call({ workbenchTask: 'ow-12', workbenchRound: '2', workbenchSession: 's-abc' });
+    vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [sample], total: 1, page: 1, pageSize: 20 });
+    vi.spyOn(api, 'getCall').mockResolvedValue(sample);
+    renderWith('/calls?workbenchTask=ow-12&workbenchRound=2&workbenchSession=s-abc', <Calls />);
+
+    expect(await screen.findByText('req_01HZX8K3V7')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(api.listCalls).toHaveBeenCalledWith(
+        expect.objectContaining({ workbenchTask: 'ow-12', workbenchRound: 2, workbenchSession: 's-abc' }),
+      ),
+    );
+    // 筛选栏里带可清除的标签，输入框也回填当前条件。
+    expect(screen.getByText('工作台任务 ow-12')).toBeInTheDocument();
+    expect(screen.getByText('工作台轮次 2')).toBeInTheDocument();
+    expect(screen.getByText('工作台会话 s-abc')).toBeInTheDocument();
+    expect(screen.getByLabelText('工作台任务')).toHaveValue('ow-12');
+    expect(screen.getByLabelText('工作台轮次')).toHaveValue('2');
+    expect(screen.getByLabelText('工作台会话')).toHaveValue('s-abc');
+
+    // 列表的归属列显示任务号、轮次与会话号。
+    const row = screen.getByText('ow-12').closest('tr')!;
+    expect(within(row).getByText(/第 2 轮/)).toBeInTheDocument();
+    expect(within(row).getByText('s-abc')).toBeInTheDocument();
+
+    // 详情抽屉也显示工作台归属。
+    fireEvent.click(screen.getByText(sample.requestId));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText('工作台归属')).toBeInTheDocument();
+    expect(within(dialog).getByText('轮次 2')).toBeInTheDocument();
+    expect(within(dialog).getByText('ow-12')).toBeInTheDocument();
+    expect(within(dialog).getByText('s-abc')).toBeInTheDocument();
+  });
+
+  it('工作台筛选输入写入地址栏，可逐个清除或全部清除', async () => {
+    vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 });
+    renderWith('/calls', <Calls />);
+    expect(await screen.findByText('没有符合条件的调用')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('工作台任务'), { target: { value: 'ow-9' } });
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('workbenchTask=ow-9'));
+    expect(await screen.findByText('工作台任务 ow-9')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('工作台轮次'), { target: { value: '3' } });
+    await waitFor(() =>
+      expect(api.listCalls).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workbenchTask: 'ow-9', workbenchRound: 3 }),
+      ),
+    );
+
+    fireEvent.change(screen.getByLabelText('工作台会话'), { target: { value: 's-xyz' } });
+    await waitFor(() =>
+      expect(api.listCalls).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workbenchTask: 'ow-9', workbenchRound: 3, workbenchSession: 's-xyz' }),
+      ),
+    );
+    expect(screen.getByTestId('location')).toHaveTextContent('workbenchSession=s-xyz');
+    expect(screen.getByText(/筛选条件保存在地址栏里/)).toBeInTheDocument();
+
+    // 关闭「工作台任务」标签：只清这一项，其余条件保留。
+    fireEvent.click(screen.getByText('工作台任务 ow-9').querySelector('.ant-tag-close-icon')!);
+    await waitFor(() =>
+      expect(api.listCalls).toHaveBeenLastCalledWith(
+        expect.objectContaining({ workbenchTask: undefined, workbenchRound: 3, workbenchSession: 's-xyz' }),
+      ),
+    );
+    expect(screen.getByTestId('location')).not.toHaveTextContent('workbenchTask');
+
+    // 清除全部筛选：所有条件都从地址栏里去掉。
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选' }));
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/calls$/));
+    expect(api.listCalls).toHaveBeenLastCalledWith(
+      expect.objectContaining({ workbenchTask: undefined, workbenchRound: undefined, workbenchSession: undefined }),
+    );
+  });
+
+  it('非法的轮次输入不发给接口，任务号筛选仍生效', async () => {
+    vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20 });
+    renderWith('/calls?workbenchTask=ow-5&workbenchRound=abc', <Calls />);
+    await screen.findByText('没有符合条件的调用');
+    expect(api.listCalls).toHaveBeenCalledWith(
+      expect.objectContaining({ workbenchTask: 'ow-5', workbenchRound: undefined }),
+    );
+  });
+
   it('点开一行可以看到每次尝试与阈值扣减的明细', async () => {
     vi.spyOn(api, 'listCalls').mockResolvedValue({ items: [call()], total: 1, page: 1, pageSize: 20 });
     vi.spyOn(api, 'getCall').mockResolvedValue(call());

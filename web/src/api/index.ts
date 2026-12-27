@@ -36,6 +36,7 @@ import type {
 } from './types';
 
 export { ApiError, apiPostForm, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
+export { workbenchCallsLink } from './workbench';
 export type { ApiError as ApiErrorType, RequestOptions } from './client';
 export { isRegistered, sameExe } from './agents';
 export { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SCHEDULE_SETTINGS } from './tasks';
@@ -125,8 +126,13 @@ export type {
   UpstreamModelsQuery,
   UpstreamModelsResult,
   WorkbenchComponents,
+  WorkbenchGroupRef,
+  WorkbenchKeyRef,
+  WorkbenchModelGroup,
+  WorkbenchModels,
   WorkbenchState,
   WorkbenchStatus,
+  WorkbenchToggleResult,
 } from './types';
 
 /** 时间常量（毫秒）。 */
