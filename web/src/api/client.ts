@@ -118,6 +118,8 @@ export interface RequestOptions {
   query?: Record<string, QueryValue>;
   body?: unknown;
   signal?: AbortSignal;
+  /** 额外的请求头（例如幂等写操作的 X-Request-Id）；会话头与 Content-Type 优先。 */
+  headers?: Record<string, string>;
 }
 
 async function toApiError(res: Response): Promise<ApiError> {
@@ -169,7 +171,7 @@ export async function request<T>(method: string, path: string, options: RequestO
 
   for (let attempt = 1; ; attempt++) {
     const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData;
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(options.headers ?? {}) };
     if (options.body !== undefined && !isForm) headers['Content-Type'] = 'application/json';
     if (isWrite) headers[SESSION_HEADER] = (await fetchSession()).token;
 

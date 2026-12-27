@@ -698,4 +698,36 @@ func TestWorkbenchDraftsDispatch(t *testing.T) {
 	if err := e.st.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks").Scan(&taskRows); err != nil || taskRows != 0 {
 		t.Fatalf("工作台草稿派发不得写旧 tasks 表：%d %v", taskRows, err)
 	}
+
+	// 未单独指定验收方式的草稿沿用项目默认方案；项目也没有默认方案时传 null（侧车按人工验收）。
+	if _, err := e.st.PutAcceptanceConfig(ctx, p1, model.AcceptanceConfig{
+		Presets:     []model.CheckPreset{},
+		DefaultPlan: &model.AcceptancePlan{Mode: "manual", Criteria: []string{"项目默认标准"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nilAcc, err := e.st.CreateDraft(ctx, p1, nil, store.DraftInput{Title: "默认验收", UserPrompt: "完成 默认验收", Priority: "medium"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, resp := dispatch(map[string]any{"draftIds": []int64{nilAcc.ID}, "confirm": true, "requestId": "req-default-plan"}); code != http.StatusCreated {
+		t.Fatalf("未指定验收方式的草稿应可派发：%d %s", code, resp)
+	}
+	logs = readSidecarLog(t, reqLog)
+	last = logs[len(logs)-1]
+	if !strings.Contains(last.Body, `"criteria":["项目默认标准"]`) {
+		t.Errorf("未指定验收方式应沿用项目默认方案：%s", last.Body)
+	}
+	plain, err := e.st.CreateDraft(ctx, p2, nil, store.DraftInput{Title: "无默认验收", UserPrompt: "完成 无默认验收", Priority: "medium"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, resp := dispatch(map[string]any{"draftIds": []int64{plain.ID}, "confirm": true, "requestId": "req-no-plan"}); code != http.StatusCreated {
+		t.Fatalf("无默认验收方案的草稿应可派发：%d %s", code, resp)
+	}
+	logs = readSidecarLog(t, reqLog)
+	last = logs[len(logs)-1]
+	if !strings.Contains(last.Body, `"acceptance":null`) {
+		t.Errorf("草稿与项目都未指定验收方式时应传 null：%s", last.Body)
+	}
 }

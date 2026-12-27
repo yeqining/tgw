@@ -1,9 +1,8 @@
 // 项目工作区、Spec Kit 闭环、草稿队列、附件、会话记忆与本地知识库接口调用（v0.3）。
 // 由 index.ts 并入 api 对象，页面只通过 api 访问后端。
 
-import { apiDelete, apiGet, apiPatch, apiPost, apiPostForm, apiPut } from './client';
+import { apiDelete, apiGet, apiPatch, apiPost, apiPostForm, apiPut, request } from './client';
 import type {
-  AcceptancePlan,
   AcceptanceConfig,
   CreateDraftInput,
   CreateRAGInput,
@@ -28,10 +27,16 @@ import type {
   RAGReindexResult,
   RAGSearchResponse,
   ReviseSpecInput,
-  Task,
   TaskAttachment,
   TaskDraft,
 } from './types';
+
+/** POST /api/projects/{id}/drafts/dispatch 的响应（v0.5 起由任务工作台批量受理）。 */
+export interface DraftDispatchResult {
+  requestId: string;
+  projectId: number;
+  items: { draftId: number; status: string; workbenchTaskRef?: string; version: number }[];
+}
 
 export const projectCalls = {
   getProjectAcceptance: (id: number) => apiGet<AcceptanceConfig>(`/projects/${id}/acceptance`),
@@ -70,17 +75,10 @@ export const projectCalls = {
     apiDelete<{ status: string }>(`/projects/${projectId}/drafts/${draftId}`),
   reorderProjectDrafts: (projectId: number, ids: number[]) =>
     apiPost<{ items: TaskDraft[] }>(`/projects/${projectId}/drafts/reorder`, { ids }),
-  dispatchProjectDrafts: (
-    projectId: number,
-    draftIds: number[] = [],
-    acceptance?: AcceptancePlan,
-    policyDigests?: Record<string, string>,
-  ) =>
-    apiPost<{ items: Task[] }>(`/projects/${projectId}/drafts/dispatch`, {
-      draftIds,
-      acceptance,
-      requireAcceptance: true,
-      ...(policyDigests && Object.keys(policyDigests).length > 0 ? { policyDigests } : {}),
+  dispatchProjectDrafts: (projectId: number, draftIds: number[] = [], requestId?: string) =>
+    request<DraftDispatchResult>('POST', `/projects/${projectId}/drafts/dispatch`, {
+      body: { draftIds },
+      ...(requestId ? { headers: { 'X-Request-Id': requestId } } : {}),
     }),
 
   // 附件（落盘在 .tmp/<uuid>/attachments/）

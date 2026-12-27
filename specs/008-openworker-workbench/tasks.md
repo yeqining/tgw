@@ -92,6 +92,7 @@
 - [x] T749 [P] 验收矩阵与清单：`specs/008-openworker-workbench/checklists/requirements.md` 按证据勾选，记证据位置；`quickstart.md` 按实际命令与脚本更新。依赖 T747。完成判据：17 条 SC 都有实测记录或明确的未通过原因。　**完成（2026-12-27）**　[验收矩阵](checklists/requirements.md) 的 17 项已逐项区分正式达标、分层通过与仍缺证据。复现命令见 [quickstart.md](quickstart.md)。
 - [x] T750 [P] 覆盖核对：逐条核对 FR-701 至 FR-723 与任务/验收的对应表（写进本文件末尾或验收矩阵），确认没有无任务承接的 FR；记 `.local/NOTES.md`。依赖 T747。完成判据：23 条 FR 全部有任务与证据。　**完成（2026-12-27 12:20）**：`tasks.md` 末尾 FR-701 至 FR-723 覆盖表把 23 条 FR 逐条对应到承接任务与验收项，无无任务承接的 FR；验收证据与缺口见 `checklists/requirements.md` 的 17 条 SC 矩阵。已记入 `.local/NOTES.md`。勾选表示覆盖核对完成，不表示各 SC 已验收通过。
 - [x] T751 [US1] 补丁 `0017-gui-project-start`（FR-703 修订）：工作台普通对话不再显示被代理拒绝的文件夹选择（新建会话的文件夹 chip、介绍页目录任务卡、设置区给文件夹授权），需要工作目录的角色不出现在普通对话的 coworker 选择器与侧栏新会话面，草稿停在需要工作目录的角色时自动切回普通 coworker；新建会话页与其它角色的空状态改为 TGW 项目入口（列出项目与目录，可跳项目页派发任务或打开计划表单并预选该项目）。依赖 T710、T713、T724。完成判据：上游模式不变；工作台界面用例与新入口用例通过；补丁重放与清单核对通过。　**完成（2026-12-27）**：补丁 `third_party/openworker/app/patches/0017-gui-project-start.patch`（SHA-256 `f10b3c04892eb24ad1934590bc79ec6437dbd3be9a15ac64dde761697d2765ce`，11 个文件：新增 `surfaces/gui/src/components/TgwProjectStart.tsx`、`src/tgwProjectStart.test.tsx`；改 `src/App.tsx`、`src/components/SessionIntro.tsx`、`src/components/ScheduledView.tsx`、`src/components/Sidebar.tsx`、`src/components/AccessSection.tsx`、`src/tgw.ts`、`src/tgwExt.ts`、`src/locales/{zh,en}.json`；规则见 [patches.md](contracts/patches.md) 的 0017 节）。`python -I scripts/workbench-manifest.py synthesize --full --record` 重放 17 条补丁、`afterPatch` 82 条；`pwsh -NoProfile -File scripts/workbench-build.ps1 -CheckManifest` 退出 0（1348 个上游文件核对通过）；合成副本 `tsc --noEmit` 通过；Vitest 新增 `src/tgwProjectStart.test.tsx` 5 项与 `tgwShell.test.tsx`、`tgwExtensions.test.tsx`、`i18n.test.ts` 共 34 项通过；相关组件子集 14 个文件 77 项通过；`pwsh -NoProfile -File scripts/workbench-tests.ps1 -SkipSidecar -SkipPlaywright` 10 个文件 72 项通过（新增用例已加入该脚本）。代理仍按 `TestProxyGateDeniesClosedPaths` 拒绝 `workspaces/pick` 等目录写操作（未放宽权限）。
+- [x] T752 恢复项目页草稿队列的「开始调度」（FR-715、003 FR-216、004 FR-301）：勾选部分草稿或调度全部待调度草稿，自动补入同项目待调度前置；确认框列出本批草稿、优先级、前置与生效的验收方式（草稿指定 → 项目默认方案 → 人工确认），确认后带 `X-Request-Id` 调用工作台批量派发 `POST /api/projects/{id}/drafts/dispatch`，服务端在草稿未指定验收方式时沿用项目默认方案，整批拒绝时在确认框里显示原因。依赖 T734、T751。完成判据：看板组件测试覆盖全部/所选/前置补入/默认验收/拒绝提示；Go 派发测试覆盖项目默认方案与未指定时传 null。　**完成（2026-12-27）**：`web/src/components/ProjectSpecTab.tsx` 恢复勾选框、「开始调度全部 / 开始调度所选」按钮与确认弹窗；`web/src/api/client.ts` 的 `request` 支持额外请求头，`web/src/api/projects.ts` 的 `dispatchProjectDrafts` 改为 `{draftIds}` + `X-Request-Id` 并返回 `{requestId, projectId, items:[{draftId,status,workbenchTaskRef,version}]}`；`internal/admin/workbench_drafts.go` 在冻结草稿时对未指定验收方式的草稿取 `project_acceptance.defaultPlan`，仍为空时传 `null`（侧车按人工验收）。`go test ./internal/admin -run 'TestWorkbenchDraftsDispatch|TestWorkbenchProjectSpaceIsolation'` 通过（`TestWorkbenchDraftsDispatch` 追加默认方案与无方案两种派发断言）；`npx vitest run src/pages/__tests__/projects.test.tsx` 10 项通过（新增全部派发确认与请求号、部分勾选自动补前置、整批拒绝保留确认框 3 项）；`npx tsc -b`、`eslint` 目标文件、`gofmt -l`、`go vet ./internal/admin` 通过。
 
 ## 依赖与阶段门槛
 
@@ -134,7 +135,7 @@
 | FR-712 | T729、T735a、T737 | SC-708 |
 | FR-713 | T730、T731、T735a、T737 | SC-709、SC-711 |
 | FR-714 | T732、T737 | SC-709 |
-| FR-715 | T733、T736、T735a | SC-710、SC-711 |
+| FR-715 | T733、T734、T736、T735a、T752 | SC-710、SC-711 |
 | FR-716 | T734、T735、T737 | SC-710 |
 | FR-717 | T720、T735、T735a | SC-711 |
 | FR-718 | T724、T739、T742、T743 | SC-712、SC-714 |

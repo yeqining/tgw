@@ -174,7 +174,7 @@ describe('项目详情工作台（T220 / T222）', () => {
     await waitFor(() => expect(reviseSpy).toHaveBeenCalledWith(1, 10, { feedback: '增加幂等键字段' }));
   });
 
-  it('Spec Kit 确认、生成队列与草稿调序闭环；调度入口已移至任务工作台', async () => {
+  it('Spec Kit 确认、生成队列与草稿调序闭环；开始调度经确认框派发到任务工作台', async () => {
     const confirmSpy = vi
       .spyOn(api, 'confirmProjectSpec')
       .mockResolvedValue(projectSpecDetail({ status: 'confirmed', confirmedAt: 1_760_000_000_000 }));
@@ -182,6 +182,14 @@ describe('项目详情工作台（T220 / T222）', () => {
       .spyOn(api, 'generateSpecQueue')
       .mockResolvedValue({ items: [taskDraft({ id: 101 }), taskDraft({ id: 102 })] });
     const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
+    const dispatchSpy = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({
+      requestId: 'web-dispatch-test',
+      projectId: 1,
+      items: [
+        { draftId: 101, status: 'dispatched', workbenchTaskRef: 'ow-101', version: 1 },
+        { draftId: 102, status: 'dispatched', workbenchTaskRef: 'ow-102', version: 1 },
+      ],
+    });
 
     renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
 
@@ -195,12 +203,77 @@ describe('项目详情工作台（T220 / T222）', () => {
     fireEvent.click(genQueueBtn);
     await waitFor(() => expect(queueSpy).toHaveBeenCalledWith(1, 10));
 
-    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder；旧的调度按钮已随旧调度器删除。
+    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder。
     expect(screen.getByText(/ui-mock\.png/)).toBeInTheDocument();
     const upBtns = screen.getAllByRole('button', { name: named('上移') });
     fireEvent.click(upBtns[1]);
     await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [102, 101]));
-    expect(screen.queryByRole('button', { name: '开始调度全部' })).not.toBeInTheDocument();
+
+    // 开始调度全部：确认框列出批次与生效的验收方式（未指定按人工确认），确认后带请求号派发。
+    fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
+    const modal = await screen.findByRole('dialog');
+    expect(within(modal).getByText(/确认调度 · 2 项任务/)).toBeInTheDocument();
+    expect(within(modal).getByTestId('dispatch-target-101')).toHaveTextContent('人工确认（默认）');
+    expect(within(modal).getByTestId('dispatch-target-102')).toHaveTextContent('人工确认（默认）');
+    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
+    expect(dispatchSpy.mock.calls[0][0]).toBe(1);
+    expect(dispatchSpy.mock.calls[0][1]).toEqual([101, 102]);
+    expect(dispatchSpy.mock.calls[0][2]).toMatch(/^web-dispatch-/);
+    await waitFor(() => expect(screen.queryByText(/确认调度 · 2 项任务/)).not.toBeInTheDocument());
+  });
+
+  it('勾选部分草稿时自动补入同项目待调度前置，项目默认验收方式显示在确认框里', async () => {
+    vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({
+      version: 1,
+      presets: [],
+      defaultPlan: { mode: 'manual', criteria: ['项目默认标准'] },
+    });
+    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
+      items: [
+        taskDraft({ id: 101, sortOrder: 1, title: 'Phase 1: 数据模型' }),
+        taskDraft({ id: 102, sortOrder: 2, title: 'Phase 2: 退款接口', dependsOn: [101] }),
+      ],
+    });
+    const dispatchSpy = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({
+      requestId: 'web-dispatch-sel',
+      projectId: 1,
+      items: [
+        { draftId: 101, status: 'dispatched', workbenchTaskRef: 'ow-101', version: 1 },
+        { draftId: 102, status: 'dispatched', workbenchTaskRef: 'ow-102', version: 1 },
+      ],
+    });
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText(/Phase 2: 退款接口/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择草稿 Phase 2: 退款接口' }));
+    const startBtn = await screen.findByRole('button', { name: '开始调度所选（1）' });
+    fireEvent.click(startBtn);
+    const modal = await screen.findByRole('dialog');
+    expect(within(modal).getByTestId('dispatch-target-101')).toHaveTextContent('前置草稿');
+    expect(within(modal).getByTestId('dispatch-target-101')).toHaveTextContent('项目默认 · 人工确认');
+    expect(within(modal).getByTestId('dispatch-target-102')).toHaveTextContent('项目默认 · 人工确认');
+
+    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
+    expect(dispatchSpy.mock.calls[0][1]).toEqual([101, 102]);
+  });
+
+  it('派发被整批拒绝时在确认框里显示原因并保留批次', async () => {
+    const dispatchSpy = vi
+      .spyOn(api, 'dispatchProjectDrafts')
+      .mockRejectedValue(new ApiError(409, 'dependency_not_in_batch', '前置草稿 101 尚未派发，需与它同批次派发，整批未派发'));
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText(/Phase 1: 数据模型/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
+    const modal = await screen.findByRole('dialog');
+    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
+    expect(await within(modal).findByText(/前置草稿 101 尚未派发/)).toBeInTheDocument();
+    expect(screen.getByText(/确认调度 · 2 项任务/)).toBeInTheDocument();
   });
 
   it('任务与验收页签只展示项目汇总与任务工作台入口，不读取旧任务列表', async () => {

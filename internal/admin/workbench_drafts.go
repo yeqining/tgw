@@ -272,6 +272,14 @@ func (a *API) dispatchDraftsCore(w http.ResponseWriter, r *http.Request, req *wb
 	}
 
 	// 4. 附件授权校验并冻结引用（只带元数据，不带磁盘路径）。
+	// 草稿未单独指定验收方式时沿用项目默认方案（004 FR-301、008 FR-715）；两者都没有时传 null，
+	// 侧车按人工验收处理。
+	cfg, cerr := a.Store.AcceptanceConfig(ctx, batchProjectID)
+	if cerr != nil {
+		fail(w, cerr)
+		return
+	}
+	defaultPlan := cfg.DefaultPlan
 	for _, e := range entries {
 		atts, code, msg := a.freezeDraftAttachments(ctx, e.draft)
 		if code != "" {
@@ -282,9 +290,13 @@ func (a *API) dispatchDraftsCore(w http.ResponseWriter, r *http.Request, req *wb
 		for _, dep := range e.draft.DependsOn {
 			depIDs = append(depIDs, strconv.FormatInt(dep, 10))
 		}
+		plan := e.draft.Acceptance
+		if plan == nil {
+			plan = defaultPlan
+		}
 		acceptance := json.RawMessage("null")
-		if e.draft.Acceptance != nil {
-			if b, err := json.Marshal(e.draft.Acceptance); err == nil {
+		if plan != nil {
+			if b, err := json.Marshal(plan); err == nil {
 				acceptance = b
 			}
 		}
