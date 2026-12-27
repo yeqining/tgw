@@ -41,14 +41,19 @@ type Options struct {
 	BaseURL func() string
 	// Key 返回工作台专属对外 Key 的明文；每次启动读一次，只放进子进程环境。
 	Key func() (string, error)
+	// Models 返回专属 Key 可用的对外模型名（TGW_WORKBENCH_MODELS）与默认模型（TGW_WORKBENCH_MODEL，
+	// 空串时取清单第一个）；每次启动读一次，只放进子进程环境。为 nil 时不注入（T712）。
+	Models func() (names []string, defaultModel string, err error)
 	// OnExit 在就绪后的侧车进程退出时被调用（接口层据此推送状态）。
 	OnExit func(Status)
 	// ReadyTimeout 是就绪握手的上限，默认 20 秒（contracts/sidecar.md 第 1 节）。
 	ReadyTimeout time.Duration
+	// SidecarArgs 与 ExtraEnv 只供测试换上假侧车（假侧车是测试程序自己的副本，要带 -test.run 参数与标记环境变量）；
+	// 生产装配不设它们，用默认的 --host/--port 与最小环境。
+	SidecarArgs func(port int) []string
+	ExtraEnv    []string
 
-	startPipe   func(context.Context, taskexec.PipeSpec) (taskexec.PipeProcess, error)
-	sidecarArgs func(port int) []string // 以下两项只供测试换上假侧车
-	extraEnv    []string
+	startPipe func(context.Context, taskexec.PipeSpec) (taskexec.PipeProcess, error)
 }
 
 // Manager 托管一个侧车进程：核对组件、回收遗留进程、启动与停止、就绪握手、输出留尾。
@@ -95,6 +100,22 @@ func (m *Manager) Components() Components {
 	return c
 }
 
+// CheckComponents 现算一次组件核对（绕过 15 秒的组件缓存并写回最新结果）：启用前调用，修复组件后不必等缓存过期。
+// 就绪时直接报告齐备（启动前已经核对过）。
+func (m *Manager) CheckComponents() Components {
+	m.mu.Lock()
+	ready, pkg := m.state == StateReady, m.pkg
+	m.mu.Unlock()
+	if ready && pkg != nil {
+		return Components{OK: true, Version: pkg.Version, UpstreamCommit: pkg.UpstreamCommit, Files: len(pkg.Sidecar.Files)}
+	}
+	c := Inspect(m.opt.PackageDir, m.opt.Version)
+	m.mu.Lock()
+	m.inspected, m.inspectedAt = c, time.Now()
+	m.mu.Unlock()
+	return c
+}
+
 func New(opt Options) *Manager {
 	if opt.ReadyTimeout <= 0 {
 		opt.ReadyTimeout = 20 * time.Second
@@ -102,8 +123,8 @@ func New(opt Options) *Manager {
 	if opt.startPipe == nil {
 		opt.startPipe = taskexec.StartPipe
 	}
-	if opt.sidecarArgs == nil {
-		opt.sidecarArgs = func(port int) []string {
+	if opt.SidecarArgs == nil {
+		opt.SidecarArgs = func(port int) []string {
 			return []string{"--host", "127.0.0.1", "--port", itoa(port)}
 		}
 	}

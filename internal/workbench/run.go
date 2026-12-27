@@ -46,6 +46,14 @@ func (m *Manager) launch(ctx context.Context, gen uint64) error {
 	if err != nil {
 		return m.fail(nil, coded(CodeStartFailed, "读不到工作台专属 Key：%v", err))
 	}
+	models, defaultModel := "", ""
+	if m.opt.Models != nil {
+		names, def, err := m.opt.Models()
+		if err != nil {
+			return m.fail(nil, coded(CodeStartFailed, "读不到工作台可用的模型清单：%v", err))
+		}
+		models, defaultModel = modelEnv(names, def)
+	}
 	port, err := freePort()
 	if err != nil {
 		return m.fail(nil, coded(CodeStartFailed, "找不到空闲的本机端口：%v", err))
@@ -61,11 +69,13 @@ func (m *Manager) launch(ctx context.Context, gen uint64) error {
 		GatewayURL:    base + "/v1",
 		InternalURL:   base,
 		Key:           key,
+		Models:        models,
+		Model:         defaultModel,
 		ParentPID:     os.Getpid(),
-		Extra:         m.opt.extraEnv,
+		Extra:         m.opt.ExtraEnv,
 	}
 	proc, err := m.opt.startPipe(ctx, taskexec.PipeSpec{
-		Exe: m.sidecarPath(), Args: m.opt.sidecarArgs(port), Cwd: m.opt.PackageDir,
+		Exe: m.sidecarPath(), Args: m.opt.SidecarArgs(port), Cwd: m.opt.PackageDir,
 		Env: env.list(), StderrLimit: 8 << 10,
 	})
 	if err != nil {
@@ -104,6 +114,7 @@ func (m *Manager) launch(ctx context.Context, gen uint64) error {
 
 // discard 结束一个不在手上的进程并等它退出。
 func (m *Manager) discard(proc taskexec.PipeProcess) {
+
 	proc.Terminate()
 	<-proc.Done()
 	proc.Wait()

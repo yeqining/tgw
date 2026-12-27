@@ -1,7 +1,7 @@
 package cli
 
 // T215（规格 FR-204）：`tgw task submit --project <名称|UUID>`，不传时按当前工作目录（含子目录）
-// 自动匹配已登记项目。
+// 自动匹配已登记项目。v0.5 仍读取 /api/projects，提交发往 /api/workbench/plans。
 
 import (
 	"bytes"
@@ -106,14 +106,17 @@ func TestSubmitProject(t *testing.T) {
 				return
 			}
 			_, _ = w.Write([]byte(list))
-		case r.URL.Path == "/api/tasks" && r.Method == http.MethodPost:
+		case r.URL.Path == "/api/workbench/plans" && r.Method == http.MethodPost:
 			mu.Lock()
 			// 先置空再解码：解码到已有内容的 map 上会合并，上一次请求的键会残留
 			lastBody = map[string]any{}
 			_ = json.NewDecoder(r.Body).Decode(&lastBody)
 			mu.Unlock()
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"id":7,"title":"demo","priority":"medium","state":"queued","agent":{"id":1,"name":"fake"}}`))
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"planId":"plan-7","taskId":"ow-7","state":"queued","priority":"medium"}`))
+		case r.URL.Path == "/api/tasks":
+			t.Errorf("不应再调用旧 /api/tasks")
+			w.WriteHeader(http.StatusNotFound)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -155,7 +158,7 @@ func TestSubmitProject(t *testing.T) {
 		t.Errorf("子目录应自动匹配到所属项目 11，得到 %v", got)
 	}
 
-	// 4. 不传 --project、目录不属于任何项目：请求里没有 projectId（v0.2 的自由任务）
+	// 4. 不传 --project、目录不属于任何项目：请求里没有 projectId
 	if code := run("做点事", "--cwd", filepath.Join(root, "free")); code != ExitOK {
 		t.Fatalf("无项目任务应提交成功，退出码 %d", code)
 	}
@@ -163,7 +166,7 @@ func TestSubmitProject(t *testing.T) {
 		t.Errorf("不属于任何项目时不应带 projectId，得到 %v", got)
 	}
 
-	// 5. 服务端没有 /api/projects（连接的是旧版本）：照常提交为普通任务，不报错
+	// 5. 服务端没有 /api/projects：照常提交为普通任务，不报错
 	projects.Store("")
 	if code := run("做点事", "--cwd", shop); code != ExitOK {
 		t.Fatalf("服务端不支持项目时应降级为普通任务，退出码 %d", code)

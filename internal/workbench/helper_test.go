@@ -116,7 +116,8 @@ func helperSidecar() int {
 			"mode": "desktop", "pid": os.Getpid(), "env": names, "seen": seenHeaders(r, token),
 			"stateDir": state, "gateway": os.Getenv("TGW_GATEWAY_BASE_URL"), "lock": os.Getenv("COWORKER_STATE_LOCK"),
 			"exitWithParent": os.Getenv("COWORKER_EXIT_WITH_PARENT"), "parentPid": os.Getenv("COWORKER_PARENT_PID"),
-			"key": os.Getenv("TGW_WORKBENCH_KEY"), "internalUrl": os.Getenv("TGW_WORKBENCH_INTERNAL_URL"),
+			"key": os.Getenv("TGW_WORKBENCH_KEY"), "models": os.Getenv("TGW_WORKBENCH_MODELS"),
+			"model": os.Getenv("TGW_WORKBENCH_MODEL"), "internalUrl": os.Getenv("TGW_WORKBENCH_INTERNAL_URL"),
 			"internalToken": os.Getenv("TGW_WORKBENCH_INTERNAL_TOKEN"),
 		})
 	})
@@ -363,6 +364,44 @@ func fakeTGWInternal(token string) http.HandlerFunc {
 				body = []byte("null")
 			}
 			_, _ = fmt.Fprintf(w, `{"echo":%s}`, body)
+		case strings.HasPrefix(r.URL.Path, "/internal/tgw/sessions/") && strings.HasSuffix(r.URL.Path, "/managed") && r.Method == http.MethodGet:
+			// 会话受管判定（T721）：managed- 开头的会话号按受管回答；managed-500 / managed-badjson / managed-old
+			// 分别模拟查询失败与不带这个路由的旧侧车。不记进 hits，免得影响其它用例对转发记录的核对。
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/internal/tgw/sessions/"), "/managed")
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			switch {
+			case id == "managed-500":
+				fail(w, http.StatusInternalServerError, "internal_error", "假侧车：受管判定失败")
+			case id == "managed-badjson":
+				_, _ = w.Write([]byte("<not json>"))
+			case id == "managed-old": // 模拟旧侧车：真实旧侧车没有这个路由，对任何会话都回答 404
+				fail(w, http.StatusNotFound, "not_found", "假侧车：没有受管判定路由")
+			case strings.HasPrefix(id, "managed"):
+				_ = json.NewEncoder(w).Encode(map[string]any{"managed": true, "taskId": "ow-1", "state": "running"})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"managed": false})
+			}
+		case r.URL.Path == "/internal/tgw/drafts/dispatch" || strings.HasPrefix(r.URL.Path, "/internal/tgw/plans") ||
+			strings.HasPrefix(r.URL.Path, "/internal/tgw/tasks"):
+			// 任务类接口的转发（T721、T724）：记下方法、完整地址与正文并回显；含 ow-conflict / ow-missing 的
+			// 路径模拟侧车的 409 与 404，供用例核对状态码与错误体原样带回。
+			recordHit("forward %s %s %s", r.Method, r.URL.RequestURI(), body)
+			if strings.Contains(r.URL.Path, "ow-conflict") {
+				fail(w, http.StatusConflict, "version_conflict", "假侧车：版本冲突")
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/tasks/ow-missing") {
+				fail(w, http.StatusNotFound, "not_found", "假侧车：任务不存在")
+				return
+			}
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			enc := json.NewEncoder(w)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(map[string]any{"method": r.Method, "uri": r.URL.RequestURI(), "body": string(body)})
 		default:
 			http.NotFound(w, r)
 		}
@@ -387,6 +426,10 @@ func fakeSessionSocket(token string) http.HandlerFunc {
 		recordHit("ws open %s protocols=%q", r.URL.RequestURI(), r.Header.Get("Sec-WebSocket-Protocol"))
 		hello, _ := json.Marshal(map[string]any{"type": "hello", "data": map[string]string{"uri": r.URL.RequestURI()}})
 		_ = writeServerFrame(conn, 0x1, hello)
+		if strings.Contains(r.URL.Path, "/session/managed") {
+			// 受管会话（T721）：连上后再推一条事件，供用例核对只订阅时侧车事件仍然转发。
+			_ = writeServerFrame(conn, 0x1, []byte(`{"type":"event","data":{"text":"managed event"}}`))
+		}
 		var message []byte // 分片的消息收齐再回显：代理转过来的帧序必须能拼回原消息
 		for {
 			_, op, payload, fin, err := readFrame(brw.Reader)
@@ -673,10 +716,10 @@ func newTestManager(pkgDir, stateDir, mode string) *Manager {
 		BaseURL:      func() string { return "http://127.0.0.1:18787" },
 		Key:          func() (string, error) { return "sk-workbench-test-key", nil },
 		ReadyTimeout: 10 * time.Second,
-		sidecarArgs: func(port int) []string {
+		SidecarArgs: func(port int) []string {
 			return []string{"-test.run=^TestHelperSidecar$", "--", "--host", "127.0.0.1", "--port", strconv.Itoa(port)}
 		},
-		extraEnv: extra,
+		ExtraEnv: extra,
 	})
 }
 

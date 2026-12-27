@@ -173,14 +173,33 @@ func run() int {
 	}
 	probeSched := probe.NewScheduler(prober, holder, hm, clock)
 
-	// v0.5（008 T704、T705）：OpenWorker 任务工作台。侧车随包放在 tgw.exe 旁的 workbench/，状态根在数据根的 workbench/；
-	// 浏览器只经同源入口 /workbench/ 访问，侧车令牌只留在 TGW 与侧车之间。启用与停用的接口在 T712。
+	// v0.5（008 T704、T705、T712）：OpenWorker 任务工作台。侧车随包放在 tgw.exe 旁的 workbench/，状态根在数据根的 workbench/；
+	// 浏览器只经同源入口 /workbench/ 访问，侧车令牌只留在 TGW 与侧车之间。启用与停用的接口在 T712：
+	// 专属 Key 的密文与启用状态存在 TGW 库里，启动时若已启用，等监听地址确定后自动拉起侧车（失败留在状态里，可重试）。
+	wbState, wbStateErr := st.GetWorkbenchState(ctx)
+	if wbStateErr != nil {
+		slog.Warn("读取工作台启用状态失败", "err", wbStateErr)
+	}
+	wbEnabled := wbStateErr == nil && wbState != nil && wbState.Enabled
 	var listen model.ListenSettings
 	wb := workbench.New(workbench.Options{
 		Version:    Version,
 		PackageDir: filepath.Join(layout.ExeDir, "workbench"),
 		StateDir:   filepath.Join(layout.TgwDir, workbench.StateDirName),
 		BaseURL:    func() string { return dashboardURL(listen.Address, listen.Port) },
+		Key: func() (string, error) {
+			return st.WorkbenchKey(context.Background())
+		},
+		Models: func() ([]string, string, error) {
+			names, err := st.WorkbenchModelNames(context.Background())
+			if err != nil {
+				return nil, "", err
+			}
+			if len(names) == 0 {
+				return nil, "", nil
+			}
+			return names, names[0], nil // TGW_WORKBENCH_MODEL 默认取授权组的第一个对外模型名
+		},
 	})
 	defer wb.Stop()
 	api.Workbench = wb
@@ -224,6 +243,15 @@ func run() int {
 		}
 	}()
 	go retentionLoop(ctx, st, clock)
+	// 启动恢复（T712）：上次已启用工作台时，在监听地址确定、HTTP 服务开始接受请求之后自动拉起侧车。
+	// 异步进行，不阻塞看板启动；失败（缺组件、启动失败等）留在 Status 里，由状态接口展示并可经重试接口重来。
+	if wbEnabled {
+		go func() {
+			if err := wb.Start(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("工作台自动启动失败", "err", err)
+			}
+		}()
+	}
 	// 每秒推进到期的健康状态迁移（限流退避结束、冷却结束、配额或阈值下架到期），
 	// 没有流量时看板与选路也能按时反映出来（规格 FR-049）。
 	go hm.RunRefreshLoop(ctx, time.Second)

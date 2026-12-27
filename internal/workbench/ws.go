@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,8 @@ var (
 	errWSTooBig   = errors.New("工作台连接的消息过大")
 	// errReadOnlyStream：全局事件流只读，浏览器发来的数据消息一律不转发。
 	errReadOnlyStream = &Error{Code: CodeBypassForbidden, Message: "事件流只读"}
+	// errManagedReadOnly：受管任务的会话只订阅，浏览器发来的数据消息一律不转发（T721）。
+	errManagedReadOnly = &Error{Code: CodeBypassForbidden, Message: "受管任务会话只订阅：不能通过连接批准、重试、改模式或切换模型"}
 )
 
 // NewTicket 给浏览器签发一张连接票据：只对 target 这一个工作台连接地址有效，30 秒内用一次。
@@ -137,6 +140,21 @@ func (m *Manager) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, CodeTicketInvalid, "连接票据无效或已使用，请重新取票")
 		return
 	}
+	// T721：会话连接升级前问侧车这个会话是否受管。受管任务只订阅，浏览器发来的数据消息一律不转发；
+	// 判定失败（连不上、5xx、内部令牌不对或应答不合法）按 fail-closed 拒绝整条升级，不当作普通会话放行。
+	managed := false
+	if strings.HasPrefix(target, wsPrefix+"session/") {
+		path := target
+		if i := strings.IndexByte(path, '?'); i >= 0 {
+			path = path[:i]
+		}
+		ok, reason := m.sessionManaged(r.Context(), strings.TrimPrefix(path, wsPrefix+"session/"))
+		if reason != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, reason.Code, reason.Message)
+			return
+		}
+		managed = ok
+	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		writeJSONError(w, http.StatusInternalServerError, CodeUpstream, "无法建立工作台连接")
@@ -150,7 +168,34 @@ func (m *Manager) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		// 对端不告而别（休眠、断网）时靠保活探针发现，及时收掉两边的连接与协程。
 		_ = tcp.SetKeepAliveConfig(net.KeepAliveConfig{Idle: 60 * time.Second, Interval: 15 * time.Second, Count: 4})
 	}
-	m.relayWebSocket(conn, brw, base, token, target, r.Header.Get("Sec-WebSocket-Key"))
+	m.relayWebSocket(conn, brw, base, token, target, r.Header.Get("Sec-WebSocket-Key"), managed)
+}
+
+// sessionManaged 问侧车某个会话是否属于受管任务：GET /internal/tgw/sessions/{session_id}/managed →
+// {managed, taskId?, state?}（contracts/workbench-api.md 第 3 节「会话受管判定」）。用现有内部地址与令牌。
+// 返回 (managed, nil) 或失败原因。旧侧车没有这个内部路由（404）时按非受管兼容；其余连不上、5xx、
+// 内部令牌不被接受或应答不是合法 JSON 都返回带码的 Error，调用方拒绝升级（fail-closed）。
+func (m *Manager) sessionManaged(ctx context.Context, sessionID string) (bool, *Error) {
+	status, body, err := m.sidecarInternal(ctx, http.MethodGet, "/internal/tgw/sessions/"+sessionID+"/managed", nil)
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return false, nil // 旧侧车没有受管判定接口：按非受管兼容
+	case http.StatusUnauthorized:
+		return false, coded(CodeUpstream, "工作台进程不接受内部令牌")
+	default:
+		return false, coded(CodeUpstream, "无法确认工作台会话是否受管（%d）", status)
+	}
+	var out struct {
+		Managed bool `json:"managed"`
+	}
+	if json.Unmarshal(body, &out) != nil {
+		return false, coded(CodeUpstream, "工作台进程的受管判定应答不是合法的 JSON")
+	}
+	return out.Managed, nil
 }
 
 // wsTicket 从子协议清单里取出票据：浏览器的清单是 openworker 加一张票据，多出来的都不算。
@@ -181,7 +226,8 @@ func headerLists(header, token string) bool {
 }
 
 // relayWebSocket 完成与侧车的握手，然后在两条连接之间转发，直到任何一端结束。
-func (m *Manager) relayWebSocket(conn net.Conn, brw *bufio.ReadWriter, base, token, target, key string) {
+// managed 为真时（受管任务的会话）浏览器发来的数据消息一律不转发，只订阅（T721）。
+func (m *Manager) relayWebSocket(conn net.Conn, brw *bufio.ReadWriter, base, token, target, key string, managed bool) {
 	browser := &lockedConn{Conn: conn}
 	defer browser.Close()
 	side, sideReader, accept, err := dialSidecarWS(base, token, target, key)
@@ -202,7 +248,7 @@ func (m *Manager) relayWebSocket(conn net.Conn, brw *bufio.ReadWriter, base, tok
 		done <- struct{}{}
 	}()
 	go func() { // 浏览器 → 侧车：逐条检查
-		closed := relayClientFrames(brw.Reader, side, browser, strings.HasPrefix(target, wsPrefix+"events"))
+		closed := relayClientFrames(brw.Reader, side, browser, strings.HasPrefix(target, wsPrefix+"events"), managed)
 		if !closed {
 			side.Close() // 浏览器不告而别，或者发来无法继续解析的帧
 		}
@@ -265,9 +311,10 @@ func dialSidecarWS(base, token, target, key string) (net.Conn, *bufio.Reader, st
 
 // relayClientFrames 读浏览器发来的帧：控制帧直接转发；数据消息收齐后交给 allowFrame，
 // 放行的原样转给侧车，不放行的丢掉并给浏览器一条提示（上游界面对 input_rejected 的处理是显示一条警告，
-// 不断开连接）。subscribeOnly 为真时（全局事件流是只读的）所有数据消息都丢弃。
+// 不断开连接）。subscribeOnly 为真时（全局事件流是只读的）所有数据消息都丢弃；managed 为真时（受管任务的会话）
+// 数据消息一律不转发，只订阅（T721）。
 // 浏览器发来关闭帧并已转给侧车时返回真；其余情况（浏览器不告而别、无法继续解析的帧）返回假。
-func relayClientFrames(br *bufio.Reader, dst net.Conn, browser *lockedConn, subscribeOnly bool) (closed bool) {
+func relayClientFrames(br *bufio.Reader, dst net.Conn, browser *lockedConn, subscribeOnly, managed bool) (closed bool) {
 	var (
 		pending [][]byte // 分片消息的各个原始帧，整条消息通过后一起转给侧车
 		message []byte   // 分片消息累计的正文
@@ -313,6 +360,8 @@ func relayClientFrames(br *bufio.Reader, dst net.Conn, browser *lockedConn, subs
 		reason := allowFrame(open, message)
 		if subscribeOnly {
 			reason = errReadOnlyStream
+		} else if managed {
+			reason = allowManagedFrame(open, message)
 		}
 		frames := pending
 		open, message, pending = 0, nil, nil

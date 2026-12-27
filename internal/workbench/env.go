@@ -55,6 +55,8 @@ type sidecarEnv struct {
 	GatewayURL    string // 网关接入地址，形如 http://127.0.0.1:8787/v1
 	InternalURL   string // 内部回调地址，形如 http://127.0.0.1:8787；为空时不注入
 	Key           string // 工作台专属对外 Key 的明文
+	Models        string // TGW_WORKBENCH_MODELS：专属 Key 可用的对外模型名，逗号分隔
+	Model         string // TGW_WORKBENCH_MODEL：默认模型（模型清单的第一个）
 	ParentPID     int
 	Extra         []string // 仅测试使用
 }
@@ -75,6 +77,8 @@ func (e sidecarEnv) list() []string {
 	add("COWORKER_PARENT_PID", itoa(e.ParentPID))
 	add("TGW_GATEWAY_BASE_URL", e.GatewayURL)
 	add("TGW_WORKBENCH_KEY", e.Key)
+	add("TGW_WORKBENCH_MODELS", e.Models)
+	add("TGW_WORKBENCH_MODEL", e.Model)
 	add("TGW_WORKBENCH_INTERNAL_URL", e.InternalURL)
 	add("TGW_WORKBENCH_INTERNAL_TOKEN", e.InternalToken)
 	return append(out, e.Extra...)
@@ -96,4 +100,27 @@ func itoa(n int) string {
 		return ""
 	}
 	return strconv.Itoa(n)
+}
+
+// modelEnv 把授权组的对外模型名整理成 TGW_WORKBENCH_MODELS 与 TGW_WORKBENCH_MODEL 的值：
+// 去首尾空白、去空、去重并保持顺序；默认模型在清单里才沿用给定值，否则取第一个（没有清单时为空）。
+func modelEnv(names []string, defaultModel string) (models, model string) {
+	seen := map[string]bool{}
+	clean := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" || seen[n] {
+			continue
+		}
+		seen[n] = true
+		clean = append(clean, n)
+	}
+	if len(clean) == 0 {
+		return "", ""
+	}
+	model = strings.TrimSpace(defaultModel)
+	if !seen[model] {
+		model = clean[0]
+	}
+	return strings.Join(clean, ","), model
 }

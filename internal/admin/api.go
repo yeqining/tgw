@@ -103,10 +103,51 @@ func (a *API) Handler() http.Handler {
 	// v0.5（008 T705）：工作台连接用的短时单次票据。/workbench/ 本身由 WorkbenchHandler 单独挂载。
 	mux.HandleFunc("GET /api/workbench", a.getWorkbench)
 	mux.HandleFunc("POST /api/workbench/ws-ticket", a.wsTicket)
+	// v0.5（008 T712）：工作台启用、停用、重试与模型组列表（启用与专属 Key 归 TGW 管理）。
+	mux.HandleFunc("GET /api/workbench/models", a.getWorkbenchModels)
+	mux.HandleFunc("POST /api/workbench/enable", a.enableWorkbench)
+	mux.HandleFunc("POST /api/workbench/disable", a.disableWorkbench)
+	mux.HandleFunc("POST /api/workbench/retry", a.retryWorkbench)
 	// v0.5（008 T711）：外联开关与授权的固定外联动作（经 TGW 校验后转给侧车）。
 	mux.HandleFunc("GET /api/workbench/settings", a.getWorkbenchSettings)
 	mux.HandleFunc("PATCH /api/workbench/settings", a.patchWorkbenchSettings)
 	mux.HandleFunc("POST /api/workbench/features/{feature}/{action}", a.workbenchFeatureAction)
+	// v0.5（008 T721、T724）：计划、任务与草稿派发接口。TGW 只做路径参数与守卫接线，
+	// 校验与转发在 internal/workbench.Forward；任务只由侧车保存，不落 TGW 库。
+	mux.HandleFunc("POST /api/workbench/plans", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "plans")
+	})
+	mux.HandleFunc("PATCH /api/workbench/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "plans/"+r.PathValue("id"))
+	})
+	mux.HandleFunc("DELETE /api/workbench/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "plans/"+r.PathValue("id"))
+	})
+	mux.HandleFunc("POST /api/workbench/plans/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "plans/"+r.PathValue("id")+"/run")
+	})
+	mux.HandleFunc("GET /api/workbench/tasks", func(w http.ResponseWriter, r *http.Request) {
+		sub := "tasks"
+		if q := r.URL.RawQuery; q != "" {
+			sub += "?" + q
+		}
+		a.workbenchForward(w, r, sub)
+	})
+	mux.HandleFunc("GET /api/workbench/tasks/{taskId}", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId"))
+	})
+	for _, action := range []string{"decisions", "acceptance", "rework", "priority", "pause", "resume", "cancel", "retry"} {
+		action := action
+		mux.HandleFunc("POST /api/workbench/tasks/{taskId}/"+action, func(w http.ResponseWriter, r *http.Request) {
+			a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId")+"/"+action)
+		})
+	}
+	mux.HandleFunc("POST /api/workbench/tasks/{taskId}/budget/append", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId")+"/budget/append")
+	})
+	mux.HandleFunc("POST /api/workbench/drafts/dispatch", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "drafts/dispatch")
+	})
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)
 	mux.HandleFunc("GET /api/stats/series", a.series)

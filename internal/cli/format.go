@@ -8,16 +8,20 @@ import (
 	"unicode"
 )
 
-// 状态与优先级的中文名（contracts/cli.md 第 4.2 节，与看板一致）。
+// 状态与优先级的中文名（contracts/cli.md 第 4.2 节，与工作台一致）。
 var stateLabels = map[string]string{
-	"queued":        "排队中",
-	"running":       "执行中",
-	"waiting_quota": "等待额度",
-	"yielding":      "让路中",
-	"paused":        "已暂停",
-	"done":          "已完成",
-	"failed":        "失败",
-	"cancelled":     "已取消",
+	"queued":          "排队中",
+	"running":         "执行中",
+	"waiting_quota":   "等待额度",
+	"yielding":        "让路中",
+	"yielded":         "让路中",
+	"paused":          "已暂停",
+	"waiting_dep":     "等待前置",
+	"waiting_pending": "待人工",
+	"waiting_review":  "待验收",
+	"done":            "已完成",
+	"failed":          "失败",
+	"cancelled":       "已取消",
 }
 
 var priorityLabels = map[string]string{
@@ -33,6 +37,15 @@ func stateLabel(s string) string {
 	return s
 }
 
+// canonicalState 把旧别名归一为新工作台状态名（yielding → yielded）。
+func canonicalState(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "yielding" {
+		return "yielded"
+	}
+	return s
+}
+
 func priorityLabel(p string) string {
 	if v, ok := priorityLabels[p]; ok {
 		return v
@@ -41,17 +54,36 @@ func priorityLabel(p string) string {
 }
 
 func isTerminalState(s string) bool {
-	return s == "done" || s == "failed" || s == "cancelled"
+	switch canonicalState(s) {
+	case "done", "failed", "cancelled":
+		return true
+	}
+	return false
 }
 
-func acceptanceLabel(t *taskItem) string {
-	if len(t.BlockedBy) > 0 {
-		return "等待前置"
+// normalizeAcceptanceStatus 把验收状态的各种写法归一成内部名。
+func normalizeAcceptanceStatus(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
+	case "approved", "confirm", "confirmed":
+		return "passed"
+	case "reviewing_acceptance", "awaiting_confirmation", "waiting_confirm", "waiting_confirmation", "awaiting_review", "pending_confirmation":
+		return "reviewing"
+	case "running", "verifying":
+		return "checking"
+	case "reject", "rejected_by_user":
+		return "rejected"
+	case "rerun":
+		return "checking"
 	}
-	if t.Acceptance == nil {
-		return "未验收"
-	}
-	switch t.Acceptance.Status {
+	return s
+}
+
+// acceptanceStatusLabel 返回验收状态的中文名。
+func acceptanceStatusLabel(status string) string {
+	switch normalizeAcceptanceStatus(status) {
+	case "":
+		return "未开始"
 	case "pending":
 		return "未开始"
 	case "checking":
@@ -67,36 +99,79 @@ func acceptanceLabel(t *taskItem) string {
 	case "error":
 		return "检查异常"
 	}
-	return "未知"
+	return status
 }
 
-func renderAcceptance(w io.Writer, t *taskItem) {
-	fmt.Fprintf(w, "验收：%s", acceptanceLabel(t))
-	if t.Acceptance != nil {
-		fmt.Fprintf(w, "（第 %d 轮）", t.Acceptance.Round)
+func acceptanceLabelWb(t *wbTask) string {
+	if t == nil {
+		return "未验收"
+	}
+	if len(t.displayDeps()) > 0 && t.Acceptance == nil && t.displayState() == "waiting_dep" {
+		return "等待前置"
+	}
+	if t.Acceptance == nil {
+		if t.displayState() == "waiting_dep" {
+			return "等待前置"
+		}
+		if t.displayState() == "waiting_review" {
+			return "待确认"
+		}
+		return "未验收"
+	}
+	return acceptanceStatusLabel(t.Acceptance.Status)
+}
+
+func renderAcceptanceWb(w io.Writer, t *wbTask) {
+	fmt.Fprintf(w, "验收：%s", acceptanceLabelWb(t))
+	if t != nil && t.Acceptance != nil {
+		round := t.Acceptance.Round
+		if round <= 0 {
+			round = t.currentRound()
+		}
+		fmt.Fprintf(w, "（第 %d 轮）", round)
 		if t.Acceptance.Reason != "" {
 			fmt.Fprint(w, "  ", t.Acceptance.Reason)
 		}
 	}
-	for _, id := range t.BlockedBy {
-		fmt.Fprintf(w, "  #%d", id)
+	if deps := t.displayDeps(); len(deps) > 0 {
+		fmt.Fprintf(w, "  前置：%s", strings.Join(deps, "、"))
 	}
 	fmt.Fprintln(w)
-	if t.Acceptance != nil {
+	if t != nil && t.Acceptance != nil {
 		for _, result := range t.Acceptance.Results {
-			fmt.Fprintf(w, "  %s · %s（%d ms）\n", result.Name, result.Summary, result.DurationMS)
+			name := result.Name
+			if name == "" {
+				name = result.ID
+			}
+			summary := result.Summary
+			if summary == "" && result.Passed != nil {
+				if *result.Passed {
+					summary = "通过"
+				} else {
+					summary = "未通过"
+				}
+			}
+			if summary == "" && result.Status != "" {
+				summary = acceptanceStatusLabel(result.Status)
+			}
+			fmt.Fprintf(w, "  %s · %s（%d ms）\n", name, summary, result.DurationMS)
 		}
 	}
 }
 
-func agentDisplayName(t *taskItem) string {
-	if t.Agent != nil && t.Agent.Name != "" {
-		return t.Agent.Name
+// budgetText 格式化预算（兼容 model/tool/debug 与 requests/tools/checks 两种字段名）。
+func budgetText(b *wbBudget) string {
+	if b == nil {
+		return ""
 	}
-	if t.AgentID != nil {
-		return fmt.Sprintf("#%d", *t.AgentID)
+	model, tool, debug := b.Model, b.Tool, b.Debug
+	if model == 0 && tool == 0 && debug == 0 {
+		model, tool, debug = b.Requests, b.Tools, b.Checks
 	}
-	return "—"
+	if model == 0 && tool == 0 && debug == 0 {
+		return ""
+	}
+	return fmt.Sprintf("模型 %d / 工具 %d / 检查 %d", model, tool, debug)
 }
 
 // formatDurationMS 把毫秒时长格式化为 HH:MM:SS。
@@ -123,23 +198,26 @@ func formatTokens(in, out int64) string {
 	return fmt.Sprintf("%.1fM", float64(total)/1_000_000)
 }
 
-// taskElapsedMS 按 contracts/cli.md 4.2 节计算「已用时」列（返回毫秒与是否有值）：
-// running → 本次执行已运行；waiting_quota → 累计等待额度（含当前段）；
-// yielding → 累计让路（含当前段）；queued → 累计让路（有值时）；其余为空。
-func taskElapsedMS(t *taskItem, nowMS int64) (int64, bool) {
-	switch t.State {
+// taskElapsedMSWb 计算「已用时」列：running → 本次执行已运行；waiting_quota → 等待额度；
+// yielded → 累计让路；queued → 有让路时间时显示；其余为空。
+func taskElapsedMSWb(t *wbTask, nowMS int64) (int64, bool) {
+	if t == nil {
+		return 0, false
+	}
+	since := t.firstTimeMS()
+	switch canonicalState(t.displayState()) {
 	case "running":
-		if t.CurrentRun != nil && t.CurrentRun.StartedAt > 0 {
-			return maxInt64(0, nowMS-t.CurrentRun.StartedAt), true
+		start := t.StartedAt
+		if start <= 0 {
+			start = since
 		}
-		return maxInt64(0, nowMS-t.StateSince), true
+		if start > 0 {
+			return maxInt64(0, nowMS-start), true
+		}
+		return 0, false
 	case "waiting_quota":
-		return t.WaitQuotaMS + maxInt64(0, nowMS-t.StateSince), true
-	case "yielding":
-		since := t.StateSince
-		if t.YieldSince != nil && *t.YieldSince > 0 {
-			since = *t.YieldSince
-		}
+		return t.WaitQuotaMS + maxInt64(0, nowMS-since), true
+	case "yielding", "yielded":
 		return t.YieldMS + maxInt64(0, nowMS-since), true
 	case "queued":
 		if t.YieldMS > 0 {
@@ -147,6 +225,10 @@ func taskElapsedMS(t *taskItem, nowMS int64) (int64, bool) {
 		}
 		return 0, false
 	default:
+		finished := t.FinishedAt
+		if finished != nil && *finished > since && since > 0 {
+			return *finished - since, true
+		}
 		return 0, false
 	}
 }
@@ -161,7 +243,7 @@ func maxInt64(a, b int64) int64 {
 // formatClockMS 把 Unix 毫秒格式化成 HH:MM:SS（本地时区）。
 func formatClockMS(ms int64) string {
 	if ms <= 0 {
-		return "—"
+		return time.Now().Format("15:04:05")
 	}
 	return time.UnixMilli(ms).Format("15:04:05")
 }

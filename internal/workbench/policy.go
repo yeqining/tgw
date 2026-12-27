@@ -198,7 +198,7 @@ func dotSegment(p string) bool {
 // 普通对话只开放发消息、停止、回答提问、切换模型与拒绝（规格 FR-703）。其余不转发：
 // 放行类的批准与各类应答（写入、检查要先创建任务）、目录授予与模式切换（普通对话没有项目访问权）、
 // 「仍然允许」、重新触发（请重新发送）。模型由网关的组授权，所以切换模型不会绕过网关。
-// 受管理的运行只订阅、不通过帧批准或改模式：计划写入打开之前（T721）在连接入口补上按会话的判定。
+// 受管理的运行只订阅、不通过帧批准或改模式：按会话的判定在连接入口问侧车（T721，见 allowManagedFrame）。
 func allowFrame(opcode byte, payload []byte) *Error {
 	if opcode == 0x8 || opcode == 0x9 || opcode == 0xA { // close、ping、pong
 		return nil
@@ -229,4 +229,15 @@ func allowFrame(opcode byte, payload []byte) *Error {
 		return coded(CodeBypassForbidden, "普通对话没有项目访问权：写入与检查请创建任务")
 	}
 	return coded(CodeBypassForbidden, "这种工作台消息不开放：%s", m.Type)
+}
+
+// allowManagedFrame 报告受管任务会话里浏览器发来的消息是否放行（contracts/workbench-api.md 第 1 节「会话授权」、第 3 节「会话受管判定」）：
+// 受管任务只订阅，控制帧（ping、pong、close）照常转发；所有数据消息一律不转发——批准（含拒绝）、重试、
+// 改模式、切模型、发消息、停止与各类应答都不经连接，决定与控制走 TGW 的任务接口（/api/workbench/tasks/{taskId}/…）。
+// 受管判定由 TGW 在升级前询问侧车（GET /internal/tgw/sessions/{session_id}/managed）。
+func allowManagedFrame(opcode byte, _ []byte) *Error {
+	if opcode == 0x8 || opcode == 0x9 || opcode == 0xA {
+		return nil
+	}
+	return errManagedReadOnly
 }

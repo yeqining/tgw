@@ -48,7 +48,12 @@ const (
 	CodeManagedByTGW     = "managed_by_tgw"
 	CodeUnknownFeature   = "unknown_feature"
 	CodeOutboundDisabled = "outbound_disabled"
+	// 启用接口（T712，contracts/workbench-api.md 第 2 节）。
+	CodeGroupConflict = "group_conflict"
 )
+
+// KeyName 是工作台专属对外 Key 的名称（看板对外 Key 列表里可辨认）。
+const KeyName = "工作台专属"
 
 // 同源入口的路径前缀：界面在 /workbench/，接口代理在 /workbench/api/，连接代理在 /workbench/ws/。
 const (
