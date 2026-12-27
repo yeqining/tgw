@@ -6,18 +6,16 @@ import { group, issuedKey, overview, upstream } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import Overview from '../Overview';
 
-const GUIDE = '开始使用：接入 agent 之前要完成的步骤';
+const GUIDE = '开始使用：客户端接入网关之前要完成的步骤';
 
 describe('总览页', () => {
   beforeEach(() => {
     vi.spyOn(api, 'series').mockResolvedValue([]);
     vi.spyOn(api, 'cacheStats').mockResolvedValue([]);
     vi.spyOn(api, 'listGroups').mockResolvedValue([]);
-    vi.spyOn(api, 'list').mockResolvedValue([]);
-    vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], page: 1, pageSize: 1, total: 0 });
   });
 
-  it('没有任何配置时显示接入 agent 之前要完成的步骤', async () => {
+  it('没有任何配置时显示客户端接入网关之前要完成的步骤', async () => {
     vi.spyOn(api, 'overview').mockResolvedValue(overview());
     vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
     vi.spyOn(api, 'listKeys').mockResolvedValue([]);
@@ -27,26 +25,26 @@ describe('总览页', () => {
     expect(await screen.findByText(GUIDE)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: '新增上游' })).toHaveAttribute('href', '/upstreams');
     expect(screen.getByRole('link', { name: '创建 Token组并加入成员' })).toHaveAttribute('href', '/groups');
-    expect(screen.getByRole('link', { name: '把 agent 指向网关' })).toHaveAttribute('href', '/keys');
+    expect(screen.getByRole('link', { name: '创建对外 Key 并把客户端指向网关' })).toHaveAttribute('href', '/keys');
   });
 
-  it('只有上游时继续显示引导，分开提供托管与手动接入', async () => {
+  it('只有上游时继续显示引导，第三步提示创建对外 Key', async () => {
     vi.spyOn(api, 'overview').mockResolvedValue(overview());
     vi.spyOn(api, 'listUpstreams').mockResolvedValue([upstream()]);
     vi.spyOn(api, 'listKeys').mockResolvedValue([]);
     renderWith('/', <Overview />);
     expect(await screen.findByText('已配置 1 / 3')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '扫描并启用本机 agent' })).toHaveAttribute('href', '/agents');
-    expect(screen.getByRole('link', { name: '创建对外 Key' })).toHaveAttribute('href', '/keys');
+    expect(screen.getByRole('link', { name: '创建 Token组并加入成员' })).toHaveAttribute('href', '/groups');
+    expect(screen.getByRole('link', { name: '创建对外 Key 并把客户端指向网关' })).toHaveAttribute('href', '/keys');
   });
 
-  it('总览按选择的时间进入日志，待办使用独立筛选', async () => {
+  it('总览按选择的时间进入日志，任务入口指向任务工作台', async () => {
     vi.spyOn(api, 'overview').mockResolvedValue(overview());
     vi.spyOn(api, 'listUpstreams').mockResolvedValue([]);
     vi.spyOn(api, 'listKeys').mockResolvedValue([]);
     renderWith('/?range=7d', <Overview />);
     expect(await screen.findByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls?range=7d');
-    expect(screen.getByRole('link', { name: /待我确认/ })).toHaveAttribute('href', '/tasks?acceptance=reviewing');
+    expect(screen.getByRole('link', { name: '任务工作台' })).toHaveAttribute('href', '/workbench');
     expect(screen.getByRole('link', { name: /查看切换/ })).toHaveAttribute('href', '/calls?switched=1&range=7d');
   });
 

@@ -87,7 +87,7 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统设�
     await expect(page.locator('[data-draft-id]').first()).toContainText('Phase 1: 数据模型', { timeout: 10_000 });
   });
 
-  await test.step('保存项目默认验收标准，刷新后保留页签，并在调度前预览方案', async () => {
+  await test.step('保存项目默认验收标准，刷新后保留页签', async () => {
     await page.getByRole('tab', { name: '项目设置' }).click();
     await expect(page).toHaveURL(/tab=settings/);
     await page.getByRole('radio', { name: '人工确认', exact: true }).check();
@@ -96,11 +96,6 @@ test('项目工作台三步闭环、记忆脱敏、知识库检索与系统设�
     await expect(page.getByText('验收设置已保存')).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('人工验收标准')).toHaveValue('核对工作台交付成果');
-    await page.getByRole('tab', { name: /规范与队列/ }).click();
-    await page.getByRole('button', { name: '开始调度全部' }).click();
-    const modal = page.getByRole('dialog');
-    await expect(modal.getByText(/核对工作台交付成果/)).toBeVisible();
-    await modal.getByRole('button', { name: named('取消') }).click();
   });
 
   await test.step('记忆页签保存 MEMORY.md 并自动脱敏敏感 Key', async () => {

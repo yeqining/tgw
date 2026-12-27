@@ -5,18 +5,16 @@
 // 监听端口由环境变量 TGW_E2E_PORT 指定（默认 18787），通过 TGW_LISTEN 交给网关，
 // 不会占用使用者正在运行的实例的 8787。
 import { spawn } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, resolve } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const binary = process.env.TGW_BIN ?? resolve(here, '../../tgw.exe');
 const e2eRoot = resolve(here, '../.e2e-data');
 const dataDir = resolve(e2eRoot, 'tgw');
-const fakeBinDir = resolve(e2eRoot, 'bin');
 const workdir = resolve(e2eRoot, 'workdir');
 const projectDemo = resolve(e2eRoot, 'project-demo');
-const fakeClaudeScript = resolve(here, 'fake-claude.mjs');
 const port = process.env.TGW_E2E_PORT ?? '18787';
 
 if (!existsSync(binary)) {
@@ -59,20 +57,6 @@ writeFileSync(
 );
 writeFileSync(resolve(e2eRoot, 'wireframe.png'), Buffer.alloc(2048, 0x42));
 
-// 准备假 agent 包装脚本并前置到子进程 PATH，确保 agent 扫描找到它而不是宿主机真实 CLI（不消耗真实额度）。
-mkdirSync(fakeBinDir, { recursive: true });
-if (process.platform === 'win32') {
-  writeFileSync(
-    resolve(fakeBinDir, 'claude.cmd'),
-    `@echo off\r\n"${process.execPath}" "${fakeClaudeScript}" %*\r\n`,
-    'utf8',
-  );
-} else {
-  const shPath = resolve(fakeBinDir, 'claude');
-  writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${fakeClaudeScript}" "$@"\n`, 'utf8');
-  chmodSync(shPath, 0o755);
-}
-
 // Windows 上 process.env 里可能是 Path 或 PATH；统一替换避免产生重复键。
 const childEnv = {};
 let existingPath = '';
@@ -83,7 +67,7 @@ for (const [k, v] of Object.entries(process.env)) {
   }
   childEnv[k] = v;
 }
-childEnv.PATH = existingPath ? `${fakeBinDir}${delimiter}${existingPath}` : fakeBinDir;
+childEnv.PATH = existingPath;
 childEnv.TGW_LISTEN = `127.0.0.1:${port}`;
 childEnv.TGW_NO_BROWSER = '1';
 

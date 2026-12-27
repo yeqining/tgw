@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"tgw/internal/acceptance"
 	"tgw/internal/model"
 	"tgw/internal/store"
-	"tgw/internal/workertools"
 	"tgw/internal/workspace"
 )
 
@@ -36,10 +36,10 @@ func (a *API) toAttachmentView(att *model.TaskAttachment) *attachmentView {
 			v.ExistsOnDisk = workspace.AttachmentExists(a.Layout, att.RelPath)
 		}
 		if root, err := filepath.Abs(a.Layout.CurrentTmpDir()); err == nil {
-			_, _, _, code, reason := workertools.SnapshotAttachment(root, att.RelPath)
+			_, _, _, code, reason := acceptance.SnapshotAttachment(root, att.RelPath)
 			if code == "" {
 				v.Available = true
-			} else if code == workertools.CodeMissing {
+			} else if code == acceptance.CodeMissing {
 				v.UnavailableReason = "附件文件已被清理或不存在，请重新上传"
 			} else {
 				v.UnavailableReason = reason

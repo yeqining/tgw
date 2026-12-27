@@ -28,7 +28,7 @@ $failed = $false
 if ($DrillParallel -lt 1 -or $DrillParallel -gt 8) { throw '-DrillParallel 取 1 到 8' }
 
 # 计时敏感的演练用例：断言里有毫秒或秒级的界线，只在没有其他演练进程时跑。
-$drillSolo = '^(TestSC009Latency|TestV2DrillCLISubmitLatency|TestS3Recovery|TestS7AllDown|TestSC005WindowReset|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic|TestV2DrillCodex)$'
+$drillSolo = '^(TestSC009Latency|TestS3Recovery|TestS7AllDown|TestSC005WindowReset|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic)$'
 # 已知耗时较长的用例（秒），用于第一次分配；之后用上次实测的耗时（%TEMP%\tgw-drill-parallel\durations.json）。
 $drillDefaultSeconds = @{
     'TestV2DrillFR142YieldPersistsAcrossRestart'      = 182
@@ -304,7 +304,7 @@ try {
     $testArgs = @()
     if ($Short) { $testArgs += '-short' }
     # -Short 跳过依赖真实时钟等待或计时（负载敏感）的演练用例，不动原有用例的代码。
-    $shortSkip = '^(TestV2DrillSC111HighPriorityYieldsLowFiveRounds|TestV2DrillSC113YieldTimeNotCountedAsQuotaWait|TestV2DrillSC110WaitAndFinishUnattended|TestSC001FailoverSuccessRate|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic|TestSC005WindowReset|TestSC009Latency|TestV2DrillCLISubmitLatency)$'
+    $shortSkip = '^(TestSC001FailoverSuccessRate|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic|TestSC005WindowReset|TestSC009Latency)$'
     $drillArgs = @('-timeout', '30m')
     if ($Short) { $drillArgs += @('-short', '-skip', $shortSkip) }
     if ($Run) { $drillArgs += @('-run', $Run, '-count=1') }

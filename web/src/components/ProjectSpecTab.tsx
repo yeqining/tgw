@@ -25,8 +25,6 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AcceptanceField, cleanPlan, modeNames, useProjectAcceptance } from './AcceptanceFields';
-import { DispatchBatchModal } from './DispatchBatchModal';
-import { ExecutionPolicyFields } from './ExecutionPolicyFields';
 import { api, errorMessage } from '../api';
 import type {
   AcceptancePlan,
@@ -85,7 +83,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const { message } = App.useApp();
   const { run, busy } = useAction();
   const { config, error: configError } = useProjectAcceptance(project.id);
-  const [dispatchIds, setDispatchIds] = useState<number[]>([]);
   const enabledAgents = agents.filter((a) => a.enabled);
   const finalAgentForDraft = (agentId?: number | null): AgentProfile | null => {
     const id = agentId ?? project.defaultAgentId ?? enabledAgents[0]?.id ?? null;
@@ -137,7 +134,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
 
   // 草稿队列状态
   const [showDispatched, setShowDispatched] = useState(false);
-  const [selectedDraftIds, setSelectedDraftIds] = useState<number[]>([]);
   const [draftModalOpen, setDraftModalOpen] = useState(false);
   const [editingDraft, setEditingDraft] = useState<TaskDraft | null>(null);
   const [draftForm] = Form.useForm<DraftFormValues>();
@@ -158,6 +154,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const specDetail = specDetailRes.data;
   const allDrafts = draftsRes.data?.items ?? [];
   const pendingDrafts = allDrafts.filter((d) => d.status === 'draft');
+  const draftMap = new Map(pendingDrafts.map((d) => [d.id, d]));
   const visibleDrafts = showDispatched ? allDrafts : pendingDrafts;
   const allAttachments = attachmentsRes.data?.items ?? [];
 
@@ -335,7 +332,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const handleDeleteDraft = (d: TaskDraft) =>
     run(async () => {
       await api.deleteProjectDraft(project.id, d.id);
-      setSelectedDraftIds((prev) => prev.filter((id) => id !== d.id));
       draftsRes.refresh();
       onProjectChanged();
     }, `已删除草稿「${d.title}」`);
@@ -361,35 +357,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
     const fromIndex = pendingDrafts.findIndex((d) => d.id === fromId);
     const toIndex = pendingDrafts.findIndex((d) => d.id === toId);
     reorderPendingDraft(fromIndex, toIndex);
-  };
-
-  const batch = pendingDrafts.filter((d) => dispatchIds.includes(d.id));
-  const draftMap = new Map(pendingDrafts.map((d) => [d.id, d]));
-  const required = new Set<number>();
-  const visiting = new Set<number>();
-  const missing = new Set<number>();
-  let cycle: number | undefined;
-  function walk(id: number) {
-    if (visiting.has(id)) {
-      cycle = id;
-      return;
-    }
-    if (required.has(id)) return;
-    required.add(id);
-    const draft = draftMap.get(id);
-    if (!draft) {
-      missing.add(id);
-      return;
-    }
-    visiting.add(id);
-    draft.dependsOn?.forEach(walk);
-    visiting.delete(id);
-  }
-  dispatchIds.forEach(walk);
-  const extra = Array.from(required).filter((id) => !dispatchIds.includes(id) && draftMap.has(id));
-  const needsPlan = batch.some((d) => !d.acceptance);
-  const handleDispatch = () => {
-    setDispatchIds(selectedDraftIds.length ? selectedDraftIds : pendingDrafts.map((d) => d.id));
   };
 
   const triggerDraftUpload = (draftId: number) => {
@@ -678,15 +645,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             <Button size="small" onClick={openCreateDraft}>
               新增草稿
             </Button>
-            <Button
-              size="small"
-              type="primary"
-              loading={busy}
-              disabled={pendingDrafts.length === 0}
-              onClick={handleDispatch}
-            >
-              {selectedDraftIds.length > 0 ? `开始调度所选（${selectedDraftIds.length}）` : '开始调度全部'}
-            </Button>
           </Space>
         }
       >
@@ -778,17 +736,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                         <span className="draft-drag-handle" title="拖动卡片调整调度顺序" aria-hidden="true">
                           ⋮⋮
                         </span>
-                      )}
-                      {isDraft && (
-                        <Checkbox
-                          aria-label={`选择草稿 ${d.title}`}
-                          checked={selectedDraftIds.includes(d.id)}
-                          onChange={(e) =>
-                            setSelectedDraftIds((prev) =>
-                              e.target.checked ? [...prev, d.id] : prev.filter((x) => x !== d.id),
-                            )
-                          }
-                        />
                       )}
                       <Tag color={DRAFT_STATUS_COLOR[d.status]} style={{ margin: 0 }}>
                         {DRAFT_STATUS_LABEL[d.status]}
@@ -1062,29 +1009,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         </Form>
       </Modal>
 
-      {dispatchIds.length > 0 && (
-        <DispatchBatchModal
-          project={project}
-          agents={agents}
-          batch={batch}
-          draftMap={draftMap}
-          extra={extra}
-          missing={missing}
-          cycle={cycle}
-          needsPlan={needsPlan}
-          config={config}
-          configError={configError}
-          onCancel={() => setDispatchIds([])}
-          onAddExtra={() => setDispatchIds([...dispatchIds, ...extra])}
-          onDispatched={(res) => {
-            setSelectedDraftIds([]);
-            setDispatchIds([]);
-            draftsRes.refresh();
-            onProjectChanged();
-            message.success(`已将 ${res.items.length} 条草稿转正入队，项目并发上限为 ${project.maxConcurrent}`);
-          }}
-        />
-      )}
       {/* 新增 / 编辑草稿弹窗 */}
       <Modal
         {...FORM_MODAL_PROPS}
@@ -1150,26 +1074,13 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             />
           </Form.Item>
           <AcceptanceField config={config} optional projectId={project.id} error={configError} />
-          {draftManaged ? (
-            <Form.Item
-              name="execution"
-              label="执行范围（受管引擎）"
-              extra="继承默认时沿用项目与系统默认（可读可写工作根、逐次批准）；也可以单独指定读写与免批边界、必交文件、调试检查与知识库检索授权。"
-            >
-              <ExecutionPolicyFields
-                allowInherit
-                presets={config?.presets}
-                projectId={project.id}
-                showKnowledge={draftContextCapable}
-              />
-            </Form.Item>
-          ) : (
+          {draftManaged && (
             <Alert
               type="info"
               showIcon
               style={{ marginBottom: 16 }}
-              message="非受管 agent 不使用执行范围"
-              description="当前最终 agent 不是受管引擎（OpenWorker）；保存草稿时会清除执行范围覆盖。"
+              message="执行范围编辑已随旧调度器退役"
+              description="新任务由 OpenWorker 任务工作台受理与执行；草稿保存时保留已有的执行范围覆盖，不再在这里编辑或调度。"
             />
           )}
           {draftManaged && !draftContextCapable && (

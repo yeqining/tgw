@@ -1,13 +1,11 @@
 package admin
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
 	"tgw/internal/acceptance"
 	"tgw/internal/model"
-	"tgw/internal/scheduler"
 )
 
 func (a *API) acceptanceConfig(w http.ResponseWriter, r *http.Request) {
@@ -53,7 +51,7 @@ func (a *API) acceptanceConfig(w http.ResponseWriter, r *http.Request) {
 		seen[p.ID] = true
 	}
 	if c.DefaultPlan != nil {
-		if _, err := scheduler.ResolvePlan(c.DefaultPlan, c); err != nil {
+		if _, err := acceptance.ResolvePlan(c.DefaultPlan, c); err != nil {
 			fail(w, err)
 			return
 		}
@@ -81,32 +79,4 @@ func validateDraftOptions(p *model.AcceptancePlan, deps []int64) error {
 		}
 	}
 	return nil
-}
-
-// 验收命令只通过调度器递交，保持不提供验收功能的旧嵌入方兼容。
-type acceptanceScheduler interface {
-	Decide(context.Context, int64, string, model.AcceptanceAction) (*model.Task, error)
-}
-
-func (a *API) decideAcceptance(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(w, r, "id")
-	if !ok {
-		return
-	}
-	req, ok := decode[model.AcceptanceAction](w, r)
-	if !ok {
-		return
-	}
-	s, ok := a.Scheduler.(acceptanceScheduler)
-	if !ok {
-		fail(w, errSchedulerOff())
-		return
-	}
-	t, err := s.Decide(r.Context(), id, r.PathValue("action"), req)
-	if err != nil {
-		fail(w, err)
-		return
-	}
-	a.NotifyProjects()
-	writeJSON(w, http.StatusOK, a.taskView(r.Context(), t))
 }

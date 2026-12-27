@@ -282,7 +282,7 @@ func run() int {
 
 	// v0.5（008 T703、FR-719）：主程序不再装配旧任务调度器——不恢复、不接单、不清扫旧任务，也不读它们来派活。
 	// 新任务只由 OpenWorker 工作台受理（internal/workbench）。旧任务与 agent 接口整体停用
-	// （api.LegacyTasksRetired），旧调度器的源码在 008 阶段四（T739）删除。
+	// （api.LegacyTasksRetired）；旧调度器、agent 适配器与受管 Rust 引擎已在 008 阶段四（T739、T740）删除。
 	api.LegacyTasksRetired = true
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
 	serveErr := make(chan error, 1)

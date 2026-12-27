@@ -9,7 +9,6 @@ import {
   projectSpecDetail,
   ragDocument,
   ragDocumentDetail,
-  task,
   taskAttachment,
   taskDraft,
 } from '../../test/fixtures';
@@ -158,7 +157,6 @@ describe('项目详情工作台（T220 / T222）', () => {
       ],
     });
     vi.spyOn(api, 'listProjectAttachments').mockResolvedValue({ items: [taskAttachment({ draftId: 101 })] });
-    vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100 });
     vi.spyOn(api, 'getProjectMemory').mockResolvedValue(projectMemory());
     vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({ items: [ragDocument()] });
   });
@@ -176,7 +174,7 @@ describe('项目详情工作台（T220 / T222）', () => {
     await waitFor(() => expect(reviseSpy).toHaveBeenCalledWith(1, 10, { feedback: '增加幂等键字段' }));
   });
 
-  it('Spec Kit 确认、生成队列、草稿调序与开始调度闭环', async () => {
+  it('Spec Kit 确认、生成队列与草稿调序闭环；调度入口已移至任务工作台', async () => {
     const confirmSpy = vi
       .spyOn(api, 'confirmProjectSpec')
       .mockResolvedValue(projectSpecDetail({ status: 'confirmed', confirmedAt: 1_760_000_000_000 }));
@@ -184,9 +182,6 @@ describe('项目详情工作台（T220 / T222）', () => {
       .spyOn(api, 'generateSpecQueue')
       .mockResolvedValue({ items: [taskDraft({ id: 101 }), taskDraft({ id: 102 })] });
     const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
-    const dispatchSpy = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({
-      items: [task({ id: 90, title: 'Phase 1: 数据模型' })],
-    });
 
     renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
 
@@ -200,75 +195,22 @@ describe('项目详情工作台（T220 / T222）', () => {
     fireEvent.click(genQueueBtn);
     await waitFor(() => expect(queueSpy).toHaveBeenCalledWith(1, 10));
 
-    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder，点「开始调度全部」调用 dispatch
+    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder；旧的调度按钮已随旧调度器删除。
     expect(screen.getByText(/ui-mock\.png/)).toBeInTheDocument();
     const upBtns = screen.getAllByRole('button', { name: named('上移') });
     fireEvent.click(upBtns[1]);
     await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [102, 101]));
-
-    fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
-    const modal = await screen.findByRole('dialog');
-    fireEvent.click(within(modal).getByRole('radio', { name: '人工确认' }));
-    fireEvent.change(within(modal).getByLabelText('人工验收标准'), { target: { value: '审阅代码' } });
-    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
-    await waitFor(() =>
-      expect(dispatchSpy).toHaveBeenCalledWith(1, [101, 102], { mode: 'manual', criteria: ['审阅代码'] }),
-    );
+    expect(screen.queryByRole('button', { name: '开始调度全部' })).not.toBeInTheDocument();
   });
 
-  it('从项目工作台第六页读取第 101 条任务，刷新后仍在任务页签', async () => {
-    const list = vi
-      .spyOn(api, 'listTasks')
-      .mockResolvedValue({ items: [task({ id: 101, title: '第六页任务' })], total: 101, page: 6, pageSize: 20 });
-    renderWith('/projects/1?tab=tasks&taskPage=6', <ProjectDetailPage />, '/projects/:id');
-    expect(await screen.findByText(/第六页任务/)).toBeInTheDocument();
-    expect(list).toHaveBeenCalledWith(expect.objectContaining({ page: 6, pageSize: 20, projectId: 1 }));
-  });
-  it('调度选择可补齐遗漏的前置项，已有项目默认时沿用该方案', async () => {
-    vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({
-      version: 1,
-      presets: [],
-      defaultPlan: { mode: 'manual', criteria: ['审阅交付'] },
-    });
-    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
-      items: [taskDraft({ id: 1, title: '准备数据' }), taskDraft({ id: 2, title: '生成报告', dependsOn: [1] })],
-    });
-    const dispatch = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({ items: [] });
-    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
-    fireEvent.click(await screen.findByLabelText('选择草稿 生成报告'));
-    fireEvent.click(screen.getByRole('button', { name: /开始调度所选/ }));
-    const modal = within(await screen.findByRole('dialog'));
-    expect(modal.getByRole('button', { name: '确认调度' })).toBeDisabled();
-    fireEvent.click(modal.getByRole('button', { name: '补选前置' }));
-    fireEvent.click(modal.getByRole('button', { name: '确认调度' }));
-    await waitFor(() => expect(dispatch).toHaveBeenCalledWith(1, [1, 2], undefined));
-  });
-
-  it('待调度草稿支持拖拽排序并调用 reorderProjectDrafts（FR-215）', async () => {
-    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
-      items: [
-        taskDraft({ id: 101, sortOrder: 0, title: 'Phase 1: 数据模型' }),
-        taskDraft({ id: 102, sortOrder: 1, title: 'Phase 2: 退款接口' }),
-        taskDraft({ id: 103, sortOrder: 2, title: 'Phase 3: 回归验证' }),
-      ],
-    });
-    const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
-
-    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
-    expect(await screen.findByText(/Phase 3: 回归验证/)).toBeInTheDocument();
-
-    const firstCard = document.querySelector<HTMLElement>('[data-draft-id="101"]');
-    const thirdCard = document.querySelector<HTMLElement>('[data-draft-id="103"]');
-    expect(firstCard).not.toBeNull();
-    expect(thirdCard).not.toBeNull();
-    expect(thirdCard?.getAttribute('draggable')).toBe('true');
-
-    fireEvent.dragStart(thirdCard!);
-    fireEvent.dragOver(firstCard!);
-    fireEvent.drop(firstCard!);
-    fireEvent.dragEnd(thirdCard!);
-
-    await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [103, 101, 102]));
+  it('任务与验收页签只展示项目汇总与任务工作台入口，不读取旧任务列表', async () => {
+    const listTasks = vi.spyOn(api, 'listTasks');
+    renderWith('/projects/1?tab=tasks', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText('任务由 OpenWorker 任务工作台受理')).toBeInTheDocument();
+    const links = screen.getAllByRole('link', { name: '前往任务工作台' });
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) expect(link).toHaveAttribute('href', '/workbench');
+    expect(listTasks).not.toHaveBeenCalled();
   });
 
   it('记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG', async () => {

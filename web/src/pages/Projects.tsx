@@ -184,7 +184,7 @@ export default function Projects() {
                   {/* 运行统计 */}
                   <div className="project-summary">
                     <div>
-                      <Link to={`/tasks?projectId=${p.id}`}>任务（运行/总）</Link>
+                      <Typography.Text type="secondary">任务（运行/总）</Typography.Text>
                       <div>
                         <Typography.Text
                           strong={p.runningTasks > 0}

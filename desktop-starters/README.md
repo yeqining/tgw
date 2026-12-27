@@ -46,7 +46,7 @@ Tauri 还需 Rust、Cargo 及[官方平台依赖](https://v2.tauri.app/start/pre
 npm --prefix desktop-starters run tauri
 ```
 
-两个命令都会先构建看板，生成图标并把网关编到 `desktop-starters/runtime/`，保留仓库根目录原有的网关程序。Windows x64 上还会把 `third_party/openworker/dist/` 里经发行清单核对的 OpenWorker 引擎（宿主、runner 与清单）复制进去；缺少引擎或摘要不符时准备步骤失败，先运行 `scripts/openworker-build.ps1`。Tauri 使用 `externalBin`，按 Rust 目标三元组准备 `tgw-desktop-gateway`。桌面壳只通过管道判断网关就绪和关停，网页不需要 Node 或 Tauri 命令权限。
+两个命令都会先构建看板，生成图标并把网关编到 `desktop-starters/runtime/`，保留仓库根目录原有的网关程序。v0.5 起旧受管 Rust 引擎已退役删除，准备步骤不再复制它；OpenWorker 任务工作台侧车由 `scripts/workbench-build.ps1` 产出并按工作台打包流程随包。Tauri 使用 `externalBin`，按 Rust 目标三元组准备 `tgw-desktop-gateway`。桌面壳只通过管道判断网关就绪和关停，网页不需要 Node 或 Tauri 命令权限。
 
 ## 本机打包与检查
 

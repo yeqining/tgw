@@ -30,7 +30,6 @@ type specFileContent struct {
 type specDetailView struct {
 	*model.ProjectSpec
 	Files            []specFileContent `json:"files"`
-	GenTask          *taskView         `json:"genTask"`
 	WorkbenchTaskRef *string           `json:"workbenchTaskRef,omitempty"`
 	Version          int               `json:"version,omitempty"`
 }
@@ -445,11 +444,6 @@ func (a *API) buildSpecDetail(ctx context.Context, proj *model.Project, sp *mode
 	if meta, err := a.Store.GetSpecWorkbenchMeta(ctx, sp.ID); err == nil && meta != nil {
 		v.WorkbenchTaskRef = meta.WorkbenchTaskRef
 		v.Version = meta.Version
-	}
-	if sp.GenTaskID != nil {
-		if t, err := a.Store.GetTask(ctx, *sp.GenTaskID); err == nil {
-			v.GenTask = a.taskView(ctx, t)
-		}
 	}
 	return v
 }

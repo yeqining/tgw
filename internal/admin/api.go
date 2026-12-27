@@ -56,9 +56,6 @@ type API struct {
 	FetchModels func(ctx context.Context, target ModelsTarget) ([]string, error)
 	// EffectiveListen 返回当前进程实际监听的地址与端口（测试里替换它）。
 	EffectiveListen func() (string, int)
-	// ManagedDir 是受管引擎（发行清单、宿主与 runner）所在的目录。为空时用 tgw.exe 所在的目录——
-	// 引擎随包交付、位置固定，不从 PATH 或扫描目录里找（006 contracts/execution.md 第 5 节）。测试里替换它。
-	ManagedDir string
 	// ListenOverride 是启动参数对监听地址的覆盖（环境变量 TGW_LISTEN）。不为空时以它为准，
 	// 设置页里的监听地址不作用于本次运行，看板上会说明。
 	ListenOverride *model.ListenSettings
@@ -198,43 +195,12 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", a.getSettings)
 	mux.HandleFunc("PUT /api/settings", a.putSettings)
 
-	// 任务（contracts/dashboard-api.md 第 1 节、第 4 节）。cwds 是字面量段，比 {id} 更具体，
-	// 所以 GET /api/tasks/cwds 不会被 GET /api/tasks/{id} 接走。
+	// 项目验收配置（v0.3，仍由项目页使用）。
 	mux.HandleFunc("GET /api/projects/{id}/acceptance", a.acceptanceConfig)
 	mux.HandleFunc("PUT /api/projects/{id}/acceptance", a.acceptanceConfig)
-	// v0.5（008 T703、FR-719）：旧任务、验收与 agent 接口挂在 legacy 上。主程序不再装配旧调度器，
-	// 这些接口整体停用（LegacyTasksRetired，见 legacyTasks）：不读、不写、不展示旧任务。
-	// 进程内测试仍可注入调度器走旧路径；阶段四（T739）连同实现一起删除。
-	legacy := http.NewServeMux()
-	legacy.HandleFunc("POST /api/tasks/{id}/acceptance/{action}", a.decideAcceptance)
-	legacy.HandleFunc("GET /api/tasks", a.listTasks)
-	legacy.HandleFunc("POST /api/tasks", a.createTask)
-	legacy.HandleFunc("POST /api/tasks/preview", a.previewTask)
-	legacy.HandleFunc("POST /api/tasks/{id}/execution/interactions/{interactionId}", a.executionDecision)
-	legacy.HandleFunc("POST /api/tasks/{id}/execution/restrict", a.executionDecision)
-	legacy.HandleFunc("GET /api/tasks/{id}/execution/events", a.executionEvents)
-	legacy.HandleFunc("DELETE /api/tasks/{id}/execution/session", a.executionSessionClear)
-	legacy.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
-	legacy.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
-	legacy.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)
-	legacy.HandleFunc("GET /api/tasks/{id}", a.getTask)
-	legacy.HandleFunc("GET /api/tasks/{id}/prompt", a.getTaskPrompt)
-	legacy.HandleFunc("PATCH /api/tasks/{id}", a.patchTask)
-	legacy.HandleFunc("POST /api/tasks/{id}/{action}", a.taskAction)
-
-	legacy.HandleFunc("POST /api/agents/scan", a.scanAgents)
-	legacy.HandleFunc("GET /api/agents", a.listAgents)
-	legacy.HandleFunc("POST /api/agents", a.createAgent)
-	legacy.HandleFunc("GET /api/agents/{id}", a.getAgent)
-	legacy.HandleFunc("PATCH /api/agents/{id}", a.patchAgent)
-	legacy.HandleFunc("POST /api/agents/{id}/enable", a.enableAgent)
-	legacy.HandleFunc("POST /api/agents/{id}/disable", a.disableAgent)
-	legacy.HandleFunc("PUT /api/agents/{id}/subagent", a.putSubagent)
-	legacy.HandleFunc("DELETE /api/agents/{id}/subagent", a.deleteSubagent)
-	legacy.HandleFunc("PUT /api/agents/{id}/main-group", a.putMainGroup)
-	legacy.HandleFunc("DELETE /api/agents/{id}", a.deleteAgent)
-
-	retired := a.legacyTasks(legacy)
+	// v0.5（008 T703、FR-719、T739）：旧任务、验收与 agent 接口已随旧调度器一并退役，实现已删除；
+	// 这些地址整体返回 503 scheduler_unavailable，不读、不写、不展示旧任务，旧记录原样留在库里。
+	retired := a.legacyTasks(http.NotFoundHandler())
 	mux.Handle("/api/tasks", retired)
 	mux.Handle("/api/tasks/", retired)
 	mux.Handle("/api/agents", retired)
@@ -290,16 +256,12 @@ func (a *API) Handler() http.Handler {
 	return a.guard.wrap(mux)
 }
 
-// legacyTasks 包住旧任务与 agent 的接口。主程序不再装配旧调度器，并把 LegacyTasksRetired 置真（008 T703、FR-719），
-// 这些接口整体停用：不读、不写、不展示旧任务，旧记录原样留在库里，不因升级被清空。
-func (a *API) legacyTasks(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.LegacyTasksRetired {
-			writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable",
-				"旧任务系统已停用：v0.5 起任务由 OpenWorker 任务工作台受理")
-			return
-		}
-		next.ServeHTTP(w, r)
+// legacyTasks 是已退役的旧任务与 agent 接口入口（008 T703、FR-719、T739）。旧调度器与这些接口的实现
+// 都已删除：请求一律返回 503 scheduler_unavailable，旧记录原样留在库里，不因升级被清空或读取。
+func (a *API) legacyTasks(_ http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable",
+			"旧任务系统已停用：v0.5 起任务由 OpenWorker 任务工作台受理")
 	})
 }
 

@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"tgw/internal/agent"
 	"tgw/internal/model"
 	"tgw/internal/protocol"
 	"tgw/internal/signals"
@@ -122,7 +121,7 @@ func TestParseMetaTaskRun(t *testing.T) {
 	body := []byte(`{"model":"m","input":"hi"}`)
 	for _, proto := range []model.Protocol{model.ProtocolAnthropic, model.ProtocolOpenAI, model.ProtocolResponses} {
 		h := http.Header{}
-		h.Set(agent.RunIDHeader, "run-abc-123")
+		h.Set("X-TGW-Task-Run", "run-abc-123")
 		m, err := parseMeta(proto, body, h)
 		if err != nil {
 			t.Fatalf("%s：%v", proto, err)
@@ -138,7 +137,7 @@ func TestParseMetaTaskRun(t *testing.T) {
 	}
 	// 请求头只有空白时也当作没有
 	h := http.Header{}
-	h.Set(agent.RunIDHeader, "   ")
+	h.Set("X-TGW-Task-Run", "   ")
 	if m, err := parseMeta(model.ProtocolAnthropic, body, h); err != nil || m.TaskRunID != "" {
 		t.Errorf("空白请求头应视为没有：TaskRunID=%q（%v）", m.TaskRunID, err)
 	}

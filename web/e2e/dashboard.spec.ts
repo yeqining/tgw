@@ -155,9 +155,9 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
   await page.goto('/');
 
   await test.step('没有任何配置时显示引导页', async () => {
-    await expect(page.getByText('开始使用：接入 agent 之前要完成的步骤')).toBeVisible();
+    await expect(page.getByText('开始使用：客户端接入网关之前要完成的步骤')).toBeVisible();
     await expect(page.getByRole('link', { name: '新增上游' })).toBeVisible();
-    await expect(page.getByRole('link', { name: '把 agent 指向网关' })).toBeVisible();
+    await expect(page.getByRole('link', { name: '创建对外 Key 并把客户端指向网关' })).toBeVisible();
   });
 
   await test.step('通过页面登记两个上游', async () => {
