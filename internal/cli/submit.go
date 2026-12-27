@@ -329,7 +329,18 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		req["acceptance"] = o.Acceptance
 	}
 	if o.Budget != nil {
-		req["budget"] = o.Budget
+		// 命令行未指定的维度留给工作台默认值，不能把结构体零值传成限额 0。
+		b := make(map[string]int)
+		if o.Budget.Model > 0 {
+			b["requests"] = o.Budget.Model
+		}
+		if o.Budget.Tool > 0 {
+			b["tools"] = o.Budget.Tool
+		}
+		if o.Budget.Debug > 0 {
+			b["checks"] = o.Budget.Debug
+		}
+		req["budget"] = b
 	}
 	if strings.TrimSpace(o.Spec) != "" {
 		req["specPath"] = o.Spec

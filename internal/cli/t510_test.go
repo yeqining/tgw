@@ -69,7 +69,7 @@ func TestSubmitWorkbenchRequestBody(t *testing.T) {
 	defer srv.Close()
 	var out, errs bytes.Buffer
 	args := []string{"submit", "写报告", "--url", srv.URL, "--no-spec", "--require-file", "reports/summary.md",
-		"--acceptance", "manual", "--criteria", "结论正确", "--title", "报告", "--request-id", "req-fixed", "--json"}
+		"--acceptance", "manual", "--criteria", "结论正确", "--title", "报告", "--request-id", "req-fixed", "--budget-model", "2", "--budget-tool", "4", "--json"}
 	if code := Run(t.Context(), args, &out, &errs); code != ExitOK {
 		t.Fatalf("提交应成功：%d %s", code, errs.String())
 	}
@@ -79,6 +79,10 @@ func TestSubmitWorkbenchRequestBody(t *testing.T) {
 	if submitBody["kind"] != "instant" || submitBody["instruction"] != "写报告" || submitBody["confirm"] != true ||
 		submitBody["requestId"] != "req-fixed" || submitBody["title"] != "报告" || submitBody["noSpec"] != true {
 		t.Errorf("提交请求体映射不对：%v", submitBody)
+	}
+	budget, _ := submitBody["budget"].(map[string]any)
+	if len(budget) != 2 || budget["requests"] != float64(2) || budget["tools"] != float64(4) {
+		t.Errorf("预算只应提交显式设置的两个维度：%v", budget)
 	}
 	rf, _ := submitBody["requiredFiles"].([]any)
 	if len(rf) != 1 {
