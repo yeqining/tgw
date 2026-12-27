@@ -64,11 +64,11 @@
 
 ## 6. 未核实与待验证
 
-- 本轮只做只读静态核对，没有执行上游代码或测试；上游 pytest、GUI 单测与 e2e 在本机的通过情况、冻结后的体积与启动耗时、便携版启动时长、内存占用，留待 plan 与实施期实测。
-- 随包运行时组件（Python 解释器、二进制轮子、前端依赖、字体）的许可证未逐项核对。
-- provider SDK（openai、anthropic）默认重试次数来自库默认值，未在源码中配置，属推断。
-- 上游 CI 只在 ubuntu 跑 pytest（`ci.yml:8-28`），Windows 上的测试结果未验证。
-- GitHub 上的发行、标签与提交以 2026-12-26 的查询为准（`git ls-remote` 与 REST API）。
+- 上游代码执行/测试与冻结体积、启动耗时（2026-12-26 未核实）：**部分核实（2026-12-27）**。`scripts/workbench-build.ps1` 已把冻结侧车做到 1157 个文件、约 100 MB，界面 15 个文件、约 4.4 MB（T702 记录）；侧车 TGW 测试子集 12 个文件 182 通过、1 跳过（`/d/tmp/wb-sidecar-tests2.log`），界面 Vitest 8 个文件 55 项通过（`/d/tmp/wb-tests-1008.log`，未含后加的 `tgwExtensions`）。上游全量 pytest（约 6073 项，需数小时）、上游 GUI 全量 Playwright 未跑；便携版启动时长与内存占用未测（T744 待做）。
+- 随包运行时组件（Python 解释器、二进制轮子、前端依赖、字体）的许可证未逐项核对：**部分核实（2026-12-27）**。`licenses/python.md` 82 条对应 `requirements-lock.txt` 82 条与 `licenses/python/` 82 个目录，`licenses/npm.md` 355 条对应 `licenses/npm/` 355 个目录，OpenWorker MIT 原文与随包副本 SHA-256 一致（见 `third_party/openworker/app/licenses/README.md` 与 `THIRD_PARTY_NOTICES.md` v0.5 小节）；PDF 沿用 BSD 许可的 `pypdfium2`，该包未附全文、以元数据声明为准。Python 解释器、字体等二进制件未逐项核对记录。
+- provider SDK（openai、anthropic）默认重试次数来自库默认值，属推断：**已核实（2026-12-27）**。补丁 `0005-tgw-model` 关闭 SDK 自动重试、只对被 4xx 拒绝的参数改一次并按模型记住；`tests/test_tgw_model.py` 在审计脚本里与 outbound/shell 共 63 项 pytest 通过（`/d/tmp/wb-audit-t746.out`）。同时核实了 Windows 上 httpx 会把发往回环网关的请求交给系统代理（T709 记录），网关客户端已改为不读环境代理。
+- 上游 CI 只在 ubuntu 跑 pytest（`ci.yml:8-28`），Windows 上的测试结果未验证：**部分核实（2026-12-27）**。Windows Server 2022 上 TGW 侧车测试 12 文件 182 通过、1 跳过；上游相关文件子集存在 Windows 预存失败（`tests/test_toolchain.py` 4 项、`tests/test_remote_home.py` 2 项、`tests/test_llamacpp_setup.py` 4 项，见 T711 记录），不是 TGW 改动引入；上游 CI 本身未改，也未跑上游全量。
+- GitHub 上的发行、标签与提交以 2026-12-26 的查询为准（`git ls-remote` 与 REST API）：**2026-12-27 未重新查询**，上游基线仍固定 `388767a`。
 
 ## 7. 方案取舍
 

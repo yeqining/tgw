@@ -124,7 +124,15 @@ func (m *Manager) apiProxy() http.Handler {
 			return
 		}
 		r = r.Clone(r.Context())
-		r.URL.Path, r.URL.RawPath = "/v1/"+strings.TrimPrefix(r.URL.Path, apiPrefix), ""
+		rest := strings.TrimPrefix(r.URL.Path, apiPrefix)
+		// 界面以 /workbench/api 为 httpBase 再拼 /v1/...，得到 /workbench/api/v1/...；
+		// 契约里的 /workbench/api/<rest> 与界面的 /workbench/api/v1/<rest> 都对应侧车的 /v1/<rest>。
+		if rest == "v1" || strings.HasPrefix(rest, "v1/") {
+			r.URL.Path = "/" + rest
+		} else {
+			r.URL.Path = "/v1/" + rest
+		}
+		r.URL.RawPath = ""
 		if reason := gate.check(r); reason != nil {
 			writeJSONError(w, http.StatusForbidden, reason.Code, reason.Message)
 			return

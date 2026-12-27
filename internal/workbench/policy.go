@@ -69,7 +69,7 @@ func newRouteGate() *routeGate {
 	// 读取放行的路径族：会话与消息、收件箱、记忆、偏好设置、角色、技能、最近目录、活动与审计、系统信息。
 	for _, p := range []string{
 		"/v1/sessions", "/v1/inbox", "/v1/memory", "/v1/settings", "/v1/personas", "/v1/skills",
-		"/v1/workspaces", "/v1/agents", "/v1/activity", "/v1/audit", "/v1/system", "/v1/capabilities",
+		"/v1/workspaces", "/v1/agents", "/v1/activity", "/v1/audit", "/v1/system", "/v1/capabilities", "/v1/health",
 	} {
 		g.reads.HandleFunc(p, gateHit)
 		g.reads.HandleFunc(p+"/", gateHit)

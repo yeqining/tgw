@@ -1,7 +1,7 @@
 # TGW：给代理的工作说明
 
 TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关与任务网关（Go + React）——既是词元网关，更是任务网关。这个仓库按 Spec Kit 的流程演进：规格、计划、任务清单在 `specs/` 下按功能分目录，代码是它们的实现。
-目前有八个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度：把本机的 coding agent 登记进 TGW，用命令行提交任务）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，进行中）、`specs/007-desktop-continuity/`（v0.5 配套·首次使用引导）、`specs/008-openworker-workbench/`（v0.5 主规格·OpenWorker 任务工作台，评审草案）。
+目前有八个功能目录：`specs/001-token-gateway/`（网关）、`specs/002-task-scheduler/`（v0.2 的长任务调度，已在 v0.5 阶段四退役，代码删除，规格留作历史）、`specs/003-project-workspace/`（v0.3 的项目工作区、Spec Kit 三步闭环、`.tgw`/`.tmp` 隐藏目录布局、项目记忆与本地 RAG 知识库）、`specs/004-task-acceptance/`（任务交付验收）、`specs/005-dashboard-usability/`（看板易用性与任务配置输出）、`specs/006-openworker-execution/`（v0.4 的 OpenWorker 执行引擎，已在 v0.5 阶段四退役）、`specs/007-desktop-continuity/`（v0.5 配套·首次使用引导）、`specs/008-openworker-workbench/`（v0.5 主规格·OpenWorker 任务工作台，实施中、尚未验收）。
 
 ## 先查 GitHub，再决定是否自研
 
@@ -25,7 +25,7 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 | 为什么这样选型（存储、事务、协议转换库、看板访问保护） | `specs/001-token-gateway/research.md` 第 13 节；一手证据在 `research/` |
 | 某个行为当初为什么这样实现、对应哪条规格 | `specs/001-token-gateway/tasks.md` 里按任务编号查 |
 
-长任务调度（v0.2）：
+长任务调度（v0.2，旧任务调度与 agent 适配已在 v0.5 阶段四退役，提交 `2edf301`；下表只作规格与历史参考，新任务看 008）：
 
 | 要改的东西 | 先读 |
 | --- | --- |
@@ -59,7 +59,7 @@ TGW（Token & Task Gateway）是本机运行、带看板的大模型词元网关
 
 看板易用性（v0.3）：导航与布局、分阶段引导、查找入口、任务表单的辅助编写 SPEC、任务详情的结果展示，见 `specs/005-dashboard-usability/spec.md`。
 
-OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_party/openworker/`，Rust 宿主在 `tools/openworker-bridge/`。按 `tasks.md` 核实当前进度）：
+OpenWorker 执行引擎（v0.4，已在 v0.5 阶段四退役：提交 `2edf301` 删除旧调度器、agent 适配器、workerproto、workertools、`tools/openworker-bridge/` 与第三方 harness 快照/Rust 发行物；下表与 006 的 Rust 构建说明只作历史参考）：
 
 | 要改的东西 | 先读 |
 | --- | --- |
@@ -71,7 +71,9 @@ OpenWorker 执行引擎（v0.4，进行中。上游源码与补丁在 `third_par
 | 上游源码事实与每个结论的行号 | `specs/001-token-gateway/research/openworker-2026-12-18.md`；Phase 1 在真实引擎上的实测数字与证据位置在 `specs/006-openworker-execution/research/2026-12-18-engine-probe.md` |
 | 单次尝试补丁、假上游与核对脚本 | `specs/006-openworker-execution/research/probe/` |
 
-OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配套，旧任务系统在阶段四退役）：
+OpenWorker 任务工作台（v0.5，实施中、尚未验收；008 为主规格、007 为配套，旧任务系统已在阶段四退役）：
+
+阶段四退役（提交 `2edf301`）已删除旧任务页与任务执行组件、`internal/scheduler`、`internal/agent`、`internal/workerproto`、`internal/workertools`、受管 OpenWorker Rust 引擎及相关脚本/发行物。任务只由 OpenWorker 侧车保存与调度（`third_party/openworker/app/`），旧任务不迁移、不查询；工作台停用或未启用不影响 Token 网关。当前各任务做到哪、哪些未验收见 `specs/008-openworker-workbench/tasks.md` 与[验收矩阵](specs/008-openworker-workbench/checklists/requirements.md)。
 
 | 要改的东西 | 先读 |
 | --- | --- |
@@ -88,27 +90,24 @@ OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配
 
 | 位置 | 职责 | 依赖哪些内部包 |
 | --- | --- | --- |
-| `cmd/tgw/` | 程序入口。无参数为启动服务（默认 `.tgw`/`.tmp` 布局，`--data-dir` 兼容旧布局），`tgw task …` 为命令行 | 装配下面各个包 |
+| `cmd/tgw/` | 程序入口。无参数为启动服务（默认 `.tgw`/`.tmp` 布局，`--data-dir` 兼容旧布局，装配看板与工作台界面），`tgw task …` 为命令行 | 装配下面各个包 |
 | `internal/workspace/` | v0.3 工作区文件系统层：`.tgw`/`.tmp` 目录布局、Windows 隐藏属性、`.tgw-bootstrap.json` 引导文件、旧 `./data` 无损复制迁移、路径防穿越 `SafeJoin`、`.tmp` 占用统计与安全清理、脱敏记忆归档与摘要抽取、附件 50MB 落盘、RAG 文件落盘、Spec Kit 目录探测与 `tasks.md` 拆解 | `model` |
-| `internal/scheduler/` | 调度器：任务状态机、排队与挑选（含项目并发上限）、让路规则、重试计时、额度判定、重启恢复、终态记忆归档与规范会话回调、运行临时目录追踪。单 goroutine 的事件循环，**唯一修改任务状态的组件** | `agent`、`model`、`store`、`taskexec`、`workspace` |
-| `internal/agent/` | agent 种类的登记表、本机扫描、每种 agent 的适配器（Claude Code、Codex、测试用的假 agent）。适配器把一次执行翻译成命令行参数、环境变量（含 `ExtraEnv` 透传）与提示词 | `model` |
-| `internal/taskexec/` | 启动与终止 agent 进程（整棵进程树）、读它的输出、等它结束。不知道任务状态机 | 无 |
-| `internal/acceptance/` | v0.3 的交付验收执行器：计算工作目录的交付摘要、列出快照范围内的文件与摘要、在独立副本上运行冻结的检查预设。只返回证据，不写任务状态，也没有操作系统级的隔离 | `model`、`taskexec` |
-| `internal/workerproto/` | v0.4 受管宿主协议的帧编解码、序号与身份核对、各帧 body 的校验 | 无 |
-| `internal/workertools/` | v0.4 应用工具引擎：执行策略的规范化与判定、路径规则、工作根身份、列表/搜索/读/新建/修改的执行与回执；调试检查（`project__check`）的冻结清单、启动前核对与结果映射，以及正式验收的检查锁定与核对。只返回结果与证据，不写任务状态，文件操作不持有数据库事务 | `model`、`acceptance`（004 的排除项） |
-| `internal/store/` | 存储层。v0.1/v0.2 的表加上 v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引——**全部共用同一个 SQLite 文件与事务**。任务的写操作都要求传入事务 | `crypto`、`model` |
-| `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录，v0.2 的任务、agent、调度设置，以及 v0.3 的项目、Spec 三步闭环、草稿、附件、记忆、RAG、系统目录与清理 | 经 `scheduler` 递交任务变更，不直接改状态；依赖 `workspace` 做文件操作 |
-| `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读出执行标识写进调用记录 | 不依赖 `scheduler` |
+| `internal/workbench/` | v0.5 工作台宿主层：侧车生命周期与组件核对、`/workbench/` 静态托管与同源代理/WS 票据（受管会话只订阅）、外联设置与固定动作、任务类接口校验转发、evaluate 准入与额度让路纯计算、网关调用证据、冻结检查证据与项目资料证据（脱敏记忆/RAG）；不保存任务状态或任务表 | `model`、`store`、`workspace`、`acceptance`、`taskexec`、`crypto` |
+| `internal/taskexec/` | 启动与终止子进程（整棵进程树）、读它的输出、等它结束。验收检查副本与工作台侧车生命周期使用；不知道任务状态机 | 无 |
+| `internal/acceptance/` | v0.3/v0.5 交付验收执行器：计算工作目录的交付摘要、列出快照范围内的文件与摘要、在独立副本上运行冻结的检查预设；v0.5 迁入检查锁定与漂移复核（原 `workertools/check.go`）、执行策略路径与附件核对。只返回证据，不写任务状态，也没有操作系统级的隔离 | `model`、`taskexec` |
+| `internal/store/` | 存储层。v0.1/v0.2 的网关表，v0.3 的项目、规范会话、草稿队列、附件、RAG 文档与 FTS5 `trigram` 索引，以及 v0.5 迁移 020–022（工作台专属 Key 密文、调用记录工作台归属列、项目空间 `space` 隔离）——**全部共用同一个 SQLite 文件与事务**；不建工作台任务表 | `crypto`、`model` |
+| `internal/admin/` | 看板后端接口：上游、token group、Key、阈值、调用记录（含工作台任务/轮次/会话筛选），v0.3 的项目、Spec 三步闭环、草稿、附件、记忆、RAG、系统目录与清理，v0.5 的工作台启停/专属 Key/模型清单、任务类接口校验转发、工作台项目空间/规范生成修订/草稿批量派发 | 依赖 `workbench` 管理侧车与转发，依赖 `workspace` 做文件操作；不直接改任务状态 |
+| `internal/gateway/` | 转发编排：鉴权、选路、切换、组帧。入站有三种协议——OpenAI Chat Completions、Anthropic Messages、**OpenAI Responses**（v0.2 新增，只用于入站，没有 Responses 协议的上游）。另从请求头读执行标识与 v0.5 `X-TGW-Workbench-Session/Task/Round` 写入调用记录；不依赖任务组件 | 不依赖 `workbench` |
 | `internal/convert/` | 协议转换。v0.2 加了 Responses 与另外两种协议互转的格式映射、14 份 golden 样本（`testdata/`），以及用官方 SDK 消费转换结果的测试 | `model` |
-| `internal/cli/` | `tgw task` 子命令（含 `--project` 与按目录自动匹配项目、只读探测 `.tgw/db` 与引导文件）。它是看板接口的普通客户端：先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`scheduler`、`workspace` |
-| `tools/fakeagent/` | 测试与演练用的假 agent，按脚本决定退出码、打印内容、写文件、仅续接步骤与调用结果 | — |
-| `tools/fakeupstream/` | v0.1 的假上游，v0.2 没有改。Responses 入站的演练里它仍扮演上游 | — |
-| `tests/integration/` | 进程内的集成测试（假时钟 + 假 agent，含 v0.3 `v3_workspace_test.go` 与验收集成测试 `v4_acceptance_test.go`） | — |
-| `tests/drill/` | 端到端演练（真实 TGW 进程 + 假上游 + 假 agent，真实时钟） | — |
-| `web/src/pages/` | 看板页面。v0.2 新增 `Tasks.tsx` 与 `Agents.tsx`；v0.3 新增 `Projects.tsx`、`ProjectDetail.tsx` 与 `SystemConfig.tsx`；任务验收与辅助编写 SPEC 的交互在任务页与项目页里 | — |
+| `internal/cli/` | `tgw task` 子命令；v0.5 起是工作台接口的普通客户端（提交、列表、详情、跟随、控制、验收，旧数字编号退出 4，不代用户批准）。先取会话凭证，不绕过访问保护，也不直接改数据库 | `config`、`model`、`store`、`workspace` |
+| `third_party/openworker/app/` | v0.5 上游 OpenWorker 桌面应用固定快照（最小集，`upstream/` 原文不改）、补丁 `patches/`（12 条，0001–0012）、`manifest.json`、依赖许可 `licenses/`；合成副本 `build/` 被 git 忽略、不入库。构建与核对脚本：`scripts/workbench-manifest.py`、`workbench-build.ps1`、`workbench-tests.ps1`、`workbench-audit.ps1`、`workbench-licenses.py` | —（构建期依赖 Python 3.12/PyInstaller 与 Node/Vite） |
+| `desktop-starters/` | Electron 桌面壳；`scripts/prepare.mjs` 与 `workbench-package.mjs` 把 `dist/workbench` 复制并核对到 `resources/gateway/workbench`，许可随包到 `licenses/workbench` | — |
+| `tools/fakeupstream/` | 假上游；网关协议与演练里扮演上游 | — |
+| `tests/integration/` | 进程内的集成测试（网关、鉴权、转换、workspace 等；旧任务与验收演练随阶段四删除或改写） | — |
+| `tests/drill/` | 端到端演练（真实 TGW 进程 + 假上游，真实时钟）；`v5_workbench_test.go`、`v5_upgrade_test.go` 覆盖工作台入口停用、SC-712 升级对等、旧编号 CLI 与假侧车留存；旧调度/受管引擎演练已随 `2edf301` 删除 | — |
+| `web/src/pages/` | 看板页面：v0.3 的 `Projects.tsx`、`ProjectDetail.tsx`、`SystemConfig.tsx`，v0.5 新增 `Workbench.tsx`（任务工作台入口/启用）与 `Retired.tsx`（旧任务地址退役提示），`Calls.tsx` 加工作台任务/轮次/会话筛选与深链；旧 `Tasks.tsx`、`Agents.tsx` 与任务执行组件在阶段四删除 | — |
 
-改动时守住这几条边界：`admin` 与 `cli` 不直接写任务状态；`taskexec` 不 import 调度器或存储；`acceptance` 只返回证据，不写任务状态；`workspace` 不 import `store`/`scheduler`/`admin`；`gateway` 不依赖 `scheduler`；
-调度器不判断上游健康、不读写阈值，只读调用记录的结果。`conclude` 中必须先完成善后（归档记忆 / 回调规范状态）再发出看板通知。
+改动时守住这几条边界：任务只由 OpenWorker 侧车保存与调度，`admin` 与 `cli` 不直接写任务状态（`admin` 只校验转发、计算规则或读证据）；`workbench` 不落任务表，只做生命周期/代理/纯计算/只读证据；`taskexec` 不 import 任务组件或存储；`acceptance` 只返回证据，不写任务状态；`workspace` 不 import `store`/`admin`；`gateway` 不依赖任务组件，也不判断上游健康、不读写阈值，只读调用记录的结果。侧车收尾时先完成归档与规范回填再宣布终态。
 
 ## 验证
 
@@ -117,8 +116,8 @@ OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配
 | 改动 | 命令 | 说明 |
 | --- | --- | --- |
 | 任何 Go 代码或看板代码 | `scripts/check.ps1` | 格式、vet、单元与集成测试、看板的 lint 与组件测试；约 4 到 6 分半 |
-| 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，覆盖网关、任务调度与受管执行。发行文件齐备时需约 20 到 25 分钟 |
-| 调度器的状态机、让路、重试、重启恢复、agent 适配器 | 再加 `scripts/check.ps1 -WithDrill` | 同上，v0.2 的演练在里面（让路、崩溃恢复、真实 Codex 打假上游） |
+| 转发、选路、健康判定、阈值、协议转换、`/v1/responses` | 再加 `scripts/check.ps1 -WithDrill` | 端到端演练：构建并启动真实的 TGW 进程，覆盖网关与 v5 工作台演练（旧调度/受管引擎演练已删，时长以实际为准） |
+| 工作台（`internal/workbench`、`third_party/openworker/app` 补丁、项目空间） | `scripts/workbench-build.ps1 -CheckManifest`；`scripts/workbench-tests.ps1`（侧车 pytest 12 文件、界面 Vitest、Playwright 子集）；`scripts/workbench-audit.ps1`（外联与凭据审计）；再加 `scripts/check.ps1 -WithDrill` | `check.ps1` 在 Go/看板检查后执行工作台清单与补丁重放及工作台测试子集（`-Changed` 时仅工作台相关改动触发，`-Short` 跳过 Playwright）；构建侧车与界面用 `scripts/workbench-build.ps1`（Python 3.12、PyInstaller、Node/Vite），产物在 `dist/workbench/` 与 `internal/workbench/ui/dist/` |
 | 看板页面 | 再加 `web` 下的 `npm run test:e2e` | 真实浏览器里的冒烟测试；**不在 `check.ps1` 里**，要单独运行。先运行 `scripts/build.ps1` |
 | 看板的路由或地址栏 | 必须跑 `npm run test:e2e` | 组件测试用的是内存路由，查不出「真实浏览器里这个地址打不开」的问题。命令行打印的看板链接曾因此带着打不开的 `#/tasks/<编号>` 上线 |
 | 默认值或成功标准 | 重跑演练并把结果记到 `spec.md` 的 Success Criteria 下方 | 记录写明日期、机器与命令 |
@@ -135,17 +134,17 @@ OpenWorker 任务工作台（v0.5，评审草案；008 为主规格、007 为配
 - 集中验证失败时，先单独、串行复跑失败的用例确认原因（区分真实缺陷与偶发失败），定向修复后只重跑受影响部分；不要每次修改都重跑整轮。
 - 秒级单测、组件测试以及新演练场景的首次运行不能推到收尾；可以推迟的只有整轮检查、全量浏览器矩阵这类昂贵门槛。
 - 原因：整轮门禁不适合当迭代工具（T509 实测 5 轮 drill 共 115.7 分钟，定向 + 收尾一轮约 35 分钟）；但把所有验证都推到末尾会让真实宿主与集成问题集中暴露，返工更贵。
-- `scripts/check.ps1` 的快速入口：`-Changed` 只跑相对 HEAD 改动涉及的 Go 包（非测试文件会带上反向依赖）与看板；`-Short` 跳过依赖真实时钟等待与计时的慢用例；`-DrillOnly -Run '<正则>'` 只跑匹配的演练（例如 `-DrillOnly -Run '^TestV4DrillManaged'`）；`-WithDrill` 在所有其他检查之后**单独**跑演练，不与重包抢 CPU（并发时 SC-009 等计时用例会误报），前面的检查未通过会跳过演练。
-- 演练默认 `-DrillParallel 4` 并行：不改用例代码，按名单把 `tests/drill` 的用例分给多个 `go test -run` 进程；计时敏感的用例（`check.ps1` 里的 `$drillSolo`）先独占串行跑完，其余按上次耗时最长优先分配；并行失败的用例自动串行复跑一次，复跑通过按并发干扰的偶发记录。`-DrillParallel 1` 改回单进程串行，日志在 `%TEMP%\tgw-drill-parallel\run-<PID>\`。实测 T510 完成后的 59 项演练整包：串行 22–24 分钟，4 路并行 638 秒（10.6 分钟）。
-- 测试金字塔：新增演练用例尽量短（单条 ≤10 秒）；预扣、决定、核对、计时等逻辑放 `internal/scheduler` 的假宿主/假时钟测试，真实进程只留给协议与宿主接线。依赖真实时钟等待或计时的演练用例登记在 `scripts/check.ps1` 的 `$shortSkip` 名单里（`-Short` 会跳过它们），完整证据仍用不带 `-Short` 的演练。
-- OpenWorker 构建：宿主改动攒齐一次重建；不在任务后段改 runtime 补丁（会连带 runner 重编 30 分钟）；不删 `ow-release` / `ow-check-gate-host` 等缓存 target（重建要 20–30 分钟）；长构建用 `scripts/openworker-build.ps1 -Background` 放后台（进度写 `$Log\ow-build-background.log`），同时写 Go 代码。
+- `scripts/check.ps1` 的快速入口：`-Changed` 只跑相对 HEAD 改动涉及的 Go 包（非测试文件会带上反向依赖）与看板；`-Short` 跳过依赖真实时钟等待与计时的慢用例以及工作台 Playwright；`-DrillOnly -Run '<正则>'` 只跑匹配的演练（例如 `-DrillOnly -Run '^TestV5Drill'`）；`-WithDrill` 在所有其他检查之后**单独**跑演练，不与重包抢 CPU（并发时 SC-009 等计时用例会误报），前面的检查未通过会跳过演练。
+- 演练默认 `-DrillParallel 4` 并行：不改用例代码，按名单把 `tests/drill` 的用例分给多个 `go test -run` 进程；计时敏感的用例（`check.ps1` 里的 `$drillSolo`）先独占串行跑完，其余按上次耗时最长优先分配；并行失败的用例自动串行复跑一次，复跑通过按并发干扰的偶发记录。`-DrillParallel 1` 改回单进程串行，日志在 `%TEMP%\tgw-drill-parallel\run-<PID>\`。v0.4 时期 59 项演练整包实测串行 22–24 分钟、4 路并行 638 秒（历史数字；v0.5 演练集已变化）。
+- 测试金字塔：新增演练用例尽量短（单条 ≤10 秒）；准入与让路纯计算、证据与检查锁定放 `internal/workbench`/`internal/acceptance` 的测试，调度/预算/决定持久化放侧车 pytest，真实进程只留给协议与宿主接线。依赖真实时钟等待或计时的演练用例登记在 `scripts/check.ps1` 的 `$shortSkip` 名单里（`-Short` 会跳过它们），完整证据仍用不带 `-Short` 的演练。
+- 工作台构建与测试：补丁在 `third_party/openworker/app/patches/`，原文快照不改；改上游行为先配置或补丁，再用 `scripts/workbench-manifest.py` 登记并 `scripts/workbench-build.ps1 -CheckManifest` 复核。构建侧车/界面用 `scripts/workbench-build.ps1`（Python 3.12 + PyInstaller onedir、Node/Vite；产物 `dist/workbench/` 与 `internal/workbench/ui/dist/`，重编约数分钟到十余分钟）；`scripts/workbench-tests.ps1` 跑侧车 pytest 与界面子集，`scripts/workbench-audit.ps1` 做外联/凭据审计。旧的 Rust 宿主/runner 构建脚本随受管引擎删除（`third_party/openworker/{build,dist}` 只是本机忽略缓存，不入库、不随包）。
 
 ## 环境
 
 ### 与机器无关的做法
 
 - Go 不在 PATH 上时，用环境变量 `TGW_GOROOT` / `TGW_GOPATH` 告诉脚本它在哪里（Go 在 PATH 上时不用设）。`scripts/go-env.sh`（Git Bash）与 `scripts/go-env.ps1`（PowerShell）会设置 GOPATH、缓存位置与代理；`scripts/build.ps1`、`scripts/check.ps1`、`scripts/dev.ps1` 自己会加载。
-- v0.4 的 Rust 工具链不在 PATH 上时，`.local/rust-env.sh` / `.local/rust-env.ps1`（随 `.local/env.*` 一起加载，模板在 `.local.example/`）读 `TGW_RUST_TOOLCHAIN`、`TGW_RUST_LINKER_DIR`、`TGW_CARGO_JOBS`。上游 `harness/rust-toolchain.toml` 的 channel 不带三元组，所以工具链名必须写完整的；用 MinGW 链接时 release 构建用 `-j 1`，并行会撞 `dlltool`。
+- v0.4 的 Rust 工具链（`TGW_RUST_*`、`.local/rust-env.*`）与 OpenWorker harness 构建已随受管引擎退役，只作历史参考。v0.5 工作台构建需要 Python 3.12（含 PyInstaller）与 Node/Vite；装依赖时可设 `TGW_BUILD_PROXY`（见 `scripts/workbench-build.ps1` 头部说明），默认缓存目录 `%TEMP%\tgw-workbench` 用 `-Work` 指定。
 - `go test ./...` 会钻进 `web/node_modules`（里面有 Go 源码）而失败。始终用显式的包列表，`scripts/check.ps1` 里有一份（新加的包只要在 `cmd`、`internal`、`tools` 之下就会被通配符带到）。
 - 端到端演练与看板的 e2e 用环境变量 `TGW_LISTEN` 让网关监听别的端口，不占用默认的 8787。给测试或工具启动网关时也这样做。
 - 看板的 e2e 对着**构建好的 `tgw.exe`** 跑，改了看板或 Go 代码后要先 `scripts/build.ps1`，否则测的是旧程序。Playwright 自带的浏览器没有下载时改用系统里已装的浏览器：`web` 下设 `TGW_E2E_CHANNEL`（`msedge` 或 `chrome`）再 `npm run test:e2e`。只改 Go 时 `scripts/build.ps1 -SkipWeb -Output tgw-e2e.exe` 可以省看板构建且不覆盖根目录的 `tgw.exe`；e2e 失败先用 `scripts/e2e-report.ps1 -List` 看摘要。

@@ -184,6 +184,21 @@
 | SC-716 | 默认配置下工作台运行（启用、对话、任务、计划、审批、验收）期间，除经本机网关的模型请求外的外部出站请求 0 次；逐项开启某项后只发起该项所需外联，其余项 0 次；合成凭据标记在网关存储以外的文件、日志、会话、错误与导出中各 0 次。 |
 | SC-717 | 中文界面有效键集与英文一致（有效覆盖 100%）；窗口标题、导航、关于与会话不出现上游产品名，显示 TGW；上游版权与 MIT 声明在许可清单中可见。 |
 
+### 实测记录（2026-12-27）
+
+环境：Windows Server 2022 Standard build 20348（x64，8 逻辑处理器，32 GB 内存），分支 `v0.5`，基线提交 `2edf301`，加上 2026-12-27 冒烟修正（版本 `0.5.0`、代理路径与 `/v1/health` 放行）后的工作树。以下只记实际运行过的命令与可从仓库/本机日志核对的结果；完整必交证据清单见[验收矩阵](checklists/requirements.md)。
+
+- 定向 Go 测试：`go test ./internal/admin ./internal/workbench ./internal/acceptance ./internal/store ./internal/cli ./internal/gateway` 全部 ok（日志 `/d/tmp/tgw-merge-go-test.log`：admin 28.299s、workbench 49.548s、acceptance 15.540s、store 67.516s、cli 2.869s、gateway 7.036s）；`go build ./...` 退出 0；`TEMP=TMP=D:\tmp\gw-go-temp go test ./cmd/tgw -count=1` 通过（短 8.3 路径 TEMP 下 `TestDesktopSettings` 因路径解析失败，属环境相关）。未跑整轮 `scripts/check.ps1`。
+- 看板：`npm --prefix web run lint` 退出 0；合并前 `npx vitest run` 33 个文件 228 项、合并后 21 个文件 142 项通过（日志 `/d/tmp/web-vitest-t713.log`、`/d/tmp/tgw-merge-web-test.log`）；`npm --prefix web run build` 通过（`/d/tmp/tgw-merge-web-build.log`）。
+- 演练：`go test ./tests/drill -run '^TestV5Drill' -count=1` 5 项通过（`/d/tmp/tgw-merge-drill-v5b.log`）；首次运行因看板未构建在 `TestV5DrillWorkbenchEntryDisabled` 失败，构建看板后复跑通过。
+- 侧车 pytest：`scripts/workbench-tests.ps1` 的侧车部分（12 个文件）182 通过、1 跳过（`/d/tmp/wb-sidecar-tests2.log`）；首轮 158 通过、2 失败（`test_internal_routes_plans_tasks_and_idempotency`、`test_automation.py::test_cancelled_completion_notification_preserves_success`），合入 `db4a22d`、`2edf301` 后在同一工作树复跑通过。界面 Vitest 8 个文件 55 项通过（`/d/tmp/wb-tests-1008.log`，未含后加的 `tgwExtensions`）；Playwright 子集未运行。
+- 构建与清单：`scripts/workbench-build.ps1` 合成 12 条补丁（`patches=12, afterPatch=76`）并产出 `dist/workbench`（侧车 1157 个文件、界面 15 个文件；两次构建摘要一致，日志 `/d/tmp/wb-build2.log`、`/d/tmp/wb-build3.log`）；许可 `licenses/python.md` 82 条、`licenses/npm.md` 355 条。模拟上游改动的冲突检查以非零停止且 `manifest.json` 不变（当时登记 6 条补丁，`/d/tmp/wb-conflict-check.out`）。
+- 外联与凭据审计：`scripts/workbench-audit.ps1 -SourceSidecar` 退出 0（`/d/tmp/wb-audit-t746.out`）：合成测试 63 通过、合成凭据标记 0；源码侧车握手成功、无令牌 401、九项外联默认全关、关闭时固定动作 403 `outbound_disabled`，状态目录/日志/应答标记 0。冻结侧车 `scripts/workbench-audit.ps1 -SidecarExe dist/workbench/openworker-server.exe` 退出 0（`/d/tmp/wb-audit-t746-final.log`，2026-12-27 11:39）：63 passed、握手成功、无令牌 401、九项默认全关、`web_search/search` 与 `cloud_account/sign_in` 403 `outbound_disabled`、合成标记 0。
+- 真实进程冒烟（本机临时脚本 `.local/v05_workbench_smoke.py`，不入库）：2026-12-27 11:37 通过，EXIT 0、required 失败 0（日志 `/d/tmp/v05-smoke7.log`，报告 `.local/v05-smoke/workbench-smoke-report.json`）：中文空格目录独立布局启动，启用前推理 0，浏览器壳（标题 TGW 任务工作台、中文、品牌、返回网关入口、同源无侧车令牌），回环假上游两轮对话与调用归属 `s-<会话>`，停用回收侧车、再启用复用同一专属 Key、退出无残留。首次冷启动启用因 20 秒超时返回 503 `not_ready`，重试后成功。为通过冒烟修正：TGW 版本 `0.5.0`、代理 `/workbench/api/v1/...` → 侧车 `/v1/...`、放行界面启动所需的只读 `/v1/health`（契约同步）。
+- 打包校验单测：`node --test desktop-starters/tests/workbench-package.test.mjs` 2 项通过。
+
+未测项（不得视为通过）：SC-701 至 SC-717 的完整必交证据未齐备；特别是 SC-703 与三协议独立调用、SC-713 干净 Windows x64 离线便携（T744：真正断网、组件损坏、端口冲突、重复启动、中断、退出重开与桌面安装包）、SC-714 三协议与项目/验收回归、SC-711 真实链路、SC-716 全流程整机出站计数与逐项开启、SC-717 最终包内键集复跑均未验证；`scripts/check.ps1 -WithDrill` 与全量看板/工作台 e2e 未运行（T747）。**v0.5 尚未验收。**
+
 ## 关键对象与假设
 
 **关键对象**　**会话**承载对话与步骤。**计划**描述将来何时创建任务。**任务**包含执行轮次、尝试、待办、交付和验收。一次计划可产生多项任务，返工沿用任务号。**项目与执行配置**限定目录、资料、模型、能力与预算。**网关调用记录**用于计量与排查，不生成任务。**上游快照与补丁清单**记录引入的提交、补丁与摘要。

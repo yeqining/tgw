@@ -227,8 +227,8 @@ func TestProxyGateDeniesClosedPaths(t *testing.T) {
 		{"POST", "/workbench/api/sessions/s1/skills"}, {"POST", "/workbench/api/sessions/s1/connections"},
 		{"POST", "/workbench/api/sessions/s1/artifacts/reveal"}, {"POST", "/workbench/api/inbox/routing/binding"},
 		{"POST", "/workbench/api/v1/sessions"}, {"POST", "/workbench/api/no/such/route"},
-		// 探活只给 TGW 自己用；侧车自己的模型接口不开放
-		{"GET", "/workbench/api/health"}, {"GET", "/workbench/api/chat/completions"}, {"POST", "/workbench/api/chat/completions"},
+		// 侧车自己的模型接口不开放（界面启动要读 /v1/health，见 policy.go）
+		{"GET", "/workbench/api/chat/completions"}, {"POST", "/workbench/api/chat/completions"},
 		{"GET", "/workbench/api/_debug/inject_inbound"},
 		// 路径里带点段、编码的点段或反斜杠
 		{"GET", "/workbench/api/sessions/%2e%2e/providers"}, {"GET", "/workbench/api/sessions/..%2fproviders"},
@@ -306,9 +306,15 @@ func TestProxyForwardsWithSidecarToken(t *testing.T) {
 	if status != http.StatusOK || !strings.Contains(body, `"uri":"/v1/sessions/s1/messages?limit=5&before=m9"`) {
 		t.Fatalf("查询串没有带过去：status=%d body=%s", status, body)
 	}
+	// 界面以 /workbench/api 为 base 后拼 /v1/...：/workbench/api/v1/... 不能变成 /v1/v1/...。
+	status, _, body = call(t, srv, http.MethodGet, "/workbench/api/v1/settings", "", nil)
+	if status != http.StatusOK || !strings.Contains(body, `"uri":"/v1/settings"`) {
+		t.Fatalf("界面的 /workbench/api/v1/... 没有映射到 /v1/...：status=%d body=%s", status, body)
+	}
 	want := []string{
 		`PATCH /v1/sessions/s1 {"title":"新名字"}`,
 		`GET /v1/sessions/s1/messages?limit=5&before=m9 `,
+		`GET /v1/settings `,
 	}
 	if hits := sidecarHits(t, m); strings.Join(hits, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("侧车收到的请求不对：\n想要 %q\n实际 %q", want, hits)
