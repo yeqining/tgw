@@ -815,7 +815,7 @@ func TestV5DrillWorkbenchEnabledWithFakeSidecarKeepsNewTasks(t *testing.T) {
 	sidecarExe := filepath.Join(pkgDir, "openworker-server.exe")
 	v5BuildFakeSidecar(t, sidecarExe)
 	manifest, _ := json.Marshal(map[string]any{
-		"version": "0.4.0", "upstreamCommit": "fake-sidecar", "sidecarVersion": "0.4.0-fake",
+		"version": "0.5.0", "upstreamCommit": "fake-sidecar", "sidecarVersion": "0.4.0-fake",
 		"patches": []any{},
 		"sidecar": map[string]any{"digest": "fake", "files": map[string]string{"openworker-server.exe": v5FileSHA(t, sidecarExe)}},
 	})
