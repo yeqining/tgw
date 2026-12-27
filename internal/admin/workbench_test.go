@@ -66,6 +66,13 @@ func TestWorkbenchEntryBehindGuard(t *testing.T) {
 	if rw := workbenchDo(entry, http.MethodGet, "http://evil.example/workbench/", "", html); rw.Code != http.StatusForbidden || workbenchCode(t, rw) != "forbidden_host" {
 		t.Errorf("Host 不是本机地址应 403 forbidden_host，实际 %d：%s", rw.Code, rw.Body.String())
 	}
+	// 代理接口的读请求也要求看板会话；没有会话凭证时 401，带凭证才到达代理（未启用 503）。
+	if rw := workbenchDo(entry, http.MethodGet, "http://127.0.0.1:8787/workbench/api/sessions", "", nil); rw.Code != http.StatusUnauthorized || workbenchCode(t, rw) != "missing_session" {
+		t.Errorf("GET /workbench/api/sessions 没有会话凭证应 401 missing_session，实际 %d：%s", rw.Code, rw.Body.String())
+	}
+	if rw := workbenchDo(entry, http.MethodGet, "http://127.0.0.1:8787/workbench/api/sessions", "", session); rw.Code != http.StatusServiceUnavailable || workbenchCode(t, rw) != "workbench_disabled" {
+		t.Errorf("GET /workbench/api/sessions 带会话凭证但未启用应 503 workbench_disabled，实际 %d：%s", rw.Code, rw.Body.String())
+	}
 	if rw := workbenchDo(entry, http.MethodPost, "http://127.0.0.1:8787/workbench/api/sessions/s1", `{}`, nil); rw.Code != http.StatusUnauthorized || workbenchCode(t, rw) != "missing_session" {
 		t.Errorf("没有会话凭证的写操作应 401 missing_session，实际 %d：%s", rw.Code, rw.Body.String())
 	}

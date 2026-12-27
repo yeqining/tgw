@@ -33,6 +33,12 @@ if (-not $SkipSidecar) {
     $venvPy = Join-Path $Work 'venv\Scripts\python.exe'
     if (Test-Path -LiteralPath $venvPy) { $Python = $venvPy } else { $Python = 'python' }
   }
+  # 侧车 venv 只装运行依赖；pytest 等测试依赖在 <Work>\testenv（scripts/workbench-build.ps1 建），
+  # 通过 PYTHONPATH 叠加，不混进随包环境。
+  $testEnv = Join-Path $Work 'testenv\Lib\site-packages'
+  if (Test-Path -LiteralPath $testEnv) {
+    $env:PYTHONPATH = if ($env:PYTHONPATH) { $testEnv + ';' + $env:PYTHONPATH } else { $testEnv }
+  }
   $hasPytest = $false
   & $Python -c 'import pytest' 2>$null
   if ($LASTEXITCODE -eq 0) { $hasPytest = $true }

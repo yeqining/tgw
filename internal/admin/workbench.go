@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,10 +19,17 @@ import (
 var workbenchOff = workbench.New(workbench.Options{})
 
 // WorkbenchHandler 返回 /workbench/ 的同源入口（界面、/workbench/api/ 与 /workbench/ws/），套上看板守卫：
-// 校验 Host；读请求直接放行，写请求要求看板会话并拒绝跨站来源。连接（WebSocket）在升级前另行核对来源与票据。
+// 校验 Host；读请求直接放行（静态页面），写请求要求看板会话并拒绝跨站来源。
+// 代理接口 /workbench/api/* 的读请求也要求看板会话（contracts/workbench-api.md 第 1 节：校验回环、Host、
+// 来源及看板会话）；连接（WebSocket）在升级前另行核对来源与票据。
 // 每次请求时取当前装配的托管，所以可以在装配之前登记路由（008 T705）。
 func (a *API) WorkbenchHandler() http.Handler {
 	return a.guard.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/workbench/api/") &&
+			subtle.ConstantTimeCompare([]byte(r.Header.Get("X-TGW-Session")), []byte(a.guard.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "missing_session", "缺少或错误的会话凭证，请刷新看板页面后重试")
+			return
+		}
 		a.workbench().Handler().ServeHTTP(w, r)
 	}))
 }
