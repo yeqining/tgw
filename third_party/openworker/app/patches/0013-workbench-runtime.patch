@@ -1,0 +1,489 @@
+diff --git a/coworker/environment.py b/coworker/environment.py
+index b7eb5345ccce6ef21a2642d2dc63a947815a7722..2706ec01de9068505fd1d87a76313c37fd8e7c5d 100644
+--- a/coworker/environment.py
++++ b/coworker/environment.py
+@@ -7,6 +7,7 @@ point-in-time; the prompt labels it as such so the agent re-checks before relyin
+ 
+ from __future__ import annotations
+ 
++import os
+ import platform as _platform
+ import subprocess
+ import sys
+@@ -16,16 +17,26 @@ from typing import Optional
+ 
+ 
+ def _git(workspace: Path, *args: str) -> Optional[str]:
++    from . import tgw
++
++    env = None
++    if tgw.enabled():
++        # 数据目录可能在另一个仓库里。快照不能把上层仓库的提交和改动带进任务。
++        env = {k: v for k, v in os.environ.items()
++               if not k.startswith(("GIT_", "TGW_")) and k != "COWORKER_API_TOKEN"}
++        env["GIT_CEILING_DIRECTORIES"] = str(workspace.resolve().parent)
+     try:
+         out = subprocess.run(
+             ["git", "-C", str(workspace), *args],
+             capture_output=True,
+-            text=True,
++            env=env,
++            encoding="utf-8",
++            errors="replace",
+             timeout=5,
+         )
+     except (OSError, subprocess.SubprocessError):
+         return None
+-    if out.returncode != 0:
++    if out.returncode != 0 or out.stdout is None:
+         return None
+     return out.stdout.strip()
+ 
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 0c6c2416386084be01b294e833d9b39f91341bc1..e0d06e4be2a03b4b0917e61db9bb26716489719b 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -607,6 +607,7 @@ class SessionManager:
+         from .. import tgw_budget
+ 
+         self.tgw_budget_store = tgw_budget.BudgetStore(base / tgw_budget.FILE_NAME)
++        self.workbench.budget_store = self.tgw_budget_store
+         self.inbox_routing = InboxRouting(base / "inbox_routing.json")
+         self.unattended = UnattendedRegistry(base / "unattended.json")
+         self.wakes = WakeStore(base / "wakes.json")
+@@ -9846,6 +9847,7 @@ class SessionManager:
+         ok = False
+         error: Optional[str] = None
+         try:
++            tgw.forget_run_context(run.session_id)
+             workspace = workbench.ensure_workdir(task_id)
+             task.workspace = workspace
+             await self.broadcast_event(
+@@ -9868,6 +9870,11 @@ class SessionManager:
+                 attempt=int(info.get("attempt") or 1),
+                 task_id=task_id,
+             )
++            # 必须在引擎第一次预扣之前登记本轮份额。重试只推进尝试号。
++            limits = workbench.budget_share(task_id)
++            self.tgw_budget_store.begin_attempt(
++                task_id, int(info.get("round") or 1), int(info.get("attempt") or 1), limits=limits
++            )
+             self._engines[run.session_id] = engine
+             opening = (
+                 f"⏰ Scheduled run — {task.title}\n\n"
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+index 8fd8874b901b33287048097dcd096959b231c1c7..404b85cd14a47ce211b14091ea44396f0cf7220e 100644
+--- a/coworker/server/tgw_workbench_routes.py
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -224,6 +224,8 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+         _check_old_task_id(task_id)
+         body = await _json_body(request, allow_empty=True)
+         result = _workbench(request).cancel_task(task_id, body if isinstance(body, dict) else {})
++        manager = _manager(request)
++        manager.tgw_approvals.revoke(task_id=task_id, inbox=manager.inbox, reason="cancelled")
+         _wake(request)
+         return result
+ 
+@@ -277,8 +279,8 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+             round_no = int(_workbench(request).get_task(task_id).get("round") or 1)
+         request_id = body.get("requestId")
+         if isinstance(request_id, str) and request_id.strip():
+-            tgw_budget.append_response(
+-                base, task_id, {"round": round_no, "requestId": request_id.strip()}
++            manager.tgw_budget_store.append(
++                task_id, round_no, request_id.strip(), share=manager.workbench.budget_share(task_id)
+             )
+         return result
+ 
+@@ -319,6 +321,7 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+             getattr(manager, "_data_base", ""),
+             task_id,
+             body,
++            ledger=manager.tgw_approvals,
+             inbox=getattr(manager, "inbox", None),
+         )
+ 
+diff --git a/coworker/tgw.py b/coworker/tgw.py
+index 192e1a8aab444e75ce9b18a6ebb02dff0598e431..a9365c57622ac48139c441c74d66ca448b1ec293 100644
+--- a/coworker/tgw.py
++++ b/coworker/tgw.py
+@@ -96,6 +96,12 @@ def bind_run_context(lookup: Optional[Callable[[str], Optional[dict[str, Any]]]]
+         _task_cache.clear()
+ 
+ 
++def forget_run_context(session_id: str) -> None:
++    """同一会话返工会进入新轮，首次推理前必须重新核对归属。"""
++    with _cache_lock:
++        _task_cache.pop(session_id, None)
++
++
+ def execution_for(sink: Any) -> dict[str, str]:
+     """这次模型调用的执行标识，按提供方视图的记录器得出：会话号，以及计划运行的会话
+     所属的任务号与轮次。查不到的部分不带。"""
+diff --git a/coworker/tgw_budget.py b/coworker/tgw_budget.py
+index 82cbc2e6b45ab9fded37340b1536edcfb8612a1c..445a4bf09fed3419c08e5b4e22f3269b26bd416c 100644
+--- a/coworker/tgw_budget.py
++++ b/coworker/tgw_budget.py
+@@ -378,6 +378,20 @@ class BudgetStore:
+             return int(row["total"])
+ 
+     # -- status --------------------------------------------------------------------
++    def read_usage(self, task_id: str, round: int):
++        """列表和详情只读实际用量，不能因查询而按默认额度建账。"""
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT * FROM tgw_budget_rounds WHERE task_id=? AND round=?", (task_id, round)
++            ).fetchone()
++            if row is None:
++                return None
++            ms = self._conn.execute(
++                "SELECT COALESCE(SUM(ms), 0) FROM tgw_budget_active WHERE task_id=? AND round=?",
++                (task_id, round),
++            ).fetchone()[0]
++            return self._state(row)["used"], int(ms)
++
+     def status(self, task_id: str, round: int, *, limits=None) -> dict[str, Any]:
+         with self._lock:
+             row = self._ensure(task_id, round, limits or (DEFAULT_REQUESTS, DEFAULT_TOOLS, DEFAULT_CHECKS))
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index 7466e4d473fbef2bf0b1b5cccf94af387f47183c..8492aeb3472991f89a2d8d0ab447462d50ba68bb 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -235,6 +235,12 @@ def parse_once_at(value: Any, tz: ZoneInfo) -> tuple[str, float]:
+     except ValueError:
+         raise InvalidRequest(f"onceAt 不是合法的 ISO 8601 时间：{value!r}") from None
+     if dt.tzinfo is None:
++        from dateutil.tz import datetime_ambiguous, datetime_exists
++
++        if not datetime_exists(dt, tz):
++            raise InvalidRequest("onceAt 落在夏令时跳过的时段，请选择存在的本地时间")
++        if datetime_ambiguous(dt, tz):
++            raise InvalidRequest("onceAt 落在重复时段，请明确指定 UTC 偏移")
+         dt = dt.replace(tzinfo=tz)
+     ts = dt.timestamp()
+     return dt.isoformat(), ts
+@@ -788,6 +794,12 @@ class WorkbenchStore:
+             "updatedAt": _ms(row["updated_at"]),
+         }
+ 
++    def budget_share(self, task_id: str) -> tuple[int, int, int]:
++        with self.lock:
++            row = self._task_row(self.conn, task_id)
++            pack = normalize_budget(_loads(row["budget_json"], {}))
++        return pack["requests"], pack["tools"], pack["checks"]
++
+     def task_view(self, conn: Any, row: Any, *, now: Optional[float] = None) -> dict[str, Any]:
+         now = self.now() if now is None else now
+         latest_round = conn.execute(
+@@ -800,6 +812,12 @@ class WorkbenchStore:
+             "tools": latest_round["used_tools"] if latest_round else 0,
+             "checks": latest_round["used_checks"] if latest_round else 0,
+         }
++        active_ms = 0
++        ledger = getattr(self, "budget_store", None)
++        if ledger is not None:
++            usage = ledger.read_usage(row["task_id"], row["round"])
++            if usage is not None:
++                used, active_ms = usage
+         deps_rows = conn.execute(
+             "SELECT d.depends_on, d.required_state, t.state AS dep_state "
+             "FROM tgw_task_deps d LEFT JOIN tgw_tasks t ON t.task_id=d.depends_on "
+@@ -868,7 +886,7 @@ class WorkbenchStore:
+             "runId": row["run_id"],
+             "acceptanceMode": row["acceptance_mode"],
+             "acceptance": self._latest_acceptance(conn, row["task_id"]),
+-            "budget": {"limit": budget, "used": used},
++            "budget": {"limit": budget, "used": used, "activeMs": active_ms},
+             "result": result,
+             "error": row["error"],
+             "needsAction": bool(needs_action),
+@@ -898,8 +916,14 @@ class WorkbenchStore:
+         acceptance = normalize_acceptance(payload.get("acceptance"))
+         budget = normalize_budget(payload.get("budget"))
+         project_id = payload.get("projectId") or ""
++        if isinstance(project_id, int) and not isinstance(project_id, bool) and project_id > 0:
++            project_id = str(project_id)
+         if not isinstance(project_id, str):
+-            raise InvalidRequest("projectId 必须是字符串")
++            raise InvalidRequest("projectId 必须是字符串或正整数")
++        if "requiredFiles" in payload:
++            acceptance = normalize_acceptance({
++                **acceptance, "requiredFiles": payload["requiredFiles"]
++            })
+         cron = None
+         tz_name = DEFAULT_TZ
+         once_at = None
+@@ -2077,8 +2101,9 @@ class WorkbenchStore:
+             if round_no is not None and round_no != row["round"]:
+                 raise VersionConflict("轮次已变化", current=row["round"])
+             latest = self._latest_acceptance(conn, task_id)
+-            if row["state"] not in ("waiting_review", "waiting_pending") and not (
+-                latest and latest["state"] == "rejected"
++            if row["state"] != "waiting_review" and not (
++                row["state"] == "waiting_pending" and latest and latest["state"] == "rejected"
++                and latest["round"] == row["round"]
+             ):
+                 raise VersionConflict("只有待验收或已退回的任务可以返工")
+             new_round = row["round"] + 1
+@@ -2871,6 +2896,8 @@ class WorkbenchStore:
+             fresh = self._task_row(conn, task_id)
+             if fresh["round"] != round_no:
+                 raise VersionConflict("轮次已变化", current=fresh["round"])
++            if fresh["version"] != row["version"] or fresh["state"] != "waiting_review":
++                raise VersionConflict("任务状态已变化，请重新核对")
+             latest = conn.execute(
+                 "SELECT * FROM tgw_acceptances WHERE task_id=? ORDER BY version DESC LIMIT 1",
+                 (task_id,),
+@@ -2880,6 +2907,10 @@ class WorkbenchStore:
+                     raise VersionConflict("还没有验收版本")
+                 if requested_version != latest["version"]:
+                     raise VersionConflict("验收版本已变化，请重新读取", current=latest["version"])
++                if action == "confirm" and fresh["acceptance_mode"] == "both" and (
++                    latest["state"] != "passed" or latest["round"] != round_no or not latest["digest"]
++                ):
++                    raise VersionConflict("双重验收须先通过当前轮次的检查")
+                 if latest["digest"] and latest["digest"] != digest:
+                     raise DigestMismatch("交付内容与验收记录不一致（漂移），请先重新检查")
+                 if action == "confirm" and state != "passed":
+diff --git a/surfaces/gui/src/components/TgwTaskPanel.tsx b/surfaces/gui/src/components/TgwTaskPanel.tsx
+index 693a40d997fd4d0a9b64a04147358a1ef527975d..d9204dc007a2cd635ed6848247d68b416f9a19c3 100644
+--- a/surfaces/gui/src/components/TgwTaskPanel.tsx
++++ b/surfaces/gui/src/components/TgwTaskPanel.tsx
+@@ -39,7 +39,6 @@ const REVIEW_STATES = new Set([
+   "verifying",
+   "checking",
+ ]);
+-const REWORK_STATES = new Set(["rejected", "failed", "cancelled", "done", "completed"]);
+ const PRIORITIES = ["high", "medium", "low"] as const;
+ 
+ function priorityLabel(t: TFunction, p: string): string {
+@@ -169,13 +168,14 @@ export function TgwTaskPanel({ taskId }: { taskId: string }) {
+ 
+   const state = task.state;
+   const round = task.round;
+-  const version = task.version;
++  const version = task.acceptance.version ?? task.version;
+   const roundKey = `${task.id}:${round}`;
+   const awaitReview = REVIEW_STATES.has(state);
+-  const canRerun = awaitReview || state === "rejected";
++  const canRerun = awaitReview;
+   const canConfirm = awaitReview;
+   const canReject = awaitReview;
+-  const canRework = awaitReview || REWORK_STATES.has(state);
++  const canRework = awaitReview || state === "rejected" ||
++    (state === "waiting_pending" && task.acceptance.status === "rejected");
+   const projectUrl = tgwProjectUrl(task.projectId);
+   const callsUrl = tgwCallsUrl(task.id, round);
+   const reasonKey = tgwReasonKey(task.waitReason);
+diff --git a/surfaces/gui/src/tgwExt.ts b/surfaces/gui/src/tgwExt.ts
+index 7cbbf1e1576b18327553c6db804a0cd5e4620164..95ba3c8abaad20c2184671ae2ea418d706961160 100644
+--- a/surfaces/gui/src/tgwExt.ts
++++ b/surfaces/gui/src/tgwExt.ts
+@@ -232,7 +232,7 @@ export function normalizeTask(rawIn: unknown, fallbackId = ""): TgwTask {
+     projectName: str(first(raw.projectName, raw.project_name, project.name)),
+     title: str(first(raw.title, raw.name)),
+     instruction: str(first(raw.instruction, raw.instructions, raw.prompt)),
+-    waitReason: str(first(raw.waitReason, raw.wait_reason, raw.blockReason, raw.block_reason)),
++    waitReason: str(first(raw.waitReason, raw.wait_reason, raw.blockedReason, raw.blockReason, raw.block_reason)),
+     reason: str(first(raw.reason, raw.waitMessage, raw.wait_message)),
+     dependencies: normalizeDependencies(raw),
+     budget: normalizeBudget(budgetSrc as Record<string, unknown>, raw),
+@@ -285,7 +285,23 @@ export function tgwPriority(taskId: string, body: { priority: string }): Promise
+ export async function tgwNeedsAction(): Promise<TgwTask[]> {
+   const body = await tgwJson<any>("/workbench/tasks?needsAction=1");
+   const list: unknown[] = Array.isArray(body) ? body : Array.isArray(body?.items) ? body.items : Array.isArray(body?.tasks) ? body.tasks : [];
+-  return list.map((it) => normalizeTask(it));
++  const byId = new Map(list.map((it) => {
++    const task = normalizeTask(it);
++    return [task.id, task] as const;
++  }));
++  // 运行中的任务可能只有子请求在等人，并不在待验收任务列表中。
++  for (const item of Array.isArray(body?.pendingDecisions) ? body.pendingDecisions : []) {
++    if (typeof item?.taskId !== "string" || !item.taskId.startsWith("ow-") || !item.inboxItemId) continue;
++    const task = byId.get(item.taskId) ?? normalizeTask({
++      taskId: item.taskId, round: item.round, state: "running",
++      waitReason: item.action === "question" ? "question" : "approval",
++    });
++    if (!task.pending.some((p) => p.inboxItemId === item.inboxItemId)) {
++      task.pending.push(...normalizePending({ pending: [item] }));
++    }
++    byId.set(task.id, task);
++  }
++  return [...byId.values()];
+ }
+ 
+ // -- 计划（Automations 视图在 TGW 工作台外壳下的数据源） ---------------------------------
+diff --git a/surfaces/gui/src/tgwExtensions.test.tsx b/surfaces/gui/src/tgwExtensions.test.tsx
+index 6ce2130241eeebd6ecc36f37110e713d5028edc4..d476f3b9cbd5539f87361493f842bdd9faa27c6a 100644
+--- a/surfaces/gui/src/tgwExtensions.test.tsx
++++ b/surfaces/gui/src/tgwExtensions.test.tsx
+@@ -168,7 +168,7 @@ describe("TGW task panel actions", () => {
+     expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "rerun")!.body).toEqual({
+       round: 1,
+       action: "rerun",
+-      version: 3,
++      version: 2,
+     });
+ 
+     // confirm
+@@ -180,7 +180,7 @@ describe("TGW task panel actions", () => {
+     expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "confirm")!.body).toEqual({
+       round: 1,
+       action: "confirm",
+-      version: 3,
++      version: 2,
+     });
+ 
+     // reject requires a reason
+@@ -196,7 +196,7 @@ describe("TGW task panel actions", () => {
+       round: 1,
+       action: "reject",
+       reason: "缺交付物",
+-      version: 3,
++      version: 2,
+     });
+ 
+     // rework requires a reason
+@@ -324,6 +324,20 @@ describe("Inbox TGW todo section", () => {
+     pending: [{ inboxItemId: "in-3", kind: "review", title: "核对交付", version: 2 }],
+   };
+ 
++  it("keeps two decisions for a running task even when the task list is empty", async () => {
++    toWorkbench();
++    installFetch(() => json({
++      tasks: [],
++      pendingDecisions: [
++        { taskId: "ow-1", inboxItemId: "a", action: "approval", title: "first", version: 2 },
++        { taskId: "ow-1", inboxItemId: "b", action: "approval", title: "second", version: 1 },
++      ],
++    }));
++    render(<TgwTodos />);
++    await waitFor(() => expect(screen.getAllByTestId("tgw-todo-approve").length).toBe(2));
++    expect(screen.getAllByTestId("tgw-todo-item").length).toBe(1);
++  });
++
+   it("reads needsAction=1, lists task/reason and posts decisions to the TGW endpoint", async () => {
+     toWorkbench();
+     let decisions = 0;
+diff --git a/tests/test_tgw_closeout.py b/tests/test_tgw_closeout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3084a7e75b26bfbcf938fbaf95dc92e043e96278
+--- /dev/null
++++ b/tests/test_tgw_closeout.py
+@@ -0,0 +1,116 @@
++"""真实计划时间、审批与验收回归。"""
++import pytest
++
++from coworker.automation import TaskStore
++from coworker.tgw_workbench import InvalidRequest, WorkbenchStore
++
++
++@pytest.mark.parametrize("when", ["2030-03-10T02:30:00", "2030-11-03T01:30:00"])
++def test_once_rejects_dst_gap_and_fold_on_create_and_edit(tmp_path, when):
++    wb = WorkbenchStore(TaskStore(tmp_path / "automation.db"), clock=lambda: 1767225600.0)
++    plan = dict(kind="once", tz="America/New_York", instruction="时间核对", confirm=True)
++    with pytest.raises(InvalidRequest):
++        wb.create_plan(dict(plan, onceAt=when))
++    _, created = wb.create_plan(dict(plan, onceAt="2030-11-03T01:30:00-04:00"))
++    before = wb.plan_row(created["planId"])
++    with pytest.raises(InvalidRequest):
++        wb.update_plan(created["planId"], dict(plan, version=before["version"], onceAt=when))
++    assert wb.plan_row(created["planId"]) == before
++    _, later = wb.create_plan(dict(plan, onceAt="2030-11-03T01:30:00-05:00"))
++    assert wb.plan_row(later["planId"])["nextRunAt"] - before["nextRunAt"] == 3600000
++
++
++def test_opposite_windows_child_pending_and_parent_cancel(tmp_path, monkeypatch):
++    from concurrent.futures import ThreadPoolExecutor
++    from threading import Barrier
++
++    from fastapi.testclient import TestClient
++    from coworker.server.app import create_app
++    from coworker.server.manager import SessionManager
++    from coworker.tgw_approval import ApprovalLedger, FILE_NAME
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path))
++    monkeypatch.delenv("COWORKER_API_TOKEN", raising=False)
++    manager = SessionManager(data_dir=tmp_path / "data")
++    app = create_app(manager)
++    clients = [TestClient(app), TestClient(app)]
++    base = "/internal/tgw/tasks"
++    _, plan = manager.workbench.create_plan(dict(kind="instant", instruction="并行核对", confirm=True))
++    task_id = plan["taskId"]
++    session = "__run__" + task_id
++    route = f"{base}/{task_id}"
++    items = []
++    for i in range(2):
++        args = {"path": f"{i}.txt", "content": "after"}
++        item = manager.inbox.add_approval(session, "写入文件", data={"tool": "write_file", "arguments": args})
++        manager.tgw_approvals.attach(
++            item, action="approval", arguments=args, task_id=task_id, session_id=session,
++            subject=f"agent-{i}", workspace=str(tmp_path), inbox=manager.inbox,
++        )
++        items.append(item.id)
++
++    def pending():
++        return clients[0].get(base, params={"needsAction": 1}).json()["pendingDecisions"]
++
++    assert {row["subject"] for row in pending()} == {"agent-0", "agent-1"}
++    barrier = Barrier(2)
++
++    def decide(i):
++        barrier.wait(timeout=5)
++        return clients[i].post(route + "/decisions", json={
++            "inboxItemId": items[0], "version": 1, "decision": ["allow", "deny"][i],
++        }).status_code
++
++    with ThreadPoolExecutor(max_workers=2) as pool:
++        assert sorted(pool.map(decide, (0, 1))) == [200, 409]
++    assert [row["inboxItemId"] for row in pending()] == items[1:]
++    assert clients[0].post(route + "/cancel", json={}).status_code == 200
++    assert pending() == []
++    assert clients[1].post(route + "/decisions", json={
++        "inboxItemId": items[1], "version": 1, "decision": "allow",
++    }).status_code == 409
++    reopened = ApprovalLedger(tmp_path / "data" / FILE_NAME)
++    assert [reopened.get(key)["status"] for key in items] == ["resolved", "cancelled"]
++    assert not (tmp_path / "1.txt").exists()
++
++
++def test_requirements_and_both_cannot_bypass_checks_or_rejection(tmp_path):
++    from coworker.tgw_workbench import VersionConflict
++
++    wb = WorkbenchStore(TaskStore(tmp_path / "automation.db"))
++    _, plan = wb.create_plan(dict(
++        kind="instant", instruction="交付", confirm=True, projectId=7,
++        requiredFiles=["out.txt"], acceptance={"mode": "both"},
++    ))
++    task = plan["taskId"]
++    assert wb.get_task(task)["projectId"] == "7"
++    wb.finish_execution(task, ok=True, result_text="报告")
++    with pytest.raises(VersionConflict):
++        wb.acceptance_action(task, dict(action="confirm", version=1))
++    check = wb.acceptance_action(task, dict(action="rerun"))
++    assert check["acceptance"]["state"] == "failed"
++    wb.acceptance_action(task, dict(action="reject", version=2, reason="未交付"))
++    with pytest.raises(VersionConflict):
++        wb.acceptance_action(task, dict(action="rerun"))
++    args = dict(round=1, requestId="fixed", reason="补交")
++    assert wb.rework_task(task, args)["round"] == wb.rework_task(task, args)["round"] == 2
++    with pytest.raises(VersionConflict):
++        wb.rework_task(task, dict(requestId="second"))
++
++
++def test_environment_does_not_read_parent_repo(tmp_path, monkeypatch):
++    from coworker import environment
++    from types import SimpleNamespace
++
++    monkeypatch.setenv("TGW_WORKBENCH_KEY", "synthetic")
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", "http://127.0.0.1:1/v1")
++    monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
++
++    def run(cmd, **kw):
++        assert kw["env"]["GIT_CEILING_DIRECTORIES"] == str(tmp_path.resolve())
++        assert "GIT_DIR" not in kw["env"] and "TGW_WORKBENCH_KEY" not in kw["env"]
++        assert kw["encoding"] == "utf-8" and kw["errors"] == "replace"
++        return SimpleNamespace(returncode=0, stdout="中文提交\n")
++
++    monkeypatch.setattr(environment.subprocess, "run", run)
++    assert environment._git(tmp_path / "任务", "log") == "中文提交"

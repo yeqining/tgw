@@ -23,6 +23,8 @@
 
 **设置与外联开关**　`GET /api/workbench/settings` 返回侧车当前的开关快照 `{version, features:[{key, title, scope:{data, recipient, effect}, enabled, managed}]}`（T711 起是九项外联，按自动更新、遥测、云账户与 OAuth broker、托管连接器、远程机器、云端机器、模型与工具下载、联网搜索与网页读取、语音的顺序，默认全关；调度与预算偏好后续阶段并入同一对象）。`PATCH /api/workbench/settings` 请求 `{version, outbound:{<key>:{enabled, confirm?}}}`：带读取到的版本，版本不符 409 `version_conflict`；开启须 `confirm: true` 并先展示 `scope`，否则 400 `confirm_required`；自动更新由 TGW 管理，修改返回 422 `managed_by_tgw`；未知项 400 `unknown_feature`；开关不是布尔值 400 `outbound_error`；成功返回 200 与新快照（版本加一）。两个应答都不缓存，正文上限 64 KiB。原生直通路径始终关闭；授权后仅经 `POST /api/workbench/features/{feature}/{action}` 分发：能力必须是快照里的九项之一（否则 404 `not_found`），动作必须在固定表里（否则 501 `not_wired`），对应外联项必须已开启（否则 403 `feature_disabled`），正文只认该动作的白名单字段（多余字段、类型不符或越界 400 `invalid_request`），TGW 重新编码后只转发到侧车里的固定路径，禁止自由转发地址。固定动作表：`web_search/search`（`{query, maxResults?}`：`query` 去首尾空白后 1 到 400 字，`maxResults` 1 到 10，省略按 5）→ 当前搜索服务；`downloads/install_tool`（`{name}`：固定版本工具）→ 固定工具下载；`cloud_account/sign_in`（空正文或 `{}`）→ 登录授权页地址。其余动作未接通。关闭即阻止后续调用，侧车对直接调用也核对开关（403 `outbound_disabled`）。模型选择不能绕过网关。
 
+**桌面与任务扩展复核（2026-12-27）**　验收的 version 取任务详情里的 acceptance.version，任务控制才使用顶层 version。拒绝后的 waiting_pending/rejected 显示返工，不能再次确认。needsAction=1 应答的 pendingDecisions 按 taskId 并入对应待办，保留每个子请求的编号与版本。projectId 兼容正整数和字符串。即时任务的 requiredFiles 与 acceptance.requiredFiles 指向同一组必交文件。
+
 ## 2. 管理接口（TGW `internal/admin`，JSON）
 
 沿用看板错误体 `{error:{code,message}}`。写操作要求 `X-TGW-Session`。TGW 只管理组件启停和网关授权。任务类接口校验后调用侧车，在同一请求内返回其结果，不向 TGW 库写任务或设重发队列。所有工作台业务写请求携带 `requestId`，变更已有对象带当前版本。任务号形如 `ow-<id>`。
