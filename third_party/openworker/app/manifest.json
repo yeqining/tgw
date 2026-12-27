@@ -31,6 +31,41 @@
    "file": "patches/0008-outbound-off.patch",
    "sha256": "de2b153e484d3e113be3ae8263c7bd7d6cbb30ac6e738556756108a88bfe7fbb",
    "purpose": "九项外联默认关闭与逐项开关、受保护就绪握手 /internal/ready、固定外联动作、子进程环境过滤、普通对话默认禁用项目写入"
+  },
+  {
+   "file": "patches/0001-durable-claim.patch",
+   "sha256": "3a0c512683a62724258585a0e62dea0afe9188e5f8b02dc73c79bdfbcbd7e46d",
+   "purpose": "工作台持久化与事务核心：automation.db 带版本迁移的 v0.5 扩展表，到期领取/任务建立/运行登记/计划占位/下次时间推进同事务，持久化防重替代进程内 _running_ids，幂等 requestId，删除计划保留历史，恢复只处理 v0.5 运行，/internal/tgw/plans 与 /internal/tgw/tasks 内部路由"
+  },
+  {
+   "file": "patches/0002-manual-run.patch",
+   "sha256": "cf4eaea57e6a115546f712b2797e15cc62a9e00a49a9caf4996c3a5c06c6d850",
+   "purpose": "手动「立即运行」经同一受理由服务端执行，浏览器只订阅会话；重复点击与未收尾任务重叠返回同一运行；finalize_manual_run 按持久化记录判定，不再无条件成功，模型报错/中断不记 ok"
+  },
+  {
+   "file": "patches/0003-result-truth.patch",
+   "sha256": "30dabfded3bc77f7f5f00a64eb825fa22127171b54f95779f578761b72a65c98",
+   "purpose": "provider 报错（ERROR 事件）、输出后断流与取消后的运行不得记 ok 且不重放；验收基础闭环（rerun 仅重检不启动模型，confirm/reject 校验版本与摘要漂移，检查异常与失败分列，TGW 证据缺失或额度耗尽不谎报成功，收尾释放计划占位，返工保留证据）；/internal/tgw/tasks/{id}/acceptance 与 /internal/tgw/sessions/{sid}/managed、GET /internal/tgw/plans、GET /internal/tgw/tasks/{id}/acceptance 路由"
+  },
+  {
+   "file": "patches/0011-draft-dispatch.patch",
+   "sha256": "0e17c86a7a0013bed013e7c82289a461b1464484d620ec01cab629549b7aac58",
+   "purpose": "草稿批量派发（T734）：POST /internal/tgw/drafts/dispatch 在单个 SQLite 事务里写批次、为每个草稿建 ow- 任务、批次内/已有任务/已派发草稿依赖映射与 tgw_task_deps（未满足依赖为 waiting_dep）、只写 tgw_* 表且任一草稿失败整批回滚；requestId 幂等与异内容 409；附件只存引用元数据；迁移 2 为草稿引用与批次补列"
+  },
+  {
+   "file": "patches/0009-gui-extensions.patch",
+   "sha256": "c767f11773604c4e93b67fe80bf12b44a1c5cc920a4d9e963991d7b59f36bfed",
+   "purpose": "任务详情 TGW 扩展面板与验收/返工/追加预算/改优先级动作、计划 TGW 字段、收件箱 TGW 待办、调度设置入口与 /workbench/#/task/<taskId> 深链"
+  },
+  {
+   "file": "patches/0004-approval-policy.patch",
+   "sha256": "805720cb7b1016db534c0d95181d1ba489d9d2e188e1c00953cc570ac70e089a",
+   "purpose": "定时运行与名字白名单不再自动放行写工具，关闭 auto-approve reviewer/attendance auto/auto-answer；审批/提问进 TGW 收件箱并登记决定，spawn_agent 子 agent 不绕行审批"
+  },
+  {
+   "file": "patches/0006-budget-hooks.patch",
+   "sha256": "d09bb3392397a33051caf13678e9a91d6da2060a85b5cbd526af89e299be6e71",
+   "purpose": "侧车按动作号预扣模型/工具/检查预算并持久化活动时间与追加判重，父子共享预算，网关独立计量"
   }
  ],
  "files": {
@@ -1385,6 +1420,7 @@
  },
  "afterPatch": {
   "coworker/agent.py": "a6ab4d6a9ad0bce20b7c37d763010fe859e8fd078f284e97b5f2e0ea02dd8cce",
+  "coworker/automation/scheduler.py": "5ff42c822785a9f065b6e4d7bf7ee9c51c7c614a2d2b2a06565539e79a307c77",
   "coworker/catalog.py": "c06b08b1e350ea7fb68424adab6b3aa2d6553d915da8ca1c4bf669e9aae0ec4d",
   "coworker/cloud.py": "9b747d8cbb07c67ce448de6ee4c85fe77064c238b84ef37c109d7b5f0a7e3ee1",
   "coworker/connectors/email_tools.py": "badb823e23506a87df8553eadbe11a84be82f1ebca5a7320791be1e743f02c93",
@@ -1395,6 +1431,9 @@
   "coworker/connectors/relay_client.py": "c1b4883f488157a94859f3dd29a996a6957f9f23f34b921e724d30ac1e0695c7",
   "coworker/connectors/senders.py": "1f9b12f7f7bbe3014d6899520f198d750fe644667d8da3d960171feae49de689",
   "coworker/connectors/slack_directory.py": "495008a9c60f2d67902fb19b7e13438461e432005c8c97ca3c8782325ff60d33",
+  "coworker/engine.py": "dc32728afd953f8743fe3ac796b57972f162224c514ad7a25bfb603acdc29b5e",
+  "coworker/headless/runner.py": "3490d4d42bdcdb913c11206683b0b553532e06b808d9a423b30660005a85855a",
+  "coworker/inbox.py": "6b99a84f7cd493a65c75ee1e9f668d52fa83980394166679c96554a17c5a622c",
   "coworker/observability/engine_hooks.py": "5f5bcc229bf2547e75516f6a02085c6d97e8de4c3c5b831bb244c62659249cdb",
   "coworker/observability/provider_view.py": "c2c0c3d6a34d8e78bf3934e8fe277c4a6f64388dbb69bfd58ebf4d18aa2db9e9",
   "coworker/providers/llamacpp_setup.py": "74f5ddb915cc727273f41fa082dd9dff1e2aa462c350a1b6376340b018829f53",
@@ -1406,12 +1445,19 @@
   "coworker/sandbox/providers/runner_local.py": "8b8bc910ef342f52ffddb1abb880c85553698e1c167a8b12f7fdf93a55f4468a",
   "coworker/sandbox/setup_cmd.py": "6c52fa641beabbe010e8ced25bdc785d53b241c83ec0549934a2de5bf8f5bfce",
   "coworker/server/app.py": "7ef541d7936f30d48218265542064319934f370b0ceb7131b6bc75eb6258d275",
-  "coworker/server/manager.py": "10a9ec4048ebe494f40df8002fed0f18fdc75cb1f3fa6ebd4f5155f330156080",
-  "coworker/server/tgw_routes.py": "f3e368bb37932b6f0b218a5d112ad6703b7f67f9ce6432ba16288bdcc3e38328",
+  "coworker/server/manager.py": "12b97830d7e3f5f484a44a0e166c38d3b7adb809d9fd7cf905301767061980d8",
+  "coworker/server/tgw_routes.py": "cc16d7b58abf1b29415cd7c3f3ff1aaa8103cb5430b0c4db48764d094775d5b5",
+  "coworker/server/tgw_workbench_routes.py": "da93994da4ba4404822adf48017e23693988979170b3819e698f2a9f6c1fa786",
   "coworker/tgw.py": "30aa27b6c96b0bded04a4b58616431d2074e8616fbb7b0125b64cd759f18babd",
+  "coworker/tgw_approval.py": "f02b3b67389fde44efba132e73aa8008f4f149f79358332bdfe489324b170b72",
+  "coworker/tgw_budget.py": "e82a79b0d07c0a816ffbc2e43681c082f324e335d32d2f0e18a4d89b2e28b07b",
   "coworker/tgw_outbound.py": "ba0fb6fe0dd5739317c6930d12d9a306e7bf6b75f9c7a7ca68cb702623122ea6",
+  "coworker/tgw_workbench.py": "0ecf903e92b332da51205615d31075b3763fb04edfc53e53f23f20043102623a",
   "coworker/toolchain.py": "6b441ea2c92cc5a6d29b987b0a538c3ee179b23be10e58aad0fd62e24f197ffd",
+  "coworker/tools/agent_tasks.py": "a10c55bd26f238c1dd03fb0824f4779df6ecf9f091294614f5da8bde37e40ae9",
   "coworker/tools/shell.py": "abba6e5b7eba2517e45d94236b9b320057eeeac61e5dc5a2eaf26b874d745de5",
+  "coworker/tools/subagent.py": "3872db3976c60347bd53812f6ed82b6de8753784d9d10888df682487650dabb8",
+  "coworker/unattended.py": "83303128e59d1c32e66788a7317d46eb32898eff6a549a065ee624cc08597bf2",
   "coworker/web/fetch.py": "8c17d866d8f6f90bed5e42f6403ffa3f8f923b07e3e1d6121250341d2ea45484",
   "coworker/web/tool.py": "a48c5e28ab8f55b60be5a3e1735f9f8c06266d5c956a17e2b3ee3326b862131e",
   "surfaces/gui/e2e/boot.spec.ts": "10385efcd32a0157d1a72fcefd1e95853e56fe695bb0bffdd7c133c42362672b",
@@ -1419,17 +1465,32 @@
   "surfaces/gui/e2e/tgw-shell.spec.ts": "9ac544c2107a7d88d67212fbf4fe8f356cafab0bb71c977fc9d45ec406862d8c",
   "surfaces/gui/e2e/toolreq.spec.ts": "5e192c5c2a8b0b1a149ad012e0429dfbbb8dc3e6387c1857fd56001c8b6fb833",
   "surfaces/gui/index.html": "002d95877268145ffd8e892fd65555b9f9beea146a23744c0ce30ce56acc663e",
-  "surfaces/gui/src/App.tsx": "fef5e1a94c594ec2be8a470ce388206d8ae2a7cca022b459f0c3edb8cc33f830",
-  "surfaces/gui/src/api.ts": "5c3a21652ace7c58551c306d2bb69187356844c962d022dc60d49c29b154f81e",
-  "surfaces/gui/src/components/SettingsView.tsx": "b1ab31afc13421ad1e6597d7939dea1fe17acb2e7634016f7df881d130cbe97d",
-  "surfaces/gui/src/components/Sidebar.tsx": "126c5d5c06c2aec8ce1c1d654dfeda05699cf6d0afc1bd0c8f3d6d6739a66ef5",
+  "surfaces/gui/src/App.tsx": "5c0714ae50ebf22712176b5f8bebafa3acdfd186563bdfffc142db38e762bb54",
+  "surfaces/gui/src/api.ts": "5ed2e193b7d485a528e6652e1e78f98fd97869853e1e7c7e6787a20ad7f66ea8",
+  "surfaces/gui/src/components/InboxView.tsx": "1ede6781940901289d0022e2b05b6a20ac7096450f2c955ba69a28347c6df871",
+  "surfaces/gui/src/components/ScheduledView.tsx": "c9eff4a677c7cf02e38f689ffde621574736afc4541c4dae7c088ffcf061af7d",
+  "surfaces/gui/src/components/SettingsView.tsx": "b844a79f1a5826d477262715718f394ebc5eba549d0db5d853722f95f50269d9",
+  "surfaces/gui/src/components/Sidebar.tsx": "34d99bed5ea5f3aefd8c821500b4fe4df9f704b7f8ffc52267b3a200c1232386",
   "surfaces/gui/src/components/TgwAbout.tsx": "d5c85b340f86b60801fec8f35fbe10211ec69bfc5d5a5d00ada766a467d8ed79",
+  "surfaces/gui/src/components/TgwTaskPanel.tsx": "a77c330e1dfdded3d6be0278c98796d2b0a4f17e4358949aabcd82f979dce15c",
+  "surfaces/gui/src/components/TgwTodos.tsx": "441359cedb42cb83a6d48ee7ee5b3a487ae225452b0730bb7dc5e1a5fdc604ae",
   "surfaces/gui/src/i18n.ts": "6e2643b11af0b88b06dfa5d19be0e121438bd4f21187cf37ae3314ece202111f",
-  "surfaces/gui/src/locales/en.json": "a52234b5b06e779fa148a2ca74987d6ed2e47de2698772a1f32775c381af4444",
-  "surfaces/gui/src/locales/zh.json": "ae77364333eb941d93d818386f689b3d77481aabf07d525f2eb7a9d5e6c6c34f",
+  "surfaces/gui/src/locales/en.json": "afa29c3cb48faaaac3956fb9d4088b18842530264182d079dafcd92cb5c09099",
+  "surfaces/gui/src/locales/zh.json": "2a053fd7b568a278a9899dae923b19d53d1c221b30d45b743f1981719c0f7f59",
+  "surfaces/gui/src/routes.ts": "a202387097a52d6eb6d35a6f23c7a8925230a053ff3922e99b047780571a9034",
   "surfaces/gui/src/tgw.ts": "01bab4d255adff5578c5a4d9875d3506425621a05bd42ab9949836d1928bc0e7",
+  "surfaces/gui/src/tgwExt.ts": "2bba652bad73c050b0cb7cc249fec99d6993e2cc1bb9f282e96a3d5252d95ffd",
+  "surfaces/gui/src/tgwExtensions.test.tsx": "58a7d40174199a4dde2456fb8b9219a3cf25e5144eea12af3734dbb2c5ec3756",
   "surfaces/gui/src/tgwShell.test.tsx": "67a558feacaf663768be07fd557f4540fa61bd9589774d489f7086a8abfdf3ee",
+  "tests/test_automation.py": "bf1ccf15e7947230794b0e853c414fc40e99f80b80e5f8c2f4d37fe398365051",
+  "tests/test_standing_approvals.py": "50df32386d6f127c9e84ba42aa9d1d6df8db998144453fb5a2efff8a5b6145ab",
+  "tests/test_tgw_approval.py": "7d0bcb9062cc54f3a37cf5c547a6f42b33cddb22de17767ecec501b3b1c561db",
+  "tests/test_tgw_budget.py": "6252a557fa2fcf727b3a63bf1423913e1b2814754c7be568ce54f0cd602540fc",
+  "tests/test_tgw_draft_dispatch.py": "b16819acad110564d811aa480d641b368f0a803fd3c96e871b202a43c6eada80",
+  "tests/test_tgw_durable_claim.py": "11175514eb525c4af9faedfcb904e368b30db34f427cb791a089f0517d1526d1",
+  "tests/test_tgw_manual_run.py": "074395110ef0cda403d2b47e0a7d57d1a47fa0f9bbeae2c507c1bdae54dc3f6d",
   "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f",
-  "tests/test_tgw_outbound.py": "165cc6a25830166dc65d86a037f9edcee0f7f9b73ee28ed82d4e41eaa5314d08"
+  "tests/test_tgw_outbound.py": "165cc6a25830166dc65d86a037f9edcee0f7f9b73ee28ed82d4e41eaa5314d08",
+  "tests/test_tgw_result_truth.py": "8b20d89f6d9c4c4db0e9dccc256107a29bd53d1c6e87058b452b42a15060578a"
  }
 }

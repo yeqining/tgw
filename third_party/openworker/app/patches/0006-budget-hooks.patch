@@ -1,0 +1,1278 @@
+diff --git a/coworker/engine.py b/coworker/engine.py
+index 013e6c1..8f79205 100644
+--- a/coworker/engine.py
++++ b/coworker/engine.py
+@@ -476,6 +476,11 @@ class TurnEngine:
+         # the engine answers questions, folder requests and pinned installs itself by fixed
+         # rule, and refuses any approval card only a person could clear — never a hang.
+         self.attendance: Optional[Callable[[], str]] = None
++        # TGW 工作台预算（补丁 0006）：每轮模型请求、工具与检查先扣后做；None 表示不计量
++        # （上游普通会话与没有任务预算的测试）。子引擎沿用父任务轮次的同一份预算。
++        self.tgw_budget: Optional[Any] = None
++        self._tgw_action_ids: dict[str, str] = {}
++        self._tgw_seq = 0
+         # Approvals are separate from questions. A surface that answers questions by rule
+         # (attendance "auto") while a person still answers approval cards sets this: a
+         # terminal run with --auto-answer. Unset, attendance "auto" covers both.
+@@ -1389,6 +1394,27 @@ class TurnEngine:
+                     reasoning="".join(streamed_reasoning) or None,
+                 )
+ 
++            budget = getattr(self, "tgw_budget", None)
++            self._tgw_seq = getattr(self, "_tgw_seq", 0) + 1
++            model_action = f"model-{self._tgw_seq}"
++            if budget is not None:
++                try:
++                    budget.charge("model", model_action)
++                except Exception as exc:  # BudgetExhausted（不足或旧尝试）
++                    code = getattr(exc, "code", "")
++                    if code in ("budget_exhausted", "stale_attempt"):
++                        self._append_notice("error", "budget_exhausted")
++                        yield Event(
++                            EventType.ERROR,
++                            {
++                                "error": "budget_exhausted",
++                                "code": code,
++                                "error_type": "BudgetExhausted",
++                                "detail": str(exc),
++                            },
++                        )
++                        return
++                    raise
+             model_started, model_clock = time.time(), time.perf_counter()
+             try:
+                 async for chunk in self._astream():
+@@ -1434,6 +1460,15 @@ class TurnEngine:
+                 self._append_notice("error", friendly or str(exc))
+                 yield Event(EventType.ERROR, payload)
+                 return
++            finally:
++                if budget is not None:
++                    try:
++                        budget.record_active(
++                            f"{model_action}:active",
++                            int((time.perf_counter() - model_clock) * 1000),
++                        )
++                    except Exception:
++                        pass
+             if self._cancel.is_set() and turn is None:
+                 # Stopped mid-stream: persist exactly what the user watched arrive.
+                 if streamed or streamed_reasoning:
+@@ -2047,6 +2082,7 @@ class TurnEngine:
+ 
+         if concurrent:
+             for tool_call in concurrent:
++                self._tgw_tool_action(tool_call)
+                 yield Event(EventType.TOOL_STARTED, {"name": tool_call.name, "tool_call_id": tool_call.id})
+                 self._audit(tool_call, stage="started")
+             outcomes = await asyncio.gather(
+@@ -2059,6 +2095,7 @@ class TurnEngine:
+             if self._cancel.is_set():
+                 yield self._interrupted_tool(tool_call)
+                 continue
++            self._tgw_tool_action(tool_call)
+             yield Event(EventType.TOOL_STARTED, {"name": tool_call.name, "tool_call_id": tool_call.id})
+             self._audit(tool_call, stage="started")
+             result, status = await asyncio.to_thread(self._execute_sync, tool_call)
+@@ -3134,8 +3171,15 @@ class TurnEngine:
+         # A tool that starts its own work (the explore helper, E6) records it under this step.
+         outer = set_tool_run(ToolRun(step_id=step_id, turn_id=self._obs.turn_id,
+                                      view=self.provider, recording=self._obs, call_id=tool_call.id))
++        budget = getattr(self, "tgw_budget", None)
+         try:
+-            result, status = self._execute_call(tool_call)
++            if budget is not None:
++                from . import tgw_budget as _tgw_budget
++
++                with _tgw_budget.use_budget(budget):
++                    result, status = self._tgw_execute_call(tool_call)
++            else:
++                result, status = self._execute_call(tool_call)
+         finally:
+             set_tool_run(outer)
+         blocked = result.pop("_blocked", None) if isinstance(result, dict) else None
+@@ -3252,6 +3296,38 @@ class TurnEngine:
+             "notice": self._sandbox_notice_id(told),
+         }
+ 
++    def _tgw_tool_action(self, tool_call: ToolCall) -> str:
++        """每次工具执行分配一个本轮唯一的动作号（跨轮复用同一个 tool_call id 也不会误判重放）。"""
++        self._tgw_seq = getattr(self, "_tgw_seq", 0) + 1
++        action_id = f"tool-{self._tgw_seq}-{tool_call.id}"
++        ids = getattr(self, "_tgw_action_ids", None)
++        if ids is not None:
++            ids[tool_call.id] = action_id
++        return action_id
++
++    def _tgw_execute_call(self, tool_call: ToolCall) -> tuple[Any, str]:
++        """补丁 0006：工具执行前先扣轮次预算（调试检查同时扣工具与检查），并累计活动时长。
++        不足时返回 budget_exhausted 错误，不执行工具。"""
++        budget = getattr(self, "tgw_budget", None)
++        if budget is None:
++            return self._execute_call(tool_call)
++        from . import tgw_budget
++
++        action_id = self._tgw_action_ids.pop(tool_call.id, None) or f"tool-{tool_call.id}"
++        kind = "tool_check" if tool_call.name in tgw_budget.CHECK_TOOLS else "tool"
++        try:
++            budget.charge(kind, action_id)
++        except tgw_budget.BudgetExhausted as exc:
++            return {"error": "budget_exhausted", "code": exc.code, "error_type": "BudgetExhausted"}, "error"
++        started = time.perf_counter()
++        try:
++            return self._execute_call(tool_call)
++        finally:
++            try:
++                budget.record_active(f"{action_id}:active", int((time.perf_counter() - started) * 1000))
++            except Exception:
++                pass
++
+     def _execute_call(self, tool_call: ToolCall) -> tuple[Any, str]:
+         started, clock = time.time(), time.perf_counter()
+         try:
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index f12568e..7d7affd 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -598,6 +598,10 @@ class SessionManager:
+         from .. import tgw_approval
+ 
+         self.tgw_approvals = tgw_approval.ApprovalLedger(base / tgw_approval.FILE_NAME)
++        # TGW 工作台预算（补丁 0006）：每轮请求/工具/检查先扣后做，重启不清零。
++        from .. import tgw_budget
++
++        self.tgw_budget_store = tgw_budget.BudgetStore(base / tgw_budget.FILE_NAME)
+         self.inbox_routing = InboxRouting(base / "inbox_routing.json")
+         self.unattended = UnattendedRegistry(base / "unattended.json")
+         self.wakes = WakeStore(base / "wakes.json")
+@@ -8907,7 +8911,15 @@ class SessionManager:
+         for cmd in task.always_allowed_commands:
+             engine.permissions.allow_command_for_session(cmd)
+ 
+-    def _build_task_engine(self, task, *, session_id: str) -> TurnEngine:
++    def _build_task_engine(
++        self,
++        task,
++        *,
++        session_id: str,
++        round: int = 1,
++        attempt: int = 1,
++        task_id: Optional[str] = None,
++    ) -> TurnEngine:
+         ag = get_agent(task.agent)
+         Path(task.workspace).mkdir(parents=True, exist_ok=True)
+         task_model = self.resolve_persona_model(task.agent, task.model)
+@@ -8950,6 +8962,11 @@ class SessionManager:
+         self._note_persona_version(engine)
+         engine.resolver_of = lambda call_id, _sid=session_id: self.inbox.resolver_of(_sid, call_id)
+         self._seed_task_permissions(engine, task)
++        from ..tgw_budget import TaskBudget
++
++        engine.tgw_budget = TaskBudget(
++            self.tgw_budget_store, task_id or task.id, round=round, attempt=attempt, subject="main"
++        )
+         return engine
+ 
+     # -- mirroring inbox items to a bound channel -------------------------------
+@@ -9839,7 +9856,13 @@ class SessionManager:
+                     },
+                 }
+             )
+-            engine = self._build_task_engine(task, session_id=run.session_id)
++            engine = self._build_task_engine(
++                task,
++                session_id=run.session_id,
++                round=int(info.get("round") or 1),
++                attempt=int(info.get("attempt") or 1),
++                task_id=task_id,
++            )
+             self._engines[run.session_id] = engine
+             opening = (
+                 f"⏰ Scheduled run — {task.title}\n\n"
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+index 77655cb..1883f83 100644
+--- a/coworker/server/tgw_workbench_routes.py
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -261,7 +261,26 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+         body = await _json_body(request)
+         if not isinstance(body, dict):
+             return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
+-        return _workbench(request).append_budget(task_id, body)
++        # 补丁 0006-budget-hooks：工作台任务由 WorkbenchStore 追加；同时同步独立预算账本
++        # （侧车引擎的 TaskBudget 先扣后做读它），同一 requestId 只加一次。没有工作台任务
++        # 时退回独立账本，供子 agent/侧车内部预扣与测试直接核对。
++        from .. import tgw_budget
++
++        manager = _manager(request)
++        base = getattr(manager, "_data_base", "")
++        try:
++            result = _workbench(request).append_budget(task_id, body)
++        except NotFound:
++            return tgw_budget.append_response(base, task_id, body)
++        round_no = body.get("round")
++        if not isinstance(round_no, int) or isinstance(round_no, bool):
++            round_no = int(_workbench(request).get_task(task_id).get("round") or 1)
++        request_id = body.get("requestId")
++        if isinstance(request_id, str) and request_id.strip():
++            tgw_budget.append_response(
++                base, task_id, {"round": round_no, "requestId": request_id.strip()}
++            )
++        return result
+ 
+     # -- 会话归属（T721：WS 代理在升级受管会话前查询，受管时只订阅） -------------------
+     @app.get("/internal/tgw/sessions/{session_id}/managed")
+diff --git a/coworker/tgw_budget.py b/coworker/tgw_budget.py
+new file mode 100644
+index 0000000..82cbc2e
+--- /dev/null
++++ b/coworker/tgw_budget.py
+@@ -0,0 +1,510 @@
++"""TGW 工作台预算与时限（补丁 0006-budget-hooks，FR-713 / SC-709 / SC-711）。
++
++独立 SQLite 文件 `<数据目录>/tgw_budget.db`（不建 automation.db 迁移，避免与补丁 0001 的
++表结构冲突）。每轮默认 32 次模型请求、64 次工具调用、3 次检查；调试检查同时扣工具与检查
++（全有或全无）。按任务、轮次、尝试、主体（主会话 / 子 agent）与动作号去重：发送丢失后按
++同一动作号重发只回执原结果不双扣；旧尝试迟到不扣减。父子共享同一任务的轮次余额。追加按
++`requestId` 判重，重复只加一次。活动时长按尝试累计（按段号判重），只计执行时间（等人、
++等额度、停机与正式验收的等待不计）。重启后用同一文件恢复，不清零。
++
++路由接线：`coworker/server/tgw_workbench_routes.py`（补丁 0001）已有
++`/internal/tgw/tasks/{task_id}/budget/append` 等路由（未接通时 501），把 handler 换成：
++
++    from .. import tgw_budget
++
++    @app.post("/internal/tgw/tasks/{task_id}/budget/append")
++    async def budget_append(task_id: str, request: Request):
++        body = await _json_body(request)
++        return tgw_budget.append_response(manager._data_base, task_id, body)
++
++    @app.get("/internal/tgw/tasks/{task_id}/budget")
++    def budget_get(task_id: str, round: int = 1):
++        return tgw_budget.status_response(manager._data_base, task_id, round)
++
++本模块不自己注册 HTTP 路由，避免与先注册的 501 路由冲突。
++"""
++
++from __future__ import annotations
++
++import contextlib
++import json
++import sqlite3
++import threading
++import time
++from pathlib import Path
++from typing import Any, Iterator, Optional
++
++from fastapi.responses import JSONResponse
++
++FILE_NAME = "tgw_budget.db"
++
++# 每轮默认额度（沿用 006 FR-518）。
++DEFAULT_REQUESTS = 32
++DEFAULT_TOOLS = 64
++DEFAULT_CHECKS = 3
++
++# 调试检查：一次调用同时扣工具与检查（双扣）。工作台工具名为 project__check，另留别名。
++CHECK_TOOLS = frozenset({"project__check", "run_check", "check_project"})
++
++# 动作类别 → 扣减项。
++_KIND_CHARGES = {
++    "model": ("requests",),
++    "tool": ("tools",),
++    "check": ("checks",),
++    "tool_check": ("tools", "checks"),
++}
++
++
++class BudgetExhausted(RuntimeError):
++    """预算不足或旧尝试被拒绝时抛出；code 与 HTTP 错误码一致。"""
++
++    def __init__(self, code: str, message: str = "", status: Optional[dict[str, Any]] = None) -> None:
++        super().__init__(message or code)
++        self.code = code
++        self.status = status or {}
++
++
++_ACTIVE = threading.local()
++
++
++def current_budget() -> Optional["TaskBudget"]:
++    """当前线程正在执行的工具所属任务的预算（供 explore 等同步子 agent 继承）。"""
++    return getattr(_ACTIVE, "budget", None)
++
++
++@contextlib.contextmanager
++def use_budget(budget: Optional["TaskBudget"]) -> Iterator[None]:
++    previous = getattr(_ACTIVE, "budget", None)
++    _ACTIVE.budget = budget
++    try:
++        yield
++    finally:
++        _ACTIVE.budget = previous
++
++
++class BudgetStore:
++    """持久化预算、动作去重、追加判重与活动时长；同一文件可被多个实例/进程重开。"""
++
++    def __init__(self, path: str | Path) -> None:
++        self.path = Path(path)
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        self._lock = threading.RLock()
++        self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None, check_same_thread=False)
++        self._conn.row_factory = sqlite3.Row
++        with self._lock:
++            self._conn.execute("PRAGMA journal_mode=WAL")
++            self._conn.execute("PRAGMA synchronous=NORMAL")
++            self._conn.executescript(
++                """
++                CREATE TABLE IF NOT EXISTS tgw_budget_rounds (
++                    task_id TEXT NOT NULL,
++                    round INTEGER NOT NULL,
++                    requests_limit INTEGER NOT NULL,
++                    tools_limit INTEGER NOT NULL,
++                    checks_limit INTEGER NOT NULL,
++                    requests_used INTEGER NOT NULL DEFAULT 0,
++                    tools_used INTEGER NOT NULL DEFAULT 0,
++                    checks_used INTEGER NOT NULL DEFAULT 0,
++                    current_attempt INTEGER NOT NULL DEFAULT 1,
++                    stop_reason TEXT NOT NULL DEFAULT '',
++                    updated_at REAL NOT NULL DEFAULT 0,
++                    PRIMARY KEY (task_id, round)
++                );
++                CREATE TABLE IF NOT EXISTS tgw_budget_actions (
++                    task_id TEXT NOT NULL,
++                    round INTEGER NOT NULL,
++                    attempt INTEGER NOT NULL,
++                    subject TEXT NOT NULL,
++                    action_id TEXT NOT NULL,
++                    kind TEXT NOT NULL,
++                    charged TEXT NOT NULL,
++                    created_at REAL NOT NULL,
++                    PRIMARY KEY (task_id, round, attempt, subject, action_id)
++                );
++                CREATE TABLE IF NOT EXISTS tgw_budget_appends (
++                    task_id TEXT NOT NULL,
++                    round INTEGER NOT NULL,
++                    request_id TEXT NOT NULL,
++                    created_at REAL NOT NULL,
++                    PRIMARY KEY (task_id, round, request_id)
++                );
++                CREATE TABLE IF NOT EXISTS tgw_budget_active (
++                    task_id TEXT NOT NULL,
++                    round INTEGER NOT NULL,
++                    attempt INTEGER NOT NULL,
++                    segment_id TEXT NOT NULL,
++                    ms INTEGER NOT NULL,
++                    created_at REAL NOT NULL,
++                    PRIMARY KEY (task_id, round, attempt, segment_id)
++                );
++                """
++            )
++
++    def close(self) -> None:
++        with self._lock:
++            self._conn.close()
++
++    # -- helpers -------------------------------------------------------------------
++    def _ensure(self, task_id: str, round: int, limits: tuple[int, int, int]) -> sqlite3.Row:
++        self._conn.execute(
++            "INSERT OR IGNORE INTO tgw_budget_rounds "
++            "(task_id, round, requests_limit, tools_limit, checks_limit, updated_at) VALUES (?,?,?,?,?,?)",
++            (task_id, int(round), int(limits[0]), int(limits[1]), int(limits[2]), time.time()),
++        )
++        return self._row(task_id, round)
++
++    def _row(self, task_id: str, round: int) -> sqlite3.Row:
++        row = self._conn.execute(
++            "SELECT * FROM tgw_budget_rounds WHERE task_id=? AND round=?",
++            (task_id, int(round)),
++        ).fetchone()
++        assert row is not None
++        return row
++
++    @staticmethod
++    def _state(row: sqlite3.Row) -> dict[str, Any]:
++        limits = {
++            "requests": int(row["requests_limit"]),
++            "tools": int(row["tools_limit"]),
++            "checks": int(row["checks_limit"]),
++        }
++        used = {
++            "requests": int(row["requests_used"]),
++            "tools": int(row["tools_used"]),
++            "checks": int(row["checks_used"]),
++        }
++        remaining = {k: limits[k] - used[k] for k in limits}
++        return {"limits": limits, "used": used, "remaining": remaining}
++
++    # -- reservation ---------------------------------------------------------------
++    def reserve(
++        self,
++        task_id: str,
++        round: int,
++        *,
++        attempt: int = 1,
++        subject: str = "main",
++        action_id: str,
++        kind: str = "model",
++        limits: Optional[tuple[int, int, int]] = None,
++        now: Optional[float] = None,
++    ) -> dict[str, Any]:
++        if kind not in _KIND_CHARGES:
++            raise ValueError(f"unknown budget kind {kind!r}")
++        need_keys = _KIND_CHARGES[kind]
++        base_limits = limits or (DEFAULT_REQUESTS, DEFAULT_TOOLS, DEFAULT_CHECKS)
++        ts = float(now if now is not None else time.time())
++        with self._lock:
++            self._conn.execute("BEGIN IMMEDIATE")
++            try:
++                row = self._ensure(task_id, round, base_limits)
++                current_attempt = int(row["current_attempt"])
++                if attempt < current_attempt:
++                    self._conn.execute("ROLLBACK")
++                    state = self._state(row)
++                    return {
++                        "status": "stale_attempt",
++                        "ok": False,
++                        "error": "stale_attempt",
++                        "taskId": task_id,
++                        "round": int(round),
++                        "attempt": attempt,
++                        "subject": subject,
++                        "actionId": action_id,
++                        "kind": kind,
++                        "currentAttempt": current_attempt,
++                        **state,
++                    }
++                if attempt > current_attempt:
++                    self._conn.execute(
++                        "UPDATE tgw_budget_rounds SET current_attempt=?, updated_at=? WHERE task_id=? AND round=?",
++                        (int(attempt), ts, task_id, int(round)),
++                    )
++                    current_attempt = int(attempt)
++                existing = self._conn.execute(
++                    "SELECT kind, charged FROM tgw_budget_actions "
++                    "WHERE task_id=? AND round=? AND attempt=? AND subject=? AND action_id=?",
++                    (task_id, int(round), int(attempt), subject, action_id),
++                ).fetchone()
++                if existing is not None:
++                    self._conn.execute("COMMIT")
++                    row = self._row(task_id, round)
++                    state = self._state(row)
++                    return {
++                        "status": "replayed",
++                        "ok": True,
++                        "taskId": task_id,
++                        "round": int(round),
++                        "attempt": int(attempt),
++                        "subject": subject,
++                        "actionId": action_id,
++                        "kind": kind,
++                        "charged": json.loads(existing["charged"]),
++                        "replay": True,
++                        **state,
++                    }
++                state = self._state(row)
++                if any(state["used"][k] + 1 > state["limits"][k] for k in need_keys):
++                    self._conn.execute(
++                        "UPDATE tgw_budget_rounds SET stop_reason='budget_exhausted', updated_at=? "
++                        "WHERE task_id=? AND round=?",
++                        (ts, task_id, int(round)),
++                    )
++                    self._conn.execute("COMMIT")
++                    row = self._row(task_id, round)
++                    return {
++                        "status": "budget_exhausted",
++                        "ok": False,
++                        "error": "budget_exhausted",
++                        "taskId": task_id,
++                        "round": int(round),
++                        "attempt": int(attempt),
++                        "subject": subject,
++                        "actionId": action_id,
++                        "kind": kind,
++                        "needed": list(need_keys),
++                        **self._state(row),
++                    }
++                # 所有需要的项都够才一起扣（双扣全有或全无）。
++                sets = ", ".join(f"{k}_used = {k}_used + 1" for k in need_keys)
++                self._conn.execute(
++                    f"UPDATE tgw_budget_rounds SET {sets}, stop_reason='', updated_at=? "
++                    "WHERE task_id=? AND round=?",
++                    (ts, task_id, int(round)),
++                )
++                charged = {k: 1 for k in need_keys}
++                self._conn.execute(
++                    "INSERT INTO tgw_budget_actions "
++                    "(task_id, round, attempt, subject, action_id, kind, charged, created_at) "
++                    "VALUES (?,?,?,?,?,?,?,?)",
++                    (task_id, int(round), int(attempt), subject, action_id, kind, json.dumps(charged), ts),
++                )
++                self._conn.execute("COMMIT")
++                row = self._row(task_id, round)
++                return {
++                    "status": "reserved",
++                    "ok": True,
++                    "taskId": task_id,
++                    "round": int(round),
++                    "attempt": int(attempt),
++                    "subject": subject,
++                    "actionId": action_id,
++                    "kind": kind,
++                    "charged": charged,
++                    **self._state(row),
++                }
++            except Exception:
++                self._conn.execute("ROLLBACK")
++                raise
++
++    # -- append --------------------------------------------------------------------
++    def append(
++        self,
++        task_id: str,
++        round: int,
++        request_id: str,
++        *,
++        share: tuple[int, int, int] = (DEFAULT_REQUESTS, DEFAULT_TOOLS, DEFAULT_CHECKS),
++        now: Optional[float] = None,
++    ) -> dict[str, Any]:
++        ts = float(now if now is not None else time.time())
++        with self._lock:
++            self._conn.execute("BEGIN IMMEDIATE")
++            try:
++                self._ensure(task_id, round, share)
++                cur = self._conn.execute(
++                    "INSERT OR IGNORE INTO tgw_budget_appends (task_id, round, request_id, created_at) "
++                    "VALUES (?,?,?,?)",
++                    (task_id, int(round), request_id, ts),
++                )
++                appended = cur.rowcount == 1
++                if appended:
++                    self._conn.execute(
++                        "UPDATE tgw_budget_rounds SET requests_limit=requests_limit+?, "
++                        "tools_limit=tools_limit+?, checks_limit=checks_limit+?, updated_at=? "
++                        "WHERE task_id=? AND round=?",
++                        (int(share[0]), int(share[1]), int(share[2]), ts, task_id, int(round)),
++                    )
++                self._conn.execute("COMMIT")
++                row = self._row(task_id, round)
++                return {
++                    "status": "appended" if appended else "duplicate",
++                    "ok": True,
++                    "appended": appended,
++                    "duplicate": not appended,
++                    "taskId": task_id,
++                    "round": int(round),
++                    "requestId": request_id,
++                    "adds": {"requests": int(share[0]), "tools": int(share[1]), "checks": int(share[2])} if appended else {},
++                    **self._state(row),
++                }
++            except Exception:
++                self._conn.execute("ROLLBACK")
++                raise
++
++    # -- attempts / stop reason ----------------------------------------------------
++    def begin_attempt(self, task_id: str, round: int, attempt: int, *, limits=None) -> dict[str, Any]:
++        """开始新一次尝试：旧尝试之后的动作被拒为 stale_attempt；轮次余额不清零。"""
++        with self._lock:
++            self._ensure(task_id, round, limits or (DEFAULT_REQUESTS, DEFAULT_TOOLS, DEFAULT_CHECKS))
++            self._conn.execute(
++                "UPDATE tgw_budget_rounds SET current_attempt=?, updated_at=? WHERE task_id=? AND round=?",
++                (int(attempt), time.time(), task_id, int(round)),
++            )
++            row = self._row(task_id, round)
++            return {"taskId": task_id, "round": int(round), "currentAttempt": int(row["current_attempt"]), **self._state(row)}
++
++    def set_stop_reason(self, task_id: str, round: int, reason: str) -> None:
++        with self._lock:
++            self._conn.execute(
++                "UPDATE tgw_budget_rounds SET stop_reason=?, updated_at=? WHERE task_id=? AND round=?",
++                (reason, time.time(), task_id, int(round)),
++            )
++
++    # -- active time ---------------------------------------------------------------
++    def record_active(self, task_id: str, round: int, attempt: int, segment_id: str, ms: int, *, now=None) -> int:
++        """记一段活动时长（毫秒）。段号判重：丢失响应重发不会重复计时。返回本轮累计。"""
++        ms_val = max(0, int(ms))
++        with self._lock:
++            self._conn.execute(
++                "INSERT OR IGNORE INTO tgw_budget_active "
++                "(task_id, round, attempt, segment_id, ms, created_at) VALUES (?,?,?,?,?,?)",
++                (task_id, int(round), int(attempt), segment_id, ms_val, float(now or time.time())),
++            )
++            row = self._conn.execute(
++                "SELECT COALESCE(SUM(ms), 0) AS total FROM tgw_budget_active WHERE task_id=? AND round=?",
++                (task_id, int(round)),
++            ).fetchone()
++            return int(row["total"])
++
++    # -- status --------------------------------------------------------------------
++    def status(self, task_id: str, round: int, *, limits=None) -> dict[str, Any]:
++        with self._lock:
++            row = self._ensure(task_id, round, limits or (DEFAULT_REQUESTS, DEFAULT_TOOLS, DEFAULT_CHECKS))
++            state = self._state(row)
++            attempts = [
++                {"attempt": int(r["attempt"]), "activeMs": int(r["active_ms"])}
++                for r in self._conn.execute(
++                    "SELECT attempt, SUM(ms) AS active_ms FROM tgw_budget_active "
++                    "WHERE task_id=? AND round=? GROUP BY attempt ORDER BY attempt",
++                    (task_id, int(round)),
++                ).fetchall()
++            ]
++            active_ms = sum(a["activeMs"] for a in attempts)
++            actions = int(
++                self._conn.execute(
++                    "SELECT COUNT(*) AS n FROM tgw_budget_actions WHERE task_id=? AND round=?",
++                    (task_id, int(round)),
++                ).fetchone()["n"]
++            )
++            return {
++                "taskId": task_id,
++                "round": int(round),
++                **state,
++                "exhausted": {k: state["remaining"][k] <= 0 for k in state["remaining"]},
++                # 恰好用完所有额度仍可交付；只有再请求才会被拒。
++                "deliverable": True,
++                "activeMs": active_ms,
++                "attempts": attempts,
++                "currentAttempt": int(row["current_attempt"]),
++                "actions": actions,
++                "stopReason": str(row["stop_reason"] or ""),
++            }
++
++
++class TaskBudget:
++    """绑定一个任务、轮次与尝试的预算句柄；按主体（主会话 / 子 agent）区分动作归属。"""
++
++    def __init__(
++        self,
++        store: BudgetStore,
++        task_id: str,
++        *,
++        round: int = 1,
++        attempt: int = 1,
++        subject: str = "main",
++        limits: Optional[tuple[int, int, int]] = None,
++    ) -> None:
++        self.store = store
++        self.task_id = str(task_id)
++        self.round = int(round)
++        self.attempt = int(attempt)
++        self.subject = str(subject or "main")
++        self.limits = limits
++
++    def for_subject(self, subject: str) -> "TaskBudget":
++        """父子共享同一任务轮次余额，只把动作记到子主体名下。"""
++        return TaskBudget(
++            self.store,
++            self.task_id,
++            round=self.round,
++            attempt=self.attempt,
++            subject=subject,
++            limits=self.limits,
++        )
++
++    def reserve(self, kind: str, action_id: str, subject: Optional[str] = None) -> dict[str, Any]:
++        return self.store.reserve(
++            self.task_id,
++            self.round,
++            attempt=self.attempt,
++            subject=subject or self.subject,
++            action_id=action_id,
++            kind=kind,
++            limits=self.limits,
++        )
++
++    def charge(self, kind: str, action_id: str, subject: Optional[str] = None) -> dict[str, Any]:
++        """预扣；不足或旧尝试时抛 BudgetExhausted（不执行模型请求或工具）。"""
++        result = self.reserve(kind, action_id, subject=subject)
++        if result["status"] in ("budget_exhausted", "stale_attempt"):
++            raise BudgetExhausted(result["status"], result["status"], status=result)
++        return result
++
++    def record_active(self, segment_id: str, ms: int, *, attempt: Optional[int] = None) -> int:
++        return self.store.record_active(
++            self.task_id, self.round, self.attempt if attempt is None else attempt, segment_id, ms
++        )
++
++    def status(self) -> dict[str, Any]:
++        return self.store.status(self.task_id, self.round, limits=self.limits)
++
++
++# -- 路由 handler（由 0001 的 tgw_workbench_routes.py 调用） ----------------------
++
++
++def _store(base: str | Path) -> BudgetStore:
++    return BudgetStore(Path(base) / FILE_NAME)
++
++
++def _error(status: int, code: str, message: str) -> JSONResponse:
++    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
++
++
++def append_response(base: str | Path, task_id: str, body: Any) -> JSONResponse:
++    """`POST /internal/tgw/tasks/{taskId}/budget/append` 的请求 `{round, requestId}`；
++    追加一整份（默认 32 请求 / 64 工具 / 3 检查），同一 requestId 重复只加一次。"""
++    if not isinstance(body, dict):
++        return _error(400, "invalid_request", "正文必须是 JSON 对象")
++    round_no = body.get("round")
++    request_id = body.get("requestId")
++    if not isinstance(round_no, int) or isinstance(round_no, bool) or round_no < 1:
++        return _error(400, "invalid_request", "需要整数 round（>= 1）")
++    if not isinstance(request_id, str) or not request_id.strip():
++        return _error(400, "invalid_request", "需要非空字符串 requestId")
++    store = _store(base)
++    try:
++        return JSONResponse(store.append(task_id, round_no, request_id.strip()), status_code=200)
++    finally:
++        store.close()
++
++
++def status_response(base: str | Path, task_id: str, round_no: Any = 1) -> JSONResponse:
++    """`GET /internal/tgw/tasks/{taskId}/budget?round=N`：余量、耗时与停止原因。"""
++    if not isinstance(round_no, int) or isinstance(round_no, bool) or round_no < 1:
++        return _error(400, "invalid_request", "需要整数 round（>= 1）")
++    store = _store(base)
++    try:
++        return JSONResponse(store.status(task_id, round_no), status_code=200)
++    finally:
++        store.close()
+diff --git a/coworker/tools/agent_tasks.py b/coworker/tools/agent_tasks.py
+index 19e2e56..5479a9c 100644
+--- a/coworker/tools/agent_tasks.py
++++ b/coworker/tools/agent_tasks.py
+@@ -503,6 +503,10 @@ def agent_task_tools(
+                 model_settings=model_settings,
+                 audit_sink=getattr(parent, "audit_sink", None),
+             )
++            parent_budget = getattr(parent, "tgw_budget", None)
++            if parent_budget is not None:
++                # 补丁 0006：子 agent 与父任务共享同一轮次预算，只把动作记到子主体名下。
++                child.tgw_budget = parent_budget.for_subject(task.id)
+             wrapped = registry._wrap_approver(task, child)
+             if wrapped is not None:
+                 child.approver = wrapped
+@@ -513,13 +517,16 @@ def agent_task_tools(
+                 if val is not None:
+                     setattr(child, attr, val)
+             return child
++        parent = registry.parent
++        parent_budget = getattr(parent, "tgw_budget", None)
+         return build_explorer_engine(
+             workspace=ws,
+             provider=child_provider,
+             model=model,
+             model_settings=model_settings,
+             max_iterations=_CHILD_MAX_ITERATIONS,
+-            audit_sink=getattr(registry.parent, "audit_sink", None),
++            audit_sink=getattr(parent, "audit_sink", None),
++            tgw_budget=parent_budget.for_subject(task.id) if parent_budget is not None else None,
+         )
+ 
+     def _launch(task: AgentTask, user_input: str) -> None:
+diff --git a/coworker/tools/subagent.py b/coworker/tools/subagent.py
+index ad142d0..b67e988 100644
+--- a/coworker/tools/subagent.py
++++ b/coworker/tools/subagent.py
+@@ -49,6 +49,7 @@ def build_explorer_engine(
+     model_settings: Optional[dict[str, Any]] = None,
+     max_iterations: int = _CHILD_MAX_ITERATIONS,
+     audit_sink: Optional[Any] = None,
++    tgw_budget: Optional[Any] = None,
+ ) -> TurnEngine:
+     """A child engine with the Code agent's read-only tools and a fresh context.
+     `audit_sink`: the parent's, so the child's reads land in the session's audit log
+@@ -70,7 +71,7 @@ def build_explorer_engine(
+     registry.register_all(git_tools(ws))  # git_log
+     registry.register_all(search_tools(ws))  # grep
+     permissions = PermissionEngine(workspace_root=Path(ws), mode=Mode.PLAN)
+-    return TurnEngine(
++    engine = TurnEngine(
+         provider=provider,
+         registry=registry,
+         permissions=permissions,
+@@ -80,6 +81,8 @@ def build_explorer_engine(
+         model_settings=model_settings,
+         audit_sink=audit_sink,
+     )
++    engine.tgw_budget = tgw_budget  # 补丁 0006：子 agent 的请求与工具计入父任务轮次预算
++    return engine
+ 
+ 
+ def explorer_tools(
+@@ -112,11 +115,15 @@ def explorer_tools(
+             helper = HelperRecording(run.recording, run.step_id, run.turn_id)
+             helper_provider = tag_provider(run.view, purpose="helper", parent=run.step_id,
+                                            turn=run.turn_id, sink=helper)
++        from .. import tgw_budget as _tgw_budget
++
++        parent_budget = _tgw_budget.current_budget()
+         engine = build_explorer_engine(
+             workspace=workspace,
+             provider=helper_provider,
+             model=model,
+             model_settings=model_settings,
++            tgw_budget=parent_budget.for_subject("explore") if parent_budget is not None else None,
+         )
+         if helper is not None:
+             engine._obs = helper
+diff --git a/tests/test_tgw_budget.py b/tests/test_tgw_budget.py
+new file mode 100644
+index 0000000..06c9dde
+--- /dev/null
++++ b/tests/test_tgw_budget.py
+@@ -0,0 +1,454 @@
++"""TGW 工作台预算与时限（补丁 0006-budget-hooks）：先扣后做、动作号判重、父子共享、
++旧尝试迟到、双扣全有或全无、恰好用完可交付、追加判重、活动时长按尝试累计、重启不清零。
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++
++import pytest
++
++from coworker.engine import ApprovalOutcome, TurnEngine
++from coworker.events import EventType
++from coworker.permissions import Mode, PermissionEngine
++from coworker.providers import AssistantTurn, ModelCapabilities, ProviderClient, ToolCall
++from coworker.tgw_budget import (
++    DEFAULT_CHECKS,
++    DEFAULT_REQUESTS,
++    DEFAULT_TOOLS,
++    BudgetExhausted,
++    BudgetStore,
++    TaskBudget,
++    append_response,
++    status_response,
++)
++from coworker.tools import ToolRegistry
++from coworker.tools.subagent import build_explorer_engine
++
++
++class _Meta:
++    category = "test"
++    risk_level = "high"
++    requires_approval = False
++
++
++class _Scripted(ProviderClient):
++    def __init__(self, turns):
++        self._turns = list(turns)
++        self.calls = 0
++
++    def complete(self, *, model, messages, tools=None, **settings):
++        self.calls += 1
++        return self._turns.pop(0)
++
++    def capabilities(self, model):
++        return ModelCapabilities(tools=True)
++
++
++def _text(text="done"):
++    return AssistantTurn(text=text, finish_reason="stop")
++
++
++def _tool_turn(name, args, call_id="c1"):
++    return AssistantTurn(tool_calls=[ToolCall(id=call_id, name=name, arguments=args)], finish_reason="tool_calls")
++
++
++def _store(tmp_path, name="tgw_budget.db"):
++    return BudgetStore(tmp_path / name)
++
++
++def _limits(tmp_path, task="t", round_no=1, limits=(10, 10, 10)):
++    store = _store(tmp_path)
++    store.status(task, round_no, limits=limits)
++    return store
++
++
++def _engine(provider, registry, budget, tmp_path):
++    async def approver(req):
++        return ApprovalOutcome.ONCE
++
++    engine = TurnEngine(
++        provider=provider,
++        registry=registry,
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++        approver=approver,
++    )
++    engine.tgw_budget = budget
++    return engine
++
++
++def _run(engine):
++    async def _go():
++        return [ev async for ev in engine.run("go")]
++
++    return asyncio.run(_go())
++
++
++# -- 预扣、重发、旧尝试、双扣、恰好用完 ------------------------------------------
++
++
++def test_defaults_and_reserve_once_replay_does_not_double_charge(tmp_path):
++    store = _store(tmp_path)
++    st = store.status("ow-1", 1)
++    assert st["limits"] == {"requests": DEFAULT_REQUESTS, "tools": DEFAULT_TOOLS, "checks": DEFAULT_CHECKS}
++    assert st["remaining"] == {"requests": 32, "tools": 64, "checks": 3}
++
++    first = store.reserve("ow-1", 1, attempt=1, subject="main", action_id="model-1", kind="model")
++    assert first["status"] == "reserved" and first["used"]["requests"] == 1
++    # 扣减响应丢失后按同一动作号重发：回执原结果，不再扣。
++    replay = store.reserve("ow-1", 1, attempt=1, subject="main", action_id="model-1", kind="model")
++    assert replay["status"] == "replayed" and replay["replay"] is True
++    assert replay["used"]["requests"] == 1 and replay["charged"] == {"requests": 1}
++    # 另一个主体 / 另一个动作号分别扣。
++    sub = store.reserve("ow-1", 1, attempt=1, subject="agent-1", action_id="model-1", kind="model")
++    assert sub["status"] == "reserved" and sub["used"]["requests"] == 2
++    nxt = store.reserve("ow-1", 1, attempt=1, subject="main", action_id="model-2", kind="model")
++    assert nxt["used"]["requests"] == 3
++
++
++def test_two_subagents_compete_for_last_unit_exactly_one_wins(tmp_path):
++    store = _limits(tmp_path, limits=(2, 4, 0))
++    store.reserve("t", 1, attempt=1, subject="main", action_id="seed", kind="model")
++    barrier = threading.Barrier(2)
++    results: list[dict] = []
++    lock = threading.Lock()
++
++    def worker(subject: str):
++        barrier.wait()
++        r = store.reserve("t", 1, attempt=1, subject=subject, action_id="model-race", kind="model")
++        with lock:
++            results.append(r)
++
++    threads = [threading.Thread(target=worker, args=(f"agent-{i}",)) for i in (1, 2)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++    statuses = sorted(r["status"] for r in results)
++    assert statuses == ["budget_exhausted", "reserved"]
++    assert store.status("t", 1)["used"]["requests"] == 2
++
++
++def test_old_attempt_late_is_rejected_without_charge(tmp_path):
++    store = _limits(tmp_path, limits=(10, 10, 0))
++    a2 = store.reserve("t", 1, attempt=2, subject="main", action_id="m-a2", kind="model")
++    assert a2["status"] == "reserved" and a2["used"]["requests"] == 1
++    late = store.reserve("t", 1, attempt=1, subject="main", action_id="m-a1", kind="model")
++    assert late["status"] == "stale_attempt" and late["ok"] is False
++    assert store.status("t", 1)["used"]["requests"] == 1
++    store.begin_attempt("t", 1, 3)
++    late2 = store.reserve("t", 1, attempt=2, subject="agent-1", action_id="m-late", kind="model")
++    assert late2["status"] == "stale_attempt"
++    assert store.status("t", 1)["used"]["requests"] == 1
++    # 新尝试不清零轮次余额。
++    cur = store.reserve("t", 1, attempt=3, subject="main", action_id="m-a3", kind="model")
++    assert cur["used"]["requests"] == 2
++
++
++def test_debug_check_double_charge_is_all_or_nothing(tmp_path):
++    store = _limits(tmp_path, limits=(10, 1, 1))
++    ok = store.reserve("t", 1, attempt=1, subject="main", action_id="chk-1", kind="tool_check")
++    assert ok["status"] == "reserved"
++    assert ok["used"]["tools"] == 1 and ok["used"]["checks"] == 1
++    again = store.reserve("t", 1, attempt=1, subject="main", action_id="chk-2", kind="tool_check")
++    assert again["status"] == "budget_exhausted"
++    assert again["used"]["tools"] == 1 and again["used"]["checks"] == 1  # 一项不够，两项都没扣
++
++    store2 = _limits(tmp_path, task="t2", limits=(10, 1, 5))
++    assert store2.reserve("t2", 1, attempt=1, subject="main", action_id="tool-1", kind="tool")["status"] == "reserved"
++    refused = store2.reserve("t2", 1, attempt=1, subject="main", action_id="chk-3", kind="tool_check")
++    assert refused["status"] == "budget_exhausted"
++    st = store2.status("t2", 1)
++    assert st["used"]["tools"] == 1 and st["used"]["checks"] == 0  # 检查那一份也没扣
++
++
++def test_exact_exhaustion_is_still_deliverable_and_next_request_refused(tmp_path):
++    store = _limits(tmp_path, limits=(2, 1, 0), task="ow-exact")
++    b = TaskBudget(store, "ow-exact", round=1, attempt=1)
++    assert b.charge("model", "m1")["status"] == "reserved"
++    b.charge("model", "m2")
++    b.charge("tool", "t1")
++    st = b.status()
++    assert st["remaining"] == {"requests": 0, "tools": 0, "checks": 0}
++    assert st["deliverable"] is True  # 恰好用完仍可交付
++    with pytest.raises(BudgetExhausted) as exc:
++        b.charge("model", "m3")
++    assert exc.value.code == "budget_exhausted"
++    assert b.status()["stopReason"] == "budget_exhausted"
++    assert b.status()["remaining"]["requests"] == 0
++    # 再要工具也被拒，不出现负余额。
++    with pytest.raises(BudgetExhausted):
++        b.charge("tool", "t2")
++    assert b.status()["used"]["requests"] == 2 and b.status()["used"]["tools"] == 1
++
++
++# -- 追加判重、活动时长、重启不清零 -----------------------------------------------
++
++
++def test_append_is_deduplicated_by_request_id_and_survives_restart(tmp_path):
++    store = _store(tmp_path)
++    a = store.append("ow-1", 1, "req-1")
++    assert a["appended"] is True and a["duplicate"] is False
++    assert a["limits"] == {"requests": 64, "tools": 128, "checks": 6}
++    b = store.append("ow-1", 1, "req-1")
++    assert b["appended"] is False and b["duplicate"] is True
++    assert b["limits"] == {"requests": 64, "tools": 128, "checks": 6}  # 重复只加一次
++    c = store.append("ow-1", 1, "req-2")
++    assert c["limits"] == {"requests": 96, "tools": 192, "checks": 9}
++    store.reserve("ow-1", 1, attempt=1, subject="main", action_id="m1", kind="model")
++    store.close()
++
++    reopened = _store(tmp_path)
++    st = reopened.status("ow-1", 1)
++    assert st["limits"] == {"requests": 96, "tools": 192, "checks": 9}
++    assert st["used"]["requests"] == 1  # 重启不清零
++    dup = reopened.append("ow-1", 1, "req-1")
++    assert dup["duplicate"] is True and dup["limits"]["requests"] == 96
++    replay = reopened.reserve("ow-1", 1, attempt=1, subject="main", action_id="m1", kind="model")
++    assert replay["status"] == "replayed" and replay["used"]["requests"] == 1
++
++
++def test_active_time_accumulates_per_attempt_and_is_idempotent(tmp_path):
++    store = _store(tmp_path)
++    assert store.record_active("t", 1, 1, "seg-1", 120) == 120
++    assert store.record_active("t", 1, 1, "seg-1", 120) == 120  # 同一段重发不重复计时
++    assert store.record_active("t", 1, 1, "seg-2", 80) == 200
++    assert store.record_active("t", 1, 2, "seg-1", 50) == 250  # 同段号在新尝试下另算
++    st = store.status("t", 1)
++    assert st["activeMs"] == 250
++    assert st["attempts"] == [{"attempt": 1, "activeMs": 200}, {"attempt": 2, "activeMs": 50}]
++    assert st["used"] == {"requests": 0, "tools": 0, "checks": 0}  # 活动时长不占预算
++    store.close()
++    assert _store(tmp_path).status("t", 1)["activeMs"] == 250  # 重启保持
++
++
++def test_append_and_status_http_handlers(tmp_path):
++    ok = append_response(tmp_path, "ow-9", {"round": 1, "requestId": "r-1"})
++    assert ok.status_code == 200
++    body = json.loads(ok.body)
++    assert body["appended"] is True and body["limits"]["requests"] == 64
++    again = append_response(tmp_path, "ow-9", {"round": 1, "requestId": "r-1"})
++    assert json.loads(again.body)["duplicate"] is True
++    assert append_response(tmp_path, "ow-9", {"round": 1}).status_code == 400
++    assert append_response(tmp_path, "ow-9", {"round": 0, "requestId": "x"}).status_code == 400
++    assert append_response(tmp_path, "ow-9", "nope").status_code == 400
++    st = status_response(tmp_path, "ow-9", 1)
++    assert st.status_code == 200
++    data = json.loads(st.body)
++    assert data["limits"]["requests"] == 64 and data["round"] == 1 and "activeMs" in data
++
++
++# -- 引擎接线：模型与工具先扣后做、预算不足停下、父子共享 --------------------------
++
++
++def test_engine_charges_model_and_tool_and_stops_on_budget_exhausted(tmp_path):
++    store = _limits(tmp_path, task="ow-e", limits=(2, 5, 5))
++    budget = TaskBudget(store, "ow-e", round=1, attempt=1)
++
++    def echo(text: str) -> str:
++        """Echo text."""
++        return text
++
++    registry = ToolRegistry()
++    registry.register(echo, metadata=_Meta())
++    provider = _Scripted([_tool_turn("echo", {"text": "hi"}), _text("done")])
++    engine = _engine(provider, registry, budget, tmp_path)
++    events = _run(engine)
++    assert any(e.type is EventType.TURN_END for e in events)
++    st = budget.status()
++    assert st["used"]["requests"] == 2 and st["used"]["tools"] == 1  # 两次模型 + 一次工具
++    assert st["activeMs"] >= 0
++    assert st["attempts"] and st["attempts"][0]["attempt"] == 1
++
++    # 预算只够一次模型：第一次请求执行，第二次请求前被拒，返回 budget_exhausted，不再调用模型。
++    store2 = _limits(tmp_path, task="ow-x", limits=(1, 5, 5))
++    budget2 = TaskBudget(store2, "ow-x", round=1, attempt=1)
++    provider2 = _Scripted([_tool_turn("echo", {"text": "hi"}), _text("never")])
++    engine2 = _engine(provider2, registry, budget2, tmp_path)
++    events2 = _run(engine2)
++    errors = [e for e in events2 if e.type is EventType.ERROR]
++    assert errors and errors[0].data["error"] == "budget_exhausted"
++    assert errors[0].data["code"] == "budget_exhausted"
++    assert provider2.calls == 1
++    assert budget2.status()["stopReason"] == "budget_exhausted"
++
++
++def test_engine_check_tool_double_charges_and_refuses_without_running(tmp_path):
++    store = _limits(tmp_path, task="ow-c", limits=(10, 2, 1))
++    budget = TaskBudget(store, "ow-c", round=1, attempt=1)
++    runs: list[str] = []
++
++    def project__check(name: str) -> str:
++        """Run a debug check."""
++        runs.append(name)
++        return f"checked {name}"
++
++    registry = ToolRegistry()
++    registry.register(project__check, metadata=_Meta())
++    provider = _Scripted([
++        _tool_turn("project__check", {"name": "a"}, call_id="c1"),
++        _tool_turn("project__check", {"name": "b"}, call_id="c2"),
++        _text("done"),
++    ])
++    engine = _engine(provider, registry, budget, tmp_path)
++    events = _run(engine)
++    tool_results = [str(m.get("content")) for m in engine.messages if m.get("role") == "tool"]
++    assert runs == ["a"]  # 第二次检查因预算不足没有执行
++    assert "budget_exhausted" in tool_results[1]
++    st = budget.status()
++    assert st["used"]["tools"] == 1 and st["used"]["checks"] == 1
++    assert any(e.type is EventType.TURN_END for e in events)
++
++
++def test_parent_child_share_round_budget(tmp_path):
++    store = _limits(tmp_path, task="ow-p", limits=(3, 2, 0))
++    parent = TaskBudget(store, "ow-p", round=1, attempt=1, subject="main")
++    child = parent.for_subject("agent-1")
++    parent.charge("model", "model-1")
++    child.charge("model", "model-1")  # 子 agent 的动作号同名也不冲突，但共用同一余额
++    child.charge("tool", "t1")
++    assert child.reserve("tool", "t1")["status"] == "replayed"  # 同一主体同一动作号判重
++    st = parent.status()
++    assert st["used"]["requests"] == 2 and st["used"]["tools"] == 1
++    child.charge("tool", "t2")
++    with pytest.raises(BudgetExhausted):  # 父任务的 2 次工具额度已被父子用尽
++        parent.charge("tool", "t3")
++    child.charge("model", "model-2")  # 第 3 次请求：恰好用完
++    st = parent.status()
++    assert st["used"] == {"requests": 3, "tools": 2, "checks": 0}
++    assert st["deliverable"] is True
++    with pytest.raises(BudgetExhausted):  # 再请求一次被拒
++        parent.charge("model", "model-3")
++
++    # explore 子引擎带着父任务的预算句柄：它的模型请求计入同一轮次。
++    provider = _Scripted([_text("child report")])
++    child_engine = build_explorer_engine(
++        workspace=tmp_path, provider=provider, model="m", tgw_budget=parent.for_subject("explore")
++    )
++    events = _run(child_engine)
++    assert any(e.type is EventType.ERROR and e.data.get("code") == "budget_exhausted" for e in events)
++    assert provider.calls == 0  # 额度用尽，子引擎的模型请求也被拒
++
++
++def test_task_engine_gets_round_budget_and_spawned_read_only_child_shares_it(tmp_path, monkeypatch):
++    from coworker.automation import Schedule, ScheduledTask, TaskRun
++    from coworker.tools.agent_tasks import agent_task_tools
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    from coworker.server.manager import SessionManager
++
++    provider = _Scripted([_text("ok")])
++    manager = SessionManager(data_dir=tmp_path / "data", provider=provider)
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    task = ScheduledTask(
++        title="t", instructions="i", schedule=Schedule(kind="cron", cron="0 9 * * 1"),
++        workspace=str(ws), agent="cowork",
++    )
++    manager.task_store.save(task)
++    run = TaskRun(task_id=task.id)
++    manager.task_store.add_run(run)
++    engine = manager._build_task_engine(task, session_id=run.session_id, round=2, attempt=3)
++    assert isinstance(engine.tgw_budget, TaskBudget)
++    assert engine.tgw_budget.task_id == task.id
++    assert engine.tgw_budget.round == 2 and engine.tgw_budget.attempt == 3 and engine.tgw_budget.subject == "main"
++    st = manager.tgw_budget_store.status(task.id, 2)
++    assert st["limits"] == {"requests": 32, "tools": 64, "checks": 3}
++
++    # spawn_agent read_only 的子引擎继承父任务同一轮次预算，模型请求记入父任务。
++    store = _limits(tmp_path, task="ow-child", limits=(10, 10, 0))
++    budget = TaskBudget(store, "ow-child", round=1, attempt=1)
++
++    class _P(ProviderClient):
++        def complete(self, *, model, messages, tools=None, **settings):
++            head = str((messages[0] if messages else {}).get("content", ""))
++            if "read-only code explorer" in head or "background subagent" in head:
++                return _text("child report")
++            if any(m.get("role") == "tool" for m in messages):
++                return _text("done")
++            return _tool_turn("spawn_agent", {"task": "look", "label": "ro", "mode": "read_only"})
++
++        def capabilities(self, model):
++            return ModelCapabilities(tools=True)
++
++    p2 = _P()
++    tools, registry = agent_task_tools(workspace=tmp_path, provider=p2, model="m")
++    reg = ToolRegistry()
++    reg.register_all(tools)
++    parent = TurnEngine(
++        provider=p2,
++        registry=reg,
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++    )
++    parent.tgw_budget = budget
++    registry.bind(parent)
++    parent.agent_tasks = registry
++
++    async def _go():
++        async for _ in parent.run("go"):
++            pass
++        import time as _time
++
++        deadline = _time.time() + 10
++        while registry.active_count() and _time.time() < deadline:
++            await asyncio.sleep(0.02)
++
++    asyncio.run(_go())
++    st = budget.status()
++    # 父任务两次模型请求 + 子 agent 一次模型请求，全部记在父任务同一轮次。
++    assert st["used"]["requests"] >= 3
++    assert st["actions"] >= 3
++
++
++def test_internal_budget_append_route_syncs_workbench_and_sidecar_store(tmp_path, monkeypatch):
++    from fastapi.testclient import TestClient
++
++    from coworker.server.app import create_app
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    for name in ("COWORKER_API_TOKEN", "TGW_GATEWAY_BASE_URL", "TGW_WORKBENCH_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    manager = SessionManager(data_dir=tmp_path / "data")
++    client = TestClient(create_app(manager))
++
++    # 没有工作台任务时退回独立预算账本。
++    fallback = client.post(
++        "/internal/tgw/tasks/ow-fallback1/budget/append",
++        json={"round": 1, "requestId": "r-0"},
++    )
++    assert fallback.status_code == 200
++    body = fallback.json()
++    assert body["appended"] is True and body["limits"]["requests"] == 64
++    dup = client.post(
++        "/internal/tgw/tasks/ow-fallback1/budget/append",
++        json={"round": 1, "requestId": "r-0"},
++    )
++    assert dup.status_code == 200 and dup.json()["duplicate"] is True
++
++    # 工作台任务：结果由 0001 的工作台返回，同时独立账本记同一 requestId（只加一次）。
++    created = client.post(
++        "/internal/tgw/plans",
++        json={
++            "kind": "instant",
++            "instruction": "整理今天的收件箱",
++            "priority": "high",
++            "acceptance": {"mode": "manual"},
++            "budget": {"requests": 32, "tools": 64, "checks": 3},
++            "confirm": True,
++            "requestId": "http-b-1",
++        },
++    )
++    assert created.status_code == 201
++    task_id = created.json()["taskId"]
++    r1 = client.post(f"/internal/tgw/tasks/{task_id}/budget/append", json={"round": 1, "requestId": "b-1"})
++    r2 = client.post(f"/internal/tgw/tasks/{task_id}/budget/append", json={"round": 1, "requestId": "b-1"})
++    assert r1.status_code == 200 and r2.status_code == 200
++    store = BudgetStore(manager._data_base / "tgw_budget.db")
++    st = store.status(task_id, 1)
++    assert st["limits"] == {"requests": 64, "tools": 128, "checks": 6}  # 重复请求只加一次
++    assert st["used"] == {"requests": 0, "tools": 0, "checks": 0}

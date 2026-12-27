@@ -341,8 +341,13 @@ def cmd_patch_save(args):
     write_bytes(dst, data)
     mf = read_json(under(repo, MANIFEST))
     entry = {"file": rel, "sha256": sha256(data), "purpose": args.purpose}
-    mf["patches"] = sorted([p for p in mf.get("patches", []) if p["file"] != rel] + [entry],
-                           key=lambda p: p["file"])
+    # 应用顺序按清单顺序（后登记的补丁接在末尾）：0001 起的新补丁依赖 0005/0007/0008 已打上的
+    # 合成结果（例如 tgw_routes.py 由 0008 新建），不能按文件名字典序排到它们前面。
+    current = mf.get("patches", [])
+    if any(p["file"] == rel for p in current):
+        mf["patches"] = [entry if p["file"] == rel else p for p in current]
+    else:
+        mf["patches"] = [p for p in current if p["file"] != rel] + [entry]
     dump_manifest(under(repo, MANIFEST), mf)
     cmd_synthesize(SimpleNamespace(full=True, record=True))
     print(json.dumps({"patch": rel, "sha256": entry["sha256"], "touched": len(touched(data))}))

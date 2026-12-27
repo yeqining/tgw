@@ -1,0 +1,2787 @@
+diff --git a/surfaces/gui/src/App.tsx b/surfaces/gui/src/App.tsx
+index 9bb9d35f0a0677683b4c3f039f5310b824f1a6b3..61004e9d6df237e68d0fbe1a36a807f76379f7c0 100644
+--- a/surfaces/gui/src/App.tsx
++++ b/surfaces/gui/src/App.tsx
+@@ -69,8 +69,11 @@ import {
+   initialSessionId,
+   initialActivityTab,
+   initialSettingsTab,
++  initialTaskId,
++  clearTaskLink,
+   reflectActivity,
+   reflectSession,
++  taskIdFromHash,
+ } from "./routes";
+ import { fullPersonaName, isProjectScoped } from "./personaScope";
+ import { baseName } from "./paths";
+@@ -103,6 +106,7 @@ import { PersonaView } from "./components/PersonaView";
+ import { AuditView } from "./components/AuditView";
+ import { useSessionFooters } from "./components/TurnFooter";
+ import { InboxView } from "./components/InboxView";
++import { TgwTaskPage } from "./components/TgwTaskPanel";
+ import {
+   approvalItemFromPayload,
+   connectorItemFromPayload,
+@@ -407,15 +411,44 @@ export function App() {
+   // OPE-238: Activity opened on one tool call's audit rows (unset = all activity).
+   const [auditCallId, setAuditCallId] = useState<string | undefined>(undefined);
+   const [surface, setSurface] = useState<
+-    "session" | "scheduled" | "audit" | "inbox" | "persona" | "settings"
+-  >("session");
++    "session" | "scheduled" | "audit" | "inbox" | "persona" | "settings" | "task"
++  >(() => (initialTaskId ? "task" : "session"));
++  // TGW task deep link (patch 0009-gui-extensions): #/task/<taskId> opens the TGW task panel.
++  const [taskViewId, setTaskViewId] = useState(initialTaskId);
+   // The active session rides the URL (#/s/{id}) so refresh and bookmarks
+   // come back here. Deep-link intent (approve) wins until consumed, and the
+   // Settings surface reflects its own routes — leaving it hands the URL back.
+   useEffect(() => {
+-    if (surface === "session") reflectSession(sessionId);
++    if (surface === "session") {
++      clearTaskLink();
++      reflectSession(sessionId);
++    }
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [sessionId, surface]);
++  // #/task/<taskId> typed or navigated to while the app is open (e.g. from the Inbox TGW list).
++  useEffect(() => {
++    const onHash = () => {
++      const id = taskIdFromHash(window.location.hash);
++      if (id) {
++        setTaskViewId(id);
++        setSurface("task");
++      }
++    };
++    window.addEventListener("hashchange", onHash);
++    return () => window.removeEventListener("hashchange", onHash);
++  }, []);
++  // Leaving the task surface hands the URL back instead of keeping a stale #/task/<id>.
++  useEffect(() => {
++    if (surface === "task") return;
++    clearTaskLink();
++    if (taskIdFromHash(window.location.hash)) {
++      try {
++        window.history.replaceState(null, "", "#/");
++      } catch {
++        /* file:// or restricted contexts — the URL is a convenience */
++      }
++    }
++  }, [surface]);
+   // T3-11: Activity has its own address too, with its tab, so a reload stays on it.
+   const [activityTab, setActivityTab] = useState<"log" | "usage">(initialActivityTab || "log");
+   useEffect(() => {
+@@ -2060,12 +2093,13 @@ export function App() {
+   const runTaskNow = async (taskId: string, title?: string) => {
+     const r = await runAutomation(taskId);
+     if (!r || !r.ok) return;
+-    if (r.server_driven) {
+-      // 补丁 0002：服务端执行「立即运行」，浏览器只订阅会话——不发提示词，也不在
+-      // turn_done 时代为收尾；关掉页面运行照常继续，重复点击拿回的是同一个会话。
+-      pendingPromptRef.current = null;
+-      activeRunRef.current = null;
+-      openRunSession(r.session_id, r.workspace, r.agent, { id: taskId, title: title || "" });
++    // TGW plans (patch 0009-gui-extensions): a run answers with a new/existing task, not a
++    // live sidecar session — open the TGW task panel on it instead.
++    if (!r.session_id) {
++      if (r.task_id) {
++        setTaskViewId(r.task_id);
++        setSurface("task");
++      }
+       return;
+     }
+     pendingPromptRef.current = { text: r.prompt };
+@@ -2321,7 +2355,15 @@ export function App() {
+         onCollapse={toggleNav}
+         onPeekLeave={() => setNavPeek(false)}
+       />
+-      {surface === "scheduled" ? (
++      {surface === "task" ? (
++        <TgwTaskPage
++          taskId={taskViewId}
++          onBack={() => {
++            clearTaskLink();
++            setSurface("session");
++          }}
++        />
++      ) : surface === "scheduled" ? (
+         <ScheduledView
+           onOpenRun={openRunSession}
+           onOpenRunSteps={openRunSteps}
+diff --git a/surfaces/gui/src/api.ts b/surfaces/gui/src/api.ts
+index e1992f2f143ef4c0f08d554c5a2188975d4d912f..fccc58cc01e92ec2d58551e2e594c77156e6c8d6 100644
+--- a/surfaces/gui/src/api.ts
++++ b/surfaces/gui/src/api.ts
+@@ -12,6 +12,17 @@ import {
+ import type { GroupedQuestion, QuestionOption, SessionInfo, WsEvent } from "./types";
+ import type { DayBoundary, FeedbackWhere, RollupGroup, TurnFeedback, TurnFooter } from "./obs3";
+ import { isWorkbench, tgwSession, wsTarget, wsTicket } from "./tgw";
++import {
++  tgwCreatePlan,
++  tgwDeletePlan,
++  tgwLocalTimezone,
++  tgwPlans,
++  tgwRequestId,
++  tgwRunPlan,
++  tgwUpdatePlan,
++  type TgwPlan,
++  type TgwPlanBody,
++} from "./tgwExt";
+ 
+ declare const __COWORKER_DEV_TOKEN__: string;
+ 
+@@ -3210,6 +3221,82 @@ export interface Automation {
+   // Phase 3 (E26c): a joined machine's automation, listed beside this machine's.
+   machine_id?: string | null;
+   machine_name?: string;
++  // TGW plans (patch 0009-gui-extensions): extra fields the workbench shows in the plan detail.
++  priority?: string;
++  acceptance?: unknown;
++  budget?: unknown;
++  projectId?: string | number | null;
++  projectName?: string | null;
++}
++
++// TGW plans live in the workbench sidecar and are read/written only through /api/workbench/plans.
++// The map keeps each plan's version for PATCH and /run (the list answers carry it).
++const tgwPlanVersions = new Map<string, number>();
++
++function tgwPlanToAutomation(p: TgwPlan): Automation {
++  tgwPlanVersions.set(p.id, p.version);
++  return {
++    id: p.id,
++    title: p.title || p.instruction || p.id,
++    instructions: p.instruction,
++    schedule: p.cron || (p.onceAt ? String(p.onceAt) : p.kind),
++    schedule_raw: {
++      kind: p.kind,
++      cron: p.cron || null,
++      fire_at: p.onceAt !== null && p.onceAt !== undefined ? String(p.onceAt) : null,
++      timezone: p.tz || "",
++    },
++    workspace: "",
++    agent: "cowork",
++    enabled: p.enabled,
++    next_run: p.nextRun,
++    last_run: p.lastRun,
++    last_status: p.lastStatus || null,
++    run_count: p.runCount,
++    notify_on_completion: false,
++    always_allowed: [],
++    priority: p.priority || undefined,
++    acceptance: p.acceptance,
++    budget: p.budget,
++    projectId: p.projectId ?? null,
++    projectName: p.projectName || undefined,
++  };
++}
++
++function tgwPlanCreateBody(payload: {
++  title?: string;
++  instructions: string;
++  cron?: string;
++  fire_at?: string;
++  timezone?: string;
++  priority?: string;
++  projectId?: string | number;
++  budget?: { requests?: number; tools?: number; checks?: number };
++  acceptance?: { mode: string; checkIds?: string[]; criteria?: string[] };
++}): TgwPlanBody {
++  const tz = payload.timezone || tgwLocalTimezone();
++  const body: TgwPlanBody = {
++    kind: payload.fire_at ? "once" : "cron",
++    instruction: (payload.instructions || payload.title || "").trim(),
++    acceptance: payload.acceptance && payload.acceptance.mode ? payload.acceptance : { mode: "auto" },
++    confirm: true,
++  };
++  if (payload.cron) body.cron = payload.cron;
++  if (payload.fire_at) body.onceAt = payload.fire_at;
++  if (tz) body.tz = tz;
++  if (payload.priority) body.priority = payload.priority;
++  if (payload.projectId !== undefined && payload.projectId !== null && payload.projectId !== "") {
++    body.projectId = payload.projectId;
++  }
++  const b = payload.budget;
++  if (b) {
++    const budget: { requests?: number; tools?: number; checks?: number } = {};
++    if (b.requests !== undefined) budget.requests = b.requests;
++    if (b.tools !== undefined) budget.tools = b.tools;
++    if (b.checks !== undefined) budget.checks = b.checks;
++    if (Object.keys(budget).length > 0) body.budget = budget;
++  }
++  return body;
+ }
+ 
+ export interface AutomationRun {
+@@ -3282,6 +3369,10 @@ async function machineAutomations(m: Machine): Promise<Automation[]> {
+ }
+ 
+ export async function getAutomations(): Promise<Automation[]> {
++  if (isWorkbench()) {
++    // TGW workbench shell (patch 0009-gui-extensions): plans are read from TGW, not /v1/automations.
++    return (await tgwPlans()).map(tgwPlanToAutomation);
++  }
+   const res = await fetch(`${httpBase()}/v1/automations`);
+   const local: Automation[] = (await res.json()).tasks ?? [];
+   let machines: Machine[] = [];
+@@ -3352,6 +3443,7 @@ export function connectEvents(
+ 
+ /** Advance the automation's seen mark — clears its unseen-runs badge (UX-023). */
+ export async function markAutomationSeen(id: string): Promise<{ ok: boolean }> {
++  if (isWorkbench()) return { ok: true };
+   const res = await fetch(`${await automationBase(id)}/v1/automations/${id}/seen`, { method: "POST" });
+   return res.json();
+ }
+@@ -3365,7 +3457,41 @@ export async function createAutomation(payload: {
+   // §25 standing grants (the creating surface rendered them; submit IS the consent).
+   // Only target-bound write entries survive server-side validation.
+   permissions?: { tool: string; target: string; access: "read" | "write" }[];
++  // TGW plan fields (patch 0009-gui-extensions).
++  priority?: string;
++  projectId?: string | number;
++  budget?: { requests?: number; tools?: number; checks?: number };
++  acceptance?: { mode: string; checkIds?: string[]; criteria?: string[] };
+ }): Promise<{ ok: boolean; error?: string; task?: Automation }> {
++  if (isWorkbench()) {
++    // TGW workbench shell (patch 0009-gui-extensions): plan creation goes through TGW with
++    // confirm: true; /v1/automations is closed by the proxy.
++    const created = await tgwCreatePlan(tgwPlanCreateBody(payload));
++    if (!created.ok) return { ok: false, error: created.error || "创建计划失败" };
++    const id = created.planId || created.taskId || "";
++    const task = tgwPlanToAutomation({
++      id,
++      title: payload.title,
++      instruction: payload.instructions,
++      kind: payload.fire_at ? "once" : "cron",
++      cron: payload.cron || "",
++      tz: payload.timezone || tgwLocalTimezone(),
++      onceAt: payload.fire_at ?? null,
++      priority: payload.priority || "",
++      acceptance: payload.acceptance ?? { mode: "auto" },
++      budget: payload.budget,
++      projectId: payload.projectId ?? null,
++      projectName: "",
++      enabled: true,
++      version: 0,
++      nextRun: null,
++      lastRun: null,
++      lastStatus: "",
++      runCount: 0,
++      raw: (created.raw as Record<string, any>) ?? {},
++    });
++    return { ok: true, task };
++  }
+   const res = await fetch(`${httpBase()}/v1/automations`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json" },
+@@ -3375,6 +3501,13 @@ export async function createAutomation(payload: {
+ }
+ 
+ export async function getAutomation(id: string): Promise<{ task: Automation; runs: AutomationRun[]; failed_in_a_row?: FailedInARow | null }> {
++  if (isWorkbench()) {
++    const plans = await tgwPlans();
++    const found = plans.find((p) => p.id === id);
++    // A plan that is gone (deleted or a stale reopen target): the view falls back to the list.
++    if (!found) return { task: null as unknown as Automation, runs: [] };
++    return { task: tgwPlanToAutomation(found), runs: [] };
++  }
+   const res = await fetch(`${await automationBase(id)}/v1/automations/${encodeURIComponent(id)}`);
+   const body = await res.json();
+   // A remote automation's run sessions live on its machine: route them there.
+@@ -3385,6 +3518,28 @@ export async function getAutomation(id: string): Promise<{ task: Automation; run
+ }
+ 
+ export async function updateAutomation(id: string, changes: Record<string, any>) {
++  if (isWorkbench()) {
++    const body: Record<string, unknown> = {};
++    if (changes.title !== undefined) body.title = changes.title;
++    if (changes.instructions !== undefined) body.instruction = changes.instructions;
++    if (changes.cron !== undefined) {
++      body.cron = changes.cron;
++      body.kind = "cron";
++      body.tz = changes.tz || tgwLocalTimezone();
++    }
++    if (changes.enabled !== undefined) body.enabled = changes.enabled;
++    if (changes.priority !== undefined) body.priority = changes.priority;
++    if (changes.projectId !== undefined) body.projectId = changes.projectId;
++    if (changes.budget !== undefined) body.budget = changes.budget;
++    if (changes.acceptance !== undefined) body.acceptance = changes.acceptance;
++    if (changes.version !== undefined) body.version = changes.version;
++    else if (tgwPlanVersions.has(id)) body.version = tgwPlanVersions.get(id);
++    try {
++      return await tgwUpdatePlan(id, body);
++    } catch (e) {
++      return { ok: false, error: e instanceof Error ? e.message : String(e) };
++    }
++  }
+   const res = await fetch(`${await automationBase(id)}/v1/automations/${encodeURIComponent(id)}`, {
+     method: "PATCH",
+     headers: { "Content-Type": "application/json" },
+@@ -3394,6 +3549,14 @@ export async function updateAutomation(id: string, changes: Record<string, any>)
+ }
+ 
+ export async function deleteAutomation(id: string) {
++  if (isWorkbench()) {
++    try {
++      const body = await tgwDeletePlan(id);
++      return body ?? { ok: true };
++    } catch (e) {
++      return { ok: false, error: e instanceof Error ? e.message : String(e) };
++    }
++  }
+   const res = await fetch(`${await automationBase(id)}/v1/automations/${encodeURIComponent(id)}`, { method: "DELETE" });
+   return res.json();
+ }
+@@ -3406,15 +3569,45 @@ export interface PreparedRun {
+   workspace: string;
+   agent: string;
+   prompt: string;
+-  /** 服务端执行（补丁 0002）：界面只订阅会话，不代发提示词、不代收尾。 */
+-  server_driven?: boolean;
+-  existing?: boolean;
++  // TGW plans (patch 0009-gui-extensions): a manual run answers with a task (deep link), not a session.
+   task_id?: string;
++  plan_id?: string;
+ }
+ 
+-/** Start a manual run on the server (or get the already-running one); open and subscribe to its
+- *  session. `server_driven` responses need no prompt from the browser and no finalize call. */
++/** Prepare a live manual run: returns the session to open + the opening prompt to send. */
+ export async function runAutomation(id: string): Promise<PreparedRun> {
++  if (isWorkbench()) {
++    let version = tgwPlanVersions.get(id) ?? 0;
++    try {
++      const plans = await tgwPlans();
++      const found = plans.find((p) => p.id === id);
++      if (found) {
++        version = found.version;
++        tgwPlanVersions.set(id, found.version);
++      }
++    } catch {
++      /* use the cached version */
++    }
++    const empty = { run_id: "", session_id: "", workspace: "", agent: "cowork", prompt: "" };
++    try {
++      const body = await tgwRunPlan(id, { requestId: tgwRequestId("run"), version });
++      const taskId = body?.taskId ?? body?.task_id ?? body?.task?.id ?? "";
++      const sessionId = body?.sessionId ?? body?.session_id ?? body?.session?.id ?? "";
++      return {
++        ok: true,
++        ...empty,
++        run_id: String(body?.runId ?? body?.run_id ?? ""),
++        session_id: String(sessionId ?? ""),
++        workspace: String(body?.workspace ?? ""),
++        agent: String(body?.agent ?? "cowork"),
++        prompt: String(body?.prompt ?? ""),
++        task_id: String(taskId ?? ""),
++        plan_id: id,
++      };
++    } catch (e) {
++      return { ok: false, error: e instanceof Error ? e.message : String(e), ...empty };
++    }
++  }
+   const res = await fetch(`${await automationBase(id)}/v1/automations/${encodeURIComponent(id)}/run`, { method: "POST" });
+   const body = await res.json();
+   if (body?.session_id) registerSessionMachine(body.session_id, automationMachines.get(id) ?? null);
+diff --git a/surfaces/gui/src/components/InboxView.tsx b/surfaces/gui/src/components/InboxView.tsx
+index 9ff3fd0789c28b0065f79b5b670fe2f088ba90d3..48e0ec0f8127400ce5cc4b4ce2b6b18c971fa76c 100644
+--- a/surfaces/gui/src/components/InboxView.tsx
++++ b/surfaces/gui/src/components/InboxView.tsx
+@@ -17,6 +17,8 @@ import { InboxItemCard } from "./InboxItemCard";
+ import { InboxConfigure } from "./InboxConfigure";
+ import { PanelHead } from "./IntegrationsView";
+ import { shortPersonaName } from "../personaScope";
++import { isWorkbench } from "../tgw";
++import { TgwTodos } from "./TgwTodos";
+ 
+ const ICON_FOR: Record<string, "diamond" | "chat" | "code"> = {
+   cowork: "diamond",
+@@ -67,6 +69,9 @@ export function InboxView({
+   const [kind, setKind] = useState<string>("all");
+   const [personaFilter, setPersonaFilter] = useState<string>("all");
+   const { t: tt } = useTranslation();
++  // TGW workbench shell (patch 0009-gui-extensions): the TGW todo section reads the same
++  // needsAction=1 list as the gateway dashboard and settles decisions through TGW.
++  const wb = isWorkbench();
+ 
+   const load = () => {
+     getInbox(undefined, "pending").then(setItems).catch(() => {});
+@@ -193,6 +198,7 @@ export function InboxView({
+             <InboxConfigure />
+           ) : (
+             <>
++              {wb && <TgwTodos />}
+               <div className="text-meta text-faint -mt-1 mb-4" data-testid="inbox-routing">
+                 {routing ? (
+                   <span>
+diff --git a/surfaces/gui/src/components/ScheduledView.tsx b/surfaces/gui/src/components/ScheduledView.tsx
+index ff6d7161db1b7e84b51f091ab9dd9a73a682cb27..0a865e29bf731266ee2cfe3f315a1eeacd4e246b 100644
+--- a/surfaces/gui/src/components/ScheduledView.tsx
++++ b/surfaces/gui/src/components/ScheduledView.tsx
+@@ -18,6 +18,8 @@ import { AutomationQuickstart } from "./AutomationQuickstart";
+ import { formatTokens } from "../usage";
+ import { formatDuration } from "./StepsPanel";
+ import { healthTone } from "../obs3";
++import { isWorkbench } from "../tgw";
++import { tgwProjectUrl, tgwProjects, type TgwProjectOption } from "../tgwExt";
+ 
+ // Shared utility strings (the §28 page shell — mirrors IntegrationsView's constants).
+ const CARD = "rounded-xl2 border border-line bg-panel";
+@@ -97,9 +99,15 @@ export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSte
+     instructions: string;
+     cron?: string;
+     permissions?: { tool: string; target: string; access: "read" | "write" }[];
++    priority?: string;
++    projectId?: string | number;
++    budget?: { requests?: number; tools?: number; checks?: number };
++    acceptance?: { mode: string; checkIds?: string[]; criteria?: string[] };
+   }) => {
+     setBusy(payload.title);
+     try {
++      // TGW workbench shell (patch 0009-gui-extensions): createAutomation maps this payload
++      // to POST /api/workbench/plans (confirm: true) and keeps the TGW fields.
+       const res = await createAutomation(payload);
+       announceAutomationsChanged(); // new entry shows in the sidebar band right away
+       await refresh();
+@@ -136,6 +144,7 @@ export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSte
+         </div>
+         <button
+           className="text-ui px-3 py-1.5 rounded-lg border border-lineStrong bg-panel hover:border-accent hover:text-accent shrink-0"
++          data-testid="automation-new-btn"
+           onClick={() => setShowForm((v) => !v)}
+         >
+           {t("automations.new_btn")}
+@@ -218,15 +227,94 @@ function NewAutomationForm({
+ }: {
+   busy: boolean;
+   onCancel: () => void;
+-  onCreate: (p: { title: string; instructions: string; cron?: string }) => void;
++  onCreate: (p: {
++    title: string;
++    instructions: string;
++    cron?: string;
++    priority?: string;
++    projectId?: string | number;
++    budget?: { requests?: number; tools?: number; checks?: number };
++    acceptance?: { mode: string; checkIds?: string[]; criteria?: string[] };
++  }) => void;
+ }) {
+   const { t } = useTranslation();
++  const wb = isWorkbench();
+   const [title, setTitle] = useState("");
+   const [instructions, setInstructions] = useState("");
+   const [time, setTime] = useState("09:00");
+   const [freq, setFreq] = useState("daily");
++  // TGW plan fields (patch 0009-gui-extensions): priority, single-run budget, acceptance
++  // mode with optional check ids / criteria, and the TGW project to bind. Empty = not set.
++  const [priority, setPriority] = useState("");
++  const [projectId, setProjectId] = useState("");
++  const [projects, setProjects] = useState<TgwProjectOption[]>([]);
++  const [acceptanceMode, setAcceptanceMode] = useState("auto");
++  const [checkIds, setCheckIds] = useState("");
++  const [criteria, setCriteria] = useState("");
++  const [budgetReq, setBudgetReq] = useState("");
++  const [budgetTools, setBudgetTools] = useState("");
++  const [budgetChecks, setBudgetChecks] = useState("");
++
++  useEffect(() => {
++    if (!wb) return;
++    let live = true;
++    tgwProjects().then((list) => {
++      if (live) setProjects(list);
++    });
++    return () => {
++      live = false;
++    };
++  }, [wb]);
+ 
+   const valid = title.trim() && instructions.trim();
++  const parseNum = (raw: string): number | undefined => {
++    const s = raw.trim();
++    if (s === "") return undefined;
++    const n = Number(s);
++    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
++  };
++  const splitList = (raw: string): string[] =>
++    raw
++      .split(/[,，\n]/)
++      .map((x) => x.trim())
++      .filter(Boolean);
++  const submit = () => {
++    const payload: {
++      title: string;
++      instructions: string;
++      cron?: string;
++      priority?: string;
++      projectId?: string | number;
++      budget?: { requests?: number; tools?: number; checks?: number };
++      acceptance?: { mode: string; checkIds?: string[]; criteria?: string[] };
++    } = {
++      title: title.trim(),
++      instructions: instructions.trim(),
++      cron: toCron(time, freq),
++    };
++    if (wb) {
++      if (priority) payload.priority = priority;
++      if (projectId !== "") {
++        const asNum = Number(projectId);
++        payload.projectId = Number.isFinite(asNum) && projectId.trim() !== "" ? asNum : projectId;
++      }
++      const budget: { requests?: number; tools?: number; checks?: number } = {};
++      const r = parseNum(budgetReq);
++      const tl = parseNum(budgetTools);
++      const c = parseNum(budgetChecks);
++      if (r !== undefined) budget.requests = r;
++      if (tl !== undefined) budget.tools = tl;
++      if (c !== undefined) budget.checks = c;
++      if (Object.keys(budget).length > 0) payload.budget = budget;
++      const acceptance: { mode: string; checkIds?: string[]; criteria?: string[] } = { mode: acceptanceMode };
++      const ids = splitList(checkIds);
++      if (ids.length > 0) acceptance.checkIds = ids;
++      const conds = splitList(criteria);
++      if (conds.length > 0) acceptance.criteria = conds;
++      payload.acceptance = acceptance;
++    }
++    onCreate(payload);
++  };
+ 
+   return (
+     <div className={CARD + " tmpl-form p-4 mb-4"}>
+@@ -268,17 +356,111 @@ function NewAutomationForm({
+           </select>
+         </label>
+       </div>
++      {wb && (
++        <div className="tmpl-sched" data-testid="tgw-plan-fields">
++          <label className="tmpl-field">
++            <span>{t("tgw_ext.plan_priority")}</span>
++            <select
++              className="tmpl-input tmpl-select"
++              data-testid="tgw-plan-priority"
++              value={priority}
++              onChange={(e) => setPriority(e.target.value)}
++            >
++              <option value="">{t("tgw_ext.plan_priority_none")}</option>
++              <option value="high">{t("tgw_ext.priority_high")}</option>
++              <option value="medium">{t("tgw_ext.priority_medium")}</option>
++              <option value="low">{t("tgw_ext.priority_low")}</option>
++            </select>
++          </label>
++          <label className="tmpl-field">
++            <span>{t("tgw_ext.plan_project")}</span>
++            <select
++              className="tmpl-input tmpl-select"
++              data-testid="tgw-plan-project"
++              value={projectId}
++              onChange={(e) => setProjectId(e.target.value)}
++            >
++              <option value="">{t("tgw_ext.plan_project_none")}</option>
++              {projects.map((p) => (
++                <option key={String(p.id)} value={String(p.id)}>
++                  {p.name}
++                </option>
++              ))}
++            </select>
++          </label>
++          <label className="tmpl-field">
++            <span>{t("tgw_ext.plan_acceptance")}</span>
++            <select
++              className="tmpl-input tmpl-select"
++              data-testid="tgw-plan-acceptance"
++              value={acceptanceMode}
++              onChange={(e) => setAcceptanceMode(e.target.value)}
++            >
++              <option value="auto">{t("tgw_ext.plan_acceptance_auto")}</option>
++              <option value="manual">{t("tgw_ext.plan_acceptance_manual")}</option>
++              <option value="both">{t("tgw_ext.plan_acceptance_both")}</option>
++            </select>
++          </label>
++          <label className="tmpl-field">
++            <span>{t("tgw_ext.plan_check_ids")}</span>
++            <input
++              className="tmpl-input"
++              data-testid="tgw-plan-check-ids"
++              placeholder="check-1, check-2"
++              value={checkIds}
++              onChange={(e) => setCheckIds(e.target.value)}
++            />
++          </label>
++          <label className="tmpl-field">
++            <span>{t("tgw_ext.plan_criteria")}</span>
++            <input
++              className="tmpl-input"
++              data-testid="tgw-plan-criteria"
++              placeholder={t("tgw_ext.plan_criteria")}
++              value={criteria}
++              onChange={(e) => setCriteria(e.target.value)}
++            />
++          </label>
++          <label className="tmpl-field">
++            <span>{t("tgw_ext.plan_budget")}</span>
++            <span className="flex gap-2">
++              <input
++                type="number"
++                min={0}
++                className="tmpl-input tmpl-time"
++                data-testid="tgw-plan-budget-requests"
++                placeholder={t("tgw_ext.plan_budget_requests")}
++                value={budgetReq}
++                onChange={(e) => setBudgetReq(e.target.value)}
++              />
++              <input
++                type="number"
++                min={0}
++                className="tmpl-input tmpl-time"
++                data-testid="tgw-plan-budget-tools"
++                placeholder={t("tgw_ext.plan_budget_tools")}
++                value={budgetTools}
++                onChange={(e) => setBudgetTools(e.target.value)}
++              />
++              <input
++                type="number"
++                min={0}
++                className="tmpl-input tmpl-time"
++                data-testid="tgw-plan-budget-checks"
++                placeholder={t("tgw_ext.plan_budget_checks")}
++                value={budgetChecks}
++                onChange={(e) => setBudgetChecks(e.target.value)}
++              />
++            </span>
++          </label>
++        </div>
++      )}
+       <div className="tmpl-form-actions">
+         <button
+           className="btn-primary sm"
++          data-testid="automation-create-submit"
+           disabled={!valid || busy}
+-          onClick={() =>
+-            onCreate({
+-              title: title.trim(),
+-              instructions: instructions.trim(),
+-              cron: toCron(time, freq),
+-            })
+-          }
++          onClick={submit}
+         >
+           {busy ? t("automations.creating") : t("automations.create_btn")}
+         </button>
+@@ -463,6 +645,45 @@ function TaskDetail({
+           <div className="sched-instructions">{task.instructions}</div>
+         )}
+ 
++        {isWorkbench() && (task.priority || task.acceptance || task.budget || task.projectId) && (
++          <div data-testid="tgw-plan-detail">
++            <div className="sa-sub">{tt("tgw_ext.plan_section")}</div>
++            <div className="conn-meta flex flex-wrap gap-3">
++              {task.priority && (
++                <span data-testid="tgw-plan-detail-priority">
++                  {tt("tgw_ext.plan_priority")}：
++                  {task.priority === "high"
++                    ? tt("tgw_ext.priority_high")
++                    : task.priority === "medium"
++                      ? tt("tgw_ext.priority_medium")
++                      : task.priority === "low"
++                        ? tt("tgw_ext.priority_low")
++                        : task.priority}
++                </span>
++              )}
++              {task.projectId !== undefined && task.projectId !== null && (
++                <a
++                  className="text-accent hover:underline"
++                  href={tgwProjectUrl(task.projectId)}
++                  target="_blank"
++                  rel="noopener noreferrer"
++                  data-testid="tgw-plan-detail-project"
++                >
++                  {tt("tgw_ext.plan_project")}：{task.projectName || String(task.projectId)}
++                </a>
++              )}
++              {!!task.acceptance && (
++                <span data-testid="tgw-plan-detail-acceptance">
++                  {tt("tgw_ext.plan_acceptance")}：
++                  {typeof task.acceptance === "string"
++                    ? task.acceptance
++                    : String((task.acceptance as { mode?: unknown }).mode ?? "")}
++                </span>
++              )}
++            </div>
++          </div>
++        )}
++
+         {(task.always_allowed || []).length > 0 && (
+           <>
+             <div className="sa-sub">{tt("automations.allowed_without_asking")}</div>
+diff --git a/surfaces/gui/src/components/SettingsView.tsx b/surfaces/gui/src/components/SettingsView.tsx
+index 45015925fe59ab315e9b3ba29a62db7ea85a9ce9..b11ae4cb88881e29cec08b7faf31975203df7c5a 100644
+--- a/surfaces/gui/src/components/SettingsView.tsx
++++ b/surfaces/gui/src/components/SettingsView.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useLayoutEffect, useRef, useState } from "react";
+ import { getI18n, Trans, useTranslation } from "react-i18next";
+ import { isWorkbench } from "../tgw";
++import { TgwScheduleSettingsCard } from "./TgwTaskPanel";
+ import { getStoredLanguage, setLanguage as setI18nLanguage, type Lang } from "../i18n";
+ import {
+   announceCloudChanged,
+@@ -1096,6 +1097,10 @@ function AppearanceSection() {
+ 
+       <ContextBarCard />
+ 
++      {/* TGW workbench shell (patch 0009-gui-extensions): scheduling and budget values live in
++          the gateway's own settings page, not a second copy here. */}
++      {wb && <TgwScheduleSettingsCard />}
++
+       {/* Cards below call settings routes TGW's workbench proxy refuses (auto-approve, scratch
+           dir, worktrees, folder trust, setup replay); the workbench shell leaves them out. */}
+       {!wb && <AutoApproveCard />}
+diff --git a/surfaces/gui/src/components/Sidebar.tsx b/surfaces/gui/src/components/Sidebar.tsx
+index 4662262ee9544babec557f685d7a6b33602c692b..370c071aeabe94e66796189232e489e379c8aeb6 100644
+--- a/surfaces/gui/src/components/Sidebar.tsx
++++ b/surfaces/gui/src/components/Sidebar.tsx
+@@ -1359,6 +1359,7 @@ export function Sidebar(props: Props) {
+                 {wb && (
+                   <>
+                     <div className="h-px bg-line my-1 mx-2" />
++                    {appMenuItem("clock", t("tgw_ext.plans"), props.onOpenScheduled, props.scheduledActive)}
+                     {appMenuItem("plug", t("tgw.back_to_gateway"), () => window.location.assign(GATEWAY_URL))}
+                     {appMenuItem("book", t("tgw.projects"), () => window.location.assign(PROJECTS_URL))}
+                     {appMenuItem("shield", t("tgw.about"), () => setAboutOpen(true))}
+diff --git a/surfaces/gui/src/components/TgwTaskPanel.tsx b/surfaces/gui/src/components/TgwTaskPanel.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..693a40d997fd4d0a9b64a04147358a1ef527975d
+--- /dev/null
++++ b/surfaces/gui/src/components/TgwTaskPanel.tsx
+@@ -0,0 +1,526 @@
++// TGW 任务扩展面板（补丁 0009-gui-extensions，FR-712、FR-713、FR-715、FR-716、FR-717）。
++//
++// 深链 `#/task/<taskId>` 或收件箱里的任务链接打开本面板：读取同源 TGW 接口
++// `GET /api/workbench/tasks/{taskId}`，展示任务号、状态、优先级、依赖、预算、验收与项目链接；
++// 仅重检、确认、退回、返工、追加预算、改优先级直接 POST 到 TGW 接口，成功后刷新详情，不切页。
++import { useCallback, useEffect, useRef, useState } from "react";
++import { useTranslation } from "react-i18next";
++import type { TFunction } from "i18next";
++import { GATEWAY_URL } from "../tgw";
++import {
++  isTgwApiError,
++  tgwAcceptance,
++  tgwBudgetAppend,
++  tgwCallsUrl,
++  tgwPriority,
++  tgwProjectUrl,
++  tgwReasonKey,
++  tgwRequestId,
++  tgwRework,
++  tgwSettingsUrl,
++  tgwTask,
++  type TgwBudgetDim,
++  type TgwTask,
++} from "../tgwExt";
++
++type FailInfo = { status: number; code: string; message: string };
++
++function failInfo(e: unknown): FailInfo {
++  if (isTgwApiError(e)) return { status: e.status, code: e.code, message: e.message };
++  return { status: 0, code: "error", message: e instanceof Error ? e.message : String(e) };
++}
++
++const REVIEW_STATES = new Set([
++  "waiting_review",
++  "review",
++  "awaiting_review",
++  "waiting_acceptance",
++  "accepting",
++  "verifying",
++  "checking",
++]);
++const REWORK_STATES = new Set(["rejected", "failed", "cancelled", "done", "completed"]);
++const PRIORITIES = ["high", "medium", "low"] as const;
++
++function priorityLabel(t: TFunction, p: string): string {
++  if (p === "high") return t("tgw_ext.priority_high");
++  if (p === "medium") return t("tgw_ext.priority_medium");
++  if (p === "low") return t("tgw_ext.priority_low");
++  return p || t("tgw_ext.priority_unset");
++}
++
++function budgetText(t: TFunction, d: TgwBudgetDim): string {
++  if (d.used === undefined && d.limit === undefined) return "—";
++  return t("tgw_ext.budget_value", { used: d.used ?? 0, limit: d.limit ?? "—" });
++}
++
++export function TgwTaskPanel({ taskId }: { taskId: string }) {
++  const { t } = useTranslation();
++  const [task, setTask] = useState<TgwTask | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [loadError, setLoadError] = useState<FailInfo | null>(null);
++  const [actionError, setActionError] = useState<FailInfo | null>(null);
++  const [conflict, setConflict] = useState<FailInfo | null>(null);
++  const [notice, setNotice] = useState("");
++  const [busy, setBusy] = useState<string | null>(null);
++  const [rejectReason, setRejectReason] = useState("");
++  const [reworkReason, setReworkReason] = useState("");
++  const [priorityChoice, setPriorityChoice] = useState("");
++  const [appendedKey, setAppendedKey] = useState("");
++  const appendReqRef = useRef<{ key: string; id: string } | null>(null);
++  const liveRef = useRef(true);
++  // Guards a rapid double click before React re-renders the disabled buttons.
++  const busyRef = useRef(false);
++
++  const load = useCallback(
++    async (silent = false) => {
++      if (!silent) setLoading(true);
++      try {
++        const next = await tgwTask(taskId);
++        if (!liveRef.current) return;
++        setTask(next);
++        setLoadError(null);
++        setPriorityChoice(next.priority);
++      } catch (e) {
++        if (!liveRef.current) return;
++        // 刷新失败不覆盖已展示的任务内容，只把原因显示出来。
++        if (silent) setActionError(failInfo(e));
++        else setLoadError(failInfo(e));
++      } finally {
++        if (liveRef.current && !silent) setLoading(false);
++      }
++    },
++    [taskId],
++  );
++
++  useEffect(() => {
++    liveRef.current = true;
++    setTask(null);
++    setLoading(true);
++    setLoadError(null);
++    setActionError(null);
++    setConflict(null);
++    setNotice("");
++    setBusy(null);
++    setRejectReason("");
++    setReworkReason("");
++    setAppendedKey("");
++    appendReqRef.current = null;
++    busyRef.current = false;
++    void load();
++    return () => {
++      liveRef.current = false;
++    };
++  }, [taskId, load]);
++
++  const runAction = async (kind: string, fn: () => Promise<unknown>, after?: () => void) => {
++    if (busyRef.current) return;
++    busyRef.current = true;
++    setBusy(kind);
++    setActionError(null);
++    setConflict(null);
++    setNotice("");
++    try {
++      await fn();
++      after?.();
++      setNotice(t("tgw_ext.action_done"));
++      await load(true);
++    } catch (e) {
++      const info = failInfo(e);
++      if (info.status === 409) {
++        setConflict(info);
++        await load(true);
++      } else {
++        setActionError(info);
++      }
++    } finally {
++      busyRef.current = false;
++      setBusy(null);
++    }
++  };
++
++  if (loading && !task) {
++    return (
++      <section data-testid="tgw-task-panel" className="rounded-xl2 border border-line bg-panel p-4">
++        <div className="text-ui text-muted">{t("tgw_ext.loading")}</div>
++      </section>
++    );
++  }
++
++  if (loadError && !task) {
++    return (
++      <section data-testid="tgw-task-panel" className="rounded-xl2 border border-line bg-panel p-4">
++        <div className="text-ui text-danger" data-testid="tgw-task-invalid">
++          {t("tgw_ext.invalid", { code: loadError.code, message: loadError.message })}
++        </div>
++        <div className="mt-3 flex gap-2">
++          <button className="btn sm" onClick={() => void load()} data-testid="tgw-task-retry">
++            {t("tgw_ext.retry")}
++          </button>
++          <a className="btn sm" href={GATEWAY_URL}>
++            {t("tgw_ext.back_gateway")}
++          </a>
++        </div>
++      </section>
++    );
++  }
++
++  if (!task) return null;
++
++  const state = task.state;
++  const round = task.round;
++  const version = task.version;
++  const roundKey = `${task.id}:${round}`;
++  const awaitReview = REVIEW_STATES.has(state);
++  const canRerun = awaitReview || state === "rejected";
++  const canConfirm = awaitReview;
++  const canReject = awaitReview;
++  const canRework = awaitReview || REWORK_STATES.has(state);
++  const projectUrl = tgwProjectUrl(task.projectId);
++  const callsUrl = tgwCallsUrl(task.id, round);
++  const reasonKey = tgwReasonKey(task.waitReason);
++  const acceptance = task.acceptance;
++  const modeKey =
++    acceptance.mode === "auto"
++      ? "tgw_ext.acceptance_mode_auto"
++      : acceptance.mode === "manual"
++        ? "tgw_ext.acceptance_mode_manual"
++        : acceptance.mode === "both"
++          ? "tgw_ext.acceptance_mode_both"
++          : "";
++  const hasAcceptance =
++    !!acceptance.mode || !!acceptance.status || !!acceptance.verdict || acceptance.checks.length > 0 || !!acceptance.summary;
++  const busyAny = busy !== null;
++
++  const appendBudget = () => {
++    if (appendedKey === roundKey) return;
++    if (!appendReqRef.current || appendReqRef.current.key !== roundKey) {
++      appendReqRef.current = { key: roundKey, id: tgwRequestId("budget") };
++    }
++    const requestId = appendReqRef.current.id;
++    void runAction(
++      "budget",
++      () => tgwBudgetAppend(task.id, { round, requestId }),
++      () => setAppendedKey(roundKey),
++    );
++  };
++
++  return (
++    <section data-testid="tgw-task-panel" className="rounded-xl2 border border-line bg-panel p-4">
++      <div className="flex items-center gap-2 flex-wrap mb-3">
++        <span className="text-title font-semibold" data-testid="tgw-task-id">
++          {task.id}
++        </span>
++        <span className="text-meta px-2 py-0.5 rounded-full border border-line text-muted" data-testid="tgw-task-state">
++          {state || "—"}
++        </span>
++        {task.priority && (
++          <span className="text-meta px-2 py-0.5 rounded-full border border-line text-muted" data-testid="tgw-task-priority">
++            {priorityLabel(t, task.priority)}
++          </span>
++        )}
++        <a
++          className="ml-auto text-ui text-accent hover:underline"
++          href={callsUrl}
++          target="_blank"
++          rel="noopener noreferrer"
++          data-testid="tgw-calls-link"
++        >
++          {t("tgw_ext.calls_link")}
++        </a>
++      </div>
++
++      {conflict && (
++        <div className="p3-callout err mb-3" data-testid="tgw-task-conflict">
++          {t("tgw_ext.conflict", { code: conflict.code, message: conflict.message })}
++        </div>
++      )}
++      {actionError && (
++        <div className="p3-callout err mb-3" data-testid="tgw-task-error">
++          {t("tgw_ext.action_error", { code: actionError.code, message: actionError.message })}
++        </div>
++      )}
++      {notice && (
++        <div className="text-meta text-ok mb-3" data-testid="tgw-task-notice">
++          {notice}
++        </div>
++      )}
++
++      <div className="grid gap-2 text-ui mb-4">
++        <div className="flex gap-2" data-testid="tgw-task-dependencies">
++          <span className="text-muted w-20 shrink-0">{t("tgw_ext.dependencies")}</span>
++          <span className="min-w-0">
++            {task.waitReason || task.reason || task.dependencies.length > 0 ? (
++              <>
++                {task.waitReason && <span>{reasonKey ? t(reasonKey) : task.waitReason}</span>}
++                {task.reason && <span className="text-muted"> · {task.reason}</span>}
++                {task.dependencies.length > 0 && (
++                  <span className="text-muted">
++                    {task.waitReason || task.reason ? " · " : ""}
++                    {task.dependencies
++                      .map((d) => `${d.id}${d.state ? `(${d.state})` : ""}${d.reason ? `：${d.reason}` : ""}`)
++                      .join("、")}
++                  </span>
++                )}
++              </>
++            ) : (
++              <span className="text-muted">{t("tgw_ext.dependencies_none")}</span>
++            )}
++          </span>
++        </div>
++
++        <div className="flex gap-2" data-testid="tgw-task-budget">
++          <span className="text-muted w-20 shrink-0">{t("tgw_ext.budget")}</span>
++          <span className="min-w-0 flex flex-wrap gap-x-4 gap-y-1">
++            <span data-testid="tgw-budget-requests">
++              {t("tgw_ext.budget_requests")} {budgetText(t, task.budget.requests)}
++            </span>
++            <span data-testid="tgw-budget-tools">
++              {t("tgw_ext.budget_tools")} {budgetText(t, task.budget.tools)}
++            </span>
++            <span data-testid="tgw-budget-checks">
++              {t("tgw_ext.budget_checks")} {budgetText(t, task.budget.checks)}
++            </span>
++          </span>
++        </div>
++
++        <div className="flex gap-2" data-testid="tgw-task-acceptance">
++          <span className="text-muted w-20 shrink-0">{t("tgw_ext.acceptance")}</span>
++          <span className="min-w-0">
++            {hasAcceptance ? (
++              <>
++                {acceptance.mode && (
++                  <span data-testid="tgw-acceptance-mode">{modeKey ? t(modeKey) : acceptance.mode}</span>
++                )}
++                {(acceptance.status || acceptance.verdict) && (
++                  <span className="text-muted" data-testid="tgw-acceptance-status">
++                    {acceptance.mode ? " · " : ""}
++                    {acceptance.status || acceptance.verdict}
++                  </span>
++                )}
++                {!acceptance.round && !acceptance.version && round > 0 && (
++                  <span className="text-muted" data-testid="tgw-acceptance-round">
++                    {" · "}
++                    {t("tgw_ext.acceptance_round", { round })}
++                  </span>
++                )}
++                {acceptance.round !== undefined && (
++                  <span className="text-muted" data-testid="tgw-acceptance-round">
++                    {" · "}
++                    {t("tgw_ext.acceptance_round", { round: acceptance.round })}
++                  </span>
++                )}
++                <span className="text-muted" data-testid="tgw-acceptance-version">
++                  {" · "}
++                  {t("tgw_ext.acceptance_version", { version: acceptance.version ?? version })}
++                </span>
++                {acceptance.checks.length > 0 && (
++                  <span className="text-muted">
++                    {" · "}
++                    {t("tgw_ext.acceptance_checks", { count: acceptance.checks.length })}
++                  </span>
++                )}
++                {acceptance.summary && <span className="text-muted"> · {acceptance.summary}</span>}
++              </>
++            ) : (
++              <span className="text-muted">{t("tgw_ext.acceptance_none")}</span>
++            )}
++          </span>
++        </div>
++
++        {projectUrl && (
++          <div className="flex gap-2">
++            <span className="text-muted w-20 shrink-0">{t("tgw_ext.project")}</span>
++            <a
++              className="text-accent hover:underline min-w-0 truncate"
++              href={projectUrl}
++              target="_blank"
++              rel="noopener noreferrer"
++              data-testid="tgw-task-project"
++            >
++              {task.projectName || String(task.projectId)}
++            </a>
++          </div>
++        )}
++      </div>
++
++      {(canRerun || canConfirm || canReject) && (
++        <div className="border-t border-line pt-3 mb-3" data-testid="tgw-actions-acceptance">
++          <div className="text-label text-faint mb-2">{t("tgw_ext.actions_acceptance")}</div>
++          <div className="flex items-center gap-2 flex-wrap">
++            {canRerun && (
++              <button
++                className="btn sm"
++                data-testid="tgw-action-rerun"
++                disabled={busyAny}
++                onClick={() =>
++                  void runAction("rerun", () => tgwAcceptance(task.id, { round, action: "rerun", version }))
++                }
++              >
++                {t("tgw_ext.action_rerun")}
++              </button>
++            )}
++            {canConfirm && (
++              <button
++                className="btn-primary sm"
++                data-testid="tgw-action-confirm"
++                disabled={busyAny}
++                onClick={() =>
++                  void runAction("confirm", () => tgwAcceptance(task.id, { round, action: "confirm", version }))
++                }
++              >
++                {t("tgw_ext.action_confirm")}
++              </button>
++            )}
++            {canReject && (
++              <>
++                <input
++                  className="tmpl-input"
++                  data-testid="tgw-reject-reason"
++                  placeholder={t("tgw_ext.reject_reason_placeholder")}
++                  value={rejectReason}
++                  onChange={(e) => setRejectReason(e.target.value)}
++                />
++                <button
++                  className="btn sm danger-btn"
++                  data-testid="tgw-action-reject"
++                  disabled={busyAny || !rejectReason.trim()}
++                  onClick={() =>
++                    void runAction(
++                      "reject",
++                      () =>
++                        tgwAcceptance(task.id, {
++                          round,
++                          action: "reject",
++                          reason: rejectReason.trim(),
++                          version,
++                        }),
++                      () => setRejectReason(""),
++                    )
++                  }
++                >
++                  {t("tgw_ext.action_reject")}
++                </button>
++              </>
++            )}
++          </div>
++        </div>
++      )}
++
++      {canRework && (
++        <div className="border-t border-line pt-3 mb-3" data-testid="tgw-actions-rework">
++          <div className="text-label text-faint mb-2">{t("tgw_ext.actions_rework")}</div>
++          <div className="flex items-center gap-2 flex-wrap">
++            <input
++              className="tmpl-input"
++              data-testid="tgw-rework-reason"
++              placeholder={t("tgw_ext.rework_reason_placeholder")}
++              value={reworkReason}
++              onChange={(e) => setReworkReason(e.target.value)}
++            />
++            <button
++              className="btn sm"
++              data-testid="tgw-action-rework"
++              disabled={busyAny || !reworkReason.trim()}
++              onClick={() =>
++                void runAction(
++                  "rework",
++                  () => tgwRework(task.id, { round, reason: reworkReason.trim() }),
++                  () => setReworkReason(""),
++                )
++              }
++            >
++              {t("tgw_ext.action_rework")}
++            </button>
++          </div>
++        </div>
++      )}
++
++      <div className="border-t border-line pt-3 flex flex-wrap gap-4">
++        <div data-testid="tgw-actions-budget">
++          <div className="text-label text-faint mb-2">{t("tgw_ext.actions_budget")}</div>
++          <button
++            className="btn sm"
++            data-testid="tgw-action-budget-append"
++            disabled={busyAny || appendedKey === roundKey}
++            onClick={appendBudget}
++          >
++            {appendedKey === roundKey ? t("tgw_ext.budget_appended") : t("tgw_ext.action_budget_append")}
++          </button>
++        </div>
++
++        <div data-testid="tgw-actions-priority">
++          <div className="text-label text-faint mb-2">{t("tgw_ext.actions_priority")}</div>
++          <div className="flex items-center gap-2">
++            <select
++              className="tmpl-input tmpl-select"
++              data-testid="tgw-priority-select"
++              value={priorityChoice}
++              onChange={(e) => setPriorityChoice(e.target.value)}
++            >
++              {!priorityChoice && <option value="">{t("tgw_ext.plan_priority_none")}</option>}
++              {PRIORITIES.map((p) => (
++                <option key={p} value={p}>
++                  {priorityLabel(t, p)}
++                </option>
++              ))}
++            </select>
++            <button
++              className="btn sm"
++              data-testid="tgw-action-priority"
++              disabled={busyAny || !priorityChoice}
++              onClick={() => void runAction("priority", () => tgwPriority(task.id, { priority: priorityChoice }))}
++            >
++              {t("tgw_ext.action_priority_apply")}
++            </button>
++          </div>
++        </div>
++      </div>
++    </section>
++  );
++}
++
++/** 深链 / 收件箱打开的任务页（#/task/<taskId>）。 */
++export function TgwTaskPage({ taskId, onBack }: { taskId: string; onBack: () => void }) {
++  const { t } = useTranslation();
++  return (
++    <main className="flex-1 min-w-0 flex bg-paper" data-testid="tgw-task-page">
++      <div className="flex-1 min-w-0 overflow-y-auto hairline-scroll">
++        <div className="max-w-4xl mx-auto px-7 py-6">
++          <div className="flex items-center gap-2 mb-4">
++            <button
++              className="text-ui text-muted hover:text-ink"
++              data-testid="tgw-task-back"
++              onClick={onBack}
++            >
++              {t("tgw_ext.back_session")}
++            </button>
++            <a className="ml-auto text-ui text-accent hover:underline" href={GATEWAY_URL}>
++              {t("tgw_ext.back_gateway")}
++            </a>
++          </div>
++          <h1 className="text-title font-semibold tracking-tight mb-3">{t("tgw_ext.panel_title")}</h1>
++          <TgwTaskPanel taskId={taskId} />
++        </div>
++      </div>
++    </main>
++  );
++}
++
++/** 设置区的「调度与预算设置」入口：取值统一在 TGW 看板系统设置维护，不在这里重复保存一份。 */
++export function TgwScheduleSettingsCard() {
++  const { t } = useTranslation();
++  return (
++    <div className="rounded-xl2 border border-line bg-panel p-4 mt-4" data-testid="tgw-schedule-settings">
++      <div className="text-ui font-medium text-ink mb-2">{t("tgw_ext.schedule_settings_title")}</div>
++      <div className="text-meta text-muted mb-3 leading-relaxed">{t("tgw_ext.schedule_settings_desc")}</div>
++      <a
++        className="btn sm inline-flex"
++        href={tgwSettingsUrl()}
++        data-testid="tgw-schedule-settings-link"
++      >
++        {t("tgw_ext.schedule_settings_open")}
++      </a>
++    </div>
++  );
++}
+diff --git a/surfaces/gui/src/components/TgwTodos.tsx b/surfaces/gui/src/components/TgwTodos.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..139fe35e5f01dceedbfe3e35b0899ceea0f11aba
+--- /dev/null
++++ b/surfaces/gui/src/components/TgwTodos.tsx
+@@ -0,0 +1,256 @@
++// 收件箱的「TGW 待办」分区（补丁 0009-gui-extensions，FR-712、FR-716）。
++//
++// 读取与看板同一份待办：GET /api/workbench/tasks?needsAction=1（批准、回答、核对、待验收、
++// 预算不足、依赖阻塞）。决定与回答走 POST /api/workbench/tasks/{taskId}/decisions，
++// 由 TGW 核权、侧车在同一事务里校验版本与摘要；成功后刷新。
++import { useCallback, useEffect, useRef, useState } from "react";
++import { useTranslation } from "react-i18next";
++import type { TFunction } from "i18next";
++import {
++  isTgwApiError,
++  tgwDecide,
++  tgwNeedsAction,
++  tgwReasonKey,
++  type TgwDecisionBody,
++  type TgwPending,
++  type TgwTask,
++} from "../tgwExt";
++
++type FailInfo = { status: number; code: string; message: string };
++
++function failInfo(e: unknown): FailInfo {
++  if (isTgwApiError(e)) return { status: e.status, code: e.code, message: e.message };
++  return { status: 0, code: "error", message: e instanceof Error ? e.message : String(e) };
++}
++
++function pendingCategory(kind: string): "question" | "review" | "approval" {
++  const k = (kind || "").toLowerCase();
++  if (k.includes("question") || k.includes("answer") || k.includes("ask")) return "question";
++  if (
++    k.includes("review") ||
++    k.includes("accept") ||
++    k.includes("verify") ||
++    k.includes("check") ||
++    k.includes("confirm")
++  ) {
++    return "review";
++  }
++  return "approval";
++}
++
++function reasonLabel(t: TFunction, reason: string, state: string): string {
++  const key = tgwReasonKey(reason);
++  if (key) return t(key);
++  if (reason) return reason;
++  const stateKey = tgwReasonKey(state);
++  if (stateKey) return t(stateKey);
++  return "";
++}
++
++export function TgwTodos() {
++  const { t } = useTranslation();
++  const [tasks, setTasks] = useState<TgwTask[]>([]);
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState<FailInfo | null>(null);
++  const [actionError, setActionError] = useState<FailInfo | null>(null);
++  const [busyKey, setBusyKey] = useState<string | null>(null);
++  const [answers, setAnswers] = useState<Record<string, string>>({});
++  const liveRef = useRef(true);
++
++  const load = useCallback(async () => {
++    try {
++      const list = await tgwNeedsAction();
++      if (!liveRef.current) return;
++      setTasks(list);
++      setError(null);
++    } catch (e) {
++      if (!liveRef.current) return;
++      setError(failInfo(e));
++    } finally {
++      if (liveRef.current) setLoading(false);
++    }
++  }, []);
++
++  useEffect(() => {
++    liveRef.current = true;
++    void load();
++    return () => {
++      liveRef.current = false;
++    };
++  }, [load]);
++
++  const decide = async (task: TgwTask, pending: TgwPending, decision: string, answer?: string, key = "") => {
++    const body: TgwDecisionBody = {
++      inboxItemId: pending.inboxItemId,
++      version: pending.version ?? task.version,
++      decision,
++    };
++    if (answer !== undefined) body.answer = answer;
++    setBusyKey(key || `${task.id}:${pending.inboxItemId}:${decision}`);
++    setActionError(null);
++    try {
++      await tgwDecide(task.id, body);
++      if (answer !== undefined) setAnswers((prev) => ({ ...prev, [key]: "" }));
++      await load();
++    } catch (e) {
++      const info = failInfo(e);
++      setActionError(info);
++      if (info.status === 409) await load();
++    } finally {
++      if (liveRef.current) setBusyKey(null);
++    }
++  };
++
++  return (
++    <section data-testid="tgw-todos" className="mb-6 rounded-xl2 border border-line bg-panel p-4">
++      <div className="flex items-center gap-2 mb-1">
++        <h2 className="text-ui font-semibold">{t("tgw_ext.todo_title")}</h2>
++        {tasks.length > 0 && (
++          <span className="text-label px-1.5 rounded-full bg-accentSoft text-accent leading-4" data-testid="tgw-todo-count">
++            {tasks.length}
++          </span>
++        )}
++        <button
++          className="ml-auto text-meta text-muted hover:text-ink"
++          data-testid="tgw-todo-refresh"
++          onClick={() => void load()}
++        >
++          {t("tgw_ext.todo_refresh")}
++        </button>
++      </div>
++      <div className="text-meta text-faint mb-3">{t("tgw_ext.todo_sub")}</div>
++
++      {error && (
++        <div className="p3-callout err mb-3" data-testid="tgw-todo-error">
++          {t("tgw_ext.todo_error", { code: error.code, message: error.message })}
++        </div>
++      )}
++      {actionError && (
++        <div className="p3-callout err mb-3" data-testid="tgw-todo-action-error">
++          {t("tgw_ext.action_error", { code: actionError.code, message: actionError.message })}
++        </div>
++      )}
++
++      {loading && tasks.length === 0 ? (
++        <div className="text-ui text-muted">{t("tgw_ext.loading")}</div>
++      ) : tasks.length === 0 ? (
++        <div className="text-ui text-muted" data-testid="tgw-todo-empty">
++          {t("tgw_ext.todo_empty")}
++        </div>
++      ) : (
++        <div className="space-y-3">
++          {tasks.map((task) => {
++            const reason = reasonLabel(t, task.waitReason || task.reason, task.state);
++            return (
++              <div
++                key={task.id}
++                className="rounded-xl border border-line p-3"
++                data-testid="tgw-todo-item"
++                data-task-id={task.id}
++              >
++                <div className="flex items-center gap-2 flex-wrap mb-1.5">
++                  <a
++                    className="text-ui font-semibold text-accent hover:underline"
++                    href={`#/task/${encodeURIComponent(task.id)}`}
++                    data-testid="tgw-todo-task-link"
++                  >
++                    {task.id}
++                  </a>
++                  {task.state && (
++                    <span className="text-meta px-2 py-0.5 rounded-full border border-line text-muted">
++                      {task.state}
++                    </span>
++                  )}
++                  {reason && (
++                    <span className="text-meta text-warnInk" data-testid="tgw-todo-reason">
++                      {reason}
++                    </span>
++                  )}
++                  <a
++                    className="ml-auto text-meta text-muted hover:text-ink"
++                    href={`#/task/${encodeURIComponent(task.id)}`}
++                  >
++                    {t("tgw_ext.todo_open_task")}
++                  </a>
++                </div>
++                {task.pending.map((pending, idx) => {
++                  const category = pendingCategory(pending.kind || task.waitReason);
++                  const key = `${task.id}:${pending.inboxItemId || pending.id || idx}:${pending.kind}`;
++                  const busy = busyKey === key || busyKey === `${task.id}:${pending.inboxItemId}:${category}`;
++                  const answer = answers[key] ?? "";
++                  return (
++                    <div
++                      key={key}
++                      className="flex items-center gap-2 flex-wrap mt-2"
++                      data-testid="tgw-todo-pending"
++                      data-kind={category}
++                    >
++                      {pending.title && <span className="text-ui">{pending.title}</span>}
++                      {pending.question && <span className="text-ui text-muted">{pending.question}</span>}
++                      {category === "question" ? (
++                        <>
++                          <input
++                            className="tmpl-input"
++                            data-testid="tgw-todo-answer"
++                            placeholder={t("tgw_ext.todo_answer_placeholder")}
++                            value={answer}
++                            onChange={(e) => setAnswers((prev) => ({ ...prev, [key]: e.target.value }))}
++                          />
++                          <button
++                            className="btn-primary sm"
++                            data-testid="tgw-todo-answer-submit"
++                            disabled={busy || !answer.trim()}
++                            onClick={() =>
++                              void decide(task, pending, "answer", answer.trim(), key || `${task.id}:${pending.inboxItemId}:answer`)
++                            }
++                          >
++                            {t("tgw_ext.todo_answer_submit")}
++                          </button>
++                        </>
++                      ) : (
++                        <>
++                          <button
++                            className="btn-primary sm"
++                            data-testid="tgw-todo-approve"
++                            disabled={busy}
++                            onClick={() =>
++                              void decide(
++                                task,
++                                pending,
++                                category === "review" ? "confirm" : "approve",
++                                undefined,
++                                key || `${task.id}:${pending.inboxItemId}:approve`,
++                              )
++                            }
++                          >
++                            {category === "review" ? t("tgw_ext.todo_confirm") : t("tgw_ext.todo_approve")}
++                          </button>
++                          <button
++                            className="btn sm danger-btn"
++                            data-testid="tgw-todo-reject"
++                            disabled={busy}
++                            onClick={() =>
++                              void decide(
++                                task,
++                                pending,
++                                "reject",
++                                undefined,
++                                key || `${task.id}:${pending.inboxItemId}:reject`,
++                              )
++                            }
++                          >
++                            {category === "review" ? t("tgw_ext.todo_return") : t("tgw_ext.todo_reject")}
++                          </button>
++                        </>
++                      )}
++                    </div>
++                  );
++                })}
++              </div>
++            );
++          })}
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/surfaces/gui/src/locales/en.json b/surfaces/gui/src/locales/en.json
+index b96eb20fc1a7c28f30a18b44e743377f0905f889..a283ee920409ccadfa8371726f0b154360b9697f 100644
+--- a/surfaces/gui/src/locales/en.json
++++ b/surfaces/gui/src/locales/en.json
+@@ -4374,4 +4374,87 @@
+     "about_engine": "The workbench is built on an upstream open-source project under its MIT license; copyright and license notices are in TGW's license list.",
+     "close": "Close"
+   }
++,
++  "tgw_ext": {
++    "acceptance": "Acceptance",
++    "acceptance_checks": "{{count}} checks",
++    "acceptance_mode_auto": "Auto",
++    "acceptance_mode_both": "Auto + manual",
++    "acceptance_mode_manual": "Manual",
++    "acceptance_none": "—",
++    "acceptance_round": "round {{round}}",
++    "acceptance_version": "version {{version}}",
++    "action_budget_append": "Append budget",
++    "action_confirm": "Confirm",
++    "action_done": "Submitted",
++    "action_error": "Action failed ({{code}}): {{message}}",
++    "action_priority_apply": "Apply priority",
++    "action_reject": "Reject",
++    "action_rerun": "Re-run checks",
++    "action_rework": "Rework",
++    "actions_acceptance": "Acceptance actions",
++    "actions_budget": "Budget",
++    "actions_priority": "Priority",
++    "actions_rework": "Rework",
++    "back_gateway": "TGW gateway console",
++    "back_session": "Back to conversation",
++    "budget": "Budget",
++    "budget_appended": "Budget appended",
++    "budget_checks": "Checks",
++    "budget_requests": "Requests",
++    "budget_tools": "Tools",
++    "budget_value": "{{used}}/{{limit}}",
++    "calls_link": "Call log",
++    "conflict": "Version or evidence changed ({{code}}): {{message}}. The task has been reloaded.",
++    "dependencies": "Dependencies",
++    "dependencies_none": "None",
++    "invalid": "Could not load the task ({{code}}): {{message}}. The task may not exist, may be expired, or the workbench is not ready.",
++    "loading": "Loading…",
++    "panel_title": "TGW task",
++    "plan_acceptance": "Acceptance",
++    "plan_acceptance_auto": "Auto",
++    "plan_acceptance_both": "Auto + manual",
++    "plan_acceptance_manual": "Manual",
++    "plan_budget": "Single-run budget (requests / tools / checks)",
++    "plan_budget_checks": "Checks",
++    "plan_budget_requests": "Requests",
++    "plan_budget_tools": "Tools",
++    "plan_check_ids": "Check IDs (comma separated, optional)",
++    "plan_criteria": "Acceptance criteria (comma separated, optional)",
++    "plan_priority": "Priority",
++    "plan_priority_none": "Unset",
++    "plan_project": "Project (optional)",
++    "plan_project_none": "No project",
++    "plan_section": "TGW plan",
++    "plans": "Plans",
++    "priority_high": "High",
++    "priority_low": "Low",
++    "priority_medium": "Medium",
++    "priority_unset": "Unset",
++    "project": "Project",
++    "reason_acceptance": "Awaiting acceptance",
++    "reason_approval": "Awaiting approval",
++    "reason_budget": "Budget exhausted",
++    "reason_dependency": "Dependency blocked",
++    "reason_question": "Awaiting answer",
++    "reason_review": "Awaiting verification",
++    "reject_reason_placeholder": "Reason for rejection (required)",
++    "retry": "Retry",
++    "rework_reason_placeholder": "Rework reason (required)",
++    "schedule_settings_desc": "Scheduling policy, concurrency and retry values are maintained in the TGW gateway's system settings; they are not stored a second time here.",
++    "schedule_settings_open": "Open TGW scheduling settings",
++    "schedule_settings_title": "Scheduling and budget settings",
++    "todo_answer_placeholder": "Write an answer",
++    "todo_answer_submit": "Submit answer",
++    "todo_approve": "Approve",
++    "todo_confirm": "Confirm",
++    "todo_empty": "No TGW todo items",
++    "todo_error": "Could not load TGW todo items ({{code}}): {{message}}",
++    "todo_open_task": "Open task",
++    "todo_refresh": "Refresh",
++    "todo_reject": "Reject",
++    "todo_return": "Return",
++    "todo_sub": "The same todo list as the gateway dashboard: approvals, answers, verification, acceptance, budget exhaustion and blocked dependencies.",
++    "todo_title": "TGW todo"
++  }
+ }
+diff --git a/surfaces/gui/src/locales/zh.json b/surfaces/gui/src/locales/zh.json
+index a6206d95324e048a3a2ae34bdd6e7554b7f021a6..49e263b3318eca97b4e1f9d4d9a3f853a3963b17 100644
+--- a/surfaces/gui/src/locales/zh.json
++++ b/surfaces/gui/src/locales/zh.json
+@@ -4294,4 +4294,87 @@
+     "about_engine": "任务工作台基于上游开源项目，按其 MIT 许可使用；版权与许可声明见 TGW 的许可清单。",
+     "close": "关闭"
+   }
++,
++  "tgw_ext": {
++    "acceptance": "验收",
++    "acceptance_checks": "检查 {{count}} 项",
++    "acceptance_mode_auto": "自动",
++    "acceptance_mode_both": "自动 + 人工",
++    "acceptance_mode_manual": "人工",
++    "acceptance_none": "—",
++    "acceptance_round": "第 {{round}} 轮",
++    "acceptance_version": "版本 {{version}}",
++    "action_budget_append": "追加预算",
++    "action_confirm": "确认",
++    "action_done": "已提交",
++    "action_error": "操作失败（{{code}}）：{{message}}",
++    "action_priority_apply": "应用优先级",
++    "action_reject": "退回",
++    "action_rerun": "仅重检",
++    "action_rework": "返工",
++    "actions_acceptance": "验收动作",
++    "actions_budget": "预算",
++    "actions_priority": "优先级",
++    "actions_rework": "返工",
++    "back_gateway": "返回网关管理",
++    "back_session": "返回对话",
++    "budget": "预算",
++    "budget_appended": "已追加",
++    "budget_checks": "检查",
++    "budget_requests": "请求",
++    "budget_tools": "工具",
++    "budget_value": "{{used}}/{{limit}}",
++    "calls_link": "调用日志",
++    "conflict": "版本或证据已变化（{{code}}）：{{message}}。已重新读取任务。",
++    "dependencies": "依赖",
++    "dependencies_none": "无",
++    "invalid": "任务加载失败（{{code}}）：{{message}}。任务可能不存在、已失效或工作台未就绪。",
++    "loading": "加载中…",
++    "panel_title": "TGW 任务",
++    "plan_acceptance": "验收方式",
++    "plan_acceptance_auto": "自动",
++    "plan_acceptance_both": "自动 + 人工",
++    "plan_acceptance_manual": "人工",
++    "plan_budget": "单次预算（请求 / 工具 / 检查）",
++    "plan_budget_checks": "检查",
++    "plan_budget_requests": "请求",
++    "plan_budget_tools": "工具",
++    "plan_check_ids": "检查 ID（逗号分隔，可选）",
++    "plan_criteria": "验收条件（逗号分隔，可选）",
++    "plan_priority": "优先级",
++    "plan_priority_none": "不指定",
++    "plan_project": "项目（可选）",
++    "plan_project_none": "不绑定项目",
++    "plan_section": "TGW 计划",
++    "plans": "计划",
++    "priority_high": "高",
++    "priority_low": "低",
++    "priority_medium": "中",
++    "priority_unset": "未设置",
++    "project": "项目",
++    "reason_acceptance": "待验收",
++    "reason_approval": "待批准",
++    "reason_budget": "预算不足",
++    "reason_dependency": "依赖阻塞",
++    "reason_question": "待回答",
++    "reason_review": "待核对",
++    "reject_reason_placeholder": "退回原因（必填）",
++    "retry": "重试",
++    "rework_reason_placeholder": "返工原因（必填）",
++    "schedule_settings_desc": "调度策略、并发与重试等取值统一在 TGW 看板的系统设置里维护，这里不重复保存。",
++    "schedule_settings_open": "打开 TGW 调度设置",
++    "schedule_settings_title": "调度与预算设置",
++    "todo_answer_placeholder": "填写回答",
++    "todo_answer_submit": "提交回答",
++    "todo_approve": "批准",
++    "todo_confirm": "确认",
++    "todo_empty": "没有 TGW 待办",
++    "todo_error": "待办读取失败（{{code}}）：{{message}}",
++    "todo_open_task": "查看任务",
++    "todo_refresh": "刷新",
++    "todo_reject": "拒绝",
++    "todo_return": "退回",
++    "todo_sub": "与看板同一份待办：待批准、待回答、待核对、待验收、预算不足与依赖阻塞。",
++    "todo_title": "TGW 待办"
++  }
+ }
+diff --git a/surfaces/gui/src/routes.ts b/surfaces/gui/src/routes.ts
+index 9101d66832f14dc1b996e6b8861079e3f25fff93..771e646af23b5dae3afcabea933fac4079aad093 100644
+--- a/surfaces/gui/src/routes.ts
++++ b/surfaces/gui/src/routes.ts
+@@ -9,6 +9,8 @@
+ //   #/settings/{page}?m={id} → open that Settings page; ?m= is the machine
+ //                              scope for machine-scoped pages (UX-046)
+ //   #/activity/{log|usage}   → open Activity on that tab (T3-11: a reload stays there)
++//   #/task/{taskId}          → open the TGW task panel (patch 0009-gui-extensions): refresh,
++//                              copied links and reopened windows land on that task
+ 
+ const initialHash = typeof window !== "undefined" ? window.location.hash : "";
+ 
+@@ -63,6 +65,34 @@ export const initialActivityTab: "" | "log" | "usage" = (() => {
+ // Same as a settings link: the session reflection at mount must not overwrite it.
+ let activityLinkPending = initialActivityTab !== "";
+ 
++/** The TGW task a #/task/<taskId> deep link asks for ("" = none). */
++export const initialTaskId = initialHash.match(/^#\/task\/([\w-]+)/)?.[1] ?? "";
++// A task deep link owns the URL until the task page hands it back (leaving the task surface).
++let taskLinkPending = initialTaskId !== "";
++
++/** The task id in a hash (used by the hashchange listener and the task deep link). */
++export function taskIdFromHash(hash: string): string {
++  return hash.match(/^#\/task\/([\w-]+)/)?.[1] ?? "";
++}
++
++/** Hand the URL back from a task deep link (called when leaving the task surface). */
++export function clearTaskLink(): void {
++  taskLinkPending = false;
++}
++
++/** Reflect the open TGW task in the URL (replaceState, like sessions/settings). */
++export function reflectTask(taskId: string): void {
++  if (hasPendingApproval()) return;
++  taskLinkPending = false;
++  settingsLinkPending = false;
++  activityLinkPending = false;
++  try {
++    window.history.replaceState(null, "", `#/task/${taskId}`);
++  } catch {
++    /* file:// or restricted contexts — the URL is a convenience */
++  }
++}
++
+ /** Reflect the open Activity tab in the URL (replaceState, like Settings and sessions). */
+ export function reflectActivity(tab: "log" | "usage"): void {
+   if (hasPendingApproval()) return;
+@@ -136,7 +166,7 @@ export function hasPendingApproval(): boolean {
+ /** Reflect the active session in the URL so refresh and bookmarks return
+  * here. replaceState: session switching must not pile up history entries. */
+ export function reflectSession(sessionId: string): void {
+-  if (!sessionId || hasPendingApproval() || settingsLinkPending || activityLinkPending) return;
++  if (!sessionId || hasPendingApproval() || settingsLinkPending || activityLinkPending || taskLinkPending) return;
+   try {
+     window.history.replaceState(null, "", `#/s/${sessionId}`);
+   } catch {
+diff --git a/surfaces/gui/src/tgwExt.ts b/surfaces/gui/src/tgwExt.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cbbf1e1576b18327553c6db804a0cd5e4620164
+--- /dev/null
++++ b/surfaces/gui/src/tgwExt.ts
+@@ -0,0 +1,493 @@
++// TGW 工作台扩展的接口适配（补丁 0009-gui-extensions）：任务详情、决定、验收、返工、追加预算、
++// 改优先级、TGW 待办与计划（contracts/workbench-api.md 第 2 节）。
++//
++// 全部请求走同源 TGW 接口（src/tgw.ts 的 tgwFetch：/api/…，带看板会话 X-TGW-Session，401 时重取一次），
++// 不经 /workbench/api 代理直连侧车，也不接触侧车令牌。错误体沿用看板格式 {error:{code,message}}。
++import { tgwFetch } from "./tgw";
++
++export class TgwApiError extends Error {
++  status: number;
++  code: string;
++  constructor(status: number, code: string, message: string) {
++    super(message);
++    this.name = "TgwApiError";
++    this.status = status;
++    this.code = code;
++  }
++}
++
++export function isTgwApiError(e: unknown): e is TgwApiError {
++  return e instanceof TgwApiError;
++}
++
++/** 统一的 TGW 接口请求：JSON 编码、解析与错误体 {error:{code,message}}。 */
++export async function tgwJson<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
++  const headers = new Headers(init.headers);
++  if (init.body !== undefined && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
++  let res: Response;
++  try {
++    res = await tgwFetch(path, { ...init, headers });
++  } catch (e) {
++    throw new TgwApiError(0, "network_error", e instanceof Error ? e.message : String(e));
++  }
++  const text = await res.text();
++  let body: unknown = null;
++  if (text) {
++    try {
++      body = JSON.parse(text);
++    } catch {
++      body = null;
++    }
++  }
++  if (!res.ok) {
++    const err = (body as { error?: { code?: unknown; message?: unknown } } | null)?.error;
++    const code = typeof err?.code === "string" ? err.code : `http_${res.status}`;
++    const message = typeof err?.message === "string" ? err.message : text || `HTTP ${res.status}`;
++    throw new TgwApiError(res.status, code, message);
++  }
++  return body as T;
++}
++
++export function tgwPost<T = unknown>(path: string, body: unknown): Promise<T> {
++  return tgwJson<T>(path, { method: "POST", body: JSON.stringify(body) });
++}
++
++const num = (v: unknown): number | undefined => {
++  if (typeof v === "number" && Number.isFinite(v)) return v;
++  if (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v))) return Number(v);
++  return undefined;
++};
++
++const str = (v: unknown): string => (typeof v === "string" ? v : typeof v === "number" ? String(v) : "");
++
++const first = (...vals: unknown[]): unknown => {
++  for (const v of vals) if (v !== undefined && v !== null && v !== "") return v;
++  return undefined;
++};
++
++/** 任务预算的请求/工具/检查三个维度（兼容 requests/tools/checks 与 model/tool/debug 两套命名）。 */
++export type TgwBudgetDim = { used?: number; limit?: number };
++export type TgwBudget = { requests: TgwBudgetDim; tools: TgwBudgetDim; checks: TgwBudgetDim };
++
++const BUDGET_ALIASES: Record<keyof TgwBudget, string[]> = {
++  requests: ["requests", "model", "models"],
++  tools: ["tools", "tool"],
++  checks: ["checks", "debug", "debugChecks", "check"],
++};
++
++export function normalizeBudget(raw: Record<string, unknown> | null | undefined, top?: Record<string, unknown>): TgwBudget {
++  const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
++  const usedObj = (b.used || {}) as Record<string, any>;
++  const limitObj = (b.limit || {}) as Record<string, any>;
++  const dim = (key: keyof TgwBudget): TgwBudgetDim => {
++    let used: number | undefined;
++    let limit: number | undefined;
++    for (const alias of BUDGET_ALIASES[key]) {
++      const v = b[alias];
++      if (v && typeof v === "object") {
++        used = num(first(used, v.used, v.consumed, v.spent));
++        limit = num(first(limit, v.limit, v.max, v.total));
++      } else if (typeof v === "number") {
++        limit = limit ?? v;
++      }
++      used = num(first(used, usedObj[alias], b[`${alias}Used`], b[`${alias}_used`]));
++      limit = num(first(limit, limitObj[alias], b[`${alias}Limit`], b[`${alias}_limit`]));
++      if (top) {
++        used = num(first(used, top[`${alias}Used`], top[`${alias}_used`], (top.used as any)?.[alias]));
++        limit = num(first(limit, top[`${alias}Limit`], top[`${alias}_limit`], (top.limit as any)?.[alias]));
++      }
++    }
++    return { used, limit };
++  };
++  return { requests: dim("requests"), tools: dim("tools"), checks: dim("checks") };
++}
++
++export type TgwAcceptance = {
++  mode: string;
++  status: string;
++  verdict: string;
++  round?: number;
++  version?: number;
++  summary: string;
++  checks: unknown[];
++  raw: unknown;
++};
++
++export function normalizeAcceptance(raw: unknown, top: Record<string, unknown>): TgwAcceptance {
++  const t = (top || {}) as Record<string, any>;
++  if (typeof raw === "string") {
++    return { mode: raw, status: "", verdict: "", summary: "", checks: [], raw };
++  }
++  const a = (raw && typeof raw === "object" ? raw : {}) as Record<string, any>;
++  const plan = (a.plan && typeof a.plan === "object" ? a.plan : {}) as Record<string, any>;
++  const checks = Array.isArray(a.checks) ? a.checks : Array.isArray(a.results) ? a.results : [];
++  const mode = str(first(a.mode, plan.mode, t.acceptanceMode, t.acceptance_mode));
++  const status = str(first(a.status, a.state, plan.status, t.acceptanceStatus, t.acceptance_status));
++  const verdict = str(first(a.verdict, a.result, a.outcome));
++  const round = num(first(a.round, t.round, t.currentRound, t.current_round));
++  const version = num(first(a.version, a.acceptanceVersion, t.acceptanceVersion, t.acceptance_version));
++  const summary = str(first(a.summary, a.reason, a.message));
++  return { mode, status, verdict, round, version, summary, checks, raw };
++}
++
++export type TgwPending = {
++  inboxItemId: string;
++  id: string;
++  kind: string;
++  title: string;
++  question: string;
++  version?: number;
++  raw: Record<string, any>;
++};
++
++export function normalizePending(raw: Record<string, any>): TgwPending[] {
++  const list = first(raw.pending, raw.pendingActions, raw.pending_actions, raw.inboxItems, raw.inbox_items, raw.todos, raw.actions);
++  const out: TgwPending[] = [];
++  const push = (v: unknown) => {
++    if (!v || typeof v !== "object") return;
++    const o = v as Record<string, any>;
++    const inboxItemId = str(first(o.inboxItemId, o.inbox_item_id, o.itemId, o.id));
++    out.push({
++      inboxItemId,
++      id: str(first(o.id, o.inboxItemId, o.inbox_item_id)),
++      kind: str(first(o.kind, o.type, o.action, raw.waitReason, raw.wait_reason)),
++      title: str(first(o.title, o.summary, o.label)),
++      question: str(first(o.question, o.prompt, o.text)),
++      version: num(first(o.version, o.inboxVersion, raw.version)),
++      raw: o,
++    });
++  };
++  if (Array.isArray(list)) list.forEach(push);
++  else if (list && typeof list === "object") push(list);
++  if (out.length === 0) {
++    const single = first(raw.inboxItemId, raw.inbox_item_id);
++    if (single !== undefined) {
++      push({
++        inboxItemId: single,
++        id: single,
++        kind: first(raw.waitReason, raw.wait_reason, "approval"),
++        version: first(raw.inboxVersion, raw.version),
++      });
++    }
++  }
++  return out.filter((p) => p.inboxItemId || p.kind || p.title || p.question);
++}
++
++export type TgwDependency = { id: string; state?: string; reason?: string };
++
++export function normalizeDependencies(raw: Record<string, any>): TgwDependency[] {
++  const src = first(raw.dependencies, raw.dependsOn, raw.depends_on, raw.prerequisites, raw.blockedBy, raw.blocked_by);
++  const list: unknown[] = Array.isArray(src)
++    ? src
++    : src && typeof src === "object"
++      ? (Array.isArray((src as any).items) ? (src as any).items : Array.isArray((src as any).edges) ? (src as any).edges : [])
++      : [];
++  const out: TgwDependency[] = [];
++  for (const item of list) {
++    if (typeof item === "string" || typeof item === "number") {
++      out.push({ id: String(item) });
++    } else if (item && typeof item === "object") {
++      const o = item as Record<string, any>;
++      const id = str(first(o.id, o.taskId, o.task_id, o.from, o.source, o.dependsOn));
++      if (id) out.push({ id, state: str(first(o.state, o.status)), reason: str(first(o.reason, o.message)) });
++    }
++  }
++  return out;
++}
++
++export type TgwTask = {
++  id: string;
++  state: string;
++  priority: string;
++  version: number;
++  round: number;
++  projectId?: string | number;
++  projectName: string;
++  title: string;
++  instruction: string;
++  waitReason: string;
++  reason: string;
++  dependencies: TgwDependency[];
++  budget: TgwBudget;
++  acceptance: TgwAcceptance;
++  pending: TgwPending[];
++  raw: Record<string, any>;
++};
++
++export function normalizeTask(rawIn: unknown, fallbackId = ""): TgwTask {
++  const raw = (rawIn && typeof rawIn === "object" ? rawIn : {}) as Record<string, any>;
++  const project = raw.project && typeof raw.project === "object" ? (raw.project as Record<string, any>) : {};
++  const budgetSrc = first(raw.budget, raw.budgetSummary, raw.budget_summary, raw.execution?.budget);
++  const round = num(first(raw.round, raw.currentRound, raw.current_round, raw.acceptance?.round, raw.execution?.round));
++  const acceptance = normalizeAcceptance(raw.acceptance ?? raw.acceptanceSummary ?? raw.acceptance_summary, raw);
++  const version = num(first(raw.version, raw.specVersion, raw.spec_version, acceptance.version)) ?? 0;
++  const taskId = str(first(raw.id, raw.taskId, raw.task_id, fallbackId));
++  return {
++    id: taskId,
++    state: str(first(raw.state, raw.status)),
++    priority: str(raw.priority),
++    version,
++    round: round && round > 0 ? round : 1,
++    projectId: first(raw.projectId, raw.project_id, project.id) as string | number | undefined,
++    projectName: str(first(raw.projectName, raw.project_name, project.name)),
++    title: str(first(raw.title, raw.name)),
++    instruction: str(first(raw.instruction, raw.instructions, raw.prompt)),
++    waitReason: str(first(raw.waitReason, raw.wait_reason, raw.blockReason, raw.block_reason)),
++    reason: str(first(raw.reason, raw.waitMessage, raw.wait_message)),
++    dependencies: normalizeDependencies(raw),
++    budget: normalizeBudget(budgetSrc as Record<string, unknown>, raw),
++    acceptance,
++    pending: normalizePending(raw),
++    raw,
++  };
++}
++
++export async function tgwTask(taskId: string): Promise<TgwTask> {
++  const body = await tgwJson<unknown>(`/workbench/tasks/${encodeURIComponent(taskId)}`);
++  return normalizeTask(body, taskId);
++}
++
++export type TgwDecisionBody = {
++  inboxItemId: string;
++  version: number;
++  decision: string;
++  answer?: string;
++};
++
++export function tgwDecide(taskId: string, body: TgwDecisionBody): Promise<unknown> {
++  return tgwPost(`/workbench/tasks/${encodeURIComponent(taskId)}/decisions`, body);
++}
++
++export type TgwAcceptanceBody = {
++  round: number;
++  action: "rerun" | "confirm" | "reject";
++  reason?: string;
++  version: number;
++};
++
++export function tgwAcceptance(taskId: string, body: TgwAcceptanceBody): Promise<unknown> {
++  return tgwPost(`/workbench/tasks/${encodeURIComponent(taskId)}/acceptance`, body);
++}
++
++export function tgwRework(taskId: string, body: { round: number; reason: string }): Promise<unknown> {
++  return tgwPost(`/workbench/tasks/${encodeURIComponent(taskId)}/rework`, body);
++}
++
++export function tgwBudgetAppend(taskId: string, body: { round: number; requestId: string }): Promise<unknown> {
++  return tgwPost(`/workbench/tasks/${encodeURIComponent(taskId)}/budget/append`, body);
++}
++
++export function tgwPriority(taskId: string, body: { priority: string }): Promise<unknown> {
++  return tgwPost(`/workbench/tasks/${encodeURIComponent(taskId)}/priority`, body);
++}
++
++/** TGW 待办：与看板读取同一接口（批准、回答、核对、待验收、预算不足、依赖阻塞）。 */
++export async function tgwNeedsAction(): Promise<TgwTask[]> {
++  const body = await tgwJson<any>("/workbench/tasks?needsAction=1");
++  const list: unknown[] = Array.isArray(body) ? body : Array.isArray(body?.items) ? body.items : Array.isArray(body?.tasks) ? body.tasks : [];
++  return list.map((it) => normalizeTask(it));
++}
++
++// -- 计划（Automations 视图在 TGW 工作台外壳下的数据源） ---------------------------------
++
++export type TgwPlan = {
++  id: string;
++  title: string;
++  instruction: string;
++  kind: string;
++  cron: string;
++  tz: string;
++  onceAt?: string | number | null;
++  priority: string;
++  acceptance: unknown;
++  budget: unknown;
++  projectId?: string | number | null;
++  projectName: string;
++  enabled: boolean;
++  version: number;
++  nextRun: number | null;
++  lastRun: number | null;
++  lastStatus: string;
++  runCount: number;
++  raw: Record<string, any>;
++};
++
++const toUnixSeconds = (v: unknown): number | null => {
++  if (v === undefined || v === null || v === "") return null;
++  if (typeof v === "number" && Number.isFinite(v)) return v > 1e12 ? Math.floor(v / 1000) : v;
++  if (typeof v === "string") {
++    const n = Number(v);
++    if (Number.isFinite(n) && v.trim() !== "") return n > 1e12 ? Math.floor(n / 1000) : n;
++    const parsed = Date.parse(v);
++    return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
++  }
++  return null;
++};
++
++export function normalizePlan(rawIn: unknown): TgwPlan {
++  const raw = (rawIn && typeof rawIn === "object" ? rawIn : {}) as Record<string, any>;
++  const project = raw.project && typeof raw.project === "object" ? (raw.project as Record<string, any>) : {};
++  const id = str(first(raw.id, raw.planId, raw.plan_id));
++  const instruction = str(first(raw.instruction, raw.instructions, raw.prompt));
++  const title = str(first(raw.title, raw.name)) || (instruction.length > 40 ? `${instruction.slice(0, 40)}…` : instruction) || id;
++  return {
++    id,
++    title,
++    instruction,
++    kind: str(raw.kind),
++    cron: str(first(raw.cron, raw.schedule_raw?.cron, raw.scheduleRaw?.cron)),
++    tz: str(first(raw.tz, raw.timezone, raw.schedule_raw?.timezone)),
++    onceAt: (first(raw.onceAt, raw.once_at, raw.fire_at, raw.fireAt) as string | number | null | undefined) ?? null,
++    priority: str(raw.priority),
++    acceptance: raw.acceptance,
++    budget: raw.budget,
++    projectId: (first(raw.projectId, raw.project_id, project.id) as string | number | null | undefined) ?? null,
++    projectName: str(first(raw.projectName, raw.project_name, project.name)),
++    enabled: raw.enabled !== false,
++    version: num(raw.version) ?? 0,
++    nextRun: toUnixSeconds(first(raw.nextRun, raw.next_run, raw.nextAt, raw.next_at, raw.next_run_at)),
++    lastRun: toUnixSeconds(first(raw.lastRun, raw.last_run, raw.lastRunAt, raw.last_run_at)),
++    lastStatus: str(first(raw.lastStatus, raw.last_status)),
++    runCount: num(first(raw.runCount, raw.run_count)) ?? 0,
++    raw,
++  };
++}
++
++export async function tgwPlans(): Promise<TgwPlan[]> {
++  try {
++    const body = await tgwJson<any>("/workbench/plans");
++    const list: unknown[] = Array.isArray(body) ? body : Array.isArray(body?.plans) ? body.plans : Array.isArray(body?.items) ? body.items : [];
++    return list.map(normalizePlan);
++  } catch (e) {
++    // 列表接口尚未接通（404）时按空清单展示，不伪造计划。
++    if (isTgwApiError(e) && e.status === 404) return [];
++    throw e;
++  }
++}
++
++export type TgwPlanBody = {
++  projectId?: string | number;
++  kind: string;
++  cron?: string;
++  tz?: string;
++  onceAt?: string | number;
++  instruction: string;
++  priority?: string;
++  acceptance: { mode: string; checkIds?: string[]; criteria?: string[] } | string;
++  budget?: { requests?: number; tools?: number; checks?: number };
++  confirm: true;
++};
++
++export type TgwPlanCreated = { ok: boolean; planId?: string; taskId?: string; error?: string; code?: string; raw?: unknown };
++
++export async function tgwCreatePlan(body: TgwPlanBody): Promise<TgwPlanCreated> {
++  try {
++    const res = await tgwPost<Record<string, any>>("/workbench/plans", body);
++    return {
++      ok: true,
++      planId: str(first(res?.planId, res?.plan_id, res?.id, res?.plan?.id)),
++      taskId: str(first(res?.taskId, res?.task_id, res?.task?.id)),
++      raw: res,
++    };
++  } catch (e) {
++    if (isTgwApiError(e)) return { ok: false, error: e.message, code: e.code };
++    return { ok: false, error: e instanceof Error ? e.message : String(e) };
++  }
++}
++
++export function tgwUpdatePlan(id: string, body: Record<string, unknown>): Promise<unknown> {
++  return tgwJson(`/workbench/plans/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
++}
++
++export function tgwDeletePlan(id: string): Promise<unknown> {
++  return tgwJson(`/workbench/plans/${encodeURIComponent(id)}`, { method: "DELETE" });
++}
++
++export function tgwRunPlan(id: string, body: { requestId: string; version: number }): Promise<Record<string, any>> {
++  return tgwPost(`/workbench/plans/${encodeURIComponent(id)}/run`, body);
++}
++
++export type TgwProjectOption = { id: string | number; name: string };
++
++export async function tgwProjects(): Promise<TgwProjectOption[]> {
++  try {
++    const body = await tgwJson<any>("/projects");
++    const list: unknown[] = Array.isArray(body) ? body : Array.isArray(body?.items) ? body.items : Array.isArray(body?.projects) ? body.projects : [];
++    const out: TgwProjectOption[] = [];
++    for (const it of list) {
++      if (!it || typeof it !== "object") continue;
++      const o = it as Record<string, any>;
++      const id = first(o.id, o.projectId, o.project_id);
++      if (id === undefined || id === null || id === "") continue;
++      out.push({ id: id as string | number, name: str(first(o.name, o.title, id)) });
++    }
++    return out;
++  } catch {
++    return [];
++  }
++}
++
++export function tgwLocalTimezone(): string {
++  try {
++    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
++  } catch {
++    return "";
++  }
++}
++
++const REASON_KEYS: Record<string, string> = {
++  approval: "tgw_ext.reason_approval",
++  approve: "tgw_ext.reason_approval",
++  waiting_approval: "tgw_ext.reason_approval",
++  question: "tgw_ext.reason_question",
++  waiting_answer: "tgw_ext.reason_question",
++  answer: "tgw_ext.reason_question",
++  review: "tgw_ext.reason_review",
++  verify: "tgw_ext.reason_review",
++  verification: "tgw_ext.reason_review",
++  check: "tgw_ext.reason_review",
++  acceptance: "tgw_ext.reason_acceptance",
++  waiting_review: "tgw_ext.reason_acceptance",
++  budget: "tgw_ext.reason_budget",
++  budget_exhausted: "tgw_ext.reason_budget",
++  quota: "tgw_ext.reason_budget",
++  dependency: "tgw_ext.reason_dependency",
++  dependency_blocked: "tgw_ext.reason_dependency",
++  blocked: "tgw_ext.reason_dependency",
++};
++
++/** 待办原因的界面键（未知原因返回 null，由调用方原样显示）。 */
++export function tgwReasonKey(reason: string | undefined | null): string | null {
++  if (!reason) return null;
++  return REASON_KEYS[reason.toLowerCase()] ?? null;
++}
++
++/** 生成幂等写请求的请求号（追加预算、立即运行、决定等）。 */
++export function tgwRequestId(prefix = "wb-ui"): string {
++  const c = globalThis.crypto as Crypto | undefined;
++  const rnd =
++    c && typeof c.randomUUID === "function"
++      ? c.randomUUID()
++      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
++  return `${prefix}-${rnd}`;
++}
++
++/** 到 TGW 看板调用日志的深链（按工作台任务与轮次筛选）。 */
++export function tgwCallsUrl(taskId: string, round?: number): string {
++  const q = new URLSearchParams();
++  q.set("workbenchTask", taskId);
++  if (round !== undefined) q.set("workbenchRound", String(round));
++  const origin = typeof location !== "undefined" ? location.origin : "";
++  return `${origin}/calls?${q.toString()}`;
++}
++
++/** 到 TGW 看板项目页的链接（字段缺失时返回空串，调用方隐藏）。 */
++export function tgwProjectUrl(projectId: string | number | undefined | null): string {
++  if (projectId === undefined || projectId === null || projectId === "") return "";
++  return `${typeof location !== "undefined" ? location.origin : ""}/projects/${encodeURIComponent(String(projectId))}`;
++}
++
++/** 到 TGW 看板调度设置的入口（取值不在这里重复写一份）。 */
++export function tgwSettingsUrl(): string {
++  return `${typeof location !== "undefined" ? location.origin : ""}/settings#schedule`;
++}
+diff --git a/surfaces/gui/src/tgwExtensions.test.tsx b/surfaces/gui/src/tgwExtensions.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ce2130241eeebd6ecc36f37110e713d5028edc4
+--- /dev/null
++++ b/surfaces/gui/src/tgwExtensions.test.tsx
+@@ -0,0 +1,499 @@
++// TGW 工作台扩展（补丁 0009-gui-extensions）：任务面板与深链、六类动作、409 冲突、收件箱 TGW 待办、
++// 计划表单 TGW 字段与设置入口。测试用 mock fetch，按 /workbench/ 同源路径模拟 TGW 接口。
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++
++import { resetTgwSession } from "./tgw";
++import { TgwScheduleSettingsCard, TgwTaskPage, TgwTaskPanel } from "./components/TgwTaskPanel";
++import { TgwTodos } from "./components/TgwTodos";
++import { ScheduledView } from "./components/ScheduledView";
++import { InboxView } from "./components/InboxView";
++import { SettingsView } from "./components/SettingsView";
++
++const ORIGIN = "http://localhost:3000";
++
++const json = (body: unknown, status = 200): Response =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++
++const toWorkbench = (hash = "") => window.history.replaceState(null, "", `/workbench/${hash}`);
++
++type Call = { url: string; method: string; body: any; headers: Headers };
++
++function installFetch(handler: (call: Call) => Response | Promise<Response> | undefined | null) {
++  const calls: Call[] = [];
++  vi.stubGlobal(
++    "fetch",
++    vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
++      const url = String(input);
++      const rawBody = init.body !== undefined && init.body !== null ? String(init.body) : "";
++      let body: any = undefined;
++      if (rawBody) {
++        try {
++          body = JSON.parse(rawBody);
++        } catch {
++          body = rawBody;
++        }
++      }
++      const call: Call = {
++        url,
++        method: (init.method || "GET").toUpperCase(),
++        body,
++        headers: new Headers(init.headers),
++      };
++      calls.push(call);
++      if (url.endsWith("/api/session")) return json({ token: "tok-1", version: "0.5.0" });
++      const res = await handler(call);
++      if (res) return res;
++      return json({ error: { code: "not_found", message: `no mock for ${call.method} ${url}` } }, 404);
++    }),
++  );
++  return calls;
++}
++
++const TASK = {
++  id: "ow-42",
++  state: "waiting_review",
++  priority: "medium",
++  version: 3,
++  round: 1,
++  projectId: 7,
++  projectName: "网关",
++  waitReason: "acceptance",
++  dependencies: [{ id: "ow-40", state: "passed" }],
++  budget: {
++    limit: { requests: 32, tools: 64, checks: 3 },
++    used: { requests: 5, tools: 9, checks: 1 },
++  },
++  acceptance: {
++    mode: "both",
++    status: "reviewing",
++    round: 1,
++    version: 2,
++    checks: [{ id: "c1", status: "passed" }],
++    summary: "等待人工确认",
++  },
++};
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++  vi.restoreAllMocks();
++  window.history.replaceState(null, "", "/");
++  resetTgwSession();
++  localStorage.clear();
++});
++
++describe("TGW task deep link (#/task/<taskId>)", () => {
++  it("reads the task id from the boot hash and keeps the deep link until handed back", async () => {
++    window.history.replaceState(null, "", "/workbench/#/task/ow-42");
++    vi.resetModules();
++    const routes = await import("./routes");
++    expect(routes.initialTaskId).toBe("ow-42");
++    expect(routes.taskIdFromHash("#/task/ow-42")).toBe("ow-42");
++    expect(routes.taskIdFromHash("#/task/")).toBe("");
++    expect(routes.taskIdFromHash("#/s/s-1")).toBe("");
++
++    // The session reflection must not overwrite a task deep link before the task page reads it.
++    routes.reflectSession("s-1");
++    expect(window.location.hash).toBe("#/task/ow-42");
++    routes.clearTaskLink();
++    routes.reflectSession("s-1");
++    expect(window.location.hash).toBe("#/s/s-1");
++  });
++
++  it("loads the task page from the deep link and shows task id, budget, acceptance and links", async () => {
++    toWorkbench("#/task/ow-42");
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks/ow-42`) return json(TASK);
++      return null;
++    });
++
++    render(<TgwTaskPage taskId="ow-42" onBack={() => {}} />);
++
++    await waitFor(() => expect(screen.getByTestId("tgw-task-id").textContent).toBe("ow-42"));
++    expect(screen.getByTestId("tgw-task-state").textContent).toBe("waiting_review");
++    expect(screen.getByTestId("tgw-task-dependencies").textContent).toContain("Awaiting acceptance");
++    expect(screen.getByTestId("tgw-task-dependencies").textContent).toContain("ow-40");
++    expect(screen.getByTestId("tgw-budget-requests").textContent).toContain("5/32");
++    expect(screen.getByTestId("tgw-budget-tools").textContent).toContain("9/64");
++    expect(screen.getByTestId("tgw-budget-checks").textContent).toContain("1/3");
++    expect(screen.getByTestId("tgw-acceptance-mode").textContent).toBe("Auto + manual");
++    expect(screen.getByTestId("tgw-acceptance-status").textContent).toContain("reviewing");
++    expect(screen.getByTestId("tgw-acceptance-version").textContent).toContain("version 2");
++    expect(screen.getByTestId("tgw-task-acceptance").textContent).toContain("1 checks");
++    expect(screen.getByTestId("tgw-task-project").getAttribute("href")).toBe(`${ORIGIN}/projects/7`);
++    expect(screen.getByTestId("tgw-calls-link").getAttribute("href")).toBe(
++      `${ORIGIN}/calls?workbenchTask=ow-42&workbenchRound=1`,
++    );
++
++    const detail = calls.find((c) => c.url === `${ORIGIN}/api/workbench/tasks/ow-42`);
++    expect(detail).toBeTruthy();
++    expect(detail!.headers.get("X-TGW-Session")).toBe("tok-1");
++    expect(detail!.headers.get("X-OpenWorker-Token")).toBeNull();
++  });
++
++  it("explains why a task link is dead when the task is not found", async () => {
++    toWorkbench("#/task/ow-old");
++    installFetch((c) => {
++      if (c.url === `${ORIGIN}/api/workbench/tasks/ow-old`) {
++        return json({ error: { code: "not_found", message: "任务不存在" } }, 404);
++      }
++      return null;
++    });
++    render(<TgwTaskPanel taskId="ow-old" />);
++    await waitFor(() => expect(screen.getByTestId("tgw-task-invalid").textContent).toContain("not_found"));
++    expect(screen.getByTestId("tgw-task-invalid").textContent).toContain("任务不存在");
++  });
++});
++
++describe("TGW task panel actions", () => {
++  it("posts all six actions to the TGW paths with the contract bodies and never leaves the page", async () => {
++    toWorkbench();
++    const onBack = vi.fn();
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks/ow-42`) return json(TASK);
++      if (c.method === "POST" && c.url.startsWith(`${ORIGIN}/api/workbench/tasks/ow-42/`)) return json({ ok: true });
++      return null;
++    });
++
++    render(<TgwTaskPage taskId="ow-42" onBack={onBack} />);
++    await waitFor(() => expect(screen.getByTestId("tgw-task-id").textContent).toBe("ow-42"));
++    const hashBefore = window.location.hash;
++
++    // rerun
++    fireEvent.click(screen.getByTestId("tgw-action-rerun"));
++    await waitFor(() =>
++      expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "rerun")).toBeTruthy(),
++    );
++    expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "rerun")!.body).toEqual({
++      round: 1,
++      action: "rerun",
++      version: 3,
++    });
++
++    // confirm
++    await waitFor(() => expect((screen.getByTestId("tgw-action-confirm") as HTMLButtonElement).disabled).toBe(false));
++    fireEvent.click(screen.getByTestId("tgw-action-confirm"));
++    await waitFor(() =>
++      expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "confirm")).toBeTruthy(),
++    );
++    expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "confirm")!.body).toEqual({
++      round: 1,
++      action: "confirm",
++      version: 3,
++    });
++
++    // reject requires a reason
++    const rejectBtn = screen.getByTestId("tgw-action-reject") as HTMLButtonElement;
++    expect(rejectBtn.disabled).toBe(true);
++    fireEvent.change(screen.getByTestId("tgw-reject-reason"), { target: { value: "缺交付物" } });
++    expect(rejectBtn.disabled).toBe(false);
++    fireEvent.click(rejectBtn);
++    await waitFor(() =>
++      expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "reject")).toBeTruthy(),
++    );
++    expect(calls.find((c) => c.url.endsWith("/acceptance") && c.body?.action === "reject")!.body).toEqual({
++      round: 1,
++      action: "reject",
++      reason: "缺交付物",
++      version: 3,
++    });
++
++    // rework requires a reason
++    const reworkBtn = screen.getByTestId("tgw-action-rework") as HTMLButtonElement;
++    expect(reworkBtn.disabled).toBe(true);
++    fireEvent.change(screen.getByTestId("tgw-rework-reason"), { target: { value: "补充测试" } });
++    fireEvent.click(screen.getByTestId("tgw-action-rework"));
++    await waitFor(() => expect(calls.find((c) => c.url.endsWith("/rework"))).toBeTruthy());
++    expect(calls.find((c) => c.url.endsWith("/rework"))!.body).toEqual({ round: 1, reason: "补充测试" });
++
++    // budget append
++    fireEvent.click(screen.getByTestId("tgw-action-budget-append"));
++    await waitFor(() => expect(calls.find((c) => c.url.endsWith("/budget/append"))).toBeTruthy());
++    const budgetBody = calls.find((c) => c.url.endsWith("/budget/append"))!.body;
++    expect(budgetBody.round).toBe(1);
++    expect(typeof budgetBody.requestId).toBe("string");
++    expect(budgetBody.requestId.length).toBeGreaterThan(0);
++
++    // priority
++    fireEvent.change(screen.getByTestId("tgw-priority-select"), { target: { value: "high" } });
++    fireEvent.click(screen.getByTestId("tgw-action-priority"));
++    await waitFor(() => expect(calls.find((c) => c.url.endsWith("/priority"))).toBeTruthy());
++    expect(calls.find((c) => c.url.endsWith("/priority"))!.body).toEqual({ priority: "high" });
++
++    // all six action paths went through the TGW API with the session header, without navigation
++    for (const suffix of ["/acceptance", "/rework", "/budget/append", "/priority"]) {
++      const hit = calls.find((c) => c.method === "POST" && c.url === `${ORIGIN}/api/workbench/tasks/ow-42${suffix}`);
++      expect(hit, suffix).toBeTruthy();
++      expect(hit!.headers.get("X-TGW-Session")).toBe("tok-1");
++    }
++    expect(calls.filter((c) => c.method === "POST").every((c) => c.url.includes("/api/workbench/tasks/ow-42/"))).toBe(true);
++    expect(window.location.hash).toBe(hashBefore);
++    expect(onBack).not.toHaveBeenCalled();
++    // Every successful action refreshed the task detail.
++    expect(calls.filter((c) => c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks/ow-42`).length).toBeGreaterThanOrEqual(7);
++  });
++
++  it("shows a 409 conflict and reloads the task", async () => {
++    toWorkbench();
++    let detailLoads = 0;
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks/ow-42`) {
++        detailLoads += 1;
++        return json({ ...TASK, version: detailLoads });
++      }
++      if (c.method === "POST" && c.url.endsWith("/acceptance")) {
++        return json({ error: { code: "version_conflict", message: "任务已更新，请重新确认" } }, 409);
++      }
++      return null;
++    });
++
++    render(<TgwTaskPanel taskId="ow-42" />);
++    await waitFor(() => expect(screen.getByTestId("tgw-task-id").textContent).toBe("ow-42"));
++    fireEvent.click(screen.getByTestId("tgw-action-rerun"));
++    await waitFor(() => expect(screen.getByTestId("tgw-task-conflict")).toBeTruthy());
++    expect(screen.getByTestId("tgw-task-conflict").textContent).toContain("version_conflict");
++    expect(screen.getByTestId("tgw-task-conflict").textContent).toContain("任务已更新");
++    await waitFor(() => expect(detailLoads).toBeGreaterThanOrEqual(2));
++    expect(calls.some((c) => c.url.endsWith("/acceptance") && c.method === "POST")).toBe(true);
++  });
++
++  it("reuses one requestId for budget append and blocks a second append for the same round", async () => {
++    toWorkbench();
++    let release!: (r: Response) => void;
++    const pending = new Promise<Response>((resolve) => {
++      release = resolve;
++    });
++    let attempts = 0;
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks/ow-42`) return json(TASK);
++      if (c.method === "POST" && c.url.endsWith("/budget/append")) {
++        attempts += 1;
++        if (attempts === 1) return json({ error: { code: "unavailable", message: "稍后重试" } }, 503);
++        return pending;
++      }
++      return null;
++    });
++
++    render(<TgwTaskPanel taskId="ow-42" />);
++    await waitFor(() => expect(screen.getByTestId("tgw-task-id").textContent).toBe("ow-42"));
++    const posts = () => calls.filter((c) => c.method === "POST" && c.url.endsWith("/budget/append"));
++    const btn = () => screen.getByTestId("tgw-action-budget-append") as HTMLButtonElement;
++
++    // first attempt fails: the button comes back with the same requestId kept for the retry
++    fireEvent.click(btn());
++    await waitFor(() => expect(posts().length).toBe(1));
++    expect(screen.getByTestId("tgw-task-error").textContent).toContain("unavailable");
++    await waitFor(() => expect(btn().disabled).toBe(false));
++
++    fireEvent.click(btn());
++    fireEvent.click(btn());
++    await waitFor(() => expect(posts().length).toBe(2));
++    expect(posts()[1].body.requestId).toBe(posts()[0].body.requestId);
++    expect(posts()[1].body.round).toBe(1);
++    expect(posts().length).toBe(2);
++
++    release(json({ ok: true }));
++    await waitFor(() => expect(btn().disabled).toBe(true));
++    expect(btn().textContent).toBe("Budget appended");
++    fireEvent.click(btn());
++    expect(posts().length).toBe(2);
++  });
++});
++
++describe("Inbox TGW todo section", () => {
++  const TODO_APPROVAL = {
++    id: "ow-7",
++    state: "waiting_pending",
++    version: 7,
++    waitReason: "approval",
++    pending: [{ inboxItemId: "in-1", kind: "approval", title: "写文件", version: 7 }],
++  };
++  const TODO_QUESTION = {
++    id: "ow-8",
++    state: "waiting_pending",
++    version: 5,
++    waitReason: "question",
++    pending: [{ inboxItemId: "in-2", kind: "question", question: "用哪个方案？", version: 5 }],
++  };
++  const TODO_REVIEW = {
++    id: "ow-9",
++    state: "waiting_review",
++    version: 2,
++    waitReason: "acceptance",
++    pending: [{ inboxItemId: "in-3", kind: "review", title: "核对交付", version: 2 }],
++  };
++
++  it("reads needsAction=1, lists task/reason and posts decisions to the TGW endpoint", async () => {
++    toWorkbench();
++    let decisions = 0;
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks?needsAction=1`) {
++        return json({ items: [TODO_APPROVAL, TODO_QUESTION, TODO_REVIEW] });
++      }
++      if (c.method === "POST" && c.url.endsWith("/decisions")) {
++        decisions += 1;
++        return json({ ok: true });
++      }
++      return null;
++    });
++
++    render(<TgwTodos />);
++    await waitFor(() => expect(screen.getAllByTestId("tgw-todo-item").length).toBe(3));
++    expect(screen.getByTestId("tgw-todos").textContent).toContain("TGW todo");
++    const links = screen.getAllByTestId("tgw-todo-task-link");
++    expect(links.map((a) => a.getAttribute("href"))).toEqual(["#/task/ow-7", "#/task/ow-8", "#/task/ow-9"]);
++    expect(screen.getAllByTestId("tgw-todo-reason").map((e) => e.textContent)).toEqual([
++      "Awaiting approval",
++      "Awaiting answer",
++      "Awaiting acceptance",
++    ]);
++
++    // approval: approve
++    fireEvent.click(screen.getAllByTestId("tgw-todo-approve")[0]);
++    await waitFor(() => expect(decisions).toBe(1));
++    expect(calls.find((c) => c.method === "POST" && c.url === `${ORIGIN}/api/workbench/tasks/ow-7/decisions`)!.body).toEqual({
++      inboxItemId: "in-1",
++      version: 7,
++      decision: "approve",
++    });
++
++    // question: answer
++    await waitFor(() => expect(screen.getAllByTestId("tgw-todo-item").length).toBe(3));
++    fireEvent.change(screen.getByTestId("tgw-todo-answer"), { target: { value: "用 A 方案" } });
++    fireEvent.click(screen.getByTestId("tgw-todo-answer-submit"));
++    await waitFor(() => expect(decisions).toBe(2));
++    expect(calls.find((c) => c.method === "POST" && c.url === `${ORIGIN}/api/workbench/tasks/ow-8/decisions`)!.body).toEqual({
++      inboxItemId: "in-2",
++      version: 5,
++      decision: "answer",
++      answer: "用 A 方案",
++    });
++
++    // review: confirm
++    await waitFor(() => expect(screen.getAllByTestId("tgw-todo-item").length).toBe(3));
++    const approves = screen.getAllByTestId("tgw-todo-approve");
++    fireEvent.click(approves[approves.length - 1]);
++    await waitFor(() => expect(decisions).toBe(3));
++    expect(calls.find((c) => c.method === "POST" && c.url === `${ORIGIN}/api/workbench/tasks/ow-9/decisions`)!.body).toEqual({
++      inboxItemId: "in-3",
++      version: 2,
++      decision: "confirm",
++    });
++
++    // refreshed after each decision; decisions carried the dashboard session header
++    expect(calls.filter((c) => c.method === "GET" && c.url === `${ORIGIN}/api/workbench/tasks?needsAction=1`).length).toBe(4);
++    for (const c of calls.filter((x) => x.method === "POST")) {
++      expect(c.headers.get("X-TGW-Session")).toBe("tok-1");
++    }
++  });
++
++  it("is part of the workbench Inbox pending tab", async () => {
++    toWorkbench();
++    installFetch((c) => {
++      if (c.url === `${ORIGIN}/api/workbench/tasks?needsAction=1`) return json({ items: [TODO_APPROVAL] });
++      if (c.url.includes("/workbench/api/v1/inbox") && c.method === "GET") return json({ items: [] });
++      if (c.url.includes("/workbench/api/v1/")) return json([]);
++      return null;
++    });
++
++    render(<InboxView onOpenSession={() => {}} />);
++    await waitFor(() => expect(screen.getByTestId("tgw-todos")).toBeTruthy());
++    await waitFor(() => expect(screen.getAllByTestId("tgw-todo-item").length).toBe(1));
++  });
++});
++
++describe("Plan form TGW fields", () => {
++  it("creates a plan through POST /api/workbench/plans with priority, budget, acceptance and project", async () => {
++    toWorkbench();
++    let created = false;
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/plans`) {
++        return json({
++          plans: created
++            ? [
++                {
++                  id: "plan-1",
++                  instruction: "整理日报",
++                  kind: "cron",
++                  cron: "0 9 * * *",
++                  priority: "high",
++                  acceptance: { mode: "both" },
++                  projectId: 7,
++                  projectName: "网关",
++                  version: 1,
++                },
++              ]
++            : [],
++        });
++      }
++      if (c.method === "POST" && c.url === `${ORIGIN}/api/workbench/plans`) {
++        created = true;
++        return json({ planId: "plan-1" }, 201);
++      }
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/projects`) {
++        return json({ items: [{ id: 7, name: "网关" }, { id: 8, name: "看板" }] });
++      }
++      return null;
++    });
++
++    render(<ScheduledView onOpenRun={() => {}} onRunNow={() => {}} />);
++    await waitFor(() => expect(screen.getByTestId("automation-new-btn")).toBeTruthy());
++    fireEvent.click(screen.getByTestId("automation-new-btn"));
++    await waitFor(() => expect(screen.getByTestId("tgw-plan-fields")).toBeTruthy());
++
++    fireEvent.change(screen.getByPlaceholderText("Title (e.g. Daily standup notes)"), {
++      target: { value: "每日日报" },
++    });
++    fireEvent.change(screen.getByPlaceholderText(/What should it do each run/), {
++      target: { value: "整理日报" },
++    });
++    await waitFor(() => expect(screen.getByTestId("tgw-plan-project").textContent).toContain("网关"));
++    fireEvent.change(screen.getByTestId("tgw-plan-priority"), { target: { value: "high" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-project"), { target: { value: "7" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-acceptance"), { target: { value: "both" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-check-ids"), { target: { value: "c1, c2" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-criteria"), { target: { value: "全部通过" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-budget-requests"), { target: { value: "10" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-budget-tools"), { target: { value: "20" } });
++    fireEvent.change(screen.getByTestId("tgw-plan-budget-checks"), { target: { value: "2" } });
++    fireEvent.click(screen.getByTestId("automation-create-submit"));
++
++    await waitFor(() => expect(calls.find((c) => c.method === "POST" && c.url === `${ORIGIN}/api/workbench/plans`)).toBeTruthy());
++    const post = calls.find((c) => c.method === "POST" && c.url === `${ORIGIN}/api/workbench/plans`)!;
++    expect(post.headers.get("X-TGW-Session")).toBe("tok-1");
++    expect(post.body.kind).toBe("cron");
++    expect(post.body.cron).toBe("0 9 * * *");
++    expect(typeof post.body.tz).toBe("string");
++    expect(post.body.instruction).toBe("整理日报");
++    expect(post.body.priority).toBe("high");
++    expect(post.body.projectId).toBe(7);
++    expect(post.body.acceptance).toEqual({ mode: "both", checkIds: ["c1", "c2"], criteria: ["全部通过"] });
++    expect(post.body.budget).toEqual({ requests: 10, tools: 20, checks: 2 });
++    expect(post.body.confirm).toBe(true);
++    // /v1/automations stays untouched in the workbench shell
++    expect(calls.some((c) => c.url.includes("/v1/automations"))).toBe(false);
++
++    // the list/detail view shows the TGW plan fields returned by TGW
++    await waitFor(() => expect(screen.getByTestId("tgw-plan-detail")).toBeTruthy());
++    expect(screen.getByTestId("tgw-plan-detail").textContent).toContain("High");
++    expect(screen.getByTestId("tgw-plan-detail").textContent).toContain("both");
++    expect(screen.getByTestId("tgw-plan-detail-project").getAttribute("href")).toBe(`${ORIGIN}/projects/7`);
++  });
++});
++
++describe("Settings scheduling entry", () => {
++  it("offers the scheduling and budget settings link to the TGW dashboard", () => {
++    toWorkbench();
++    render(<TgwScheduleSettingsCard />);
++    expect(screen.getByTestId("tgw-schedule-settings").textContent).toContain("Scheduling and budget settings");
++    expect(screen.getByTestId("tgw-schedule-settings-link").getAttribute("href")).toBe(`${ORIGIN}/settings#schedule`);
++  });
++
++  it("appears on the workbench Settings appearance page", async () => {
++    toWorkbench();
++    installFetch(() => json({}));
++    render(<SettingsView initialTab="appearance" onBack={() => {}} />);
++    await waitFor(() => expect(screen.getByTestId("tgw-schedule-settings")).toBeTruthy());
++  });
++});

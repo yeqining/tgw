@@ -1,0 +1,1671 @@
+diff --git a/coworker/engine.py b/coworker/engine.py
+index 7d929f8..013e6c1 100644
+--- a/coworker/engine.py
++++ b/coworker/engine.py
+@@ -665,6 +665,15 @@ class TurnEngine:
+         else:
+             self._cancel.clear()
+ 
++    def has_unfinished_subagents(self) -> bool:
++        """异步子 agent 是否仍有未收尾的（running / waiting）。补丁 0004：未收尾时本轮
++        执行结束的判定必须为否，不得当作执行完成交付。"""
++        reg = getattr(self, "agent_tasks", None)
++        try:
++            return bool(reg is not None and reg.active_count() > 0)
++        except Exception:  # noqa: BLE001 - 查不到按未收尾处理
++            return True
++
+     def request_interrupt(self) -> None:
+         """Stop the turn as soon as possible, from ANY state: mid-stream (the producer
+         thread drops the stream between chunks), mid-tool (interrupt hooks kill the
+@@ -2111,7 +2120,12 @@ class TurnEngine:
+     # -- Auto-Approve reviewer (spec Part 8) ----------------------------------------
+ 
+     def _auto_answering(self) -> bool:
+-        """Attendance is "auto": nobody will answer, so the engine answers by fixed rule."""
++        """Attendance is "auto": nobody will answer, so the engine answers by fixed rule.
++        TGW 工作台（补丁 0004）关闭无人应答代答：一律停在收件箱等人工。"""
++        from . import tgw
++
++        if tgw.enabled():
++            return False
+         try:
+             return self.attendance is not None and self.attendance() == _attendance.AUTO
+         except Exception:  # noqa: BLE001 - a broken getter must read as attended
+@@ -2135,7 +2149,11 @@ class TurnEngine:
+         which never set it — can never be reviewed; §1.5), or attendance "auto", where
+         every escalation is refused by rule instead of parked."""
+         from .permissions import Mode
++        from . import tgw
+ 
++        if tgw.enabled():
++            # TGW 工作台（补丁 0004）：关闭自动批准审查者，审批一律由人工在收件箱决定。
++            return False
+         return (
+             self.reviewer is not None
+             and self.reviewer_enabled
+diff --git a/coworker/headless/runner.py b/coworker/headless/runner.py
+index ab2f7a4..6d6510b 100644
+--- a/coworker/headless/runner.py
++++ b/coworker/headless/runner.py
+@@ -933,7 +933,11 @@ def _run(args: argparse.Namespace) -> int:
+     from .terminal import Terminal
+ 
+     terminal = Terminal.attached(cwd=workspace)
+-    auto_answer = bool(args.auto_answer) or terminal is None
++    from .. import tgw
++
++    # 补丁 0004：TGW 工作台关闭无人应答代答（--auto-answer 与无终端自动作答都不生效），
++    # 问题与审批只能由人工在收件箱决定。
++    auto_answer = (bool(args.auto_answer) or terminal is None) and not tgw.enabled()
+     args.attendance = "auto" if auto_answer else "attended"
+     if terminal is None and mode is Mode.INTERACTIVE:
+         print(
+diff --git a/coworker/inbox.py b/coworker/inbox.py
+index 7938a93..617c840 100644
+--- a/coworker/inbox.py
++++ b/coworker/inbox.py
+@@ -194,6 +194,19 @@ class InboxStore:
+         self._changed(item)
+         return item
+ 
++    def annotate(self, item_id: str, updates: dict[str, Any]) -> Optional[InboxItem]:
++        """Merge extra keys into an item's `data` and persist (TGW 工作台补丁 0004：任务、
++        轮次、版本、写前版本与差异摘要随等待项一起写下，重启后仍可核对)。"""
++        with self._lock:
++            item = self._items.get(item_id)
++            if item is None:
++                return None
++            merged = dict(item.data or {})
++            merged.update(updates or {})
++            item.data = merged
++            self._save()
++            return item
++
+     def for_tool_call(self, session_id: str, tool_call_id: str) -> Optional[InboxItem]:
+         for i in self._items.values():
+             if i.session_id == session_id and i.tool_call_id == tool_call_id:
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 4068259..f12568e 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -594,6 +594,10 @@ class SessionManager:
+         # bindings), the Unattended toggle, and self-wake records.
+         self.inbox = InboxStore(base / "inbox.json")
+         self.inbox.on_change = self._inbox_item_changed
++        # TGW 工作台审批账本（补丁 0004）：任务、轮次、主体、版本、写前版本与差异摘要。
++        from .. import tgw_approval
++
++        self.tgw_approvals = tgw_approval.ApprovalLedger(base / tgw_approval.FILE_NAME)
+         self.inbox_routing = InboxRouting(base / "inbox_routing.json")
+         self.unattended = UnattendedRegistry(base / "unattended.json")
+         self.wakes = WakeStore(base / "wakes.json")
+@@ -1392,6 +1396,10 @@ class SessionManager:
+         human attending: a configuration-spawned session whose Approval mode is
+         auto-approve (§11.5), or a worker whose lead is in auto-approve (§11.6). The
+         human opted in when writing the configuration / choosing the lead's mode."""
++        from .. import tgw
++
++        if tgw.enabled():
++            return False  # TGW 工作台：审查者关闭
+         lead_mode = self.lead_mode_for(session_id)
+         if lead_mode is not None:
+             return self._mode_value(lead_mode) is Mode.AUTO_APPROVE
+@@ -1774,6 +1782,7 @@ class SessionManager:
+                 tool_call_id=tool_call_id,
+                 **fields,
+             )
++            self._tgw_attach_item(item, "question", dict(args or {}))
+             if (
+                 item.state != "pending"
+             ):  # durable resume re-raised an already-answered prompt
+@@ -1800,6 +1809,7 @@ class SessionManager:
+                 tool_call_id=getattr(request, "tool_call_id", None),
+                 data=self.approval_prompt_data(session_id, request),
+             )
++            self._tgw_attach_item(item, "approval", request=request)
+             if item.state == "pending":
+                 self.persist_session(session_id)
+                 # §11.6: a worker parked under a Manual lead — tell its lead via the
+@@ -1828,6 +1838,16 @@ class SessionManager:
+                 },
+                 tool_call_id=tool_call_id,
+             )
++            self._tgw_attach_item(
++                item,
++                "directory",
++                {
++                    "path": str(args.get("path", "")),
++                    "writable": bool(args.get("writable", False)),
++                    "primary": bool(args.get("primary", False)),
++                    "reason": str(args.get("reason", "")),
++                },
++            )
+             if item.state == "pending":
+                 self.persist_session(session_id)
+                 await self.mirror_inbox_item(item)
+@@ -2074,6 +2094,7 @@ class SessionManager:
+                 tool_call_id=tool_call_id,
+                 **({"data": {"steps": steps}} if steps else {}),
+             )
++            self._tgw_attach_item(item, "plan", {"plan": body, "steps": steps or []})
+             if item.state == "pending":
+                 self.persist_session(session_id)
+                 await self.mirror_inbox_item(item)
+@@ -6321,7 +6342,11 @@ class SessionManager:
+     # so a cloned repo still can't enable either — same guarantee as the config path.
+     def auto_approve(self) -> bool:
+         from ..config import load_config
++        from .. import tgw
+ 
++        if tgw.enabled():
++            # TGW 工作台（补丁 0004）：关闭自动批准审查者，审批一律停在收件箱等人工。
++            return False
+         if "auto_approve" in self._prefs:
+             return bool(self._prefs["auto_approve"])
+         cfg = load_config()
+@@ -6342,7 +6367,10 @@ class SessionManager:
+ 
+     def auto_approve_shadow(self) -> bool:
+         from ..config import load_config
++        from .. import tgw
+ 
++        if tgw.enabled():
++            return False  # TGW 工作台：审查者及其影子评估都关闭
+         if "auto_approve_shadow" in self._prefs:
+             return bool(self._prefs["auto_approve_shadow"])
+         return bool(load_config().auto_approve_shadow)
+@@ -8461,6 +8489,52 @@ class SessionManager:
+             },
+         }
+ 
++    def _tgw_attach_item(
++        self, item, action: str, args: Optional[dict[str, Any]] = None, *, request=None
++    ):
++        """把收件箱里刚登记的审批/提问/目录申请/计划记入 TGW 审批账本（补丁 0004）：
++        带任务（v0.5 任务号或会话号）、轮次、主体（主会话或子 agent）、版本、写前版本与
++        差异摘要。v0.5 任务由工作台库 `workbench.task_for_run_session` 定位（任务号 ow-…）。"""
++        try:
++            tool_call_id = str(getattr(request, "tool_call_id", "") or "") if request is not None else ""
++            subject = (
++                tool_call_id.split(":", 1)[0]
++                if tool_call_id.startswith("agent-") and ":" in tool_call_id
++                else "main"
++            )
++            if action == "approval" and request is not None:
++                arguments = dict(getattr(request, "arguments", None) or {})
++            else:
++                arguments = dict(args or {})
++            wb = getattr(self, "workbench", None)
++            info = wb.task_for_run_session(item.session_id) if wb is not None else None
++            if info is not None:
++                task_id, round_no = str(info["taskId"]), int(info.get("round") or 1)
++                subject = info.get("subject") or subject
++                try:
++                    workspace = wb.ensure_workdir(task_id)
++                except Exception:  # noqa: BLE001
++                    workspace = None
++            else:
++                task = self.task_store.task_for_run_session(item.session_id)
++                task_id = task.id if task is not None else item.session_id
++                round_no = 1
++                workspace = task.workspace if task is not None else None
++            self.tgw_approvals.attach(
++                item,
++                action=action,
++                arguments=arguments,
++                task_id=task_id,
++                session_id=item.session_id,
++                round=round_no,
++                subject=subject,
++                workspace=workspace,
++                inbox=self.inbox,
++            )
++        except Exception:  # noqa: BLE001 - 登记失败不阻断等待本身
++            pass
++        return item
++
+     def approval_prompt_data(self, session_id: str, request) -> dict[str, Any]:
+         """Extra Inbox-item payload for a parked approval. Always carries the tool name +
+         arguments so the GUI can render the same humanized card (§35) it shows live —
+@@ -8800,20 +8874,10 @@ class SessionManager:
+ 
+     def _scheduled_approver(self, task, session_id: str):
+         from ..engine import ApprovalOutcome
+-        from ..permissions import WRITE_TOOLS
+-
+-        name_allowed = task.name_allowed_tools()
+ 
+         async def approver(request):
+-            # Unattended: auto-allow the deliverable writes (path-scoped to the task
+-            # workspace) + tools the task allows BY NAME (legacy entries). Target-bound
+-            # rules never reach here — the permission engine matched them already.
+-            if request.tool_name in WRITE_TOOLS or request.tool_name in name_allowed:
+-                return ApprovalOutcome.ONCE
+-            # Anything else parks in the Inbox and suspends the run (§25 graceful
+-            # degradation — an ungranted automation still works, it just asks). The item
+-            # carries the task binding so the in-app card can offer "Allow every time";
+-            # the Slack mirror renders only Approve/Deny buttons.
++            # TGW 工作台（补丁 0004）：定时运行同样逐次批准，不再自动放行 WRITE_TOOLS
++            # 与名字白名单；每次写入、命令与外部动作都停在收件箱等人工决定。
+             item = self.inbox.add_approval(
+                 session_id,
+                 f"Run `{request.tool_name}`?",
+@@ -8822,21 +8886,24 @@ class SessionManager:
+                 tool_call_id=getattr(request, "tool_call_id", None),
+                 data=self.approval_prompt_data(session_id, request),
+             )
++            self._tgw_attach_item(item, "approval", request=request)
+             if item.state == "pending":
+                 self.persist_session(session_id)
+                 await self.mirror_inbox_item(item)
+             resolution = await self.inbox.wait(item.id)
+-            return self.approval_outcome(resolution, request, session_id)
++            # 只认单次批准；always / always_task 一类的持久授权不开放。
++            if resolution in ("allow", "once", "approve"):
++                return ApprovalOutcome.ONCE
++            return ApprovalOutcome.DENY
+ 
+         return approver
+ 
+     def _seed_task_permissions(self, engine: TurnEngine, task) -> None:
+         """Apply a task's standing allowances to an engine: target-bound rules feed the
+         permission engine's matcher (connector tools included — the target binding is the
+-        safety); name-only legacy entries keep their session-allowlist behavior."""
++        safety). TGW 工作台补丁 0004：名字白名单不再自动放行（逐次批准），只有带目标的
++        规则仍由权限引擎按目标匹配。"""
+         engine.permissions.task_rules = task.standing_rules()
+-        for tool in task.name_allowed_tools():
+-            engine.permissions.allow_tool_for_session(tool)
+         for cmd in task.always_allowed_commands:
+             engine.permissions.allow_command_for_session(cmd)
+ 
+@@ -9812,6 +9879,9 @@ class SessionManager:
+                 run.status, run.error = "error", error or "模型调用失败"
+             elif interrupted:
+                 run.status, run.error = "error", "interrupted"
++            elif engine.has_unfinished_subagents():
++                # 补丁 0004：异步子 agent 未收尾时不算本轮执行结束，不得记成功交付。
++                run.status, run.error = "error", "unfinished subagents"
+             else:
+                 run.status = "ok"
+                 ok = True
+@@ -9841,6 +9911,14 @@ class SessionManager:
+             run.status, run.error = "error", str(exc) or type(exc).__name__
+         finally:
+             run.finished_at = run.finished_at or _epoch()
++            try:
++                self.tgw_approvals.revoke(
++                    session_id=run.session_id,
++                    inbox=self.inbox,
++                    reason="cancelled" if run.status != "ok" else "revoked",
++                )
++            except Exception:
++                pass
+             if engine is not None:
+                 try:
+                     self.save(run.session_id, engine)
+@@ -9939,6 +10017,9 @@ class SessionManager:
+                 run.status, run.error = "error", errored
+             elif interrupted:
+                 run.status, run.error = "error", "interrupted"
++            elif engine.has_unfinished_subagents():
++                # 补丁 0004：异步子 agent 未收尾时不算本轮执行结束，不得记成功交付。
++                run.status, run.error = "error", "unfinished subagents"
+             else:
+                 run.status = "ok"
+         except asyncio.CancelledError:
+@@ -9950,6 +10031,14 @@ class SessionManager:
+             run.status, run.error = "error", str(exc)
+         finally:
+             run.finished_at = _epoch()
++            try:
++                self.tgw_approvals.revoke(
++                    session_id=run.session_id,
++                    inbox=self.inbox,
++                    reason="cancelled" if run.status != "ok" else "revoked",
++                )
++            except Exception:
++                pass
+             # Persist the run as a continuable session + keep the live engine for an immediate
+             # follow-up; record the run (now carrying its session_id).
+             if engine is not None:
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+index d243688..77655cb 100644
+--- a/coworker/server/tgw_workbench_routes.py
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -158,13 +158,28 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+                 limit = int(q.get("limit") or 50)
+             except ValueError:
+                 raise WorkbenchError("limit 必须是整数") from None
+-        return _workbench(request).list_tasks(
++        result = _workbench(request).list_tasks(
+             state=q.get("state") or None,
+             project_id=q.get("projectId") or None,
+             needs_action=needs,
+             after=q.get("after") or None,
+             limit=limit,
+         )
++        if needs:
++            # 补丁 0004：待办汇总包含收件箱里等待人工决定的审批、回答与目录申请。
++            manager = _manager(request)
++            ledger = getattr(manager, "tgw_approvals", None)
++            if ledger is None:
++                from pathlib import Path
++
++                from ..tgw_approval import FILE_NAME, ApprovalLedger
++
++                ledger = ApprovalLedger(Path(manager._data_base) / FILE_NAME)
++            result = {
++                **result,
++                "pendingDecisions": ledger.needs_action(inbox=getattr(manager, "inbox", None)),
++            }
++        return result
+ 
+     @app.get("/internal/tgw/tasks/{task_id}")
+     async def tgw_tasks_get(request: Request, task_id: str) -> Any:
+@@ -274,7 +289,19 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+     @app.post("/internal/tgw/tasks/{task_id}/decisions")
+     async def tgw_tasks_decisions(request: Request, task_id: str) -> Any:
+         _check_old_task_id(task_id)
+-        raise NotWired("决定接口尚未接通（补丁 0004-approval-policy）")
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        # 补丁 0004-approval-policy：侧车事务校验轮次、主体、版本、摘要、过期与撤权，单次生效。
++        from .. import tgw_approval
++
++        manager = _manager(request)
++        return tgw_approval.decisions_response(
++            getattr(manager, "_data_base", ""),
++            task_id,
++            body,
++            inbox=getattr(manager, "inbox", None),
++        )
+ 
+     @app.post("/internal/tgw/drafts/dispatch")
+     async def tgw_drafts_dispatch(request: Request) -> Any:
+diff --git a/coworker/tgw_approval.py b/coworker/tgw_approval.py
+new file mode 100644
+index 0000000..0f732c8
+--- /dev/null
++++ b/coworker/tgw_approval.py
+@@ -0,0 +1,471 @@
++"""TGW 工作台审批与收件箱决定（补丁 0004-approval-policy）。
++
++本模块是独立存储与可调用函数，不自己注册 HTTP 路由：`coworker/server/tgw_workbench_routes.py`
++（补丁 0001）已有 `/internal/tgw/tasks/{task_id}/decisions` 与 `/internal/tgw/tasks?needsAction=1`
++路由，接线时把返回 501 的 handler 换成：
++
++    from .. import tgw_approval
++
++    @app.post("/internal/tgw/tasks/{task_id}/decisions")
++    async def decisions(task_id: str, request: Request):
++        body = await _json_body(request)
++        return tgw_approval.decisions_response(manager._data_base, task_id, body,
++                                                inbox=manager.inbox)
++
++    @app.get("/internal/tgw/tasks")
++    def tasks_needs_action():
++        return tgw_approval.needs_action_response(manager._data_base, inbox=manager.inbox)
++
++存储 `<数据目录>/tgw_approvals.json`（原子替换，单进程事务），不新建 automation.db 迁移，
++避免与补丁 0001 的表结构冲突；上游 `inbox.json` 仍是等待队列本身，决定经其中转一次。
++
++一条待办绑定任务、会话、轮次、主体（主会话 / 子 agent）、请求、目标摘要、写前版本与版本号。
++决定只生效一次：轮次/主体/版本/摘要/过期/撤权任何一项不符都拒绝，且从不产生「以后都允许」
++一类的持久授权。决定成功后由上游 InboxStore.resolve 唤醒挂起的引擎。
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import threading
++import time
++from pathlib import Path
++from typing import Any, Optional
++
++from fastapi.responses import JSONResponse
++
++FILE_NAME = "tgw_approvals.json"
++_LOCK_STRIP = True
++
++
++def _now() -> float:
++    return time.time()
++
++
++def _canonical(value: Any) -> str:
++    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
++
++
++def _sha256_text(text: str) -> str:
++    return hashlib.sha256(text.encode("utf-8")).hexdigest()
++
++
++def _sha256_file(path: Path) -> Optional[str]:
++    """文件当前位置的摘要；不存在返回 None（「写前不存在」也是一个可核对的状态）。"""
++    try:
++        if not path.is_file():
++            return None
++        h = hashlib.sha256()
++        with path.open("rb") as fh:
++            for chunk in iter(lambda: fh.read(65536), b""):
++                h.update(chunk)
++        return h.hexdigest()
++    except OSError:
++        return None
++
++
++def _resolve_targets(paths: list[str], workspace: Optional[str]) -> list[str]:
++    base = Path(workspace).expanduser().resolve() if workspace else None
++    out: list[str] = []
++    for raw in paths:
++        try:
++            p = Path(raw).expanduser()
++            if not p.is_absolute() and base is not None:
++                p = base / p
++            out.append(str(p.resolve()))
++        except OSError:
++            out.append(str(raw))
++    return out
++
++
++def _write_snapshot(tool: str, arguments: dict[str, Any], workspace: Optional[str]) -> tuple[list[str], dict[str, Optional[str]]]:
++    """写工具的写前版本：每个目标文件当前的 SHA-256（不存在为 None）。"""
++    from .risk import WRITE_TOOLS
++
++    if tool not in WRITE_TOOLS:
++        return [], {}
++    try:
++        from .permissions import write_paths
++
++        paths, _located = write_paths(tool, arguments or {})
++    except Exception:  # noqa: BLE001 - 无法定位时只按参数摘要核对
++        paths = []
++    targets = _resolve_targets(paths, workspace)
++    return targets, {p: _sha256_file(Path(p)) for p in targets}
++
++
++class ApprovalLedger:
++    """待办登记与决定的唯一权威记录；上游 inbox.json 保存等待状态。"""
++
++    def __init__(self, path: str | Path) -> None:
++        self.path = Path(path)
++        self._lock = threading.RLock()
++        self._items: dict[str, dict[str, Any]] = {}
++        if self.path.is_file():
++            try:
++                data = json.loads(self.path.read_text(encoding="utf-8"))
++                items = data.get("items") if isinstance(data, dict) else None
++                if isinstance(items, dict):
++                    self._items = {str(k): dict(v) for k, v in items.items() if isinstance(v, dict)}
++            except Exception:  # noqa: BLE001 - 损坏的文件按空账本处理，后续重新登记
++                self._items = {}
++
++    # -- persistence -----------------------------------------------------------------
++    def _save(self) -> None:
++        self.path.parent.mkdir(parents=True, exist_ok=True)
++        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
++        tmp.write_text(
++            json.dumps({"version": 1, "items": self._items}, ensure_ascii=False, indent=2),
++            encoding="utf-8",
++        )
++        os.replace(tmp, self.path)
++
++    # -- registration ----------------------------------------------------------------
++    def attach(
++        self,
++        item: Any,
++        *,
++        action: str,
++        arguments: Optional[dict[str, Any]] = None,
++        task_id: Optional[str] = None,
++        session_id: Optional[str] = None,
++        round: int = 1,
++        subject: str = "main",
++        workspace: Optional[str] = None,
++        expires_at: Optional[float] = None,
++        inbox: Any = None,
++        now: Optional[float] = None,
++    ) -> dict[str, Any]:
++        """把收件箱里刚登记的审批/提问/目录申请记入 TGW 待办，带任务、轮次、主体、
++        写前版本、差异摘要与版本号。"""
++        ts = float(now if now is not None else _now())
++        tool = str(getattr(item, "data", {}).get("tool") or "") if action == "approval" else action
++        args = dict(arguments or {})
++        args_digest = _sha256_text(_canonical({"action": action, "tool": tool, "arguments": args}))
++        targets, pre_write = _write_snapshot(tool, args, workspace)
++        diff_digest = _sha256_text(_canonical({"args": args_digest, "preWrite": pre_write, "targets": targets}))
++        tid = str(task_id or getattr(item, "session_id", "") or item.id)
++        meta: dict[str, Any] = {
++            "taskId": tid,
++            "sessionId": str(session_id or getattr(item, "session_id", "") or ""),
++            "round": int(round),
++            "subject": str(subject or "main"),
++            "inboxItemId": item.id,
++            "action": action,
++            "title": str(getattr(item, "title", "") or ""),
++            "tool": tool,
++            "arguments": args,
++            "argsDigest": args_digest,
++            "diffDigest": diff_digest,
++            "targets": targets,
++            "preWriteVersion": pre_write,
++            "workspace": workspace or "",
++            "version": 1,
++            "status": "pending",
++            "decision": None,
++            "answer": None,
++            "resolution": None,
++            "createdAt": ts,
++            "expiresAt": float(expires_at) if expires_at is not None else None,
++            "resolvedAt": None,
++            "resolvedBy": "",
++        }
++        with self._lock:
++            existing = self._items.get(item.id)
++            if existing is not None:
++                return dict(existing)
++            self._items[item.id] = meta
++            self._save()
++            if inbox is not None:
++                try:
++                    inbox.annotate(item.id, {"tgw": self._public(meta)})
++                except Exception:  # noqa: BLE001 - 注解失败不改变账本
++                    pass
++        return dict(meta)
++
++    @staticmethod
++    def _public(item: dict[str, Any]) -> dict[str, Any]:
++        return {
++            "taskId": item["taskId"],
++            "sessionId": item["sessionId"],
++            "round": item["round"],
++            "subject": item["subject"],
++            "inboxItemId": item["inboxItemId"],
++            "action": item["action"],
++            "title": item["title"],
++            "tool": item["tool"],
++            "arguments": item["arguments"],
++            "argsDigest": item["argsDigest"],
++            "diffDigest": item["diffDigest"],
++            "targets": item["targets"],
++            "preWriteVersion": item["preWriteVersion"],
++            "version": item["version"],
++            "status": item["status"],
++            "decision": item["decision"],
++            "createdAt": item["createdAt"],
++            "expiresAt": item["expiresAt"],
++        }
++
++    def get(self, item_id: str) -> Optional[dict[str, Any]]:
++        with self._lock:
++            row = self._items.get(item_id)
++            return dict(row) if row is not None else None
++
++    def annotate_external_result(self, item_id: str, status: str, resolution: str = "") -> None:
++        """收件箱被其他路径（超时、会话删除、取消）结掉时同步账本，使后续决定无效。"""
++        with self._lock:
++            row = self._items.get(item_id)
++            if row is None or row["status"] != "pending":
++                return
++            row["status"] = status
++            row["resolution"] = resolution
++            row["version"] = int(row["version"]) + 1
++            row["resolvedAt"] = _now()
++            row["resolvedBy"] = f"system:{status}"
++            self._save()
++
++    # -- listing ---------------------------------------------------------------------
++    def needs_action(self, *, inbox: Any = None, now: Optional[float] = None) -> list[dict[str, Any]]:
++        ts = float(now if now is not None else _now())
++        out: list[dict[str, Any]] = []
++        with self._lock:
++            changed = False
++            for row in self._items.values():
++                if row["status"] != "pending":
++                    continue
++                if inbox is not None:
++                    live = inbox.get(row["inboxItemId"])
++                    if live is not None and getattr(live, "state", "pending") != "pending":
++                        row["status"] = "superseded"
++                        row["resolution"] = getattr(live, "resolution", "")
++                        row["version"] = int(row["version"]) + 1
++                        changed = True
++                        continue
++                if row.get("expiresAt") is not None and ts >= float(row["expiresAt"]):
++                    row["status"] = "expired"
++                    row["version"] = int(row["version"]) + 1
++                    changed = True
++                    continue
++                out.append(self._public(row))
++            if changed:
++                self._save()
++        out.sort(key=lambda r: (r["createdAt"], r["inboxItemId"]))
++        return out
++
++    # -- revocation ------------------------------------------------------------------
++    def revoke(self, *, task_id: Optional[str] = None, session_id: Optional[str] = None,
++               inbox: Any = None, reason: str = "revoked") -> int:
++        """撤权或取消：未决定的待办全部作废，之后到达的决定不再生效。"""
++        closed: list[str] = []
++        with self._lock:
++            for row in self._items.values():
++                if row["status"] != "pending":
++                    continue
++                if task_id is not None and row["taskId"] != task_id:
++                    continue
++                if session_id is not None and row["sessionId"] != session_id:
++                    continue
++                row["status"] = reason
++                row["version"] = int(row["version"]) + 1
++                row["resolvedAt"] = _now()
++                row["resolvedBy"] = f"system:{reason}"
++                closed.append(row["inboxItemId"])
++            if closed:
++                self._save()
++        if inbox is not None:
++            for item_id in closed:
++                try:
++                    inbox.resolve(item_id, "superseded", by=f"system:{reason}")
++                except Exception:  # noqa: BLE001
++                    pass
++        return len(closed)
++
++    # -- decision --------------------------------------------------------------------
++    def decide(
++        self,
++        task_id: str,
++        inbox_item_id: Any,
++        version: Any,
++        decision: Any,
++        answer: Any = None,
++        *,
++        inbox: Any = None,
++        now: Optional[float] = None,
++    ) -> tuple[int, dict[str, Any]]:
++        def err(http_status: int, code: str, message: str, **extra: Any) -> tuple[int, dict[str, Any]]:
++            return http_status, {"error": {"code": code, "message": message, **extra}}
++
++        if not isinstance(inbox_item_id, str) or not inbox_item_id:
++            return err(400, "invalid_request", "需要字符串 inboxItemId")
++        if not isinstance(version, int) or isinstance(version, bool):
++            return err(400, "invalid_request", "需要整数 version")
++        if not isinstance(decision, str):
++            return err(400, "invalid_request", "需要字符串 decision")
++        raw = decision.strip().lower()
++        if raw in ("allow", "approve", "grant"):
++            norm = "allow"
++        elif raw in ("deny", "reject"):
++            norm = "deny"
++        elif raw == "answer":
++            norm = "answer"
++        else:
++            return err(400, "invalid_request", "decision 只能是 allow、deny 或 answer")
++
++        ts = float(now if now is not None else _now())
++        resolution = ""
++        with self._lock:
++            row = self._items.get(inbox_item_id)
++            if row is None or row["taskId"] != task_id:
++                return err(404, "not_found", "本工作台没有这条待办")
++            if row["status"] != "pending":
++                code_message = {
++                    "resolved": "这条待办已有决定，只生效一次",
++                    "expired": "这条待办已过期",
++                    "revoked": "权限已收紧或任务已取消，这条待办不再有效",
++                    "cancelled": "任务已取消，这条待办不再有效",
++                    "superseded": "这条待办已被更新或已由其他路径处理",
++                }.get(row["status"], "这条待办已失效")
++                return err(409, "decision_superseded", code_message, status=row["status"])
++            if row.get("expiresAt") is not None and ts >= float(row["expiresAt"]):
++                row["status"] = "expired"
++                row["version"] = int(row["version"]) + 1
++                row["resolvedAt"] = ts
++                row["resolvedBy"] = "system:expired"
++                self._save()
++                if inbox is not None:
++                    try:
++                        inbox.resolve(inbox_item_id, "expired", by="system:expired")
++                    except Exception:  # noqa: BLE001
++                        pass
++                return err(409, "decision_superseded", "这条待办已过期（expired）")
++            if inbox is not None:
++                live = inbox.get(inbox_item_id)
++                if live is None:
++                    return err(404, "not_found", "收件箱里没有这条待办")
++                if getattr(live, "state", "pending") != "pending":
++                    row["status"] = "superseded"
++                    row["version"] = int(row["version"]) + 1
++                    row["resolvedAt"] = ts
++                    row["resolvedBy"] = "system:superseded"
++                    self._save()
++                    return err(409, "decision_superseded", "这条待办已由其他路径处理")
++            if version != row["version"]:
++                return err(
++                    409,
++                    "version_conflict",
++                    f"版本不符：当前版本 {row['version']}，请求版本 {version}",
++                    currentVersion=row["version"],
++                )
++            # 请求摘要与目标写前版本：任一变化都要重新核对，不能沿用旧决定。
++            item_data = getattr(inbox.get(inbox_item_id), "data", None) if inbox is not None else None
++            if isinstance(item_data, dict) and isinstance(item_data.get("arguments"), dict):
++                live_args = dict(item_data["arguments"])
++                if live_args != row["arguments"]:
++                    return err(409, "digest_mismatch", "请求内容与登记时不一致，请重新核对")
++            live_args_digest = _sha256_text(
++                _canonical({"action": row["action"], "tool": row["tool"], "arguments": row["arguments"]})
++            )
++            if live_args_digest != row["argsDigest"]:
++                return err(409, "digest_mismatch", "请求摘要不符，请重新核对")
++            for target, before in (row.get("preWriteVersion") or {}).items():
++                if _sha256_file(Path(target)) != before:
++                    return err(409, "digest_mismatch", "目标文件在登记后已变化，请重新核对", path=target)
++
++            action = row["action"]
++            if action == "question":
++                if norm == "answer":
++                    resolution = "" if answer is None else str(answer)
++                elif norm == "deny":
++                    resolution = ""
++                else:
++                    return err(400, "invalid_request", "提问只能回答（answer）或拒绝（deny）")
++            elif action == "directory":
++                args = row["arguments"]
++                if norm == "allow":
++                    resolution = json.dumps(
++                        {
++                            "granted": True,
++                            "path": str(args.get("path") or ""),
++                            "writable": bool(args.get("writable", False)),
++                        },
++                        ensure_ascii=False,
++                    )
++                else:
++                    resolution = json.dumps({"granted": False})
++            elif action == "plan":
++                resolution = json.dumps({"approved": norm == "allow"})
++            else:
++                # 审批只有单次批准；不存在 always / always_task 等持久授权。
++                if norm == "answer":
++                    return err(400, "invalid_request", "审批只能 allow 或 deny")
++                resolution = "once" if norm == "allow" else "deny"
++
++            row["status"] = "resolved"
++            row["decision"] = norm
++            row["answer"] = None if answer is None else str(answer)
++            row["resolution"] = resolution
++            row["resolvedAt"] = ts
++            row["resolvedBy"] = "tgw"
++            row["version"] = int(row["version"]) + 1
++            self._save()
++            if inbox is not None:
++                ok = inbox.resolve(inbox_item_id, resolution, by="tgw")
++                if not ok:
++                    return err(409, "decision_superseded", "这条待办已由其他路径处理")
++            return 200, {
++                "inboxItemId": inbox_item_id,
++                "taskId": task_id,
++                "round": row["round"],
++                "subject": row["subject"],
++                "status": "resolved",
++                "decision": norm,
++                "version": row["version"],
++                "resolution": resolution,
++            }
++
++
++def _ledger(base: str | Path, ledger: Optional[ApprovalLedger] = None) -> ApprovalLedger:
++    if ledger is not None:
++        return ledger
++    return ApprovalLedger(Path(base) / FILE_NAME)
++
++
++def decisions_response(
++    base: str | Path,
++    task_id: str,
++    body: Any,
++    *,
++    inbox: Any = None,
++    now: Optional[float] = None,
++    ledger: Optional[ApprovalLedger] = None,
++) -> JSONResponse:
++    """`POST /internal/tgw/tasks/{taskId}/decisions` 的可调用实现（由 0001 的路由接线）。"""
++    if not isinstance(body, dict):
++        return JSONResponse(
++            {"error": {"code": "invalid_request", "message": "正文必须是 JSON 对象"}},
++            status_code=400,
++        )
++    status, payload = _ledger(base, ledger).decide(
++        task_id,
++        body.get("inboxItemId"),
++        body.get("version"),
++        body.get("decision"),
++        body.get("answer"),
++        inbox=inbox,
++        now=now,
++    )
++    return JSONResponse(payload, status_code=status)
++
++
++def needs_action_response(
++    base: str | Path,
++    *,
++    inbox: Any = None,
++    now: Optional[float] = None,
++    ledger: Optional[ApprovalLedger] = None,
++) -> JSONResponse:
++    """`GET /internal/tgw/tasks?needsAction=1` 的待办汇总（由 0001 的路由接线）。"""
++    items = _ledger(base, ledger).needs_action(inbox=inbox, now=now)
++    return JSONResponse({"items": items, "count": len(items)})
+diff --git a/coworker/unattended.py b/coworker/unattended.py
+index b5259aa..50ad26a 100644
+--- a/coworker/unattended.py
++++ b/coworker/unattended.py
+@@ -50,13 +50,27 @@ AUTO_DIRECTORY_REPLY_UNSCOPED = (
+ DANGEROUS_MODE_WARNING = "Dangerously bypass approvals is on. Nothing will stop for you."
+ 
+ 
++def _auto_disabled() -> bool:
++    """TGW 工作台（补丁 0004）：无人应答代答（attendance "auto"）关闭，问题、目录申请与
++    审批一律停在收件箱等人工决定。没有 TGW 环境变量时行为与上游一致。"""
++    try:
++        from . import tgw
++
++        return tgw.enabled()
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def normalize_attendance(value: object) -> str:
+-    """Accept the three names or the legacy boolean; anything else reads as attended."""
++    """Accept the three names or the legacy boolean; anything else reads as attended.
++    TGW 工作台把 "auto" 读作 "inbox"（停在收件箱等人工），从不自动作答。"""
+     if isinstance(value, bool):
+         return INBOX if value else ATTENDED
+     text = str(value or "").strip().lower()
+     if text in ("true", "on", "unattended"):
+         return INBOX
++    if text == AUTO and _auto_disabled():
++        return INBOX
+     return text if text in ATTENDANCE_VALUES else ATTENDED
+ 
+ 
+@@ -79,7 +93,10 @@ class UnattendedRegistry:
+         self.path.write_text(json.dumps(self._values, indent=2), encoding="utf-8")
+ 
+     def attendance(self, session_id: str) -> str:
+-        return self._values.get(session_id, ATTENDED)
++        value = self._values.get(session_id, ATTENDED)
++        if value == AUTO and _auto_disabled():
++            return INBOX
++        return value
+ 
+     def is_unattended(self, session_id: str) -> bool:
+         """True for both unattended values — the Inbox route and the auto route."""
+diff --git a/tests/test_standing_approvals.py b/tests/test_standing_approvals.py
+index ce8cfd0..fdba438 100644
+--- a/tests/test_standing_approvals.py
++++ b/tests/test_standing_approvals.py
+@@ -269,8 +269,8 @@ async def test_scheduled_approver_parks_and_mints(tmp_path, monkeypatch):
+         for _ in range(500):
+             pending = manager.inbox.pending(run.session_id)
+             if pending:
+-                # The parked item carries the task binding + the exact target — the
+-                # in-app card's gate for offering "Allow every time".
++                # The parked item still carries the task binding + the exact target, but
++                # TGW 工作台补丁 0004：定时运行只逐次批准，不开放「以后都允许」类持久授权。
+                 assert pending[0].data["task_id"] == task.id
+                 assert pending[0].data["standing_target"] == "slack:T1/C1"
+                 await manager.resolve_inbox(pending[0].id, "always_task")
+@@ -279,23 +279,16 @@ async def test_scheduled_approver_parks_and_mints(tmp_path, monkeypatch):
+         raise AssertionError("approval never parked")
+ 
+     outcome, _ = await asyncio.gather(approver(request), click_allow_every_time())
+-    assert outcome is ApprovalOutcome.ONCE
+-    # The rule persisted to the task record…
+-    assert (
+-        "send_message slack:T1/C1"
+-        in manager.task_store.get(task.id).always_allowed_tools
+-    )
+-    # …and a rebuilt run engine auto-allows exactly that call, nothing else.
++    assert outcome is ApprovalOutcome.DENY
++    # No standing rule is minted from a scheduled run's card.
++    assert manager.task_store.get(task.id).always_allowed_tools == []
+     engine = manager._build_task_engine(
+         manager.task_store.get(task.id), session_id=run.session_id
+     )
+     hit = engine.permissions.evaluate(
+         "send_message", {"target": "slack:T1/C1"}, _Meta()
+     )
+-    assert hit.allowed and hit.rule
+-    assert not engine.permissions.evaluate(
+-        "send_message", {"target": "slack:T1/C2"}, _Meta()
+-    ).allowed
++    assert not hit.allowed and hit.needs_user
+ 
+ 
+ async def test_scheduled_approver_name_allows_and_denies(tmp_path, monkeypatch):
+@@ -311,11 +304,20 @@ async def test_scheduled_approver_name_allows_and_denies(tmp_path, monkeypatch):
+     manager.task_store.add_run(run)
+     approver = manager._scheduled_approver(task, run.session_id)
+ 
+-    # Legacy name-only entry: allowed without parking.
+-    outcome = await approver(
+-        PermissionRequest("web_search", {"query": "x"}, _Meta(), "", tool_call_id="tc1")
++    # Legacy name-only entry: TGW 工作台补丁 0004 之后不再自动放行，和写入一样停在收件箱等人工。
++    parked = asyncio.create_task(
++        approver(PermissionRequest("web_search", {"query": "x"}, _Meta(), "", tool_call_id="tc1"))
+     )
+-    assert outcome is ApprovalOutcome.ONCE and not manager.inbox.pending(run.session_id)
++    waiting = []
++    for _ in range(1000):
++        waiting = manager.inbox.pending(run.session_id)
++        if waiting:
++            break
++        await asyncio.sleep(0.001)
++    assert waiting, "name-only entry must park in the inbox"
++    await manager.resolve_inbox(waiting[0].id, "deny")
++    outcome = await parked
++    assert outcome is ApprovalOutcome.DENY
+ 
+     # Ungranted call parks; a Deny resolves it as denied (graceful degradation).
+     request = PermissionRequest(
+diff --git a/tests/test_tgw_approval.py b/tests/test_tgw_approval.py
+new file mode 100644
+index 0000000..3d89c6a
+--- /dev/null
++++ b/tests/test_tgw_approval.py
+@@ -0,0 +1,688 @@
++"""TGW 工作台审批策略（补丁 0004-approval-policy）：定时运行逐次批准、关闭自动批准与
++无人应答代答、子 agent 不绕行、TGW 决定接口单次生效、待办汇总。
++
++不访问网络；所有引擎用脚本化提供方与临时目录。
++"""
++
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import json
++import time
++from dataclasses import dataclass
++
++import pytest
++
++from coworker import tgw_approval
++from coworker.automation import Schedule, ScheduledTask, TaskRun
++from coworker.engine import ApprovalOutcome, PermissionRequest, TurnEngine
++from coworker.inbox import InboxStore
++from coworker.permissions import Mode, PermissionEngine
++from coworker.providers import AssistantTurn, ModelCapabilities, ProviderClient, ToolCall
++from coworker.tools import ToolRegistry
++from coworker.tools.agent_tasks import AgentTask, agent_task_tools
++from coworker.tools.subagent import build_explorer_engine, explorer_tools
++from coworker.unattended import UnattendedRegistry
++
++
++class _Meta:
++    def __init__(self, category="filesystem", requires_approval=True, risk_level="high"):
++        self.category = category
++        self.requires_approval = requires_approval
++        self.risk_level = risk_level
++
++
++class _Scripted(ProviderClient):
++    def __init__(self, turns=()):
++        self._turns = list(turns)
++
++    def complete(self, *, model, messages, tools=None, **settings):
++        return self._turns.pop(0)
++
++    def capabilities(self, model):
++        return ModelCapabilities(tools=True)
++
++
++def _text(text="done"):
++    return AssistantTurn(text=text, finish_reason="stop")
++
++
++def _tool_turn(name, args, call_id="c1"):
++    return AssistantTurn(
++        tool_calls=[ToolCall(id=call_id, name=name, arguments=args)],
++        finish_reason="tool_calls",
++    )
++
++
++@pytest.fixture
++def tgw_mode(monkeypatch):
++    """由 TGW 拉起的侧车（与补丁 0005/0008 相同的启用条件）。"""
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", "http://127.0.0.1:8787/v1")
++    monkeypatch.setenv("TGW_WORKBENCH_KEY", "tgw-dedicated-key")
++    monkeypatch.delenv("TGW_WORKBENCH_MODELS", raising=False)
++    monkeypatch.delenv("TGW_WORKBENCH_MODEL", raising=False)
++
++
++def _task(tmp_path, **kw):
++    ws = kw.pop("workspace", None) or tmp_path / "ws"
++    ws = str(ws)
++    (tmp_path / "ws").mkdir(exist_ok=True)
++    kw.setdefault("title", "Write marker")
++    kw.setdefault("instructions", "update the file")
++    kw.setdefault("schedule", Schedule(kind="cron", cron="0 9 * * 1"))
++    kw.setdefault("agent", "cowork")
++    return ScheduledTask(workspace=ws, **kw)
++
++
++def _manager(tmp_path, monkeypatch, provider=None):
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    return SessionManager(data_dir=tmp_path / "data", provider=provider or _Scripted([_text()]))
++
++
++async def _wait_pending(manager, session_id, timeout=5.0):
++    deadline = time.time() + timeout
++    while time.time() < deadline:
++        pending = manager.inbox.pending(session_id)
++        if pending:
++            return pending[0]
++        await asyncio.sleep(0.005)
++    raise AssertionError("approval never parked in the inbox")
++
++
++# -- 定时运行：写入与名字白名单都停在收件箱等人工 --------------------------------
++
++
++@pytest.mark.asyncio
++async def test_scheduled_run_write_parks_for_human_and_deny_changes_nothing(tmp_path, monkeypatch, tgw_mode):
++    manager = _manager(tmp_path, monkeypatch)
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    target = ws / "existing.txt"
++    target.write_text("before", encoding="utf-8")
++    task = _task(tmp_path, workspace=ws, always_allowed_tools=["write_file", "web_search"])
++    manager.task_store.save(task)
++    run = TaskRun(task_id=task.id)
++    manager.task_store.add_run(run)
++    approver = manager._scheduled_approver(task, run.session_id)
++
++    req = PermissionRequest(
++        "write_file",
++        {"path": "existing.txt", "content": "after"},
++        _Meta(),
++        "requires approval",
++        tool_call_id="tc-write",
++    )
++    pending_task = asyncio.create_task(approver(req))
++    item = await _wait_pending(manager, run.session_id)
++    assert not pending_task.done()  # 停在收件箱，没有自动放行
++    meta = item.data["tgw"]
++    assert meta["taskId"] == task.id and meta["round"] == 1 and meta["subject"] == "main"
++    assert meta["version"] == 1
++    assert meta["targets"] == [str(target.resolve())]
++    assert meta["preWriteVersion"][str(target.resolve())] == hashlib.sha256(b"before").hexdigest()
++    assert meta["diffDigest"]
++
++    # 拒绝：文件不变，结果 DENY。
++    resp = tgw_approval.decisions_response(
++        manager._data_base, task.id,
++        {"inboxItemId": item.id, "version": 1, "decision": "deny"},
++        inbox=manager.inbox,
++    )
++    assert resp.status_code == 200
++    outcome = await pending_task
++    assert outcome is ApprovalOutcome.DENY
++    assert target.read_text(encoding="utf-8") == "before"
++
++    # 批准：只单次生效（ONCE），从不产生「以后都允许」。
++    req2 = PermissionRequest(
++        "write_file",
++        {"path": "existing.txt", "content": "after2"},
++        _Meta(),
++        "requires approval",
++        tool_call_id="tc-write-2",
++    )
++    parked = asyncio.create_task(approver(req2))
++    item2 = await _wait_pending(manager, run.session_id)
++    for bad in ("always", "always_task", "this_run"):
++        r = tgw_approval.decisions_response(
++            manager._data_base, task.id,
++            {"inboxItemId": item2.id, "version": 1, "decision": bad},
++            inbox=manager.inbox,
++        )
++        assert r.status_code == 400
++    resp2 = tgw_approval.decisions_response(
++        manager._data_base, task.id,
++        {"inboxItemId": item2.id, "version": 1, "decision": "allow"},
++        inbox=manager.inbox,
++    )
++    assert resp2.status_code == 200 and json.loads(resp2.body)["resolution"] == "once"
++    assert await parked is ApprovalOutcome.ONCE
++
++
++@pytest.mark.asyncio
++async def test_scheduled_name_whitelist_no_longer_auto_allows(tmp_path, monkeypatch, tgw_mode):
++    manager = _manager(tmp_path, monkeypatch)
++    task = _task(tmp_path, always_allowed_tools=["web_search"])
++    manager.task_store.save(task)
++    run = TaskRun(task_id=task.id)
++    manager.task_store.add_run(run)
++    approver = manager._scheduled_approver(task, run.session_id)
++    req = PermissionRequest("web_search", {"query": "x"}, _Meta("search"), "", tool_call_id="tc-web")
++    parked = asyncio.create_task(approver(req))
++    item = await _wait_pending(manager, run.session_id)  # 名字白名单也停在收件箱
++    assert not parked.done()
++    assert item.data["tgw"]["taskId"] == task.id
++    tgw_approval.decisions_response(
++        manager._data_base, task.id,
++        {"inboxItemId": item.id, "version": 1, "decision": "deny"},
++        inbox=manager.inbox,
++    )
++    assert await parked is ApprovalOutcome.DENY
++    # 构建的任务引擎不再把名字白名单塞进会话授权。
++    engine = manager._build_task_engine(task, session_id=run.session_id)
++    decision = engine.permissions.evaluate("web_search", {"query": "x"}, _Meta("search"))
++    assert not decision.allowed and decision.needs_user
++
++
++# -- 子 agent 不绕行：explore 只读免审批，read_only 不写不执行 shell，inherit 进审批流 --
++
++
++def test_explore_is_read_only_plan_mode_without_approval(tmp_path, tgw_mode):
++    written = tmp_path / "marker.txt"
++
++    class _P(_Scripted):
++        def complete(self, *, model, messages, tools=None, **settings):
++            if any(m.get("role") == "tool" for m in messages):
++                return _text("report")
++            return _tool_turn("write_file", {"path": str(written), "content": "x"})
++
++    engine = build_explorer_engine(workspace=tmp_path, provider=_P(), model="m")
++    assert engine.permissions.mode is Mode.PLAN
++    assert engine.registry.get("write_file") is None
++    assert engine.registry.get("run_shell") is None
++    assert getattr(engine.approver, '__name__', '') == '_deny_all'  # 默认拒绝，绝不自动批准
++
++    async def _run():
++        return [ev async for ev in engine.run("do it")]
++
++    events = asyncio.run(_run())
++    from coworker.events import EventType
++
++    assert not any(e.type is EventType.PERMISSION_REQUIRED for e in events)
++    assert not written.exists()
++    assert engine.permissions.evaluate("write_file", {"path": str(written), "content": "x"}).allowed is False
++
++
++def test_explore_tool_runs_child_without_asking_the_inbox(tmp_path, tgw_mode):
++    marker = tmp_path / "nope.txt"
++
++    class _P(ProviderClient):
++        def complete(self, *, model, messages, tools=None, **settings):
++            head = str((messages[0] if messages else {}).get("content", ""))
++            if "read-only code explorer" in head:
++                names = [t["function"]["name"] for t in (tools or [])]
++                assert "write_file" not in names and "run_shell" not in names
++                return _text("explore report: nothing to change")
++            if any(m.get("role") == "tool" for m in messages):
++                return _text("done")
++            return _tool_turn("explore", {"task": "look"})
++
++        def capabilities(self, model):
++            return ModelCapabilities(tools=True)
++
++    provider = _P()
++    reg = ToolRegistry()
++    reg.register_all(explorer_tools(workspace=tmp_path, provider=provider, model="m"))
++    cards = []
++
++    async def approver(req):
++        cards.append(req.tool_name)
++        return ApprovalOutcome.DENY
++
++    engine = TurnEngine(
++        provider=provider,
++        registry=reg,
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++        approver=approver,
++    )
++
++    async def _run():
++        return [ev async for ev in engine.run("research")]
++
++    events = asyncio.run(_run())
++    from coworker.events import EventType
++
++    assert not any(e.type is EventType.PERMISSION_REQUIRED for e in events)
++    assert cards == []  # 只读 explore 免审批
++    assert not marker.exists()
++
++
++def test_spawn_read_only_exposes_no_write_or_shell(tmp_path, tgw_mode):
++    seen = []
++
++    class _P(ProviderClient):
++        def complete(self, *, model, messages, tools=None, **settings):
++            head = str((messages[0] if messages else {}).get("content", ""))
++            if "background subagent" in head or "read-only code explorer" in head:
++                seen.append(sorted(t["function"]["name"] for t in (tools or [])))
++                return _text("child report")
++            if any(m.get("role") == "tool" for m in messages):
++                return _text("done")
++            return _tool_turn("spawn_agent", {"task": "look", "label": "ro", "mode": "read_only"})
++
++        def capabilities(self, model):
++            return ModelCapabilities(tools=True)
++
++    provider = _P()
++    tools, registry = agent_task_tools(workspace=tmp_path, provider=provider, model="m")
++    reg = ToolRegistry()
++    reg.register_all(tools)
++    engine = TurnEngine(
++        provider=provider,
++        registry=reg,
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++    )
++    registry.bind(engine)
++    engine.agent_tasks = registry
++
++    async def _run():
++        async for _ in engine.run("go"):
++            pass
++        deadline = time.time() + 10
++        while registry.active_count() and time.time() < deadline:
++            await asyncio.sleep(0.02)
++
++    asyncio.run(_run())
++    assert seen, "child should have run"
++    assert all("write_file" not in names and "run_shell" not in names for names in seen)
++    child = next(t for t in registry.snapshot() if t["mode"] == "read_only")
++    assert child["status"] in ("done", "error")
++
++
++@pytest.mark.asyncio
++async def test_inherit_child_write_parks_in_tgw_inbox_and_deny_leaves_file(tmp_path, monkeypatch, tgw_mode):
++    manager = _manager(tmp_path, monkeypatch)
++    task = _task(tmp_path)
++    manager.task_store.save(task)
++    run = TaskRun(task_id=task.id)
++    manager.task_store.add_run(run)
++    session_id = run.session_id
++    target = tmp_path / "ws" / "out.txt"
++    target.write_text("before", encoding="utf-8")
++
++    class _P(ProviderClient):
++        def complete(self, *, model, messages, tools=None, **settings):
++            head = str((messages[0] if messages else {}).get("content", ""))
++            if "background subagent" in head:
++                if any(m.get("role") == "tool" for m in messages):
++                    return _text("child report: write was not approved")
++                return _turn("write_marker", {"path": str(target), "content": "after"})
++            if any(m.get("role") == "tool" for m in messages):
++                return _text("parent done")
++            return _turn("spawn_agent", {"task": "write marker", "label": "inheritor", "mode": "inherit"})
++
++        def capabilities(self, model):
++            return ModelCapabilities(tools=True)
++
++    def _turn(name, args):
++        return AssistantTurn(tool_calls=[ToolCall(id="c1", name=name, arguments=args)], finish_reason="tool_calls")
++
++    def write_marker(path: str, content: str) -> str:
++        """Write a marker file."""
++        from pathlib import Path
++
++        Path(path).write_text(content, encoding="utf-8")
++        return "written"
++
++    provider = _P()
++    tools, registry = agent_task_tools(workspace=tmp_path / "ws", provider=provider, model="m")
++    reg = ToolRegistry()
++    reg.register(write_marker, metadata=_Meta())
++    reg.register_all(tools)
++    parent = TurnEngine(
++        provider=provider,
++        registry=reg,
++        permissions=PermissionEngine(workspace_root=tmp_path / "ws", mode=Mode.INTERACTIVE),
++        model="m",
++        approver=manager._scheduled_approver(task, session_id),
++    )
++    registry.bind(parent)
++    registry.loop = asyncio.get_running_loop()
++
++    def resolve_expired(tool_call_id: str) -> None:
++        item = manager.inbox.for_tool_call(session_id, tool_call_id)
++        if item is not None:
++            manager.inbox.resolve(item.id, "expired", by="timeout")
++
++    registry.resolve_expired = resolve_expired
++    parent.agent_tasks = registry
++
++    async def _run_parent():
++        async for _ in parent.run("go"):
++            pass
++
++    runner = asyncio.create_task(_run_parent())
++    item = await _wait_pending(manager, session_id)
++    meta = item.data["tgw"]
++    assert meta["taskId"] == task.id
++    assert meta["subject"].startswith("agent-")
++    # 子 agent 的写请求进入收件箱后、决定之前，文件没有变化。
++    assert target.read_text(encoding="utf-8") == "before"
++
++    resp = tgw_approval.decisions_response(
++        manager._data_base, task.id,
++        {"inboxItemId": item.id, "version": 1, "decision": "deny"},
++        inbox=manager.inbox,
++    )
++    assert resp.status_code == 200
++    await asyncio.wait_for(runner, timeout=10)
++    deadline = time.time() + 10
++    while registry.active_count() and time.time() < deadline:
++        await asyncio.sleep(0.02)
++    assert target.read_text(encoding="utf-8") == "before"
++    assert registry.active_count() == 0
++
++
++@pytest.mark.asyncio
++async def test_inherit_approval_timeout_is_refused_never_auto_approved(tmp_path, monkeypatch, tgw_mode):
++    manager = _manager(tmp_path, monkeypatch)
++    task = _task(tmp_path)
++    manager.task_store.save(task)
++    run = TaskRun(task_id=task.id)
++    manager.task_store.add_run(run)
++    session_id = run.session_id
++    approver = manager._scheduled_approver(task, session_id)
++    provider = _Scripted([])
++    tools, registry = agent_task_tools(workspace=tmp_path, provider=provider, model="m")
++    parent = TurnEngine(
++        provider=provider,
++        registry=ToolRegistry(),
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++        approver=approver,
++    )
++    registry.bind(parent)
++    registry.loop = asyncio.get_running_loop()
++
++    def resolve_expired(tool_call_id: str) -> None:
++        item = manager.inbox.for_tool_call(session_id, tool_call_id)
++        if item is not None:
++            manager.inbox.resolve(item.id, "expired", by="timeout")
++
++    registry.resolve_expired = resolve_expired
++    child = TurnEngine(
++        provider=provider,
++        registry=ToolRegistry(),
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++    )
++    agent_task = AgentTask(id="agent-9", label="ro", task="wait", mode="inherit", approval_timeout=0.05)
++    wrapped = registry._wrap_approver(agent_task, child)
++    req = PermissionRequest("write_marker", {"path": "x"}, _Meta(), "requires approval", tool_call_id="tc1")
++    outcome = await wrapped(req)
++    assert outcome is ApprovalOutcome.DENY
++    item = manager.inbox.for_tool_call(session_id, "agent-9:tc1")
++    assert item is not None and item.state == "resolved" and item.resolution == "expired"
++    meta = item.data["tgw"]
++    assert meta["subject"] == "agent-9"
++    # 超时之后再来的决定无效；待办汇总里也不再出现。
++    resp = tgw_approval.decisions_response(
++        manager._data_base, task.id,
++        {"inboxItemId": item.id, "version": meta["version"], "decision": "allow"},
++        inbox=manager.inbox,
++    )
++    assert resp.status_code == 409
++    assert json.loads(resp.body)["error"]["code"] == "decision_superseded"
++    items = json.loads(tgw_approval.needs_action_response(manager._data_base, inbox=manager.inbox).body)["items"]
++    assert all(i["inboxItemId"] != item.id for i in items)
++
++
++# -- 决定：单次生效、旧版本、摘要/目标变化、过期、撤权、提问与待办汇总 --------------
++
++
++def test_decisions_are_single_use_and_validate_version_digest_expiry_revoke(tmp_path, tgw_mode):
++    inbox = InboxStore(tmp_path / "inbox.json")
++    ledger = tgw_approval.ApprovalLedger(tmp_path / "tgw_approvals.json")
++    target = tmp_path / "file.txt"
++    target.write_text("v1", encoding="utf-8")
++
++    item = inbox.add_approval("sess-1", "Run `write_file`?", data={"tool": "write_file", "arguments": {"path": str(target), "content": "v2"}})
++    meta = ledger.attach(
++        item,
++        action="approval",
++        arguments={"path": str(target), "content": "v2"},
++        task_id="t-1",
++        session_id="sess-1",
++        workspace=str(tmp_path),
++        inbox=inbox,
++    )
++    assert item.data["tgw"]["version"] == 1
++    listing = json.loads(tgw_approval.needs_action_response(tmp_path, inbox=inbox, ledger=ledger).body)
++    assert listing["count"] == 1
++    row = listing["items"][0]
++    assert row["taskId"] == "t-1" and row["round"] == 1 and row["subject"] == "main"
++    assert row["preWriteVersion"][str(target.resolve())] == hashlib.sha256(b"v1").hexdigest()
++    assert row["diffDigest"] == meta["diffDigest"]
++
++    # 任务号不符 -> 404；版本不符 -> 409 version_conflict。
++    r = tgw_approval.decisions_response(tmp_path, "other", {"inboxItemId": item.id, "version": 1, "decision": "allow"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 404
++    r = tgw_approval.decisions_response(tmp_path, "t-1", {"inboxItemId": item.id, "version": 7, "decision": "allow"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 409 and json.loads(r.body)["error"]["code"] == "version_conflict"
++
++    # 批准后目标文件变化 -> 409 digest_mismatch，待办保持未决定。
++    target.write_text("v1-changed", encoding="utf-8")
++    r = tgw_approval.decisions_response(tmp_path, "t-1", {"inboxItemId": item.id, "version": 1, "decision": "allow"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 409 and json.loads(r.body)["error"]["code"] == "digest_mismatch"
++    target.write_text("v1", encoding="utf-8")
++    r = tgw_approval.decisions_response(tmp_path, "t-1", {"inboxItemId": item.id, "version": 1, "decision": "allow"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 200
++    body = json.loads(r.body)
++    assert body["resolution"] == "once" and body["version"] == 2
++    # 重复决定（无论带新旧版本）只生效一次。
++    for version in (1, 2):
++        again = tgw_approval.decisions_response(tmp_path, "t-1", {"inboxItemId": item.id, "version": version, "decision": "allow"}, inbox=inbox, ledger=ledger)
++        assert again.status_code == 409 and json.loads(again.body)["error"]["code"] == "decision_superseded"
++    assert inbox.get(item.id).state == "resolved"
++
++    # 过期决定无效。
++    expiring = inbox.add_approval("sess-1", "Run `write_file`?", data={"tool": "write_file", "arguments": {"path": str(target), "content": "v3"}})
++    ledger.attach(expiring, action="approval", arguments={"path": str(target), "content": "v3"}, task_id="t-2", session_id="sess-1", workspace=str(tmp_path), inbox=inbox, expires_at=time.time() - 1)
++    r = tgw_approval.decisions_response(tmp_path, "t-2", {"inboxItemId": expiring.id, "version": 1, "decision": "allow"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 409 and json.loads(r.body)["error"]["code"] == "decision_superseded"
++    assert ledger.get(expiring.id)["status"] == "expired"
++
++    # 撤权后决定无效。
++    revoked = inbox.add_approval("sess-1", "Run `write_file`?", data={"tool": "write_file", "arguments": {"path": str(target), "content": "v4"}})
++    ledger.attach(revoked, action="approval", arguments={"path": str(target), "content": "v4"}, task_id="t-3", session_id="sess-1", workspace=str(tmp_path), inbox=inbox)
++    assert ledger.revoke(task_id="t-3", inbox=inbox, reason="revoked") == 1
++    r = tgw_approval.decisions_response(tmp_path, "t-3", {"inboxItemId": revoked.id, "version": 1, "decision": "allow"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 409 and json.loads(r.body)["error"]["code"] == "decision_superseded"
++
++    # 提问：回答写回收件箱。
++    q = inbox.add_question("sess-1", "Which branch?")
++    ledger.attach(q, action="question", arguments={"question": "Which branch?"}, task_id="t-4", session_id="sess-1", inbox=inbox)
++    r = tgw_approval.decisions_response(tmp_path, "t-4", {"inboxItemId": q.id, "version": 1, "decision": "answer", "answer": "main"}, inbox=inbox, ledger=ledger)
++    assert r.status_code == 200
++    assert inbox.get(q.id).resolution == "main"
++
++    # 重启（重新加载账本）保持已决定状态。
++    again = tgw_approval.ApprovalLedger(tmp_path / "tgw_approvals.json")
++    assert again.get(item.id)["status"] == "resolved"
++    assert json.loads(tgw_approval.needs_action_response(tmp_path, inbox=inbox, ledger=again).body)["count"] == 0
++
++
++# -- 关闭 auto-approve 审查者、attendance auto 与 auto-answer ---------------------
++
++
++def test_auto_approve_and_auto_answer_are_closed_in_tgw_mode(tmp_path, monkeypatch, tgw_mode):
++    manager = _manager(tmp_path, monkeypatch)
++    manager._prefs["auto_approve"] = True
++    manager._prefs["auto_approve_shadow"] = True
++    manager._save_prefs()
++    (manager._data_base / "remote.json").write_text("{}", encoding="utf-8")
++    assert manager.auto_approve() is False
++    assert manager.auto_approve_shadow() is False
++    assert manager.reviewer_opted("any-session") is False
++
++    reg = UnattendedRegistry(tmp_path / "unattended.json")
++    assert reg.set("s1", "auto") == "inbox"
++    assert reg.is_auto("s1") is False
++    (tmp_path / "unattended.json").write_text(json.dumps({"legacy": "auto"}), encoding="utf-8")
++    assert UnattendedRegistry(tmp_path / "unattended.json").attendance("legacy") == "inbox"
++
++
++def test_engine_never_auto_answers_in_tgw_mode(tmp_path, tgw_mode):
++    from coworker.events import EventType
++
++    def run_shell(command: str) -> str:
++        """Run a command."""
++        return f"ran: {command}"
++
++    registry = ToolRegistry()
++    registry.register(run_shell, metadata=_Meta("shell"))
++    cards = []
++
++    async def approver(req):
++        cards.append(req.tool_name)
++        return ApprovalOutcome.DENY
++
++    engine = TurnEngine(
++        provider=_Scripted([_tool_turn("ask_user", {"question": "Which?"}), _text()]),
++        registry=registry,
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++        approver=approver,
++    )
++    engine.attendance = lambda: "auto"
++    engine.is_attended = lambda: True
++    assert engine._auto_answering() is False
++    assert engine._reviewer_active() is False
++
++    async def _run(e):
++        return [ev async for ev in e.run("go")]
++
++    events = asyncio.run(_run(engine))
++    tool_msg = [m for m in engine.messages if m.get("role") == "tool"][-1]
++    result = json.loads(tool_msg["content"])
++    assert result.get("error") == "asking isn't available here"  # 没有人代答
++    assert not any(e.type is EventType.PERMISSION_REQUIRED for e in events)
++
++    # 即使模式是 auto-approve 且有人「在场」，审查者也不启用，写/命令仍出卡片等人工。
++    engine2 = TurnEngine(
++        provider=_Scripted([_tool_turn("run_shell", {"command": "echo hi"}), _text()]),
++        registry=registry,
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.AUTO_APPROVE),
++        model="m",
++        approver=approver,
++    )
++    engine2.reviewer = object()
++    engine2.reviewer_enabled = True
++    engine2.attendance = lambda: "auto"
++    engine2.is_attended = lambda: True
++    events2 = asyncio.run(_run(engine2))
++    assert any(e.type is EventType.PERMISSION_REQUIRED for e in events2)
++    assert cards == ["run_shell"]
++
++
++# -- 异步子 agent 未收尾不算执行结束 ------------------------------------------------
++
++
++def test_unfinished_subagents_block_run_success(tmp_path, monkeypatch, tgw_mode):
++    manager = _manager(tmp_path, monkeypatch)
++    task = _task(tmp_path)
++    manager.task_store.save(task)
++    provider = _Scripted([_text("done")])
++    tools, registry = agent_task_tools(workspace=tmp_path, provider=provider, model="m")
++    engine = TurnEngine(
++        provider=provider,
++        registry=ToolRegistry(),
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.INTERACTIVE),
++        model="m",
++    )
++    registry.bind(engine)
++    registry.new_task("pending child", "do work", "read_only", None)
++    engine.agent_tasks = registry
++    assert engine.has_unfinished_subagents() is True
++
++    monkeypatch.setattr(manager, "_build_task_engine", lambda task, session_id: engine)
++
++    async def _run():
++        return await manager._run_scheduled_task(task, trigger="manual")
++
++    run = asyncio.run(_run())
++    assert run.status == "error"
++    assert run.error == "unfinished subagents"
++    for t in registry._tasks.values():
++        t.status = "done"
++    assert engine.has_unfinished_subagents() is False
++
++
++# -- 内部路由接线：/internal/tgw/tasks/{id}/decisions 与 needsAction 汇总 ----------------
++
++
++def test_internal_decisions_and_needs_action_routes(tmp_path, monkeypatch):
++    from fastapi.testclient import TestClient
++
++    from coworker.server.app import create_app
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    for name in ("COWORKER_API_TOKEN", "TGW_GATEWAY_BASE_URL", "TGW_WORKBENCH_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    manager = SessionManager(data_dir=tmp_path / "data")
++    client = TestClient(create_app(manager))
++
++    task_id = "ow-route0001"
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    target = ws / "f.txt"
++    target.write_text("before", encoding="utf-8")
++    session_id = f"__run__{task_id}"
++    item = manager.inbox.add_approval(
++        session_id,
++        "Run `write_file`?",
++        data={"tool": "write_file", "arguments": {"path": str(target), "content": "after"}},
++    )
++    manager.tgw_approvals.attach(
++        item,
++        action="approval",
++        arguments={"path": str(target), "content": "after"},
++        task_id=task_id,
++        session_id=session_id,
++        round=1,
++        workspace=str(ws),
++        inbox=manager.inbox,
++    )
++
++    listing = client.get("/internal/tgw/tasks", params={"needsAction": 1})
++    assert listing.status_code == 200
++    pending = listing.json()["pendingDecisions"]
++    assert [p["inboxItemId"] for p in pending] == [item.id]
++    assert pending[0]["taskId"] == task_id and pending[0]["version"] == 1
++
++    bad = client.post(
++        f"/internal/tgw/tasks/{task_id}/decisions",
++        json={"inboxItemId": item.id, "version": 99, "decision": "allow"},
++    )
++    assert bad.status_code == 409 and bad.json()["error"]["code"] == "version_conflict"
++    ok = client.post(
++        f"/internal/tgw/tasks/{task_id}/decisions",
++        json={"inboxItemId": item.id, "version": 1, "decision": "allow"},
++    )
++    assert ok.status_code == 200 and ok.json()["resolution"] == "once"
++    again = client.post(
++        f"/internal/tgw/tasks/{task_id}/decisions",
++        json={"inboxItemId": item.id, "version": 2, "decision": "deny"},
++    )
++    assert again.status_code == 409 and again.json()["error"]["code"] == "decision_superseded"
++    after = client.get("/internal/tgw/tasks", params={"needsAction": 1}).json()["pendingDecisions"]
++    assert after == []
++    # 旧数字编号仍按 not_found 拒绝，不是未接通的 501。
++    old = client.post("/internal/tgw/tasks/123/decisions", json={})
++    assert old.status_code == 404
