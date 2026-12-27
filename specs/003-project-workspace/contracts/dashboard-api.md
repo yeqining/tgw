@@ -33,7 +33,7 @@
 | `PATCH /api/projects/{id}/drafts/{draftId}` | 编辑草稿（仅 `draft` 状态允许修改） |
 | `DELETE /api/projects/{id}/drafts/{draftId}` | 删除草稿 |
 | `POST /api/projects/{id}/drafts/reorder` | 调整顺序 `{ "ids": [3, 1, 2] }` |
-| `POST /api/projects/{id}/drafts/dispatch` | **开始调度**：`{ "draftIds": [...] }`（空则调度该项目全部待调度草稿），逐条经 `PrepareSubmit` 校验并递交调度器入队，返回创建的正式任务列表（202） |
+| `POST /api/projects/{id}/drafts/dispatch` | **开始调度**：`{ "draftIds": [...] }`（空则调度该项目全部待调度草稿），可带 `X-Request-Id` 幂等；v0.5 起由任务工作台批量受理，返回 `{requestId, projectId, items: [{draftId, status, workbenchTaskRef, version}]}`（202）；未单独指定验收方式的草稿沿用项目默认方案，两者都没有按人工验收。旧调度器的 `PrepareSubmit` 与正式任务列表已退役 |
 
 ## 4. 任务附件接口（大图片/大文件入 `.tmp`）
 

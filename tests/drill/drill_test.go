@@ -47,10 +47,9 @@ type gateway struct {
 }
 
 var (
-	tgwBin       string
-	fakeBin      string
-	fakeAgentBin string
-	dataDir      string
+	tgwBin  string
+	fakeBin string
+	dataDir string
 
 	// 演练共用的四个上游：A、B 是假上游，Dead 连不上，C 是 Anthropic 协议的假上游。
 	upA, upB, upDead, upC int64
@@ -109,11 +108,9 @@ func runAll(m *testing.M) int {
 	}
 	tgwBin = filepath.Join(binDir, "tgw"+suffix)
 	fakeBin = filepath.Join(binDir, "fakeupstream"+suffix)
-	fakeAgentBin = filepath.Join(binDir, "fakeagent"+suffix)
 	for _, b := range []struct{ out, pkg string }{
 		{tgwBin, "./cmd/tgw"},
 		{fakeBin, "./tools/fakeupstream"},
-		{fakeAgentBin, "./tools/fakeagent"},
 	} {
 		if err := build(root, b.out, b.pkg); err != nil {
 			fmt.Fprintln(os.Stderr, "演练：构建失败：", err)

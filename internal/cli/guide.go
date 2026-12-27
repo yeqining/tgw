@@ -3,16 +3,26 @@ package cli
 import (
 	"fmt"
 	"strings"
-
-	"tgw/internal/scheduler"
 )
 
+// defaultSpecGuide 是没有规格文档时的缺省引导（原 scheduler.SpecGuide，随 008 T739 迁到这里；
+// 待 CLI 子代理按工作台口径合并重写）。
+const defaultSpecGuide = `TGW 默认要求先有规格文档：agent 无人值守时，规格文档是它唯一的行为依据。
+请先用 spec kit 在工作目录里生成（在你的 agent 里执行）：
+
+  /speckit.specify 你要做的功能
+  /speckit.plan
+  /speckit.tasks
+
+生成后重新提交。确定不需要规格文档，可以跳过它（命令行加 --no-spec，看板勾选「跳过规格文档」）；
+任务会被标记，看板上有醒目提示。`
+
 // FormatSpecMissing 按 contracts/cli.md 第 4.1.1 节生成「没有规格文档」的引导文案（T158、T160）。
-// 优先采用服务端返回的 guide（与看板保持一致），缺省时回落到 scheduler.SpecGuide。
+// 优先采用服务端返回的 guide（与看板保持一致），缺省时回落到本地常量。
 func FormatSpecMissing(cwd, serverGuide string) string {
 	guide := strings.TrimSpace(serverGuide)
 	if guide == "" {
-		guide = strings.TrimSpace(scheduler.SpecGuide)
+		guide = strings.TrimSpace(defaultSpecGuide)
 	}
 	var b strings.Builder
 	if strings.TrimSpace(cwd) != "" {

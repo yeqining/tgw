@@ -25,7 +25,7 @@ func TestDesktopSettings(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || base != home || listen.Address != "127.0.0.1" || listen.Port != v.want {
+		if err != nil || base != filepath.Clean(home) || listen.Address != "127.0.0.1" || listen.Port != v.want {
 			t.Fatalf("%q 解析错误 %s %+v %v", v.raw, base, listen, err)
 		}
 	}

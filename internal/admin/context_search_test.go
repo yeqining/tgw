@@ -14,10 +14,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"tgw/internal/acceptance"
+	"tgw/internal/crypto"
 	"tgw/internal/model"
 	"tgw/internal/store"
-	"tgw/internal/workertools"
 )
 
 const (
@@ -158,12 +160,21 @@ type contextSearchEnv struct {
 func newContextSearchEnv(t *testing.T) *contextSearchEnv {
 	t.Helper()
 	ctx := context.Background()
-	_, st, _, _, _ := newT510API(t)
+	dir := t.TempDir()
+	key, err := crypto.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := model.NewFake(time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC))
+	st, err := store.Open(ctx, dir, clock, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
 	e := &contextSearchEnv{t: t, store: st, srv: newFakeRAGSrv(t)}
 	ragDir := t.TempDir()
 	e.rag = NewRAGService(st, nil, func() string { return ragDir })
 	t.Cleanup(func() { _ = e.rag.Close() })
-	var err error
 	if e.jia, err = st.CreateProject(ctx, store.ProjectInput{Name: "甲", Cwd: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +425,7 @@ func TestContextSearchFailuresAndSensitive(t *testing.T) {
 	// 含敏感标记的查询：denied，且不发往嵌入服务。
 	before, _ := e.srv.counts()
 	res = e.search(embedFP, "", secretQuery(), 5)
-	if res.Failure != workertools.CodeDenied || len(res.Results) != 0 {
+	if res.Failure != acceptance.CodeDenied || len(res.Results) != 0 {
 		t.Errorf("敏感查询应 denied：%+v", res)
 	}
 	if n, _ := e.srv.counts(); n != before {
@@ -444,14 +455,14 @@ func TestContextSearchFailuresAndSensitive(t *testing.T) {
 	e.srv.mu.Unlock()
 	// 未知项目：denied，不当作零命中。
 	other, err := e.rag.ContextSearch(context.Background(), model.ContextSearchRequest{ProjectID: 99999, Query: "交付要求"})
-	if err != nil || other.Failure != workertools.CodeDenied {
+	if err != nil || other.Failure != acceptance.CodeDenied {
 		t.Errorf("未知项目应 denied：%+v %v", other, err)
 	}
 	// 已取消的请求：interrupted。
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	interrupted, err := e.rag.ContextSearch(canceled, model.ContextSearchRequest{ProjectID: e.jia.ID, Query: "交付要求"})
-	if err != nil || interrupted.Failure != workertools.CodeInterrupted {
+	if err != nil || interrupted.Failure != acceptance.CodeInterrupted {
 		t.Errorf("已取消的检索应 interrupted：%+v %v", interrupted, err)
 	}
 }

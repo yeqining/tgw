@@ -155,9 +155,9 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
   await page.goto('/');
 
   await test.step('没有任何配置时显示引导页', async () => {
-    await expect(page.getByText('开始使用：接入 agent 之前要完成的步骤')).toBeVisible();
+    await expect(page.getByText('开始使用：客户端接入网关之前要完成的步骤')).toBeVisible();
     await expect(page.getByRole('link', { name: '新增上游' })).toBeVisible();
-    await expect(page.getByRole('link', { name: '把 agent 指向网关' })).toBeVisible();
+    await expect(page.getByRole('link', { name: '创建对外 Key 并把客户端指向网关' })).toBeVisible();
   });
 
   await test.step('通过页面登记两个上游', async () => {
@@ -314,9 +314,10 @@ test('从零配置到无感切换：引导页 → 上游 → Token组 → 对外
     await expect(page.getByRole('link', { name: '查看调用日志' })).toHaveAttribute('href', '/calls');
     await expect(page.getByText('(模型列表)')).toBeVisible();
     // 调用趋势卡片与右侧卡片等高，趋势图要填满卡片剩余高度（不能因为容器高度为 0 而消失）。
+    // 右侧任务与待办在 T738 退役后只剩一段说明，卡片高度由图表的最小高度 238px 撑起。
     const chart = page.locator('.traffic-chart svg.recharts-surface[role="application"]');
     await expect(chart).toBeVisible();
-    expect((await chart.boundingBox())?.height ?? 0).toBeGreaterThan(300);
+    expect((await chart.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(230);
     await expect(page.getByText('按上游的调用情况')).toBeVisible();
 
     const upstreamCard = page.locator('.ant-card', { hasText: '按上游的调用情况' });

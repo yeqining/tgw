@@ -340,9 +340,15 @@ type Call struct {
 	IsProbe         bool        `json:"isProbe"`
 	// TaskRunID 是这次调用所属的任务执行标识（v0.2，data-model.md 2.6 节）。
 	// 网关从请求头 X-TGW-Task-Run 读出；不是由调度器发起的调用为 nil。
-	TaskRunID *string   `json:"taskRunId"`
-	Attempts  []Attempt `json:"attempts,omitempty"`
-	Charges   []Charge  `json:"charges,omitempty"`
+	TaskRunID *string `json:"taskRunId"`
+	// WorkbenchSession、WorkbenchTask、WorkbenchRound 是工作台调用的归属（v0.5，FR-704、T714）：
+	// 分别来自请求头 X-TGW-Workbench-Session、X-TGW-Workbench-Task、X-TGW-Workbench-Round。
+	// 请求头缺失、调用不是工作台发起时为 nil。标识只用于记录归属与筛选，不参与鉴权、选路或执行配置。
+	WorkbenchSession *string   `json:"workbenchSession"`
+	WorkbenchTask    *string   `json:"workbenchTask"`
+	WorkbenchRound   *string   `json:"workbenchRound"`
+	Attempts         []Attempt `json:"attempts,omitempty"`
+	Charges          []Charge  `json:"charges,omitempty"`
 }
 
 // Event 是一条状态变更记录。

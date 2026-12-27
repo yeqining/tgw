@@ -23,7 +23,7 @@ import {
 } from 'antd';
 import type { FormInstance } from 'antd';
 import { useState } from 'react';
-import { api, DEFAULT_PROMPT_TEMPLATE, DEFAULT_SCHEDULE_SETTINGS, errorMessage } from '../api';
+import { api, DEFAULT_SCHEDULE_SETTINGS, errorMessage } from '../api';
 import type { HealthSettings, ScheduleSettings, Settings, SettingsView } from '../api/types';
 import { PageTitle } from '../components/PageTitle';
 import { TimeZoneSelect } from '../components/TimeZoneSelect';
@@ -413,7 +413,9 @@ function SettingsForm({ initial, onSaved }: FormProps) {
     setBusy(true);
     setSaveError(null);
     try {
-      const view = await api.putSettings(toSettings(values, initial.schedule?.pauseAll ?? false));
+      // 旧调度表单已随旧调度器退役（008 T738/T739）；表单不再注册调度字段，保存时原样沿用当前调度设置。
+      const withSchedule = { ...values, schedule: values.schedule ?? toForm(initial).schedule };
+      const view = await api.putSettings(toSettings(withSchedule, initial.schedule?.pauseAll ?? false));
       if (view.restartRequired) {
         message.warning('已保存。监听地址或端口要在重启 TGW 后才生效，其余设置已立即生效');
       } else {
@@ -508,96 +510,6 @@ function SettingsForm({ initial, onSaved }: FormProps) {
         ))}
       </Card>
 
-      <Card size="small" id="schedule" title="调度" style={{ marginBottom: 16 }}>
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
-          长任务调度器的运行参数（规格
-          FR-135、FR-136）。修改并发数、提示词模板等只对之后启动或受理的任务生效，不终止已在运行的执行。
-        </Typography.Paragraph>
-        <Row gutter={16}>
-          <Col xs={24} md={12}>
-            <Form.Item
-              name={['schedule', 'maxConcurrent']}
-              label="全局并发数"
-              extra="同时运行的 agent 进程上限，默认 3，最小 1。单个 agent 可在 agent 页另设更低上限。"
-              rules={[{ required: true, message: '请填写全局并发数' }]}
-            >
-              <InputNumber min={1} precision={0} style={{ width: '100%' }} />
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={12}>
-            <Form.Item
-              name={['schedule', 'retryInterval']}
-              label="重试间隔（分钟）"
-              extra="任务因额度不足进入等待后，隔多久重新尝试；默认 30 分钟，最小 1 分钟。修改会追溯更新已在等待的任务。"
-              rules={[{ required: true, message: '请填写重试间隔' }]}
-            >
-              <InputNumber min={1} step={1} style={{ width: '100%' }} />
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={12}>
-            <Form.Item
-              name={['schedule', 'quotaWaitMax']}
-              label="等待额度上限（小时）"
-              extra="累计等待额度超过这个时长后任务转为失败；默认 12 小时，必须至少为重试间隔的 2 倍。让路时间不计入。"
-              rules={[{ required: true, message: '请填写等待额度上限' }]}
-            >
-              <InputNumber min={0.01} step={1} style={{ width: '100%' }} />
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={12}>
-            <Form.Item
-              name={['schedule', 'lowMaxWait']}
-              label="低优先级最长等待（分钟）"
-              extra="低优先级任务排队超过该时长（不含让路时间）后按中优先级排序；默认 60 分钟，0 表示关闭公平性提升。"
-              rules={[{ required: true, message: '请填写低优先级最长等待' }]}
-            >
-              <InputNumber min={0} step={5} style={{ width: '100%' }} />
-            </Form.Item>
-          </Col>
-          <Col xs={24} md={12}>
-            <Form.Item
-              name={['schedule', 'workdirExclusive']}
-              label="同一工作目录互斥"
-              valuePropName="checked"
-              extra="开启时同一时刻只允许一个任务在同一工作目录运行，后来的排队，防止多个 agent 互相改乱文件。"
-            >
-              <Switch checkedChildren="开" unCheckedChildren="关" />
-            </Form.Item>
-          </Col>
-        </Row>
-
-        <Form.Item
-          name={['schedule', 'promptTemplate']}
-          label="默认提示词模板"
-          extra={
-            <Space size={8} wrap style={{ marginTop: 4 }}>
-              <span>
-                任务受理时展开并固定；修改只对之后受理的任务生效。<code>{'{{subagent}}'}</code> 占位符在 agent 配置了子
-                agent 档时展开为子 agent 指示，否则展开为空。
-              </span>
-              <Button
-                size="small"
-                onClick={() => form.setFieldValue(['schedule', 'promptTemplate'], DEFAULT_PROMPT_TEMPLATE)}
-              >
-                恢复默认模板
-              </Button>
-            </Space>
-          }
-          rules={[{ required: true, whitespace: true, message: '默认提示词模板不能为空' }]}
-        >
-          <Input.TextArea rows={8} className="mono" />
-        </Form.Item>
-
-        <Form.Item
-          name={['schedule', 'scanPathsText']}
-          label="扫描范围（每行一个目录）"
-          extra="在 agent 页点击「扫描本机」时，除系统 PATH 外还会检查这些目录。"
-          style={{ marginBottom: 0 }}
-        >
-          <Input.TextArea rows={3} className="mono" placeholder="每行填写一个目录路径" />
-        </Form.Item>
-      </Card>
-
       <Card size="small" id="probes" title="巡检" style={{ marginBottom: 16 }}>
         <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
           按固定间隔对「冷却已结束、等待试探」的成员主动发一次很小的请求，发现上游恢复就让它上架。巡检默认关闭，因为每次探测都会消耗上游额度。
@@ -670,7 +582,6 @@ function SettingsForm({ initial, onSaved }: FormProps) {
 const locations = [
   ['listen', '监听'],
   ['health', '健康判定'],
-  ['schedule', '调度策略'],
   ['probes', '主动巡检'],
   ['history', '时区与记录'],
   ['save-config', '保存更改'],

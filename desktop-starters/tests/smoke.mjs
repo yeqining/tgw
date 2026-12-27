@@ -69,7 +69,7 @@ try {
   await new Promise((resolve) => blocker.close(resolve));
   console.log('已验证端口冲突，不接管已有服务');
   const page = await launch();
-  const response = await fetch(address + '/tasks');
+  const response = await fetch(address + '/workbench');
   assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'self'/);
   assert.match(await response.text(), /name="tgw-desktop"/);
   assert.deepEqual(await page.evaluate(() => [typeof window.require, typeof window.process]), [
@@ -78,20 +78,13 @@ try {
   ]);
   assert.ok(existsSync(join(env.TGW_DESKTOP_HOME, '.tgw')));
   assert.equal(existsSync(env.TGW_DATA_DIR), false);
-  // Windows x64 的打包版随包 OpenWorker 引擎：用看板自己的会话核对自检，桌面壳不另找引擎。
+  // 未启用时也能核对真实的随包组件，不能调用已退役的 agent 扫描。
   if (packaged && process.platform === 'win32' && process.arch === 'x64') {
-    const managed = await page.evaluate(async () => {
-      const { token } = await (await fetch('/api/session')).json();
-      const response = await fetch('/api/agents/scan', {
-        method: 'POST',
-        headers: { 'X-TGW-Session': token, 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      return { status: response.status, managed: (await response.json()).managed };
-    });
-    assert.equal(managed.status, 200);
-    assert.equal(managed.managed?.selfTest, 'ok');
-    console.log('已验证随包 OpenWorker 引擎自检');
+    const status = await page.evaluate(async () => (await fetch('/api/workbench')).json());
+    assert.equal(status.components?.ok, true);
+    assert.equal(status.components.version, await desktop.evaluate(({ app }) => app.getVersion()));
+    assert.equal(status.enabled, false);
+    console.log('已验证工作台随包组件与桌面版本');
   }
   // 检查权限状态，不读取或覆盖用户的系统剪贴板。
   const permissions = await page.evaluate(async () => {
@@ -111,11 +104,11 @@ try {
   await search.fill('任务');
   await page.getByRole('option', { name: /任务/ }).waitFor();
   await search.press('Enter');
-  await page.waitForURL(address + '/tasks');
+  await page.waitForURL(address + '/workbench');
   await page.getByRole('button', { name: '后退', exact: true }).click();
   await page.waitForURL(address + '/');
   await page.getByRole('button', { name: '前进', exact: true }).click();
-  await page.waitForURL(address + '/tasks');
+  await page.waitForURL(address + '/workbench');
   await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: '刷新', exact: true }).click()]);
   await page.locator('.stream-open').waitFor();
   await page.evaluate(() => {

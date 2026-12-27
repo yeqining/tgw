@@ -7,4 +7,8 @@
 # 只关掉 blank-at-eol 一项，补丁里的其他空白问题（行首制表符后有空格等）照常检查。
 *.patch whitespace=-blank-at-eol
 
+# v0.5 的 OpenWorker 桌面应用上游原文逐字节入库（third_party/openworker/app/upstream/），manifest.json 固定了每个文件的摘要。
+# 上游有 6 个文件以空行结尾，这是原文的一部分，不能为了过空白检查去改；只关掉文件尾空行这一项。
+third_party/openworker/app/upstream/** whitespace=-blank-at-eof
+
 *.syso binary

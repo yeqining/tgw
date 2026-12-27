@@ -9,9 +9,9 @@ import {
   projectSpecDetail,
   ragDocument,
   ragDocumentDetail,
-  task,
   taskAttachment,
   taskDraft,
+  workbenchTask,
 } from '../../test/fixtures';
 import { renderWith } from '../../test/render';
 import ProjectDetailPage from '../ProjectDetail';
@@ -23,11 +23,22 @@ describe('项目列表页（T220 / T222）', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.spyOn(api, 'list').mockResolvedValue([agent()]);
+    vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({ tasks: [], nextCursor: null, hasMore: false });
   });
 
   it('展示项目卡片的目录、探测徽标、并发上限与统计信息', async () => {
     vi.spyOn(api, 'listProjects').mockResolvedValue({
       items: [project({ id: 1, name: '订单中心', runningTasks: 1, totalTasks: 5, draftCount: 3, tmpBytes: 2048 })],
+    });
+    vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({
+      tasks: [
+        workbenchTask({ taskId: 'ow-a', projectId: '1', state: 'running' }),
+        workbenchTask({ taskId: 'ow-b', projectId: '1', state: 'waiting_review' }),
+        workbenchTask({ taskId: 'ow-c', projectId: '1', state: 'done' }),
+        workbenchTask({ taskId: 'ow-d', projectId: '2', state: 'running' }),
+      ],
+      nextCursor: null,
+      hasMore: false,
     });
 
     renderWith('/projects', <Projects />);
@@ -38,6 +49,8 @@ describe('项目列表页（T220 / T222）', () => {
     expect(screen.getByText('Spec Kit')).toBeInTheDocument();
     expect(screen.getByText('并发上限 1')).toBeInTheDocument();
     expect(screen.getByText('2.0 KB')).toBeInTheDocument();
+    // 任务统计来自工作台任务：进行中（未到终态）2 条、总数 3 条；别的项目不计入。
+    await waitFor(() => expect(screen.getByText('任务（进行/总）').parentElement).toHaveTextContent('2 / 3'));
   });
 
   it('等待探测时更换目录，旧结果不会覆盖新路径或建议名称', async () => {
@@ -158,9 +171,9 @@ describe('项目详情工作台（T220 / T222）', () => {
       ],
     });
     vi.spyOn(api, 'listProjectAttachments').mockResolvedValue({ items: [taskAttachment({ draftId: 101 })] });
-    vi.spyOn(api, 'listTasks').mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 100 });
     vi.spyOn(api, 'getProjectMemory').mockResolvedValue(projectMemory());
     vi.spyOn(api, 'listRAGDocuments').mockResolvedValue({ items: [ragDocument()] });
+    vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({ tasks: [], nextCursor: null, hasMore: false });
   });
 
   it('Spec Kit 审阅与修订：未确认前禁用生成队列，提交修订意见调用 reviseProjectSpec', async () => {
@@ -176,7 +189,7 @@ describe('项目详情工作台（T220 / T222）', () => {
     await waitFor(() => expect(reviseSpy).toHaveBeenCalledWith(1, 10, { feedback: '增加幂等键字段' }));
   });
 
-  it('Spec Kit 确认、生成队列、草稿调序与开始调度闭环', async () => {
+  it('Spec Kit 确认、生成队列与草稿调序闭环；开始调度经确认框派发到任务工作台', async () => {
     const confirmSpy = vi
       .spyOn(api, 'confirmProjectSpec')
       .mockResolvedValue(projectSpecDetail({ status: 'confirmed', confirmedAt: 1_760_000_000_000 }));
@@ -185,7 +198,12 @@ describe('项目详情工作台（T220 / T222）', () => {
       .mockResolvedValue({ items: [taskDraft({ id: 101 }), taskDraft({ id: 102 })] });
     const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
     const dispatchSpy = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({
-      items: [task({ id: 90, title: 'Phase 1: 数据模型' })],
+      requestId: 'web-dispatch-test',
+      projectId: 1,
+      items: [
+        { draftId: 101, status: 'dispatched', workbenchTaskRef: 'ow-101', version: 1 },
+        { draftId: 102, status: 'dispatched', workbenchTaskRef: 'ow-102', version: 1 },
+      ],
     });
 
     renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
@@ -200,75 +218,130 @@ describe('项目详情工作台（T220 / T222）', () => {
     fireEvent.click(genQueueBtn);
     await waitFor(() => expect(queueSpy).toHaveBeenCalledWith(1, 10));
 
-    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder，点「开始调度全部」调用 dispatch
+    // 草稿展示附件，点击第 2 条草稿「上移」调用 reorder。
     expect(screen.getByText(/ui-mock\.png/)).toBeInTheDocument();
     const upBtns = screen.getAllByRole('button', { name: named('上移') });
     fireEvent.click(upBtns[1]);
     await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [102, 101]));
 
+    // 开始调度全部：确认框列出批次与生效的验收方式（未指定按人工确认），确认后带请求号派发。
     fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
     const modal = await screen.findByRole('dialog');
-    fireEvent.click(within(modal).getByRole('radio', { name: '人工确认' }));
-    fireEvent.change(within(modal).getByLabelText('人工验收标准'), { target: { value: '审阅代码' } });
+    expect(within(modal).getByText(/确认调度 · 2 项任务/)).toBeInTheDocument();
+    expect(within(modal).getByTestId('dispatch-target-101')).toHaveTextContent('人工确认（默认）');
+    expect(within(modal).getByTestId('dispatch-target-102')).toHaveTextContent('人工确认（默认）');
     fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
-    await waitFor(() =>
-      expect(dispatchSpy).toHaveBeenCalledWith(1, [101, 102], { mode: 'manual', criteria: ['审阅代码'] }),
-    );
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
+    expect(dispatchSpy.mock.calls[0][0]).toBe(1);
+    expect(dispatchSpy.mock.calls[0][1]).toEqual([101, 102]);
+    expect(dispatchSpy.mock.calls[0][2]).toMatch(/^web-dispatch-/);
+    await waitFor(() => expect(screen.queryByText(/确认调度 · 2 项任务/)).not.toBeInTheDocument());
   });
 
-  it('从项目工作台第六页读取第 101 条任务，刷新后仍在任务页签', async () => {
-    const list = vi
-      .spyOn(api, 'listTasks')
-      .mockResolvedValue({ items: [task({ id: 101, title: '第六页任务' })], total: 101, page: 6, pageSize: 20 });
-    renderWith('/projects/1?tab=tasks&taskPage=6', <ProjectDetailPage />, '/projects/:id');
-    expect(await screen.findByText(/第六页任务/)).toBeInTheDocument();
-    expect(list).toHaveBeenCalledWith(expect.objectContaining({ page: 6, pageSize: 20, projectId: 1 }));
-  });
-  it('调度选择可补齐遗漏的前置项，已有项目默认时沿用该方案', async () => {
+  it('勾选部分草稿时自动补入同项目待调度前置，项目默认验收方式显示在确认框里', async () => {
     vi.spyOn(api, 'getProjectAcceptance').mockResolvedValue({
       version: 1,
       presets: [],
-      defaultPlan: { mode: 'manual', criteria: ['审阅交付'] },
+      defaultPlan: { mode: 'manual', criteria: ['项目默认标准'] },
     });
-    vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
-      items: [taskDraft({ id: 1, title: '准备数据' }), taskDraft({ id: 2, title: '生成报告', dependsOn: [1] })],
-    });
-    const dispatch = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({ items: [] });
-    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
-    fireEvent.click(await screen.findByLabelText('选择草稿 生成报告'));
-    fireEvent.click(screen.getByRole('button', { name: /开始调度所选/ }));
-    const modal = within(await screen.findByRole('dialog'));
-    expect(modal.getByRole('button', { name: '确认调度' })).toBeDisabled();
-    fireEvent.click(modal.getByRole('button', { name: '补选前置' }));
-    fireEvent.click(modal.getByRole('button', { name: '确认调度' }));
-    await waitFor(() => expect(dispatch).toHaveBeenCalledWith(1, [1, 2], undefined));
-  });
-
-  it('待调度草稿支持拖拽排序并调用 reorderProjectDrafts（FR-215）', async () => {
     vi.spyOn(api, 'listProjectDrafts').mockResolvedValue({
       items: [
-        taskDraft({ id: 101, sortOrder: 0, title: 'Phase 1: 数据模型' }),
-        taskDraft({ id: 102, sortOrder: 1, title: 'Phase 2: 退款接口' }),
-        taskDraft({ id: 103, sortOrder: 2, title: 'Phase 3: 回归验证' }),
+        taskDraft({ id: 101, sortOrder: 1, title: 'Phase 1: 数据模型' }),
+        taskDraft({ id: 102, sortOrder: 2, title: 'Phase 2: 退款接口', dependsOn: [101] }),
       ],
     });
-    const reorderSpy = vi.spyOn(api, 'reorderProjectDrafts').mockResolvedValue({ items: [] });
+    const dispatchSpy = vi.spyOn(api, 'dispatchProjectDrafts').mockResolvedValue({
+      requestId: 'web-dispatch-sel',
+      projectId: 1,
+      items: [
+        { draftId: 101, status: 'dispatched', workbenchTaskRef: 'ow-101', version: 1 },
+        { draftId: 102, status: 'dispatched', workbenchTaskRef: 'ow-102', version: 1 },
+      ],
+    });
 
     renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
-    expect(await screen.findByText(/Phase 3: 回归验证/)).toBeInTheDocument();
+    expect(await screen.findByText(/Phase 2: 退款接口/)).toBeInTheDocument();
 
-    const firstCard = document.querySelector<HTMLElement>('[data-draft-id="101"]');
-    const thirdCard = document.querySelector<HTMLElement>('[data-draft-id="103"]');
-    expect(firstCard).not.toBeNull();
-    expect(thirdCard).not.toBeNull();
-    expect(thirdCard?.getAttribute('draggable')).toBe('true');
+    fireEvent.click(screen.getByRole('checkbox', { name: '选择草稿 Phase 2: 退款接口' }));
+    const startBtn = await screen.findByRole('button', { name: '开始调度所选（1）' });
+    fireEvent.click(startBtn);
+    const modal = await screen.findByRole('dialog');
+    expect(within(modal).getByTestId('dispatch-target-101')).toHaveTextContent('前置草稿');
+    expect(within(modal).getByTestId('dispatch-target-101')).toHaveTextContent('项目默认 · 人工确认');
+    expect(within(modal).getByTestId('dispatch-target-102')).toHaveTextContent('项目默认 · 人工确认');
 
-    fireEvent.dragStart(thirdCard!);
-    fireEvent.dragOver(firstCard!);
-    fireEvent.drop(firstCard!);
-    fireEvent.dragEnd(thirdCard!);
+    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
+    expect(dispatchSpy.mock.calls[0][1]).toEqual([101, 102]);
+  });
 
-    await waitFor(() => expect(reorderSpy).toHaveBeenCalledWith(1, [103, 101, 102]));
+  it('派发被整批拒绝时在确认框里显示原因并保留批次', async () => {
+    const dispatchSpy = vi
+      .spyOn(api, 'dispatchProjectDrafts')
+      .mockRejectedValue(
+        new ApiError(409, 'dependency_not_in_batch', '前置草稿 101 尚未派发，需与它同批次派发，整批未派发'),
+      );
+
+    renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText(/Phase 1: 数据模型/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '开始调度全部' }));
+    const modal = await screen.findByRole('dialog');
+    fireEvent.click(within(modal).getByRole('button', { name: '确认调度' }));
+    await waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
+    expect(await within(modal).findByText(/前置草稿 101 尚未派发/)).toBeInTheDocument();
+    expect(screen.getByText(/确认调度 · 2 项任务/)).toBeInTheDocument();
+  });
+
+  it('任务与验收页签只展示项目汇总与任务工作台入口，不读取旧任务列表', async () => {
+    const listTasks = vi.spyOn(api, 'listTasks');
+    renderWith('/projects/1?tab=tasks', <ProjectDetailPage />, '/projects/:id');
+    expect(await screen.findByText('任务由 OpenWorker 任务工作台受理')).toBeInTheDocument();
+    const links = screen.getAllByRole('link', { name: '前往任务工作台' });
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) expect(link).toHaveAttribute('href', '/workbench');
+    expect(listTasks).not.toHaveBeenCalled();
+  });
+
+  it('任务与验收页签读取工作台任务：进行中/总数与任务列表来自侧车任务，并可打开任务详情', async () => {
+    vi.spyOn(api, 'getProject').mockResolvedValue(projectDetail({ runningTasks: 0, totalTasks: 0 }));
+    const listWb = vi.spyOn(api, 'listWorkbenchTasks').mockResolvedValue({
+      tasks: [
+        workbenchTask({ taskId: 'ow-run1', title: '推送一次git', state: 'running', queuedAt: 1_760_000_000_000 }),
+        workbenchTask({
+          taskId: 'ow-review1',
+          title: '整理发布说明',
+          state: 'waiting_review',
+          needsAction: true,
+          attempt: 2,
+          result: { status: 'ok', summary: '工作区里没有 git 仓库' },
+        }),
+        workbenchTask({ taskId: 'ow-done1', title: '旧任务', state: 'done' }),
+      ],
+      hasMore: false,
+    });
+    renderWith('/projects/1?tab=tasks', <ProjectDetailPage />, '/projects/:id');
+
+    expect(await screen.findByText('推送一次git')).toBeInTheDocument();
+    expect(listWb).toHaveBeenCalledWith({ projectId: 1, limit: 50 });
+    expect(screen.getByText('任务与验收（3）')).toBeInTheDocument();
+    expect(screen.getByText('进行中 / 总数').parentElement).toHaveTextContent('2 / 3');
+    expect(screen.getByTestId('workbench-task-ow-review1')).toHaveTextContent('待验收');
+    expect(screen.getByTestId('workbench-task-ow-review1')).toHaveTextContent('待处理');
+    expect(screen.getByTestId('workbench-task-ow-review1')).toHaveTextContent('工作区里没有 git 仓库');
+    expect(screen.getByTestId('workbench-task-ow-done1')).toHaveTextContent('已完成');
+    expect(screen.getByRole('link', { name: '推送一次git' })).toHaveAttribute('href', '/workbench/#/task/ow-run1');
+    expect(screen.getAllByRole('link', { name: '在任务工作台打开' })).toHaveLength(3);
+  });
+
+  it('工作台不可用时任务页签给出提示而不是假装没有任务', async () => {
+    vi.spyOn(api, 'getProject').mockResolvedValue(projectDetail({ runningTasks: 0, totalTasks: 0 }));
+    vi.spyOn(api, 'listWorkbenchTasks').mockRejectedValue(new ApiError(503, 'workbench_disabled', '工作台未启用'));
+    renderWith('/projects/1?tab=tasks', <ProjectDetailPage />, '/projects/:id');
+
+    expect(await screen.findByText('暂时无法读取工作台任务')).toBeInTheDocument();
+    expect(screen.getByText(/工作台未启用/)).toBeInTheDocument();
+    expect(screen.getByText('暂无任务可显示')).toBeInTheDocument();
   });
 
   it('记忆与知识库页签支持编辑保存 MEMORY.md、查看任务记忆与全文检索 RAG', async () => {

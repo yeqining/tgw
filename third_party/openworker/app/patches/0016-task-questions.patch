@@ -1,0 +1,57 @@
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 80949881b1ce9a233823531c652156b77d8522b8..c1ac8c045ef3ac25f07953ba6e01a144cf7aeb50 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -8936,6 +8936,8 @@ class SessionManager:
+             mode=Mode.INTERACTIVE,
+             model_settings=_model_config.model_settings_for(task_model),
+             approver=self._scheduled_approver(task, session_id),
++            # 即时与定时的工作台任务共用本轮收件箱，禁止自动代答或借回答授予文件权限。
++            question_asker=self.inbox_question_asker(session_id, task.agent) if task_id else None,
+             provider=self.provider,
+             memory_store=self.memory_store,
+             memory_workspace=self._memory_key_for(None, task.workspace),
+diff --git a/tests/test_tgw_approval.py b/tests/test_tgw_approval.py
+index 3d89c6aed5779a2a47199887702be68ae4113182..d04982ba61c7e06b0ddf925dea5951ee4e1c95cb 100644
+--- a/tests/test_tgw_approval.py
++++ b/tests/test_tgw_approval.py
+@@ -686,3 +686,39 @@ def test_internal_decisions_and_needs_action_routes(tmp_path, monkeypatch):
+     # 旧数字编号仍按 not_found 拒绝，不是未接通的 501。
+     old = client.post("/internal/tgw/tasks/123/decisions", json={})
+     assert old.status_code == 404
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("decision", ["answer", "deny"])
++async def test_workbench_question_waits_for_one_human_decision(tmp_path, monkeypatch, tgw_mode, decision):
++    manager = _manager(tmp_path, monkeypatch)
++    _, plan = manager.workbench.create_plan(dict(kind="instant", instruction="先提问", confirm=True))
++    tid = plan["taskId"]
++    session = "__run__" + tid
++    engine = manager._build_task_engine(_task(tmp_path), session_id=session, task_id=tid)
++    assert engine.registry.get("ask_user") is not None
++    waiting = asyncio.create_task(engine.question_asker({"question": "使用哪个名称？"}, "q-1"))
++    try:
++        item = await _wait_pending(manager, session)
++        assert not waiting.done()
++        assert item.data["tgw"]["taskId"] == tid and item.data["tgw"]["round"] == 1
++
++        def decide(value, version=1):
++            return tgw_approval.decisions_response(
++                manager._data_base, tid,
++                dict(inboxItemId=item.id, version=version, decision=value, answer="本地名称"),
++                inbox=manager.inbox,
++            ).status_code
++
++        assert decide("answer", 2) == 409
++        assert decide("allow") == 400
++        assert not waiting.done()
++        assert decide(decision) == 200
++        assert decide("deny" if decision == "answer" else "answer") == 409
++        result = await asyncio.wait_for(waiting, timeout=3)
++        assert result["answer"] == ("本地名称" if decision == "answer" else "")
++        assert not manager.inbox.pending(session)
++    finally:
++        if not waiting.done():
++            waiting.cancel()
++            await asyncio.gather(waiting, return_exceptions=True)

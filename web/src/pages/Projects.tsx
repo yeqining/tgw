@@ -12,6 +12,7 @@ import { ProjectFormModal } from '../components/ProjectFormModal';
 import { useResource } from '../hooks/useResource';
 import { fmtBytes } from '../lib/format';
 import { TASK_PRIORITY_COLOR, TASK_PRIORITY_LABEL } from '../lib/labels';
+import { isWorkbenchTaskActive } from '../lib/workbenchTasks';
 
 export default function Projects() {
   const navigate = useNavigate();
@@ -19,6 +20,22 @@ export default function Projects() {
 
   const projectsRes = useResource(() => api.listProjects(), [], ['projects.changed', 'tasks.changed', 'reconnected']);
   const agentsRes = useResource(() => api.list(), [], ['config.changed', 'reconnected']);
+  // 项目卡片的任务统计直接读工作台任务（008 T756）：旧任务计数字段在旧调度器退役后恒为 0。
+  const wbTasksRes = useResource(
+    () => api.listWorkbenchTasks({ limit: 200 }),
+    [],
+    ['projects.changed', 'tasks.changed', 'reconnected'],
+    5000,
+  );
+  const wbCounts = new Map<string, { active: number; total: number }>();
+  for (const t of wbTasksRes.data?.tasks ?? []) {
+    const key = t.projectId ?? '';
+    if (!key) continue;
+    const entry = wbCounts.get(key) ?? { active: 0, total: 0 };
+    entry.total += 1;
+    if (isWorkbenchTaskActive(t.state)) entry.active += 1;
+    wbCounts.set(key, entry);
+  }
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<Project | null>(null);
@@ -117,6 +134,9 @@ export default function Projects() {
             const agentLabel = p.defaultAgentId
               ? (agentNameMap.get(p.defaultAgentId) ?? `#${p.defaultAgentId}`)
               : '跟随全局默认';
+            const wb = wbTasksRes.data ? (wbCounts.get(String(p.id)) ?? { active: 0, total: 0 }) : null;
+            const runningCount = wb ? wb.active : p.runningTasks;
+            const totalCount = wb ? wb.total : p.totalTasks;
             return (
               <Col xs={24} lg={12} key={p.id}>
                 <Card
@@ -184,16 +204,16 @@ export default function Projects() {
                   {/* 运行统计 */}
                   <div className="project-summary">
                     <div>
-                      <Link to={`/tasks?projectId=${p.id}`}>任务（运行/总）</Link>
+                      <Typography.Text type="secondary">任务（进行/总）</Typography.Text>
                       <div>
                         <Typography.Text
-                          strong={p.runningTasks > 0}
-                          style={{ color: p.runningTasks > 0 ? '#1677ff' : undefined }}
+                          strong={runningCount > 0}
+                          style={{ color: runningCount > 0 ? '#1677ff' : undefined }}
                         >
-                          {p.runningTasks}
+                          {runningCount}
                         </Typography.Text>
                         {' / '}
-                        {p.totalTasks}
+                        {totalCount}
                       </div>
                     </div>
                     <div>

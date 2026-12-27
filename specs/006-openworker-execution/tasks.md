@@ -2,6 +2,8 @@
 
 [开发与验证步骤](quickstart.md) · [规格](spec.md) · [方案](plan.md) · [数据模型](data-model.md) · [契约](contracts/execution.md) · [验收矩阵](checklists/requirements.md)
 
+> v0.5 阶段四（008 T740）退役说明：受管 OpenWorker Rust 引擎（`tools/openworker-bridge/`、`third_party/openworker/` 下的 harness 快照与补丁 0001–0003、`scripts/openworker-build.ps1`、`scripts/openworker-licenses.ps1` 与 `scripts/package.ps1` 的旧引擎步骤）已删除。下文涉及这些路径的运行入口与证据仅作 v0.4 历史记录，现行构建与发行入口见 `specs/008-openworker-workbench/` 与 `scripts/workbench-build.ps1`。
+
 ## 如何接手
 
 1. 执行 [quickstart.md](quickstart.md) 的环境检查，再从下方按依赖选择第一项尚未完成的工作。默认完成整个 006 含 P2，用户仅要求首个可用版本时可略过 T511。单条草稿只做指定编号。T504a 可独立做。先看工作区已有改动，沿用已完成部分。

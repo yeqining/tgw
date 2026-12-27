@@ -29,11 +29,13 @@ type specFileContent struct {
 
 type specDetailView struct {
 	*model.ProjectSpec
-	Files   []specFileContent `json:"files"`
-	GenTask *taskView         `json:"genTask"`
+	Files            []specFileContent `json:"files"`
+	WorkbenchTaskRef *string           `json:"workbenchTaskRef,omitempty"`
+	Version          int               `json:"version,omitempty"`
 }
 
 type createSpecReq struct {
+	RequestID   string `json:"requestId"`
 	Mode        string `json:"mode"`
 	Title       string `json:"title"`
 	Requirement string `json:"requirement"`
@@ -53,7 +55,8 @@ func (a *API) listProjectSpecs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := a.Store.GetProject(ctx, projectID); err != nil {
+	proj, err := a.getVisibleProject(ctx, projectID)
+	if err != nil {
 		fail(w, err)
 		return
 	}
@@ -64,6 +67,11 @@ func (a *API) listProjectSpecs(w http.ResponseWriter, r *http.Request) {
 	}
 	if specs == nil {
 		specs = []*model.ProjectSpec{}
+	}
+	if a.workbenchProjectsOnly() {
+		for _, sp := range specs {
+			a.refreshWorkbenchSpec(ctx, proj, sp)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": specs})
 }
@@ -79,7 +87,7 @@ func (a *API) createProjectSpec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -114,6 +122,10 @@ func (a *API) importProjectSpec(w http.ResponseWriter, r *http.Request, proj *mo
 }
 
 func (a *API) generateProjectSpec(w http.ResponseWriter, r *http.Request, proj *model.Project, req createSpecReq) {
+	if a.workbenchProjectsOnly() {
+		a.generateProjectSpecWorkbench(w, r, proj, req)
+		return
+	}
 	if a.Scheduler == nil {
 		fail(w, errSchedulerOff())
 		return
@@ -192,6 +204,10 @@ func (a *API) reviseProjectSpec(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if a.workbenchProjectsOnly() {
+		a.reviseProjectSpecWorkbench(w, r, proj, sp, req)
+		return
+	}
 	if a.Scheduler == nil {
 		fail(w, errSchedulerOff())
 		return
@@ -268,6 +284,10 @@ func (a *API) reviseProjectSpec(w http.ResponseWriter, r *http.Request) {
 
 // verifiedSpecFiles 只对受管规范核对三份交付物。导入与旧 agent 沿用 003 的校验。
 func (a *API) verifiedSpecFiles(ctx context.Context, proj *model.Project, sp *model.ProjectSpec) (map[string]string, error) {
+	if a.workbenchProjectsOnly() {
+		// v0.5：规范生成与修订由侧车任务受理，不再核对旧受管任务的交付绑定。
+		return nil, nil
+	}
 	if sp.GenTaskID == nil {
 		return nil, nil
 	}
@@ -297,6 +317,12 @@ func (a *API) confirmProjectSpec(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "spec_busy", "该规范仍在生成或修订中，完成后才能确认")
 		return
 	}
+	if a.workbenchProjectsOnly() {
+		if sp.Status == model.SpecFailed {
+			writeError(w, http.StatusConflict, "spec_failed", "规范生成或修订失败，请重新修订后再确认")
+			return
+		}
+	}
 	if _, err := a.verifiedSpecFiles(r.Context(), proj, sp); err != nil {
 		fail(w, err)
 		return
@@ -309,6 +335,11 @@ func (a *API) confirmProjectSpec(w http.ResponseWriter, r *http.Request) {
 	fi, err := os.Stat(absPath)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "spec_missing", "读取规范文件失败，无法确认")
+		return
+	}
+	// v0.5（T733）：确认前复核文件版本/mtime，生成或修订后文件被改过就不允许确认。
+	if a.workbenchProjectsOnly() && sp.SpecMtimeNS != nil && *sp.SpecMtimeNS > 0 && fi.ModTime().UnixNano() != *sp.SpecMtimeNS {
+		writeError(w, http.StatusConflict, "spec_delivery_changed", "规范文件在生成后已被修改，请先修订并重新核对")
 		return
 	}
 	ctx := r.Context()
@@ -361,7 +392,7 @@ func (a *API) generateSpecQueue(w http.ResponseWriter, r *http.Request) {
 			Title: it.Title, SpecGenTaskID: generation,
 			UserPrompt: it.UserPrompt,
 			Priority:   proj.DefaultPriority,
-			AgentID:    proj.DefaultAgentID,
+			AgentID:    agentForNewDraft(a.workbenchProjectsOnly(), proj.DefaultAgentID),
 			SpecPath:   it.SpecPath,
 			NoSpec:     it.NoSpec,
 			Phase:      it.Phase,
@@ -386,7 +417,7 @@ func (a *API) loadProjectAndSpec(w http.ResponseWriter, r *http.Request) (*model
 		return nil, nil, false
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return nil, nil, false
@@ -400,6 +431,9 @@ func (a *API) loadProjectAndSpec(w http.ResponseWriter, r *http.Request) (*model
 		writeError(w, http.StatusNotFound, "not_found", "规范会话不存在")
 		return nil, nil, false
 	}
+	if a.workbenchProjectsOnly() {
+		a.refreshWorkbenchSpec(ctx, proj, sp)
+	}
 	return proj, sp, true
 }
 
@@ -408,10 +442,9 @@ func (a *API) buildSpecDetail(ctx context.Context, proj *model.Project, sp *mode
 		ProjectSpec: sp,
 		Files:       readSpecFiles(proj.Cwd, sp),
 	}
-	if sp.GenTaskID != nil {
-		if t, err := a.Store.GetTask(ctx, *sp.GenTaskID); err == nil {
-			v.GenTask = a.taskView(ctx, t)
-		}
+	if meta, err := a.Store.GetSpecWorkbenchMeta(ctx, sp.ID); err == nil && meta != nil {
+		v.WorkbenchTaskRef = meta.WorkbenchTaskRef
+		v.Version = meta.Version
 	}
 	return v
 }
@@ -434,6 +467,14 @@ func readSpecFiles(projectCwd string, sp *model.ProjectSpec) []specFileContent {
 		out = append(out, item)
 	}
 	return out
+}
+
+// agentForNewDraft 在 v0.5 工作台模式下不绑定旧本机 agent（FR-718）。
+func agentForNewDraft(workbenchOnly bool, agentID *int64) *int64 {
+	if workbenchOnly {
+		return nil
+	}
+	return agentID
 }
 
 func safeSpecDir(projectCwd string, sp *model.ProjectSpec) string {

@@ -1,6 +1,7 @@
 # 提交前的检查：格式、静态检查、全部测试、看板的 lint 与测试。
 #   .\scripts\check.ps1              全部检查（不含端到端演练）
 #   .\scripts\check.ps1 -GoOnly      只检查 Go 代码
+#   另外核对工作台的上游副本、来源清单与补丁重放（third_party/openworker/app，需要 Python；-GoOnly 时不跑）。
 #   .\scripts\check.ps1 -Changed     只检查相对 HEAD 改动涉及的范围：
 #                                    Go 包（非测试文件改动会带上依赖它的包）/ 看板有改动时跑看板检查
 #   .\scripts\check.ps1 -Short       给 go test 传 -short，跳过依赖真实时钟等待与计时的慢用例
@@ -27,7 +28,7 @@ $failed = $false
 if ($DrillParallel -lt 1 -or $DrillParallel -gt 8) { throw '-DrillParallel 取 1 到 8' }
 
 # 计时敏感的演练用例：断言里有毫秒或秒级的界线，只在没有其他演练进程时跑。
-$drillSolo = '^(TestSC009Latency|TestV2DrillCLISubmitLatency|TestS3Recovery|TestS7AllDown|TestSC005WindowReset|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic|TestV2DrillCodex)$'
+$drillSolo = '^(TestSC009Latency|TestS3Recovery|TestS7AllDown|TestSC005WindowReset|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic)$'
 # 已知耗时较长的用例（秒），用于第一次分配；之后用上次实测的耗时（%TEMP%\tgw-drill-parallel\durations.json）。
 $drillDefaultSeconds = @{
     'TestV2DrillFR142YieldPersistsAcrossRestart'      = 182
@@ -303,7 +304,7 @@ try {
     $testArgs = @()
     if ($Short) { $testArgs += '-short' }
     # -Short 跳过依赖真实时钟等待或计时（负载敏感）的演练用例，不动原有用例的代码。
-    $shortSkip = '^(TestV2DrillSC111HighPriorityYieldsLowFiveRounds|TestV2DrillSC113YieldTimeNotCountedAsQuotaWait|TestV2DrillSC110WaitAndFinishUnattended|TestSC001FailoverSuccessRate|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic|TestSC005WindowReset|TestSC009Latency|TestV2DrillCLISubmitLatency)$'
+    $shortSkip = '^(TestSC001FailoverSuccessRate|TestS5RateLimitAndQuota|TestS2QuotaResetsWithoutTraffic|TestSC005WindowReset|TestSC009Latency)$'
     $drillArgs = @('-timeout', '30m')
     if ($Short) { $drillArgs += @('-short', '-skip', $shortSkip) }
     if ($Run) { $drillArgs += @('-run', $Run, '-count=1') }
@@ -322,6 +323,32 @@ try {
             if ($unformatted) { $failed = $true; Write-Output "    这些文件需要格式化：$unformatted" }
             Step 'go vet' { go vet @goPkgs }
             Step 'go test' { go test @testArgs @goPkgs }
+        }
+
+        # v0.5：工作台的上游副本、来源清单与补丁重放（specs/008 T702、T708）。几秒钟；
+        # 改动了 third_party/openworker/app 或清单脚本时也跑。没有 Python 的机器上跳过并提示。
+        $wbChanged = (-not $Changed) -or (@($files | Where-Object {
+            $_ -match '^(third_party/openworker/app/|scripts/workbench-manifest\.py$|scripts/workbench-tests\.ps1$)' -and $_ -notmatch '/build/'
+        }).Count -gt 0)
+        if (-not $GoOnly -and $wbChanged) {
+            if (Get-Command python -ErrorAction SilentlyContinue) {
+                Step '工作台清单与补丁重放' {
+                    python -I scripts/workbench-manifest.py verify
+                    if ($LASTEXITCODE -ne 0) { throw '上游副本与来源清单不符（python -I scripts/workbench-manifest.py verify）' }
+                    python -I scripts/workbench-manifest.py synthesize
+                    if ($LASTEXITCODE -ne 0) { throw '补丁重放后与来源清单不符（python -I scripts/workbench-manifest.py synthesize）' }
+                }
+                # v0.5（008 T715）：上游侧车 pytest、工作台界面 Vitest 与 Playwright 子集（-Short 跳过浏览器用例）。
+                if (-not $failed) {
+                    $shellExe = Join-Path $PSHOME 'pwsh.exe'
+                    if (-not (Test-Path -LiteralPath $shellExe)) { $shellExe = Join-Path $PSHOME 'powershell.exe' }
+                    $wbArgs = @('-NoProfile', '-File', (Join-Path $root 'scripts\workbench-tests.ps1'))
+                    if ($Short) { $wbArgs += '-SkipPlaywright' }
+                    Step '工作台侧车与界面测试子集' { & $shellExe @wbArgs }
+                }
+            } else {
+                Write-Output '==> 跳过工作台清单检查（找不到 python；构建工作台需要 Python 3.12）'
+            }
         }
 
         if ($runWeb) {

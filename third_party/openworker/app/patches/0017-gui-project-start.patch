@@ -1,0 +1,814 @@
+diff --git a/surfaces/gui/src/App.tsx b/surfaces/gui/src/App.tsx
+index 61004e9d6df237e68d0fbe1a36a807f76379f7c0..fb572902153c7527af6729ddf25faac2e4604ada 100644
+--- a/surfaces/gui/src/App.tsx
++++ b/surfaces/gui/src/App.tsx
+@@ -97,7 +97,8 @@ import { SandboxChip, type SessionSandbox } from "./components/SandboxChip";
+ import { SendFolderDialog } from "./components/SendFolderDialog";
+ import { Onboarding } from "./components/Onboarding";
+ import { UpdateBanner } from "./components/UpdateBanner";
+-import { flattenGroups, isWorkbench, tgwModels } from "./tgw";
++import { flattenGroups, isWorkbench, tgwModels, chatPersonas } from "./tgw";
++import { TgwProjectStart } from "./components/TgwProjectStart";
+ import { reconcileResolvedGates, retireFinishedGate } from "./gateReconciliation";
+ import { ScheduledView } from "./components/ScheduledView";
+ import { RightRail } from "./components/RightRail";
+@@ -390,6 +391,8 @@ export function App() {
+   // id going stale (e.g. the automation was deleted) reopened a dead detail —
+   // "Loading…" forever (owner-hit 2026-07-20). Nav re-entry should land on the list.
+   const [scheduledOpenId, setScheduledOpenId] = useState<string | null>(null);
++  // TGW 工作台（补丁 0017-gui-project-start）：从项目入口进入计划页时预选的项目号。
++  const [scheduledNewProject, setScheduledNewProject] = useState<string | null>(null);
+   const [gateCreate, setGateCreate] = useState(false);
+   // Which Settings section the full-page Settings surface opens on (§ Settings-as-page).
+   const [settingsTab, setSettingsTab] = useState<SetTab>("appearance");
+@@ -672,6 +675,21 @@ export function App() {
+     const p = personaOf(a);
+     return p ? isProjectScoped(p) : gatesWorkspaceFallback(a);
+   };
++  // TGW 工作台（补丁 0017-gui-project-start）：普通对话不提供需要工作目录的角色（FR-703），
++  // 目录由 TGW 项目里的任务或计划绑定；需要切换时回落到默认的普通 coworker。
++  const fallbackChatAgent = () => {
++    const list = chatPersonas(personas) || [];
++    return (list.find((p) => p.enabled && p.id === "cowork") || list.find((p) => p.enabled) || { id: "cowork" }).id;
++  };
++  // 恢复出来的草稿若落在需要工作目录的角色上（没有工作目录可绑定），切回普通 coworker。
++  useEffect(() => {
++    if (!isWorkbench() || !personas || workspace) return;
++    if (!gatesWorkspace(agent)) return;
++    setAgent(fallbackChatAgent());
++    setShowGate(false);
++    setSessionId(newId());
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [personas, agent, workspace]);
+ 
+   // The desktop tray's "Settings" item dispatches this on the window.
+   useEffect(() => {
+@@ -1578,6 +1596,11 @@ export function App() {
+     // socket yet (the connect effect waits) — stash the message and ask where to work;
+     // it goes out the moment the dialog resolves.
+     if (gatesWorkspace(agent) && !workspace) {
++      // TGW 工作台：需要工作目录的角色不用于普通对话，目录来自 TGW 项目里的任务或计划。
++      if (isWorkbench()) {
++        setItems((p) => [...p, { kind: "notice", tone: "warn", text: t("tgw_ext.start_sub") }]);
++        return;
++      }
+       setSendGate({ text, attachments, skill });
+       return;
+     }
+@@ -1696,7 +1719,9 @@ export function App() {
+   };
+ 
+   const startNewSession = (forAgent?: string) => {
+-    const target = forAgent || agent;
++    let target = forAgent || agent;
++    // TGW 工作台（补丁 0017-gui-project-start）：普通对话不提供需要工作目录的角色（FR-703）。
++    if (isWorkbench() && gatesWorkspace(target)) target = fallbackChatAgent();
+     setSurface("session"); // return to the conversation view if we were on a sub-view
+     setMachine(null); // a fresh draft starts on This Mac; the runs-on chip re-targets it
+     setItems([]);
+@@ -1728,12 +1753,19 @@ export function App() {
+     setTempWorkspace(false);
+     setSessionId(newId());
+   };
++  // TGW 工作台（补丁 0017-gui-project-start）：从项目入口打开计划页的新建表单并预选该项目。
++  const openNewPlan = (projectId: string | number) => {
++    setScheduledOpenId(null);
++    setScheduledNewProject(String(projectId));
++    setSurface("scheduled");
++  };
+   // UX-029: re-target the DRAFT session (no messages yet) to another coworker. Unlike
+   // switchAgent this never resumes that coworker's last conversation — the user is
+   // composing a new one. A fresh id keeps knowledge families' per-conversation scratch
+   // dirs clean and re-triggers the connection effect.
+   const pickCoworker = (id: string) => {
+     if (id === agent) return;
++    if (isWorkbench() && gatesWorkspace(id)) return; // 普通对话不提供需要工作目录的角色
+     setAgent(id);
+     // An explicit draft folder pick survives a coworker change (owner catch
+     // 2026-08-24). Anything inherited — boot-resume, scratch adoption, temp
+@@ -1938,7 +1970,9 @@ export function App() {
+       setUsage(emptyUsage());
+     }
+   };
+-  const switchAgent = async (name: string) => {
++  const switchAgent = async (requested: string) => {
++    // TGW 工作台（补丁 0017-gui-project-start）：普通对话不提供需要工作目录的角色（FR-703）。
++    const name = isWorkbench() && gatesWorkspace(requested) ? fallbackChatAgent() : requested;
+     setSurface("session");
+     if (name === agent) return;
+     setDraftFolderPicked(false); // leaving the draft — any pick belonged to it
+@@ -2016,6 +2050,8 @@ export function App() {
+   // fresh session with no folder yet, and open the gate in create mode — so the gate's
+   // surface==="session" && gatesWorkspace(agent) guard passes even if the active session was Chat/Cowork.
+   const newProject = (forAgent?: string) => {
++    // TGW 工作台：普通对话没有项目访问权，项目在 TGW 看板里创建（补丁 0017-gui-project-start）。
++    if (isWorkbench()) return;
+     const target = forAgent || agent;
+     setSurface("session");
+     setItems([]);
+@@ -2335,9 +2371,13 @@ export function App() {
+         onOpenPersona={(id) => {
+           openPersona(id, "session");
+         }}
+-        onOpenScheduled={() => setSurface("scheduled")}
++        onOpenScheduled={() => {
++          setScheduledNewProject(null);
++          setSurface("scheduled");
++        }}
+         onOpenAutomation={(id) => {
+           setScheduledOpenId(id);
++          setScheduledNewProject(null);
+           setSurface("scheduled");
+         }}
+         onOpenIntegrations={() => openSettings("connectors")}
+@@ -2369,6 +2409,7 @@ export function App() {
+           onOpenRunSteps={openRunSteps}
+           onRunNow={runTaskNow}
+           initialOpenId={scheduledOpenId}
++          initialNewProject={scheduledNewProject}
+         />
+       ) : surface === "settings" ? (
+         <SettingsView
+@@ -2575,6 +2616,7 @@ export function App() {
+                     sessionId={sessionId}
+                     onOpenSessionSettings={openAccess}
+                     onPrefill={prefillComposer}
++                    onNewPlan={openNewPlan}
+                   />
+                 ) : (
+                   <div className="hero">
+@@ -2582,7 +2624,9 @@ export function App() {
+                       <span className="mark">✦</span>
+                       {agent === "chat" ? t("hero.chat_greeting") : t("hero.build_greeting")}
+                     </h1>
+-                    {(
++                    {isWorkbench() ? (
++                      <TgwProjectStart onNewPlan={openNewPlan} />
++                    ) : (
+                       <div className="suggestions">
+                         <div className="suggest-head">{t("hero.try_a_task")}</div>
+                         {(agent === "code" ? CODE_SUGGESTION_KEYS : SUGGESTION_KEYS).map((s, i) => (
+@@ -2693,9 +2737,9 @@ export function App() {
+                 session header. */}
+             {idle && !sessionId.startsWith("__run__") && (
+               <SessionSetupRow
+-                personas={personas}
++                personas={chatPersonas(personas)}
+                 agent={agent}
+-                showFolder={!cloudMode}
++                showFolder={!cloudMode && !isWorkbench()}
+                 folderName={workspace && !tempWorkspace ? baseName(workspace) : null}
+                 machines={machines}
+                 machine={machine}
+@@ -2960,7 +3004,7 @@ export function App() {
+       {searchOpen && (
+         <SearchModal
+           sessions={sessions}
+-          personas={personas ?? undefined}
++          personas={chatPersonas(personas) ?? undefined}
+           onSelect={(id, ws, ag) => {
+             setSearchOpen(false);
+             selectSession(id, ws, ag);
+@@ -2971,7 +3015,7 @@ export function App() {
+ 
+       {/* UX-029: the send-time folder dialog — the stashed message flies as soon as a
+           choice lands; Escape/backdrop restores the draft to the composer. */}
+-      {sendGate && surface === "session" && (
++      {sendGate && surface === "session" && !isWorkbench() && (
+         <SendFolderDialog
+           coworkerName={fullPersonaName(personaOf(agent)?.name, agent)}
+           machine={machine ? machines.find((m) => m.id === machine) ?? null : null}
+@@ -2980,7 +3024,7 @@ export function App() {
+           onCancel={cancelSendGate}
+         />
+       )}
+-      {showGate && surface === "session" && gatesWorkspace(agent) && (
++      {showGate && surface === "session" && gatesWorkspace(agent) && !isWorkbench() && (
+         <FolderGate
+           create={gateCreate}
+           onChoose={chooseWorkspace}
+diff --git a/surfaces/gui/src/components/AccessSection.tsx b/surfaces/gui/src/components/AccessSection.tsx
+index 94241e39f350d3ba333fa15f27033d07fbf56972..5030358b49bfad3b992f3ca71d62e832b4dcfb88 100644
+--- a/surfaces/gui/src/components/AccessSection.tsx
++++ b/surfaces/gui/src/components/AccessSection.tsx
+@@ -42,6 +42,7 @@ import { ConnectSetup } from "./ManageTabs";
+ import { RootRow } from "./RootRow";
+ import { ChannelPicker } from "./SubscriptionsChip";
+ import { Toggle } from "./Toggle";
++import { isWorkbench, PROJECTS_URL } from "../tgw";
+ 
+ // A channel address's platform: "slack:C0123" → "slack"; a bare id or "#mention" defaults to
+ // slack (the backend's own default when no platform prefix is given).
+@@ -89,6 +90,9 @@ export function AccessSection({
+     useRoots(sessionId, open ? 1 : 0);
+   const rootEl = useRef<HTMLElement | null>(null);
+   const { t } = useTranslation();
++  // TGW 工作台（补丁 0017-gui-project-start）：普通对话没有项目访问权，代理也不放行目录授权；
++  // 这里不再提供「给文件夹授权」（FR-703），引导到 TGW 项目里的任务与计划。
++  const wb = isWorkbench();
+ 
+   const reload = useCallback(() => {
+     // personaId hint: a brand-new session has no server-side record yet, so without it the
+@@ -485,7 +489,14 @@ export function AccessSection({
+                     />
+                   ))}
+                 </div>
+-                {addingFolder ? (
++                {wb ? (
++                  <div className="mt-1.5 text-meta text-faint leading-relaxed" data-testid="tgw-folder-hint">
++                    {t("tgw_ext.start_sub")}{" "}
++                    <a className="text-accent hover:underline" href={PROJECTS_URL}>
++                      {t("tgw_ext.start_open_projects")}
++                    </a>
++                  </div>
++                ) : addingFolder ? (
+                   <div className="mt-1.5">
+                     <AddFolderForm
+                       onAdd={addRoot}
+diff --git a/surfaces/gui/src/components/ScheduledView.tsx b/surfaces/gui/src/components/ScheduledView.tsx
+index 0a865e29bf731266ee2cfe3f315a1eeacd4e246b..9120370ce8746074b28b272783069487317b7b6d 100644
+--- a/surfaces/gui/src/components/ScheduledView.tsx
++++ b/surfaces/gui/src/components/ScheduledView.tsx
+@@ -70,9 +70,11 @@ interface Props {
+   initialOpenId?: string | null;
+   // OB-18 (Phase 3): a run's Steps, at its first recorded turn.
+   onOpenRunSteps?: (sessionId: string, turnId: string, workspace: string, agent: string, task?: { id: string; title: string }) => void;
++  // TGW 工作台（补丁 0017-gui-project-start）：从 TGW 项目进入时打开新建计划表单并预选该项目。
++  initialNewProject?: string | null;
+ }
+ 
+-export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSteps }: Props) {
++export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSteps, initialNewProject }: Props) {
+   const { t } = useTranslation();
+   const [tasks, setTasks] = useState<Automation[]>([]);
+   const [openId, setOpenId] = useState<string | null>(initialOpenId ?? null);
+@@ -84,6 +86,12 @@ export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSte
+   useEffect(() => {
+     if (initialOpenId) setOpenId(initialOpenId);
+   }, [initialOpenId]);
++  useEffect(() => {
++    if (initialNewProject) {
++      setOpenId(null);
++      setShowForm(true);
++    }
++  }, [initialNewProject]);
+ 
+   const refresh = () => getAutomations().then(setTasks).catch(() => setTasks([]));
+   useEffect(() => {
+@@ -159,6 +167,7 @@ export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSte
+       {showForm && (
+         <NewAutomationForm
+           busy={busy !== null}
++          initialProjectId={initialNewProject ?? ""}
+           onCancel={() => setShowForm(false)}
+           onCreate={create}
+         />
+@@ -222,10 +231,13 @@ export function ScheduledView({ onOpenRun, onRunNow, initialOpenId, onOpenRunSte
+ 
+ function NewAutomationForm({
+   busy,
++  initialProjectId = "",
+   onCancel,
+   onCreate,
+ }: {
+   busy: boolean;
++  // 从 TGW 项目入口进入时预选的 TGW 项目号（补丁 0017-gui-project-start）。
++  initialProjectId?: string;
+   onCancel: () => void;
+   onCreate: (p: {
+     title: string;
+@@ -246,7 +258,7 @@ function NewAutomationForm({
+   // TGW plan fields (patch 0009-gui-extensions): priority, single-run budget, acceptance
+   // mode with optional check ids / criteria, and the TGW project to bind. Empty = not set.
+   const [priority, setPriority] = useState("");
+-  const [projectId, setProjectId] = useState("");
++  const [projectId, setProjectId] = useState(initialProjectId);
+   const [projects, setProjects] = useState<TgwProjectOption[]>([]);
+   const [acceptanceMode, setAcceptanceMode] = useState("auto");
+   const [checkIds, setCheckIds] = useState("");
+@@ -255,6 +267,10 @@ function NewAutomationForm({
+   const [budgetTools, setBudgetTools] = useState("");
+   const [budgetChecks, setBudgetChecks] = useState("");
+ 
++  useEffect(() => {
++    if (initialProjectId) setProjectId(initialProjectId);
++  }, [initialProjectId]);
++
+   useEffect(() => {
+     if (!wb) return;
+     let live = true;
+diff --git a/surfaces/gui/src/components/SessionIntro.tsx b/surfaces/gui/src/components/SessionIntro.tsx
+index cd7aa5aa6e2bcabf8492b1076b4b8cf8ea3168a6..4df7ad6ce5019fb0312c924a93e47725926dfa50 100644
+--- a/surfaces/gui/src/components/SessionIntro.tsx
++++ b/surfaces/gui/src/components/SessionIntro.tsx
+@@ -6,6 +6,8 @@ import { ConnectorIcon } from "../connectors/ConnectorIcon";
+ import { indexConnectors, visualFor, type ConnectorMap } from "../connectors/visuals";
+ import { useRoots } from "../useRoots";
+ import { AddFolderForm } from "./AddFolderForm";
++import { isWorkbench } from "../tgw";
++import { TgwProjectStart } from "./TgwProjectStart";
+ 
+ // Empty-state for a fresh Cowork session (§27): a greeting, exactly three concrete template
+ // tasks, and the composer — nothing else. Each task carries its own setup: no icon tiles (the
+@@ -24,19 +26,25 @@ export function SessionIntro({
+   sessionId,
+   onOpenSessionSettings,
+   onPrefill,
++  onNewPlan,
+ }: {
+   sessionId: string;
+   // Opens the §23 Session settings drawer (sources section) — the gated rows' Configure target.
+   onOpenSessionSettings: () => void;
+   onPrefill: (text: string, attachments?: Attachment[]) => void;
++  // TGW 工作台（补丁 0017-gui-project-start）：从列出的 TGW 项目打开新建计划表单。
++  onNewPlan?: (projectId: string | number) => void;
+ }) {
+   const { t } = useTranslation();
++  // TGW 模式下普通对话不连接外部来源、也不选择文件夹（FR-703）：只有问候语与 TGW 项目入口。
++  const wb = isWorkbench();
+   const { roots, busy, error, addRoot } = useRoots(sessionId);
+   const [live, setLive] = useState<Set<string>>(new Set());
+   const [byName, setByName] = useState<ConnectorMap>({});
+   const [addingFolder, setAddingFolder] = useState(false);
+ 
+   useEffect(() => {
++    if (wb) return;
+     // Live = what this session can touch right now (connected AND not muted here) — the same
+     // truth the §23 glance renders, so the dots here can never disagree with the row above.
+     getSessionConnections(sessionId)
+@@ -45,7 +53,7 @@ export function SessionIntro({
+     getConnectors()
+       .then((list) => setByName(indexConnectors(list)))
+       .catch(() => {});
+-  }, [sessionId]);
++  }, [sessionId, wb]);
+ 
+   const shared = roots.filter((r) => !r.primary);
+   const hubspotReady = live.has("hubspot");
+@@ -71,63 +79,69 @@ export function SessionIntro({
+       <p className="intro-lede">{t("intro.lede")}</p>
+ 
+       <div className="intro-tasks">
+-        <button className="task-card" data-testid="intro-task-folder" onClick={pickFolder}>
+-          <span className="task-card-body">
+-            <span className="task-card-title">{t("intro.task_folder_title")}</span>
+-            <span className="task-card-sub">{t("intro.task_folder_sub")}</span>
+-          </span>
+-          <span className="task-card-act">{t("intro.task_folder_cta")}</span>
+-        </button>
+-        {addingFolder && (
+-          <div className="intro-addfolder">
+-            <AddFolderForm
+-              startOpen
+-              busy={busy}
+-              onAdd={async (path, writable) => {
+-                const ok = await addRoot(path, writable);
+-                if (ok !== false) onPrefill(t(FOLDER_PROMPT_KEY));
+-                return ok;
+-              }}
+-              onDismiss={() => setAddingFolder(false)}
+-            />
+-            {error && <div className="roots-err">{error}</div>}
+-          </div>
+-        )}
++        {wb ? (
++          <TgwProjectStart onNewPlan={(id) => onNewPlan?.(id)} />
++        ) : (
++          <>
++            <button className="task-card" data-testid="intro-task-folder" onClick={pickFolder}>
++              <span className="task-card-body">
++                <span className="task-card-title">{t("intro.task_folder_title")}</span>
++                <span className="task-card-sub">{t("intro.task_folder_sub")}</span>
++              </span>
++              <span className="task-card-act">{t("intro.task_folder_cta")}</span>
++            </button>
++            {addingFolder && (
++              <div className="intro-addfolder">
++                <AddFolderForm
++                  startOpen
++                  busy={busy}
++                  onAdd={async (path, writable) => {
++                    const ok = await addRoot(path, writable);
++                    if (ok !== false) onPrefill(t(FOLDER_PROMPT_KEY));
++                    return ok;
++                  }}
++                  onDismiss={() => setAddingFolder(false)}
++                />
++                {error && <div className="roots-err">{error}</div>}
++              </div>
++            )}
+ 
+-        <button
+-          className={"task-card" + (hubspotReady ? "" : " gated")}
+-          data-testid="intro-task-hubspot"
+-          onClick={() => (hubspotReady ? onPrefill(t(HUBSPOT_PROMPT_KEY)) : onOpenSessionSettings())}
+-        >
+-          <span className="task-card-body">
+-            <span className="task-card-title">{t("intro.task_hubspot_title")}</span>
+-            <span className="task-card-sub">
+-              {dot("hubspot", hubspotReady)}
+-              {t("intro.task_hubspot_sub")}
+-            </span>
+-          </span>
+-          <span className="task-card-act">
+-            {hubspotReady ? t("intro.cta_start") : t("intro.cta_configure")}
+-          </span>
+-        </button>
++            <button
++              className={"task-card" + (hubspotReady ? "" : " gated")}
++              data-testid="intro-task-hubspot"
++              onClick={() => (hubspotReady ? onPrefill(t(HUBSPOT_PROMPT_KEY)) : onOpenSessionSettings())}
++            >
++              <span className="task-card-body">
++                <span className="task-card-title">{t("intro.task_hubspot_title")}</span>
++                <span className="task-card-sub">
++                  {dot("hubspot", hubspotReady)}
++                  {t("intro.task_hubspot_sub")}
++                </span>
++              </span>
++              <span className="task-card-act">
++                {hubspotReady ? t("intro.cta_start") : t("intro.cta_configure")}
++              </span>
++            </button>
+ 
+-        <button
+-          className={"task-card" + (ghSlackReady ? "" : " gated")}
+-          data-testid="intro-task-github-slack"
+-          onClick={() => (ghSlackReady ? onPrefill(t(GH_SLACK_PROMPT_KEY)) : onOpenSessionSettings())}
+-        >
+-          <span className="task-card-body">
+-            <span className="task-card-title">{t("intro.task_ghslack_title")}</span>
+-            <span className="task-card-sub">
+-              {dot("github", live.has("github"))}
+-              {dot("slack", live.has("slack"))}
+-              {t("intro.task_ghslack_sub")}
+-            </span>
+-          </span>
+-          <span className="task-card-act">
+-            {ghSlackReady ? t("intro.cta_start") : t("intro.cta_configure")}
+-          </span>
+-        </button>
++            <button
++              className={"task-card" + (ghSlackReady ? "" : " gated")}
++              data-testid="intro-task-github-slack"
++              onClick={() => (ghSlackReady ? onPrefill(t(GH_SLACK_PROMPT_KEY)) : onOpenSessionSettings())}
++            >
++              <span className="task-card-body">
++                <span className="task-card-title">{t("intro.task_ghslack_title")}</span>
++                <span className="task-card-sub">
++                  {dot("github", live.has("github"))}
++                  {dot("slack", live.has("slack"))}
++                  {t("intro.task_ghslack_sub")}
++                </span>
++              </span>
++              <span className="task-card-act">
++                {ghSlackReady ? t("intro.cta_start") : t("intro.cta_configure")}
++              </span>
++            </button>
++          </>
++        )}
+       </div>
+     </div>
+   );
+diff --git a/surfaces/gui/src/components/Sidebar.tsx b/surfaces/gui/src/components/Sidebar.tsx
+index 370c071aeabe94e66796189232e489e379c8aeb6..0ac06e792e42b3ecc3bc8a43fca8d321bbde508d 100644
+--- a/surfaces/gui/src/components/Sidebar.tsx
++++ b/surfaces/gui/src/components/Sidebar.tsx
+@@ -922,7 +922,13 @@ export function Sidebar(props: Props) {
+   const visibleSurfaces = (
+     personas
+       ? personas
+-          .filter((p) => (p.enabled && p.surfaced) || agentsWithSessions.has(p.id))
++          // TGW 工作台（补丁 0017-gui-project-start）：需要工作目录的角色（Code 等）不提供普通对话的
++          // 新会话入口（FR-703）；已有会话仍列出来，不把历史会话藏掉。
++          .filter(
++            (p) =>
++              (p.enabled && p.surfaced && (!wb || !isProjectScoped(p))) ||
++              agentsWithSessions.has(p.id),
++          )
+           .sort((a, b) => Number(b.default) - Number(a.default)) // default leads
+           .map(surfaceFromPersona)
+       : SURFACES.filter(
+diff --git a/surfaces/gui/src/components/TgwProjectStart.tsx b/surfaces/gui/src/components/TgwProjectStart.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c658b33e1e89bc9ac0113192831f4df84b95ed9
+--- /dev/null
++++ b/surfaces/gui/src/components/TgwProjectStart.tsx
+@@ -0,0 +1,80 @@
++// TGW 项目入口（补丁 0017-gui-project-start，FR-703）：TGW 模式下普通对话没有项目访问权，
++// 新建会话页不再提供文件夹选择，而是列出 TGW 项目：到项目页派发任务，或打开计划表单并预选该项目。
++// 项目目录由任务或计划绑定执行（POST /api/workbench/drafts/dispatch、POST /api/workbench/plans）。
++import { useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { PROJECTS_URL } from "../tgw";
++import { tgwProjectUrl, tgwProjects, type TgwProjectOption } from "../tgwExt";
++
++export function TgwProjectStart({
++  onNewPlan,
++}: {
++  onNewPlan: (projectId: string | number) => void;
++}) {
++  const { t } = useTranslation();
++  const [projects, setProjects] = useState<TgwProjectOption[] | null>(null);
++
++  useEffect(() => {
++    let live = true;
++    tgwProjects().then((list) => {
++      if (live) setProjects(list);
++    });
++    return () => {
++      live = false;
++    };
++  }, []);
++
++  return (
++    <div className="max-w-3xl" data-testid="tgw-project-start">
++      <div className="text-label text-faint mb-1.5">{t("tgw_ext.start_title")}</div>
++      <p className="text-meta text-muted mb-3">{t("tgw_ext.start_sub")}</p>
++      {projects === null && (
++        <div className="text-meta text-faint mb-2" data-testid="tgw-project-loading">
++          {t("tgw_ext.loading")}
++        </div>
++      )}
++      {(projects || []).map((p) => (
++        <div
++          key={String(p.id)}
++          className="flex items-center gap-3 px-3 py-2 rounded-lg border border-line bg-panel mb-1.5"
++          data-testid={`tgw-project-${p.id}`}
++        >
++          <span className="min-w-0 flex-1">
++            <span className="block text-ui font-medium text-ink truncate">{p.name}</span>
++            {p.cwd && (
++              <span className="block text-meta text-faint font-mono truncate" title={p.cwd}>
++                {p.cwd}
++              </span>
++            )}
++          </span>
++          <a
++            className="text-meta text-accent hover:underline whitespace-nowrap"
++            href={tgwProjectUrl(p.id)}
++            data-testid={`tgw-project-tasks-${p.id}`}
++          >
++            {t("tgw_ext.start_task")}
++          </a>
++          <button
++            className="text-meta text-accent hover:underline whitespace-nowrap"
++            onClick={() => onNewPlan(p.id)}
++            data-testid={`tgw-project-plan-${p.id}`}
++          >
++            {t("tgw_ext.start_plan")}
++          </button>
++        </div>
++      ))}
++      {projects !== null && projects.length === 0 && (
++        <div className="text-meta text-muted mb-1.5" data-testid="tgw-project-empty">
++          {t("tgw_ext.start_empty")}
++        </div>
++      )}
++      <a
++        className="text-meta text-accent hover:underline"
++        href={PROJECTS_URL}
++        data-testid="tgw-project-open"
++      >
++        {t("tgw_ext.start_open_projects")}
++      </a>
++    </div>
++  );
++}
+diff --git a/surfaces/gui/src/locales/en.json b/surfaces/gui/src/locales/en.json
+index a283ee920409ccadfa8371726f0b154360b9697f..9b4d35074c9f32b2d61048bbb07406d1c9c271c8 100644
+--- a/surfaces/gui/src/locales/en.json
++++ b/surfaces/gui/src/locales/en.json
+@@ -4444,6 +4444,12 @@
+     "schedule_settings_desc": "Scheduling policy, concurrency and retry values are maintained in the TGW gateway's system settings; they are not stored a second time here.",
+     "schedule_settings_open": "Open TGW scheduling settings",
+     "schedule_settings_title": "Scheduling and budget settings",
++    "start_empty": "No TGW projects yet. Create one in the TGW dashboard first.",
++    "start_open_projects": "Open TGW projects",
++    "start_plan": "New plan",
++    "start_sub": "Ordinary chat has no access to project folders and runs in a temporary space. To read or write a project folder, dispatch tasks from a TGW project or create a plan bound to it.",
++    "start_task": "Dispatch tasks",
++    "start_title": "Start from a TGW project",
+     "todo_answer_placeholder": "Write an answer",
+     "todo_answer_submit": "Submit answer",
+     "todo_approve": "Approve",
+diff --git a/surfaces/gui/src/locales/zh.json b/surfaces/gui/src/locales/zh.json
+index 49e263b3318eca97b4e1f9d4d9a3f853a3963b17..3eec37edefc5cec351f14f1615c44335e5e3b9f3 100644
+--- a/surfaces/gui/src/locales/zh.json
++++ b/surfaces/gui/src/locales/zh.json
+@@ -4364,6 +4364,12 @@
+     "schedule_settings_desc": "调度策略、并发与重试等取值统一在 TGW 看板的系统设置里维护，这里不重复保存。",
+     "schedule_settings_open": "打开 TGW 调度设置",
+     "schedule_settings_title": "调度与预算设置",
++    "start_empty": "还没有 TGW 项目。请先到 TGW 看板创建项目。",
++    "start_open_projects": "打开 TGW 项目",
++    "start_plan": "新建计划",
++    "start_sub": "普通对话没有项目访问权，只在临时空间里进行。要读写项目目录，请在 TGW 项目里派发任务，或新建绑定该项目的计划。",
++    "start_task": "派发任务",
++    "start_title": "从 TGW 项目开始",
+     "todo_answer_placeholder": "填写回答",
+     "todo_answer_submit": "提交回答",
+     "todo_approve": "批准",
+diff --git a/surfaces/gui/src/tgw.ts b/surfaces/gui/src/tgw.ts
+index ba6255de0c0bb694d4d7c5f8e053cece33f5f822..9e5f7ed74fcbdee02aa305491f3f06d2ae3880c4 100644
+--- a/surfaces/gui/src/tgw.ts
++++ b/surfaces/gui/src/tgw.ts
+@@ -13,6 +13,16 @@ export function isWorkbench(): boolean {
+ export const GATEWAY_URL = "/";
+ export const PROJECTS_URL = "/projects";
+ 
++/** TGW 模式下普通对话可用的 coworker：需要工作目录的角色（Code 等）不出现在新建会话的选择器里，
++ * 项目目录由 TGW 项目里的任务或计划绑定（规格 FR-703；补丁 0017-gui-project-start）。 */
++export function chatPersonas<T extends { requires_folder?: boolean }>(
++  personas: T[] | null,
++  wb = isWorkbench(),
++): T[] | null {
++  if (!personas || !wb) return personas;
++  return personas.filter((p) => p.requires_folder !== true);
++}
++
+ /** TGW 看板自己的接口（/api/…，不经工作台代理）。 */
+ export function tgwApi(path: string): string {
+   return `${location.origin}/api${path}`;
+diff --git a/surfaces/gui/src/tgwExt.ts b/surfaces/gui/src/tgwExt.ts
+index 95ba3c8abaad20c2184671ae2ea418d706961160..b91836b84143deb3bc6b9715b84fe800171bc667 100644
+--- a/surfaces/gui/src/tgwExt.ts
++++ b/surfaces/gui/src/tgwExt.ts
+@@ -423,7 +423,7 @@ export function tgwRunPlan(id: string, body: { requestId: string; version: numbe
+   return tgwPost(`/workbench/plans/${encodeURIComponent(id)}/run`, body);
+ }
+ 
+-export type TgwProjectOption = { id: string | number; name: string };
++export type TgwProjectOption = { id: string | number; name: string; cwd?: string };
+ 
+ export async function tgwProjects(): Promise<TgwProjectOption[]> {
+   try {
+@@ -435,7 +435,10 @@ export async function tgwProjects(): Promise<TgwProjectOption[]> {
+       const o = it as Record<string, any>;
+       const id = first(o.id, o.projectId, o.project_id);
+       if (id === undefined || id === null || id === "") continue;
+-      out.push({ id: id as string | number, name: str(first(o.name, o.title, id)) });
++      const cwd = str(first(o.cwd, o.dir, o.path, o.workdir, o.workingDir));
++      const option: TgwProjectOption = { id: id as string | number, name: str(first(o.name, o.title, id)) };
++      if (cwd) option.cwd = cwd;
++      out.push(option);
+     }
+     return out;
+   } catch {
+diff --git a/surfaces/gui/src/tgwProjectStart.test.tsx b/surfaces/gui/src/tgwProjectStart.test.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..9903f25d9039f4938137b12f69b4f7ebdb560c88
+--- /dev/null
++++ b/surfaces/gui/src/tgwProjectStart.test.tsx
+@@ -0,0 +1,151 @@
++// TGW 项目入口（补丁 0017-gui-project-start，FR-703）：工作台普通对话不提供文件夹选择，
++// 新建会话页列出 TGW 项目，可从项目派发任务或打开预选该项目的计划表单。
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++
++import { chatPersonas, resetTgwSession } from "./tgw";
++import { TgwProjectStart } from "./components/TgwProjectStart";
++import { SessionIntro } from "./components/SessionIntro";
++import { ScheduledView } from "./components/ScheduledView";
++
++const ORIGIN = "http://localhost:3000";
++
++const json = (body: unknown, status = 200): Response =>
++  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
++
++const toWorkbench = () => window.history.replaceState(null, "", "/workbench/");
++
++type Call = { url: string; method: string; headers: Headers };
++
++function installFetch(handler: (call: Call) => Response | Promise<Response> | undefined | null) {
++  const calls: Call[] = [];
++  vi.stubGlobal(
++    "fetch",
++    vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
++      const url = String(input);
++      const call: Call = {
++        url,
++        method: (init.method || "GET").toUpperCase(),
++        headers: new Headers(init.headers),
++      };
++      calls.push(call);
++      if (url.endsWith("/api/session")) return json({ token: "tok-1", version: "0.5.0" });
++      const res = await handler(call);
++      if (res) return res;
++      return json({ error: { code: "not_found", message: `no mock for ${call.method} ${url}` } }, 404);
++    }),
++  );
++  return calls;
++}
++
++afterEach(() => {
++  cleanup();
++  vi.unstubAllGlobals();
++  vi.restoreAllMocks();
++  window.history.replaceState(null, "", "/");
++  resetTgwSession();
++  localStorage.clear();
++});
++
++describe("workbench chat personas", () => {
++  it("leaves out personas that need a folder only inside the workbench shell", () => {
++    const list = [
++      { id: "cowork", requires_folder: false },
++      { id: "code", requires_folder: true },
++      { id: "ops", requires_folder: false },
++    ];
++    expect(chatPersonas(list, true)?.map((p) => p.id)).toEqual(["cowork", "ops"]);
++    expect(chatPersonas(list, false)?.map((p) => p.id)).toEqual(["cowork", "code", "ops"]);
++    expect(chatPersonas(null, true)).toBeNull();
++  });
++});
++
++describe("TGW project start panel", () => {
++  it("lists TGW projects with their folder and opens the project page or a prefilled plan", async () => {
++    toWorkbench();
++    installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/projects`) {
++        return json({
++          items: [
++            { id: 7, name: "网关", cwd: "D:\\code\\TGW" },
++            { id: 8, name: "看板" },
++          ],
++        });
++      }
++      return null;
++    });
++    const onNewPlan = vi.fn();
++    render(<TgwProjectStart onNewPlan={onNewPlan} />);
++
++    await waitFor(() => expect(screen.getByTestId("tgw-project-7")).toBeTruthy());
++    expect(screen.getByTestId("tgw-project-7").textContent).toContain("网关");
++    expect(screen.getByTestId("tgw-project-7").textContent).toContain("D:\\code\\TGW");
++    expect(screen.getByTestId("tgw-project-tasks-7").getAttribute("href")).toBe(`${ORIGIN}/projects/7`);
++    expect(screen.getByTestId("tgw-project-open").getAttribute("href")).toBe("/projects");
++
++    fireEvent.click(screen.getByTestId("tgw-project-plan-7"));
++    expect(onNewPlan).toHaveBeenCalledWith(7);
++  });
++
++  it("points to the TGW dashboard when there are no projects yet", async () => {
++    toWorkbench();
++    installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/projects`) return json({ items: [] });
++      return null;
++    });
++    render(<TgwProjectStart onNewPlan={() => {}} />);
++    await waitFor(() => expect(screen.getByTestId("tgw-project-empty")).toBeTruthy());
++    expect(screen.getByTestId("tgw-project-open").getAttribute("href")).toBe("/projects");
++  });
++});
++
++describe("new session in the workbench shell", () => {
++  it("replaces the folder and connector cards with the TGW project entry", async () => {
++    toWorkbench();
++    const calls = installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/projects`) {
++        return json({ items: [{ id: 7, name: "网关", cwd: "D:\\code\\TGW" }] });
++      }
++      return null;
++    });
++    const onNewPlan = vi.fn();
++    render(
++      <SessionIntro
++        sessionId="s-1"
++        onOpenSessionSettings={() => {}}
++        onPrefill={() => {}}
++        onNewPlan={onNewPlan}
++      />,
++    );
++
++    await waitFor(() => expect(screen.getByTestId("tgw-project-start")).toBeTruthy());
++    await waitFor(() => expect(screen.getByTestId("tgw-project-7")).toBeTruthy());
++    expect(screen.queryByTestId("intro-task-folder")).toBeNull();
++    expect(screen.queryByTestId("intro-task-hubspot")).toBeNull();
++    expect(screen.queryByTestId("intro-task-github-slack")).toBeNull();
++    expect(calls.some((c) => c.url.includes("/v1/connectors"))).toBe(false);
++    fireEvent.click(screen.getByTestId("tgw-project-plan-7"));
++    expect(onNewPlan).toHaveBeenCalledWith(7);
++  });
++
++  it("opens the new plan form with the chosen TGW project preselected", async () => {
++    toWorkbench();
++    installFetch((c) => {
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/workbench/plans`) return json({ plans: [] });
++      if (c.method === "GET" && c.url === `${ORIGIN}/api/projects`) {
++        return json({
++          items: [
++            { id: 7, name: "网关", cwd: "D:\\code\\TGW" },
++            { id: 8, name: "看板" },
++          ],
++        });
++      }
++      return null;
++    });
++
++    render(<ScheduledView onOpenRun={() => {}} onRunNow={() => {}} initialNewProject="7" />);
++    await waitFor(() => expect(screen.getByTestId("tgw-plan-fields")).toBeTruthy());
++    await waitFor(() => expect(screen.getByTestId("tgw-plan-project").textContent).toContain("网关"));
++    expect((screen.getByTestId("tgw-plan-project") as HTMLSelectElement).value).toBe("7");
++  });
++});

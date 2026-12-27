@@ -1,8 +1,8 @@
 // 两个入口都嵌入同一份网关与看板。使用目标系统的本机工具链，避免混入其它平台的程序。
-import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { copyWorkbenchPackage } from './workbench-package.mjs';
 
 const desktop = resolve(import.meta.dirname, '..');
 const root = resolve(desktop, '..');
@@ -45,25 +45,22 @@ const runtime = join(desktop, 'runtime');
 mkdirSync(runtime, { recursive: true });
 const bin = join(runtime, 'tgw' + ext);
 command('go', ['build', '-trimpath', '-ldflags', '-s -w', '-o', bin, './cmd/tgw']);
-// Windows x64 的 Electron 包随包 OpenWorker 引擎。只从本仓库的发行目录复制，逐个核对发行清单；
-// 缺失或不符就中止，不从 PATH 或其他目录找替代品。其他平台与 Tauri 入口不随包引擎。
-const engineFiles = ['tgw-openworker.exe', 'openworker-harness.exe', 'openworker-manifest.json'];
+// v0.5（008 T740）：旧受管 Rust 引擎（宿主、runner 与发行清单）已退役删除，这里不再复制或核对它。
+// 新的 OpenWorker 任务工作台侧车（workbench/ 目录与界面静态资源）由工作台构建脚本产出并随包，见 scripts/workbench-build.ps1。
+for (const name of ['tgw-openworker.exe', 'openworker-harness.exe', 'openworker-manifest.json']) {
+  rmSync(join(runtime, name), { force: true });
+}
+// Windows x64 的 Electron 包随包 TGW 任务工作台（侧车 Python 运行时与 manifest）。
+// 独立目录布局与这里一致：tgw.exe 旁放 workbench/；桌面便携版由 extraResources 复制到 resources/gateway/workbench/。
+const workbenchRuntime = join(runtime, 'workbench');
 if (goOS === 'windows' && arch === 'amd64') {
-  const dist = join(root, 'third_party', 'openworker', 'dist');
-  const missing = engineFiles.filter((name) => !existsSync(join(dist, name)));
-  if (missing.length) {
-    throw new Error('缺少 OpenWorker 发行文件：' + missing.join('、') + '。请先运行 scripts/openworker-build.ps1。');
-  }
-  const manifest = JSON.parse(readFileSync(join(dist, 'openworker-manifest.json'), 'utf8'));
-  for (const name of engineFiles.filter((file) => file.endsWith('.exe'))) {
-    const expected = manifest.files?.[name];
-    const actual = createHash('sha256').update(readFileSync(join(dist, name))).digest('hex');
-    if (!expected || actual !== expected) throw new Error('OpenWorker 发行文件与发行清单不符：' + name);
-  }
-  for (const name of engineFiles) copyFileSync(join(dist, name), join(runtime, name));
-  console.log('已复制并核对随包的 OpenWorker 引擎：' + engineFiles.join('、'));
+  const workbenchDist = process.env.TGW_WORKBENCH_DIST
+    ? resolve(root, process.env.TGW_WORKBENCH_DIST)
+    : join(root, 'dist', 'workbench');
+  copyWorkbenchPackage(workbenchDist, workbenchRuntime);
+  console.log('已复制并核对随包的任务工作台：' + workbenchDist + ' → ' + workbenchRuntime);
 } else {
-  for (const name of engineFiles) rmSync(join(runtime, name), { force: true });
+  rmSync(workbenchRuntime, { recursive: true, force: true });
 }
 if (withTauri) {
   mkdirSync(join(tauri, 'binaries'), { recursive: true });

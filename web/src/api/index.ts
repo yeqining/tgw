@@ -4,6 +4,7 @@ import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from './client';
 import { agentCalls } from './agents';
 import { projectCalls } from './projects';
 import { systemCalls } from './system';
+import { workbenchCalls } from './workbench';
 import { taskCalls } from './tasks';
 import type {
   Call,
@@ -35,6 +36,7 @@ import type {
 } from './types';
 
 export { ApiError, apiPostForm, buildQuery, errorMessage, fetchSession, request, resetSession } from './client';
+export { workbenchCallsLink } from './workbench';
 export type { ApiError as ApiErrorType, RequestOptions } from './client';
 export { isRegistered, sameExe } from './agents';
 export { DEFAULT_PROMPT_TEMPLATE, DEFAULT_SCHEDULE_SETTINGS } from './tasks';
@@ -123,7 +125,19 @@ export type {
   UnassignedTmpView,
   UpstreamModelsQuery,
   UpstreamModelsResult,
+  WorkbenchComponents,
+  WorkbenchGroupRef,
+  WorkbenchKeyRef,
+  WorkbenchModelGroup,
+  WorkbenchModels,
+  WorkbenchState,
+  WorkbenchStatus,
+  WorkbenchTask,
+  WorkbenchTaskList,
+  WorkbenchTaskResult,
+  WorkbenchToggleResult,
 } from './types';
+export type { WorkbenchTaskListQuery } from './workbench';
 
 /** 时间常量（毫秒）。 */
 export const HOUR_MS = 3_600_000;
@@ -214,4 +228,7 @@ export const api = {
 
   // 系统目录配置与 .tmp 清理（v0.3）
   ...systemCalls,
+
+  // 任务工作台（v0.5）
+  ...workbenchCalls,
 };

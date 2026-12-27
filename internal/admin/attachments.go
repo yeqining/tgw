@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"tgw/internal/acceptance"
 	"tgw/internal/model"
 	"tgw/internal/store"
-	"tgw/internal/workertools"
 	"tgw/internal/workspace"
 )
 
@@ -36,10 +36,10 @@ func (a *API) toAttachmentView(att *model.TaskAttachment) *attachmentView {
 			v.ExistsOnDisk = workspace.AttachmentExists(a.Layout, att.RelPath)
 		}
 		if root, err := filepath.Abs(a.Layout.CurrentTmpDir()); err == nil {
-			_, _, _, code, reason := workertools.SnapshotAttachment(root, att.RelPath)
+			_, _, _, code, reason := acceptance.SnapshotAttachment(root, att.RelPath)
 			if code == "" {
 				v.Available = true
-			} else if code == workertools.CodeMissing {
+			} else if code == acceptance.CodeMissing {
 				v.UnavailableReason = "附件文件已被清理或不存在，请重新上传"
 			} else {
 				v.UnavailableReason = reason
@@ -56,7 +56,7 @@ func (a *API) listProjectAttachments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if _, err := a.Store.GetProject(ctx, projectID); err != nil {
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
 		fail(w, err)
 		return
 	}
@@ -94,7 +94,7 @@ func (a *API) uploadProjectAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	proj, err := a.Store.GetProject(ctx, projectID)
+	proj, err := a.getVisibleProject(ctx, projectID)
 	if err != nil {
 		fail(w, err)
 		return
@@ -202,6 +202,10 @@ func (a *API) deleteProjectAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if _, err := a.getVisibleProject(ctx, projectID); err != nil {
+		fail(w, err)
+		return
+	}
 	att, err := a.Store.GetAttachment(ctx, attID)
 	if err != nil {
 		fail(w, err)

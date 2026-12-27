@@ -15,7 +15,7 @@ body,
   background: #f3f6fa;
 }
 html {
-  scroll-padding-top: 84px;
+  scroll-padding-top: 64px;
 }
 body {
   font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
@@ -25,15 +25,24 @@ body {
   outline: 2px solid var(--brand);
   outline-offset: 3px;
 }
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+.app-shell-body {
+  flex: 1 1 auto;
+  min-height: 0;
+}
 .ant-layout-sider.sidebar {
   position: sticky;
-  top: 0;
-  height: 100dvh;
+  top: 48px;
+  height: calc(100dvh - 48px);
   border-right: 1px solid var(--line);
   overflow: auto;
 }
 .site-nav {
-  padding: 0 12px 18px;
+  padding: 6px 12px 18px;
 }
 .site-nav .ant-menu.ant-menu-root {
   border-inline-end: 0;
@@ -61,47 +70,98 @@ body {
   background: var(--brand);
   border-radius: 3px;
 }
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 14px;
-  height: 66px;
-  font-size: 23px;
-  font-weight: 750;
-  letter-spacing: 0.04em;
-}
-.brand-logo {
-  height: 32px;
-  width: auto;
-}
-.topbar {
-  min-height: 65px;
-  padding: 8px var(--gutter);
+/* 统一顶栏（008 T753 / FR-701）：看板与任务工作台同一条外观，工作台一侧由补丁 0018 用同样的值渲染。 */
+.tgw-topbar {
+  min-height: 48px;
+  padding: 6px 16px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 6px 14px;
   background: #fff;
   border-bottom: 1px solid var(--line);
   position: sticky;
   top: 0;
-  z-index: 15;
+  z-index: 30;
   box-sizing: border-box;
+}
+.tgw-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.tgw-brand:hover {
+  color: var(--ink);
+}
+.tgw-brand-logo {
+  height: 26px;
+  width: auto;
+  display: block;
+}
+.tgw-modes {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  background: #f3f6fa;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.tgw-mode {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  color: #40556b;
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.tgw-mode:hover {
+  background: #e7f1fc;
+  color: #0c5da8;
+}
+.tgw-mode[aria-current='page'] {
+  background: var(--brand);
+  color: #fff;
+  font-weight: 600;
+}
+.tgw-mode[aria-current='page']:hover {
+  background: var(--brand);
+  color: #fff;
+}
+.tgw-topbar-meta {
+  margin-left: auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--muted);
+  font-size: 13px;
 }
 .top-name {
   font-weight: 600;
   font-size: 15px;
+  color: var(--ink);
 }
-.top-version {
+.tgw-version {
   font-size: 12px;
   color: var(--muted);
   border-radius: 5px;
   padding: 1px 7px;
   background: #edf2f7;
+  white-space: nowrap;
 }
 .top-connection {
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 8px 18px;
@@ -724,23 +784,40 @@ body {
   .site-content {
     padding-top: 17px;
   }
-  .topbar {
+  .tgw-topbar {
     gap: 5px 8px;
-    min-height: 52px;
-    padding-block: 6px;
+    min-height: 48px;
+    padding: 5px 10px;
+  }
+  .tgw-brand {
+    gap: 6px;
+    font-size: 16px;
+  }
+  .tgw-brand-logo {
+    height: 22px;
+  }
+  .tgw-mode {
+    height: 26px;
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+  .tgw-topbar-meta {
+    flex-basis: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+    gap: 4px 8px;
   }
   .top-name {
-    font-size: 14px;
+    display: none;
   }
-  .top-version {
+  .tgw-version {
     font-size: 11px;
   }
   .top-connection {
-    margin: 0;
     justify-content: space-between;
     width: 100%;
     font-size: 12px;
-    padding: 0 6px;
+    padding: 0 2px;
   }
   .page-title {
     margin-bottom: 15px;

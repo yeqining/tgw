@@ -573,6 +573,11 @@ export interface Call extends CacheUsage {
   routingStrategy?: RoutingStrategy;
   sessionSource?: string;
   sessionHash?: string;
+  /** 工作台归属（008 T714）：普通对话为会话号（s-<会话号>），任务运行另有任务号与轮次（ow-<任务号>/<轮次>）；非工作台调用为 null。 */
+  workbenchSession?: string | null;
+  workbenchTask?: string | null;
+  /** 轮次以字符串存储与返回（后端列是文本），筛选时也按原样传递。 */
+  workbenchRound?: string | number | null;
   switchReason?: string;
   affinityHit?: boolean;
   affinityChanged?: boolean;
@@ -599,6 +604,9 @@ export interface Call extends CacheUsage {
 
 export interface CallListQuery extends Partial<TimeRange> {
   taskRunId?: string;
+  workbenchTask?: string;
+  workbenchRound?: number;
+  workbenchSession?: string;
   keyId?: number;
   groupId?: number;
   upstreamId?: number;
@@ -1626,4 +1634,102 @@ export interface CacheRow {
   bound: number;
   reused: number;
   changed: number;
+}
+
+// 任务工作台（v0.5，008）：GET /api/workbench 的运行状态、启用开关与专属 Key（contracts/workbench-api.md 第 2 节）。
+export type WorkbenchState = 'stopped' | 'starting' | 'ready' | 'error';
+
+export interface WorkbenchComponents {
+  ok: boolean;
+  version?: string;
+  missing: string[];
+  code?: string;
+  message?: string;
+}
+
+export interface WorkbenchKeyRef {
+  id: number;
+  /** 专属 Key 的掩码，明文只在运行时环境里。 */
+  mask: string;
+}
+
+export interface WorkbenchGroupRef {
+  id: number;
+  name: string;
+}
+
+export interface WorkbenchStatus {
+  state: WorkbenchState;
+  /** 没有就绪时的原因码与说明，例如 workbench_disabled、not_ready、component_missing。 */
+  code?: string;
+  message?: string;
+  components: WorkbenchComponents;
+  /** 是否已启用（T712 补上）。 */
+  enabled?: boolean;
+  /** 工作台专属对外 Key（T712 补上，未启用或旧接口省略）。 */
+  key?: WorkbenchKeyRef | null;
+  /** 当前授权的主 Token 组（T712 补上）。 */
+  group?: WorkbenchGroupRef | null;
+}
+
+/** GET /api/workbench/models 的响应（008 contracts/workbench-api.md 第 2 节）：工作台可用组及其对外模型名。 */
+export interface WorkbenchModelGroup {
+  id: number | string;
+  name: string;
+  models: string[];
+}
+
+export interface WorkbenchModels {
+  groups: WorkbenchModelGroup[];
+}
+
+/** POST /api/workbench/enable、disable 的响应。 */
+export interface WorkbenchToggleResult {
+  enabled: boolean;
+}
+
+/** 工作台任务的交付结果（GET /api/workbench/tasks 的 result 字段，008 T756）。 */
+export interface WorkbenchTaskResult {
+  status?: string;
+  summary?: string;
+  error?: string;
+  confirmed?: boolean;
+}
+
+/**
+ * 工作台任务视图（GET /api/workbench/tasks 的单项；008 contracts/workbench-api.md 第 2 节）。
+ * 任务由侧车保存，看板只读取用于项目页汇总与列表。
+ */
+export interface WorkbenchTask {
+  taskId: string;
+  planId?: string | null;
+  kind?: string;
+  trigger?: string;
+  state: string;
+  blockedReason?: string | null;
+  priority?: string;
+  projectId?: string | null;
+  workdir?: string;
+  instruction?: string;
+  title?: string;
+  queuedAt?: number;
+  since?: number;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+  round?: number;
+  attempt?: number;
+  sessionId?: string;
+  needsAction?: boolean;
+  result?: WorkbenchTaskResult | null;
+  error?: string | null;
+  version?: number;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** GET /api/workbench/tasks 的响应（按项目/状态/待办筛选后的分页列表）。 */
+export interface WorkbenchTaskList {
+  tasks: WorkbenchTask[];
+  nextCursor?: string | null;
+  hasMore?: boolean;
 }

@@ -1,0 +1,3276 @@
+diff --git a/coworker/automation/scheduler.py b/coworker/automation/scheduler.py
+index c2a5487ad628efbc52cd9fb47a3b3e00ee1a7a7a..36b8c201cf21f7caf93de4a6cffee7ae5feaddbd 100644
+--- a/coworker/automation/scheduler.py
++++ b/coworker/automation/scheduler.py
+@@ -4,6 +4,14 @@ Policy (agreed): **run-once-catch-up** for runs missed while down (due tasks fir
+ startup, then resume), and **skip-on-overlap** (don't stack a run if the previous is still
+ going). The actual execution is injected as `runner(task, trigger) -> TaskRun` so this stays
+ independent of the engine/manager.
++
++TGW 工作台扩展（补丁 0001-durable-claim）：
++- 传入 `workbench` 时，进程内的 `_running_ids` 换成持久化领取（tgw_run_claims），重启后由
++  recover() 核对；
++- v0.5 计划（tgw_plans）的到期领取由 workbench.claim_due() 在同一 SQLite 事务里建任务、
++  占位、登记运行并推进下一次时间；随后 claim_queued() 把 queued 原子地置为 running，
++  由 runner 执行（runner 以 task._tgw 识别 v0.5 任务）；
++- wake() 让提交后的任务立即被派发，而不是等下一个 30 秒 tick。
+ """
+ 
+ from __future__ import annotations
+@@ -28,15 +36,28 @@ class Scheduler:
+         *,
+         tick_seconds: float = 30.0,
+         extra_tick: Optional[Callable[[], Awaitable[None]]] = None,
++        workbench=None,
+     ) -> None:
+         self.store = store
+         self.runner = runner
+         self.tick_seconds = tick_seconds
+         # An extra per-tick coroutine (self-wake resumption: resume sessions whose wakes are due).
+         self.extra_tick = extra_tick
++        # v0.5 持久化扩展（tgw_workbench.WorkbenchStore）；没有时保持上游纯进程内行为。
++        self.workbench = workbench
+         self._task: Optional[asyncio.Task] = None
+-        self._running_ids: set[str] = set()  # overlap guard
++        self._running_ids: set[str] = set()  # overlap guard (fallback without workbench)
+         self._spawned: set[asyncio.Task] = set()  # keep spawned runs referenced
++        self._wake = asyncio.Event()
++        self._event_loop: Optional[asyncio.AbstractEventLoop] = None
++
++    def wake(self) -> None:
++        """有新的 queued 任务或刚结束的运行：立刻跑一轮 tick（线程安全）。"""
++        loop = self._event_loop
++        if loop is not None and loop.is_running():
++            loop.call_soon_threadsafe(self._wake.set)
++        else:
++            self._wake.set()
+ 
+     def start(self) -> None:
+         if self._task is None:
+@@ -61,19 +82,26 @@ class Scheduler:
+         self._spawned.clear()
+ 
+     async def _loop(self) -> None:
++        self._event_loop = asyncio.get_running_loop()
+         # First pass = run-once-catch-up for anything missed while the server was down.
+         try:
+             await self._tick(trigger="catchup")
+         except Exception:
+             logger.exception("scheduler catch-up failed")
+         while True:
+-            await asyncio.sleep(self.tick_seconds)
++            try:
++                await asyncio.wait_for(self._wake.wait(), timeout=self.tick_seconds)
++            except asyncio.TimeoutError:
++                pass
++            self._wake.clear()
+             try:
+                 await self._tick(trigger="schedule")
+             except Exception:
+                 logger.exception("scheduler tick failed")
+ 
+     async def _tick(self, *, trigger: str) -> None:
++        if self.workbench is not None:
++            await self._tick_tgw(trigger=trigger)
+         for task in self.store.due():
+             # Spawn, don't await: a run can suspend on a parked approval (standing
+             # scoped approvals, §25) and one blocked automation must never stall the
+@@ -93,13 +121,67 @@ class Scheduler:
+             except Exception:
+                 logger.exception("scheduler extra_tick (wake resume) failed")
+ 
++    async def _tick_tgw(self, *, trigger: str) -> None:
++        """v0.5：先在同一事务里领取到期计划（建任务+占位+推进时间），再把 queued 派发。
++
++        claim_due 建出的任务同样是 queued，由随后的 claim_queued 原子地置为 running 并派发；
++        不能把两份结果都当成本次要启动的任务（否则同一任务会被派发两次）。
++        """
++        try:
++            self.workbench.claim_due(trigger=trigger)
++        except Exception:
++            logger.exception("tgw claim_due failed")
++        try:
++            claimed = self.workbench.claim_queued()
++        except Exception:
++            logger.exception("tgw claim_queued failed")
++            claimed = []
++        for item in claimed:
++            spawned = asyncio.create_task(self._run_tgw_claimed(item))
++            self._spawned.add(spawned)
++            spawned.add_done_callback(self._spawned.discard)
++
++    async def _run_tgw_claimed(self, item) -> None:
++        task = item.scheduled
++        trigger = (getattr(task, "_tgw", None) or {}).get("trigger") or "schedule"
++        try:
++            await self.runner(task, trigger)
++        except asyncio.CancelledError:
++            # 关闭/取消：manager 的 runner 已把结果标为不确定；这里只把未处理的记下来。
++            raise
++        except Exception as exc:  # noqa: BLE001 - runner 崩溃不能让任务永远停在 running
++            logger.exception("tgw task %s run failed", item.task["taskId"])
++            try:
++                self.workbench.finish_execution(
++                    item.task["taskId"], ok=False, error=str(exc) or type(exc).__name__
++                )
++            except Exception:
++                logger.exception("could not record failure of tgw task %s", item.task["taskId"])
++
+     def _claim(self, task_id: str) -> bool:
++        if self.workbench is not None:
++            try:
++                if not self.workbench.claim_run(f"scheduled:{task_id}"):
++                    logger.info("skipping %s — previous run still going", task_id)
++                    return False
++                return True
++            except Exception:
++                logger.exception("persisted claim of %s failed", task_id)
++                return False
+         if task_id in self._running_ids:  # skip-on-overlap
+             logger.info("skipping %s — previous run still going", task_id)
+             return False
+         self._running_ids.add(task_id)
+         return True
+ 
++    def _release(self, task_id: str) -> None:
++        if self.workbench is not None:
++            try:
++                self.workbench.release_run(f"scheduled:{task_id}")
++            except Exception:
++                logger.exception("release of %s failed", task_id)
++        self._running_ids.discard(task_id)
++
+     async def run_task(self, task: ScheduledTask, *, trigger: str) -> Optional[TaskRun]:
+         if not self._claim(task.id):
+             return None
+@@ -117,7 +199,7 @@ class Scheduler:
+             )
+             self.store.add_run(run)
+         finally:
+-            self._running_ids.discard(task.id)
++            self._release(task.id)
+         # advance the task (run_count/last_run) → save recomputes next_run.
+         fresh = self.store.get(task.id)
+         if fresh is not None:
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 1e1812a22159c303aaed2ea641f24c03c557e9de..f3dfac9927a30dd06e9d135a9736a84a6436e2aa 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -64,6 +64,7 @@ from ..basedir import OutsideBaseDir, base_dir, ensure_under_base
+ from ..roots import RootDir
+ from ..workspace_trust import WorkspaceTrustStore
+ from ..automation import Schedule, ScheduledTask, Scheduler, TaskRun, TaskStore
++from ..tgw_workbench import WorkbenchStore
+ from ..connectors import (
+     Gateway,
+     MessageSource,
+@@ -544,10 +545,18 @@ class SessionManager:
+         # Automation: scheduled tasks store + the tick scheduler (started in the lifespan).
+         # The scheduler also resumes self-wake'd sessions each tick (extra_tick).
+         self.task_store = TaskStore(base / "automation.db")
++        # v0.5 工作台扩展（补丁 0001-durable-claim）：与 TaskStore 共用 automation.db，
++        # 启动时核对遗留运行（已确认结果复用，不确定转 waiting_pending，不重复领取）。
++        self.workbench = WorkbenchStore(self.task_store)
++        self.workbench.on_interrupt = self._interrupt_tgw_task
++        self.workbench.recover()
+         # TGW 模式下，计划运行的会话发出的模型请求带所属任务与轮次（coworker/tgw.py）。
+         tgw.bind_run_context(self._tgw_run_context)
+         self.scheduler = Scheduler(
+-            self.task_store, self._run_scheduled_task, extra_tick=self._scheduler_tick
++            self.task_store,
++            self._run_scheduled_task,
++            extra_tick=self._scheduler_tick,
++            workbench=self.workbench,
+         )
+         # Agent teams: two append-only stores, one record discipline. The journal is
+         # case-keyed (knowledge outlives boards/teams); the board log is space-scoped,
+@@ -9705,10 +9714,141 @@ class SessionManager:
+     def _tgw_run_context(self, session_id: str) -> Optional[dict[str, Any]]:
+         """计划运行的会话（`__run__<run_id>`）所属的任务与轮次，供模型请求的执行标识使用
+         （coworker/tgw.py）；不是运行会话时返回 None。轮次自补丁 0001 起有值。"""
++        info = self.workbench.task_for_run_session(session_id)
++        if info is not None:
++            return {"task": info["taskId"], "round": info["round"]}
+         task = self.task_store.task_for_run_session(session_id)
+         return {"task": task.id} if task is not None else None
+ 
++    def _interrupt_tgw_task(self, task_id: str) -> None:
++        """暂停/取消正在运行的 v0.5 任务：中断它的引擎（若在本进程里）。"""
++        engine = self._engines.get(f"__run__{task_id}")
++        if engine is not None:
++            try:
++                engine.request_interrupt()
++            except Exception:  # noqa: BLE001 - 中断信号是附带动作
++                logger.exception("could not interrupt tgw task %s", task_id)
++
++    async def _run_tgw_task(self, task, trigger: str, info: dict[str, Any]) -> TaskRun:
++        """执行一个 v0.5 任务（补丁 0001）：任务记录与运行登记已在领取事务里写入，
++        这里只执行并把结果记回工作台（成功进入待验收；异常/断记为失败；关闭时不确定）。"""
++        task_id = info["taskId"]
++        workbench = self.workbench
++        existing = next(
++            (r for r in self.task_store.runs(task.id) if r.run_id == task_id), None
++        )
++        run = existing or TaskRun(
++            task_id=task.id,
++            run_id=task_id,
++            trigger=trigger,
++            session_id=info.get("session_id") or f"__run__{task_id}",
++        )
++        run.status = "running"
++        run.started_at = run.started_at or _epoch()
++        run.finished_at = None
++        run.error = None
++        self.task_store.add_run(run)
++        engine = None
++        ok = False
++        try:
++            workspace = workbench.ensure_workdir(task_id)
++            task.workspace = workspace
++            await self.broadcast_event(
++                {
++                    "type": "automation_run_started",
++                    "data": {
++                        "task_id": task_id,
++                        "task_title": task.title,
++                        "session_id": run.session_id,
++                        "workspace": workspace,
++                        "agent": task.agent,
++                        "trigger": trigger,
++                    },
++                }
++            )
++            engine = self._build_task_engine(task, session_id=run.session_id)
++            self._engines[run.session_id] = engine
++            opening = (
++                f"⏰ Scheduled run — {task.title}\n\n"
++                "This automation is due now: carry out the task below immediately and produce "
++                "the result. The schedule already exists — do not create or modify any "
++                "scheduled tasks.\n\n"
++                f"{task.instructions}"
++            )
++            run_trigger = (
++                "catch_up"
++                if trigger in ("catchup", "catch_up")
++                else ("manual" if trigger in ("manual", "instant", "rework") else "schedule")
++            )
++            async for _event in engine.run(
++                opening,
++                trigger="schedule",
++                wake={"reason": run_trigger},
++                automation={"task_id": task_id, "run_id": task_id, "trigger": run_trigger},
++            ):
++                pass
++            run.result_text = _last_assistant_text(engine.messages)
++            run.artifacts = _recent_files(workspace, since=run.started_at)
++            run.status = "ok"
++            ok = True
++        except asyncio.CancelledError:
++            if engine is not None:
++                engine.request_interrupt()
++            run.status, run.error = "error", "cancelled during scheduler shutdown"
++            run.finished_at = _epoch()
++            try:
++                self.task_store.add_run(run)
++            except Exception:
++                pass
++            try:
++                workbench.finish_execution(
++                    task_id,
++                    ok=True,
++                    confirmed=False,
++                    result_text=run.result_text,
++                    error="cancelled during scheduler shutdown",
++                    artifacts=run.artifacts,
++                    session_id=run.session_id,
++                )
++            except Exception:
++                logger.exception("could not mark tgw task %s unconfirmed", task_id)
++            raise
++        except Exception as exc:
++            run.status, run.error = "error", str(exc)
++        finally:
++            run.finished_at = run.finished_at or _epoch()
++            if engine is not None:
++                try:
++                    self.save(run.session_id, engine)
++                    self._engines[run.session_id] = engine
++                except Exception:
++                    pass
++            try:
++                self.task_store.add_run(run)
++            except Exception:
++                logger.exception("could not persist run of tgw task %s", task_id)
++        try:
++            workbench.finish_execution(
++                task_id,
++                ok=ok,
++                result_text=run.result_text,
++                error=None if ok else (run.error or "执行失败"),
++                artifacts=run.artifacts,
++                session_id=run.session_id,
++            )
++        except Exception:
++            logger.exception("could not record result of tgw task %s", task_id)
++        if ok and task.notify_on_completion:
++            try:
++                await self._notify_task_done(task, run)
++            except asyncio.CancelledError:
++                pass
++        return run
++
+     async def _run_scheduled_task(self, task, trigger: str) -> TaskRun:
++        tgw_info = getattr(task, "_tgw", None)
++        if tgw_info:
++            return await self._run_tgw_task(task, trigger, tgw_info)
+         run = TaskRun(
+             task_id=task.id, trigger=trigger
+         )  # __post_init__ sets run.session_id
+diff --git a/coworker/server/tgw_routes.py b/coworker/server/tgw_routes.py
+index b0bb7d0bef0f29a21dfae9bb71c2ff959ef9ffb8..659d64616d425e97f70a4d1e6898adb710ef4f1a 100644
+--- a/coworker/server/tgw_routes.py
++++ b/coworker/server/tgw_routes.py
+@@ -133,3 +133,8 @@ def register_tgw_routes(app: FastAPI) -> None:
+             return _outbound_error(exc)
+         out = cloud.begin_login(load_config())
+         return {"authorizeUrl": out["authorize_url"]}
++
++    # 工作台内部 API（补丁 0001-durable-claim 起）：/internal/tgw/plans、/tasks 等。
++    from .tgw_workbench_routes import register_tgw_workbench_routes
++
++    register_tgw_workbench_routes(app)
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a53efe7842c4db4d4c1a6279c5bce7ce744abe35
+--- /dev/null
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -0,0 +1,240 @@
++"""TGW 工作台内部 API（补丁 0001-durable-claim；contracts/workbench-api.md 第 2 节）。
++
++TGW 的 `/api/workbench/*` 路由校验后调用这里的 `/internal/tgw/*`：
++- 计划：创建（即时同事务生成任务）、编辑、删除（只停未来调度）、立即运行
++- 任务：分页列表、详情、事件游标、暂停 / 继续 / 取消 / 改优先级 / 重试 / 返工 / 追加预算
++- 验收、决定、草稿派发由后续补丁实现，未接通时回答 501 not_wired
++
++这些路径都在 /internal/ 下，不在 /v1/ 里；由侧车令牌中间件保护（X-OpenWorker-Token）。
++错误体统一为 {error:{code,message}}；旧数字编号一律 404 not_found。
++"""
++
++from __future__ import annotations
++
++from typing import Any, Optional
++
++from fastapi import FastAPI, Request
++from fastapi.responses import JSONResponse, Response
++
++from ..tgw_workbench import (
++    NotFound,
++    NotWired,
++    WorkbenchError,
++    WorkbenchStore,
++    valid_task_id,
++)
++
++
++def _error(status: int, code: str, message: str) -> JSONResponse:
++    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
++
++
++def _error_response(exc: WorkbenchError) -> JSONResponse:
++    body: dict[str, Any] = {"error": {"code": exc.code, "message": str(exc)}}
++    current = getattr(exc, "current", None)
++    if current is not None:
++        body["error"]["current"] = current
++    return JSONResponse(body, status_code=exc.status)
++
++
++async def _json_body(request: Request, *, allow_empty: bool = False) -> Any:
++    raw = await request.body()
++    if not raw or not raw.strip():
++        return {} if allow_empty else None
++    try:
++        return await request.json()
++    except Exception:  # noqa: BLE001 - 解析失败交给调用方按 malformed 处理
++        return None
++
++
++def _manager(request: Request) -> Any:
++    return request.app.state.manager
++
++
++def _workbench(request: Request) -> WorkbenchStore:
++    manager = _manager(request)
++    wb = getattr(manager, "workbench", None)
++    if wb is None:
++        raise WorkbenchError("工作台未启用")
++    return wb
++
++
++def _wake(request: Request) -> None:
++    scheduler = getattr(_manager(request), "scheduler", None)
++    wake = getattr(scheduler, "wake", None)
++    if callable(wake):
++        try:
++            wake()
++        except Exception:  # noqa: BLE001 - 唤醒失败不影响已提交的事务，下一轮 tick 会处理
++            pass
++
++
++def _check_old_task_id(task_id: str) -> None:
++    """旧数字编号与不合法任务号一律 404 not_found（不触碰旧库）。"""
++    if not valid_task_id(task_id):
++        raise NotFound("没有这个任务")
++
++
++def register_tgw_workbench_routes(app: FastAPI) -> None:
++    async def _workbench_error(_request: Request, exc: WorkbenchError) -> JSONResponse:
++        return _error_response(exc)
++
++    app.add_exception_handler(WorkbenchError, _workbench_error)
++
++    # -- 计划 -----------------------------------------------------------------------
++    @app.post("/internal/tgw/plans")
++    async def tgw_plans_create(request: Request) -> Any:
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        status, payload = _workbench(request).create_plan(body)
++        if status == 201 and payload.get("taskId"):
++            _wake(request)
++        return JSONResponse(payload, status_code=status)
++
++    @app.get("/internal/tgw/plans/{plan_id}")
++    async def tgw_plans_get(request: Request, plan_id: str) -> Any:
++        plan = _workbench(request).plan_row(plan_id, allow_deleted=True)
++        if plan is None:
++            raise NotFound("没有这个计划")
++        return plan
++
++    @app.patch("/internal/tgw/plans/{plan_id}")
++    async def tgw_plans_update(request: Request, plan_id: str) -> Any:
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        return _workbench(request).update_plan(plan_id, body)
++
++    @app.delete("/internal/tgw/plans/{plan_id}")
++    async def tgw_plans_delete(request: Request, plan_id: str) -> Any:
++        body = await _json_body(request, allow_empty=True)
++        status, payload = _workbench(request).delete_plan(
++            plan_id, body if isinstance(body, dict) else {}
++        )
++        if status == 204:
++            return Response(status_code=204)
++        return JSONResponse(payload, status_code=status)
++
++    @app.post("/internal/tgw/plans/{plan_id}/run")
++    async def tgw_plans_run(request: Request, plan_id: str) -> Any:
++        body = await _json_body(request, allow_empty=True)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        status, payload = _workbench(request).run_plan(plan_id, body)
++        _wake(request)
++        return JSONResponse(payload, status_code=status)
++
++    # -- 任务查询 -------------------------------------------------------------------
++    @app.get("/internal/tgw/tasks")
++    async def tgw_tasks_list(request: Request) -> Any:
++        q = request.query_params
++        needs: Optional[bool] = None
++        raw_needs = q.get("needsAction")
++        if raw_needs is not None and raw_needs != "":
++            needs = str(raw_needs).lower() in ("1", "true", "yes")
++        limit = 50
++        if q.get("limit"):
++            try:
++                limit = int(q.get("limit") or 50)
++            except ValueError:
++                raise WorkbenchError("limit 必须是整数") from None
++        return _workbench(request).list_tasks(
++            state=q.get("state") or None,
++            project_id=q.get("projectId") or None,
++            needs_action=needs,
++            after=q.get("after") or None,
++            limit=limit,
++        )
++
++    @app.get("/internal/tgw/tasks/{task_id}")
++    async def tgw_tasks_get(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        return _workbench(request).get_task(task_id)
++
++    @app.get("/internal/tgw/tasks/{task_id}/events")
++    async def tgw_tasks_events(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        q = request.query_params
++        try:
++            after = int(q.get("after") or 0)
++            limit = int(q.get("limit") or 100)
++        except ValueError:
++            raise WorkbenchError("after 与 limit 必须是整数") from None
++        return _workbench(request).list_events(task_id, after=after, limit=limit)
++
++    # -- 任务控制 -------------------------------------------------------------------
++    @app.post("/internal/tgw/tasks/{task_id}/pause")
++    async def tgw_tasks_pause(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request, allow_empty=True)
++        result = _workbench(request).pause_task(task_id, body if isinstance(body, dict) else {})
++        _wake(request)
++        return result
++
++    @app.post("/internal/tgw/tasks/{task_id}/resume")
++    async def tgw_tasks_resume(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request, allow_empty=True)
++        result = _workbench(request).resume_task(task_id, body if isinstance(body, dict) else {})
++        _wake(request)
++        return result
++
++    @app.post("/internal/tgw/tasks/{task_id}/cancel")
++    async def tgw_tasks_cancel(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request, allow_empty=True)
++        result = _workbench(request).cancel_task(task_id, body if isinstance(body, dict) else {})
++        _wake(request)
++        return result
++
++    @app.post("/internal/tgw/tasks/{task_id}/priority")
++    async def tgw_tasks_priority(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        result = _workbench(request).set_priority(task_id, body)
++        _wake(request)
++        return result
++
++    @app.post("/internal/tgw/tasks/{task_id}/retry")
++    async def tgw_tasks_retry(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request, allow_empty=True)
++        result = _workbench(request).retry_task(task_id, body if isinstance(body, dict) else {})
++        _wake(request)
++        return result
++
++    @app.post("/internal/tgw/tasks/{task_id}/rework")
++    async def tgw_tasks_rework(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        result = _workbench(request).rework_task(task_id, body)
++        _wake(request)
++        return result
++
++    @app.post("/internal/tgw/tasks/{task_id}/budget/append")
++    async def tgw_tasks_budget_append(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        return _workbench(request).append_budget(task_id, body)
++
++    # -- 后续补丁接通（0003 验收、0004 决定、T734 草稿派发） ---------------------------
++    @app.post("/internal/tgw/tasks/{task_id}/acceptance")
++    async def tgw_tasks_acceptance(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        raise NotWired("验收接口尚未接通（补丁 0003-result-truth）")
++
++    @app.post("/internal/tgw/tasks/{task_id}/decisions")
++    async def tgw_tasks_decisions(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        raise NotWired("决定接口尚未接通（补丁 0004-approval-policy）")
++
++    @app.post("/internal/tgw/drafts/dispatch")
++    async def tgw_drafts_dispatch(request: Request) -> Any:
++        raise NotWired("草稿派发尚未接通（阶段三 T734）")
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bc218a4f49780c6990b17bd48778809355b0eba
+--- /dev/null
++++ b/coworker/tgw_workbench.py
+@@ -0,0 +1,2199 @@
++"""TGW 工作台持久化与事务核心（补丁 0001-durable-claim；data-model.md 第 3 节）。
++
++OpenWorker 的 automation.db 同时保存 v0.5 工作台的数据：计划、任务、批次与依赖、
++幂等请求、执行占位、预算、动作回执、决定、验收版本、事件与重叠记录。全部扩展表都带
++迁移版本号（tgw_schema_migrations），旧 automation.db 可以重复打开。
++
++关键不变量：
++- 任务号是带 `ow-` 前缀的新标识（ow-<12 位 hex>）；旧数字编号一律 404 not_found。
++- 到期领取、任务建立、运行登记（task_runs）、计划占位与下一次时间推进在同一个
++  SQLite 事务（BEGIN IMMEDIATE）提交。
++- 同一计划（或同一来源 owner_key）至多一项未收尾任务，由部分唯一索引在库里约束；
++  等待人工 / 等待验收 / 返工同样占用占位，但不占执行位。
++- 幂等：按（工作区, 操作, requestId）记录内容摘要与原应答；同键同内容返回原结果，
++  异内容 409。
++- 恢复只处理 v0.5 任务：已确认的结果复用，不确定的转 waiting_pending，不重复领取。
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++import time
++import uuid
++from contextlib import contextmanager
++from dataclasses import dataclass
++from datetime import datetime, timezone
++from pathlib import Path
++from typing import Any, Callable, Iterator, Optional
++from zoneinfo import ZoneInfo
++
++from .automation.models import Schedule, ScheduledTask, TaskRun
++from .automation.store import TaskStore
++from .secrets import state_dir
++
++SCHEMA_VERSION = 1
++
++PRIORITIES = ("high", "medium", "low")
++PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
++TERMINAL_STATES = ("done", "failed", "cancelled")
++STATE_VALUES = (
++    "queued",
++    "running",
++    "waiting_quota",
++    "yielded",
++    "paused",
++    "waiting_dep",
++    "waiting_pending",
++    "waiting_review",
++) + TERMINAL_STATES
++NEEDS_ACTION_STATES = ("waiting_pending", "waiting_review", "waiting_dep", "waiting_quota")
++DEFAULT_BUDGET = {"requests": 32, "tools": 64, "checks": 3}
++DEFAULT_TZ = "UTC"
++PLAN_KINDS = ("instant", "once", "cron")
++ACCEPTANCE_MODES = ("auto", "manual", "both")
++
++TASK_ID_RE = re.compile(r"^ow-[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
++PLAN_ID_RE = re.compile(r"^plan-[A-Za-z0-9][A-Za-z0-9_.-]{0,119}$")
++REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
++
++_TERMINAL_SQL = "('done','failed','cancelled')"
++
++
++# -- 错误 -------------------------------------------------------------------------
++class WorkbenchError(Exception):
++    code = "invalid_request"
++    status = 400
++
++    def __init__(self, message: str = "") -> None:
++        super().__init__(message or self.code)
++
++
++class InvalidRequest(WorkbenchError):
++    code = "invalid_request"
++    status = 422
++
++
++class MalformedRequest(InvalidRequest):
++    status = 400
++
++
++class NotFound(WorkbenchError):
++    code = "not_found"
++    status = 404
++
++
++class VersionConflict(WorkbenchError):
++    code = "version_conflict"
++    status = 409
++
++    def __init__(self, message: str = "", current: Optional[int] = None) -> None:
++        super().__init__(message or "版本已变化，请重新读取后再试")
++        self.current = current
++
++
++class IdempotencyConflict(WorkbenchError):
++    code = "invalid_request"
++    status = 409
++
++
++class ConfirmRequired(WorkbenchError):
++    code = "confirm_required"
++    status = 400
++
++
++class DecisionSuperseded(WorkbenchError):
++    code = "decision_superseded"
++    status = 409
++
++
++class DigestMismatch(WorkbenchError):
++    code = "digest_mismatch"
++    status = 409
++
++
++class BudgetExhausted(WorkbenchError):
++    code = "budget_exhausted"
++    status = 409
++
++
++class DependencyBlocked(WorkbenchError):
++    code = "dependency_blocked"
++    status = 409
++
++
++class NotWired(WorkbenchError):
++    code = "not_wired"
++    status = 501
++
++
++# -- 小工具 -----------------------------------------------------------------------
++def _now() -> float:
++    return time.time()
++
++
++def _pid() -> int:
++    import os
++
++    return os.getpid()
++
++
++def _ms(ts: Optional[float]) -> Optional[int]:
++    return None if ts is None else int(round(ts * 1000))
++
++
++def _canonical(value: Any) -> str:
++    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
++
++
++def _digest(value: Any) -> str:
++    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
++
++
++def new_task_id() -> str:
++    return "ow-" + uuid.uuid4().hex[:12]
++
++
++def new_plan_id() -> str:
++    return "plan-" + uuid.uuid4().hex[:12]
++
++
++def valid_task_id(task_id: Any) -> bool:
++    return isinstance(task_id, str) and bool(TASK_ID_RE.match(task_id))
++
++
++def _loads(text: Optional[str], default: Any = None) -> Any:
++    if not text:
++        return default
++    try:
++        return json.loads(text)
++    except ValueError:
++        return default
++
++
++def normalize_budget(value: Any) -> dict[str, int]:
++    if value is None:
++        return dict(DEFAULT_BUDGET)
++    if not isinstance(value, dict):
++        raise InvalidRequest("budget 必须是对象 {requests, tools, checks}")
++    out: dict[str, int] = {}
++    for key in ("requests", "tools", "checks"):
++        v = value.get(key, DEFAULT_BUDGET[key])
++        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
++            raise InvalidRequest(f"budget.{key} 必须是非负整数")
++        out[key] = v
++    return out
++
++
++def normalize_acceptance(value: Any) -> dict[str, Any]:
++    if value is None:
++        return {"mode": "manual"}
++    if isinstance(value, str):
++        value = {"mode": value}
++    if not isinstance(value, dict):
++        raise InvalidRequest("acceptance 必须是对象或 auto/manual/both")
++    mode = value.get("mode", "manual")
++    if mode not in ACCEPTANCE_MODES:
++        raise InvalidRequest("acceptance.mode 取 auto、manual 或 both")
++    out: dict[str, Any] = {"mode": mode}
++    files = value.get("requiredFiles")
++    if files is not None:
++        if not isinstance(files, list) or not all(isinstance(x, str) and x.strip() for x in files):
++            raise InvalidRequest("acceptance.requiredFiles 必须是文件路径字符串数组")
++        out["requiredFiles"] = [x.strip() for x in files]
++    checks = value.get("checks")
++    if checks is not None:
++        if not isinstance(checks, list):
++            raise InvalidRequest("acceptance.checks 必须是数组")
++        out["checks"] = checks
++    return out
++
++
++def resolve_tz(name: Optional[str]) -> ZoneInfo:
++    """解析计划时区；无效名称拒绝（不静默回退本机时区）。"""
++    if name is None or (isinstance(name, str) and not name.strip()):
++        name = DEFAULT_TZ
++    if not isinstance(name, str) or name.strip().lower() == "local":
++        raise InvalidRequest(f"无效时区：{name!r}")
++    try:
++        return ZoneInfo(name.strip())
++    except Exception:
++        raise InvalidRequest(f"无效时区：{name!r}") from None
++
++
++def parse_once_at(value: Any, tz: ZoneInfo) -> tuple[str, float]:
++    """一次性时间：ISO 8601；没有偏移时按计划时区解释。返回 (规范文本, epoch 秒)。"""
++    if not isinstance(value, str) or not value.strip():
++        raise InvalidRequest("kind=once 需要 onceAt（ISO 8601 时间）")
++    text = value.strip()
++    if text.endswith("Z"):
++        text = text[:-1] + "+00:00"
++    try:
++        dt = datetime.fromisoformat(text)
++    except ValueError:
++        raise InvalidRequest(f"onceAt 不是合法的 ISO 8601 时间：{value!r}") from None
++    if dt.tzinfo is None:
++        dt = dt.replace(tzinfo=tz)
++    ts = dt.timestamp()
++    return dt.isoformat(), ts
++
++
++def compute_plan_next(
++    kind: str,
++    cron: Optional[str],
++    tz: ZoneInfo,
++    once_at_ts: Optional[float],
++    now: float,
++) -> Optional[float]:
++    if kind == "instant":
++        return None
++    if kind == "once":
++        return once_at_ts if (once_at_ts is not None and once_at_ts > now) else None
++    from croniter import croniter
++
++    if not cron or not croniter.is_valid(cron):
++        raise InvalidRequest(f"无效的 cron 表达式：{cron!r}")
++    base = datetime.fromtimestamp(now, tz=tz)
++    return croniter(cron, base).get_next(datetime).timestamp()
++
++
++def validate_cron(cron: Any) -> str:
++    from croniter import croniter
++
++    if not isinstance(cron, str) or not cron.strip():
++        raise InvalidRequest("kind=cron 需要 cron 表达式")
++    cron = " ".join(cron.split())
++    if len(cron.split()) != 5 or not croniter.is_valid(cron):
++        raise InvalidRequest(f"无效的 cron 表达式：{cron!r}")
++    return cron
++
++
++# -- 数据类 -----------------------------------------------------------------------
++@dataclass
++class Claimed:
++    """一次领取：v0.5 任务记录 + 给 Scheduler/runner 用的 ScheduledTask。"""
++
++    task: dict[str, Any]
++    scheduled: ScheduledTask
++
++
++MIGRATIONS: list[tuple[int, str]] = [
++    (
++        1,
++        """
++        CREATE TABLE IF NOT EXISTS tgw_schema_migrations (
++            version INTEGER PRIMARY KEY,
++            applied_at REAL NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS tgw_meta (
++            key TEXT PRIMARY KEY,
++            value TEXT NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS tgw_plans (
++            id TEXT PRIMARY KEY,
++            kind TEXT NOT NULL CHECK(kind IN ('instant','once','cron')),
++            cron TEXT,
++            tz TEXT NOT NULL DEFAULT 'UTC',
++            once_at TEXT,
++            once_at_ts REAL,
++            instruction TEXT NOT NULL,
++            priority TEXT NOT NULL DEFAULT 'medium' CHECK(priority IN ('high','medium','low')),
++            acceptance TEXT NOT NULL,
++            budget TEXT NOT NULL,
++            project_id TEXT NOT NULL DEFAULT '',
++            enabled INTEGER NOT NULL DEFAULT 1,
++            deleted_at REAL,
++            next_run REAL,
++            last_task_id TEXT,
++            last_run_at REAL,
++            last_status TEXT,
++            run_count INTEGER NOT NULL DEFAULT 0,
++            version INTEGER NOT NULL DEFAULT 1,
++            created_at REAL NOT NULL,
++            updated_at REAL NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS tgw_tasks (
++            task_id TEXT PRIMARY KEY,
++            plan_id TEXT,
++            owner_key TEXT NOT NULL,
++            kind TEXT NOT NULL DEFAULT 'instant',
++            trigger TEXT NOT NULL DEFAULT 'instant',
++            state TEXT NOT NULL,
++            blocked_reason TEXT,
++            priority TEXT NOT NULL DEFAULT 'medium',
++            project_id TEXT NOT NULL DEFAULT '',
++            workdir TEXT NOT NULL DEFAULT '',
++            instruction TEXT NOT NULL DEFAULT '',
++            title TEXT NOT NULL DEFAULT '',
++            queued_at REAL NOT NULL,
++            since REAL NOT NULL,
++            started_at REAL,
++            finished_at REAL,
++            round INTEGER NOT NULL DEFAULT 1,
++            attempt INTEGER NOT NULL DEFAULT 1,
++            session_id TEXT NOT NULL DEFAULT '',
++            run_id TEXT NOT NULL DEFAULT '',
++            acceptance_mode TEXT NOT NULL DEFAULT 'manual',
++            acceptance_json TEXT NOT NULL DEFAULT '{}',
++            budget_json TEXT NOT NULL DEFAULT '{}',
++            result_json TEXT,
++            result_confirmed INTEGER NOT NULL DEFAULT 0,
++            error TEXT,
++            version INTEGER NOT NULL DEFAULT 1,
++            created_at REAL NOT NULL,
++            updated_at REAL NOT NULL
++        );
++        CREATE UNIQUE INDEX IF NOT EXISTS ux_tgw_tasks_open
++            ON tgw_tasks(owner_key) WHERE state NOT IN ('done','failed','cancelled');
++        CREATE INDEX IF NOT EXISTS idx_tgw_tasks_state ON tgw_tasks(state, queued_at);
++        CREATE INDEX IF NOT EXISTS idx_tgw_tasks_plan ON tgw_tasks(plan_id, created_at DESC);
++        CREATE INDEX IF NOT EXISTS idx_tgw_tasks_created ON tgw_tasks(created_at DESC, task_id DESC);
++        CREATE TABLE IF NOT EXISTS tgw_idempotency (
++            workspace TEXT NOT NULL,
++            operation TEXT NOT NULL,
++            request_id TEXT NOT NULL,
++            digest TEXT NOT NULL,
++            status INTEGER NOT NULL,
++            response TEXT,
++            created_at REAL NOT NULL,
++            PRIMARY KEY (workspace, operation, request_id)
++        );
++        CREATE TABLE IF NOT EXISTS tgw_batches (
++            batch_id TEXT PRIMARY KEY,
++            version INTEGER NOT NULL DEFAULT 1,
++            state TEXT NOT NULL DEFAULT 'created',
++            request_id TEXT,
++            digest TEXT,
++            created_at REAL NOT NULL,
++            updated_at REAL NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS tgw_task_deps (
++            task_id TEXT NOT NULL,
++            depends_on TEXT NOT NULL,
++            required_state TEXT NOT NULL DEFAULT 'done',
++            created_at REAL NOT NULL,
++            PRIMARY KEY (task_id, depends_on)
++        );
++        CREATE TABLE IF NOT EXISTS tgw_task_draft_refs (
++            task_id TEXT NOT NULL,
++            draft_id TEXT NOT NULL,
++            draft_version TEXT,
++            created_at REAL NOT NULL,
++            PRIMARY KEY (task_id, draft_id)
++        );
++        CREATE TABLE IF NOT EXISTS tgw_rounds (
++            task_id TEXT NOT NULL,
++            round INTEGER NOT NULL,
++            attempt INTEGER NOT NULL DEFAULT 1,
++            state TEXT NOT NULL,
++            budget_json TEXT NOT NULL,
++            used_requests INTEGER NOT NULL DEFAULT 0,
++            used_tools INTEGER NOT NULL DEFAULT 0,
++            used_checks INTEGER NOT NULL DEFAULT 0,
++            started_at REAL,
++            finished_at REAL,
++            PRIMARY KEY (task_id, round)
++        );
++        CREATE TABLE IF NOT EXISTS tgw_budget_appends (
++            task_id TEXT NOT NULL,
++            round INTEGER NOT NULL,
++            request_id TEXT NOT NULL,
++            added_json TEXT NOT NULL,
++            created_at REAL NOT NULL,
++            PRIMARY KEY (task_id, round, request_id)
++        );
++        CREATE TABLE IF NOT EXISTS tgw_action_receipts (
++            action_id TEXT PRIMARY KEY,
++            task_id TEXT NOT NULL,
++            round INTEGER NOT NULL,
++            attempt INTEGER NOT NULL,
++            subject TEXT NOT NULL,
++            kind TEXT NOT NULL,
++            target TEXT,
++            args_digest TEXT,
++            state TEXT NOT NULL,
++            result_code TEXT,
++            result_json TEXT,
++            created_at REAL NOT NULL,
++            updated_at REAL NOT NULL
++        );
++        CREATE INDEX IF NOT EXISTS idx_tgw_actions_task ON tgw_action_receipts(task_id, round, created_at);
++        CREATE TABLE IF NOT EXISTS tgw_decisions (
++            decision_id TEXT PRIMARY KEY,
++            task_id TEXT NOT NULL,
++            round INTEGER NOT NULL,
++            inbox_item_id TEXT,
++            version INTEGER NOT NULL,
++            digest TEXT,
++            decision TEXT NOT NULL,
++            answer TEXT,
++            superseded_by TEXT,
++            created_at REAL NOT NULL
++        );
++        CREATE INDEX IF NOT EXISTS idx_tgw_decisions_task ON tgw_decisions(task_id, round);
++        CREATE TABLE IF NOT EXISTS tgw_acceptances (
++            acceptance_id TEXT PRIMARY KEY,
++            task_id TEXT NOT NULL,
++            round INTEGER NOT NULL,
++            version INTEGER NOT NULL,
++            action TEXT NOT NULL,
++            state TEXT NOT NULL,
++            reason TEXT,
++            digest TEXT,
++            checks_json TEXT,
++            created_at REAL NOT NULL,
++            finished_at REAL,
++            UNIQUE (task_id, version)
++        );
++        CREATE INDEX IF NOT EXISTS idx_tgw_acceptances_task ON tgw_acceptances(task_id, version DESC);
++        CREATE TABLE IF NOT EXISTS tgw_events (
++            seq INTEGER PRIMARY KEY AUTOINCREMENT,
++            task_id TEXT,
++            plan_id TEXT,
++            round INTEGER,
++            type TEXT NOT NULL,
++            payload TEXT,
++            created_at REAL NOT NULL
++        );
++        CREATE INDEX IF NOT EXISTS idx_tgw_events_task ON tgw_events(task_id, seq);
++        CREATE INDEX IF NOT EXISTS idx_tgw_events_plan ON tgw_events(plan_id, seq);
++        CREATE TABLE IF NOT EXISTS tgw_overlaps (
++            id INTEGER PRIMARY KEY AUTOINCREMENT,
++            plan_id TEXT NOT NULL,
++            task_id TEXT,
++            trigger TEXT,
++            scheduled_for REAL,
++            skipped_at REAL NOT NULL
++        );
++        CREATE TABLE IF NOT EXISTS tgw_run_claims (
++            task_id TEXT PRIMARY KEY,
++            owner TEXT NOT NULL,
++            claimed_at REAL NOT NULL
++        );
++        """,
++    ),
++]
++
++
++class WorkbenchStore:
++    """v0.5 工作台在 automation.db 上的持久化与事务。与 TaskStore 共用同一连接与锁。"""
++
++    def __init__(self, store: TaskStore, *, clock: Optional[Callable[[], float]] = None) -> None:
++        self.store = store
++        self.conn = store._conn  # noqa: SLF001 - 与 TaskStore 共用同一个 SQLite 连接与事务
++        self.lock = store._lock  # noqa: SLF001
++        self.clock = clock or _now
++        self.on_interrupt: Optional[Callable[[str], None]] = None
++        self._migrate()
++
++    # -- 迁移与事务 -----------------------------------------------------------------
++    def now(self) -> float:
++        return float(self.clock())
++
++    def _migrate(self) -> None:
++        with self.lock:
++            conn = self.conn
++            if conn.in_transaction:
++                conn.commit()
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                conn.execute(
++                    "CREATE TABLE IF NOT EXISTS tgw_schema_migrations "
++                    "(version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
++                )
++                done = {r["version"] for r in conn.execute("SELECT version FROM tgw_schema_migrations")}
++                for version, sql in MIGRATIONS:
++                    if version in done:
++                        continue
++                    for stmt in sql.split(";"):
++                        if stmt.strip():
++                            conn.execute(stmt)
++                    conn.execute(
++                        "INSERT INTO tgw_schema_migrations(version, applied_at) VALUES (?, ?)",
++                        (version, self.now()),
++                    )
++                conn.execute(
++                    "INSERT OR IGNORE INTO tgw_meta(key, value) VALUES ('workspace', ?)",
++                    (uuid.uuid4().hex,),
++                )
++                conn.commit()
++            except BaseException:
++                conn.rollback()
++                raise
++
++    @contextmanager
++    def _tx(self) -> Iterator[Any]:
++        with self.lock:
++            conn = self.conn
++            if conn.in_transaction:
++                conn.commit()
++            conn.execute("BEGIN IMMEDIATE")
++            try:
++                yield conn
++                conn.commit()
++            except BaseException:
++                conn.rollback()
++                raise
++
++    def _workspace(self) -> str:
++        row = self.conn.execute("SELECT value FROM tgw_meta WHERE key='workspace'").fetchone()
++        return row["value"] if row else ""
++
++    # -- 幂等 -----------------------------------------------------------------------
++    @staticmethod
++    def _request_digest(body: dict[str, Any]) -> tuple[str, str]:
++        payload = {k: v for k, v in (body or {}).items() if k != "requestId"}
++        return _canonical(payload), hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
++
++    @staticmethod
++    def _request_id(body: dict[str, Any]) -> Optional[str]:
++        rid = (body or {}).get("requestId")
++        if rid is None:
++            return None
++        if not isinstance(rid, str) or not REQUEST_ID_RE.match(rid):
++            raise MalformedRequest("requestId 必须是 1 到 128 位的字母数字或 _. :-")
++        return rid
++
++    def _idem_replay(
++        self, conn: Any, operation: str, request_id: Optional[str], body: dict[str, Any]
++    ) -> Optional[tuple[int, Any]]:
++        if not request_id:
++            return None
++        canon = _canonical({k: v for k, v in (body or {}).items() if k != "requestId"})
++        digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()
++        row = conn.execute(
++            "SELECT digest, status, response FROM tgw_idempotency "
++            "WHERE workspace=? AND operation=? AND request_id=?",
++            (self._workspace(), operation, request_id),
++        ).fetchone()
++        if row is None:
++            return None
++        if row["digest"] != digest:
++            raise IdempotencyConflict("requestId 已用于内容不同的请求")
++        return int(row["status"]), _loads(row["response"])
++
++    def _idem_save(
++        self,
++        conn: Any,
++        operation: str,
++        request_id: Optional[str],
++        body: dict[str, Any],
++        status: int,
++        response: Any,
++    ) -> None:
++        if not request_id:
++            return
++        canon = _canonical({k: v for k, v in (body or {}).items() if k != "requestId"})
++        digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()
++        conn.execute(
++            "INSERT OR REPLACE INTO tgw_idempotency"
++            "(workspace, operation, request_id, digest, status, response, created_at) "
++            "VALUES (?, ?, ?, ?, ?, ?, ?)",
++            (
++                self._workspace(),
++                operation,
++                request_id,
++                digest,
++                status,
++                None if response is None else _canonical(response),
++                self.now(),
++            ),
++        )
++
++    # -- 事件 -----------------------------------------------------------------------
++    def _event(
++        self,
++        conn: Any,
++        task_id: Optional[str],
++        plan_id: Optional[str],
++        round_no: Optional[int],
++        kind: str,
++        payload: Optional[dict[str, Any]] = None,
++        now: Optional[float] = None,
++    ) -> int:
++        cur = conn.execute(
++            "INSERT INTO tgw_events(task_id, plan_id, round, type, payload, created_at) "
++            "VALUES (?, ?, ?, ?, ?, ?)",
++            (
++                task_id,
++                plan_id,
++                round_no,
++                kind,
++                None if payload is None else _canonical(payload),
++                self.now() if now is None else now,
++            ),
++        )
++        return int(cur.lastrowid)
++
++    def list_events(
++        self, task_id: str, *, after: int = 0, limit: int = 100, plan_id: Optional[str] = None
++    ) -> dict[str, Any]:
++        limit = max(1, min(int(limit or 100), 500))
++        with self.lock:
++            if task_id:
++                if not valid_task_id(task_id):
++                    raise NotFound("没有这个任务")
++                self._task_row(self.conn, task_id)
++                rows = self.conn.execute(
++                    "SELECT seq, task_id, plan_id, round, type, payload, created_at FROM tgw_events "
++                    "WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
++                    (task_id, int(after or 0), limit + 1),
++                ).fetchall()
++            else:
++                rows = self.conn.execute(
++                    "SELECT seq, task_id, plan_id, round, type, payload, created_at FROM tgw_events "
++                    "WHERE plan_id=? AND seq>? ORDER BY seq LIMIT ?",
++                    (plan_id, int(after or 0), limit + 1),
++                ).fetchall()
++        more = len(rows) > limit
++        rows = rows[:limit]
++        events = [
++            {
++                "seq": r["seq"],
++                "taskId": r["task_id"],
++                "planId": r["plan_id"],
++                "round": r["round"],
++                "type": r["type"],
++                "data": _loads(r["payload"], {}) or {},
++                "at": _ms(r["created_at"]),
++            }
++            for r in rows
++        ]
++        cursor = events[-1]["seq"] if events else int(after or 0)
++        return {"events": events, "cursor": cursor, "hasMore": more}
++
++    # -- 行读取 ---------------------------------------------------------------------
++    def _plan_row(self, conn: Any, plan_id: str, *, allow_deleted: bool = False) -> Any:
++        row = conn.execute("SELECT * FROM tgw_plans WHERE id=?", (plan_id,)).fetchone()
++        if row is None or (row["deleted_at"] is not None and not allow_deleted):
++            raise NotFound("没有这个计划")
++        return row
++
++    def _task_row(self, conn: Any, task_id: str) -> Any:
++        if not valid_task_id(task_id):
++            raise NotFound("没有这个任务")
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None:
++            raise NotFound("没有这个任务")
++        return row
++
++    # -- 视图 -----------------------------------------------------------------------
++    def _latest_acceptance(self, conn: Any, task_id: str) -> Optional[dict[str, Any]]:
++        row = conn.execute(
++            "SELECT * FROM tgw_acceptances WHERE task_id=? ORDER BY version DESC LIMIT 1",
++            (task_id,),
++        ).fetchone()
++        if row is None:
++            return None
++        return {
++            "version": row["version"],
++            "round": row["round"],
++            "action": row["action"],
++            "state": row["state"],
++            "reason": row["reason"],
++            "digest": row["digest"],
++            "checks": _loads(row["checks_json"], []) or [],
++            "createdAt": _ms(row["created_at"]),
++            "finishedAt": _ms(row["finished_at"]),
++        }
++
++    def plan_view(self, row: Any) -> dict[str, Any]:
++        return {
++            "planId": row["id"],
++            "kind": row["kind"],
++            "cron": row["cron"],
++            "tz": row["tz"],
++            "onceAt": row["once_at"],
++            "instruction": row["instruction"],
++            "priority": row["priority"],
++            "acceptance": _loads(row["acceptance"], {}) or {},
++            "budget": _loads(row["budget"], dict(DEFAULT_BUDGET)) or dict(DEFAULT_BUDGET),
++            "projectId": row["project_id"] or None,
++            "enabled": bool(row["enabled"]),
++            "deleted": row["deleted_at"] is not None,
++            "nextRunAt": _ms(row["next_run"]),
++            "lastTaskId": row["last_task_id"],
++            "lastRunAt": _ms(row["last_run_at"]),
++            "lastStatus": row["last_status"],
++            "runCount": row["run_count"],
++            "version": row["version"],
++            "createdAt": _ms(row["created_at"]),
++            "updatedAt": _ms(row["updated_at"]),
++        }
++
++    def task_view(self, conn: Any, row: Any, *, now: Optional[float] = None) -> dict[str, Any]:
++        now = self.now() if now is None else now
++        latest_round = conn.execute(
++            "SELECT * FROM tgw_rounds WHERE task_id=? ORDER BY round DESC LIMIT 1",
++            (row["task_id"],),
++        ).fetchone()
++        budget = _loads(latest_round["budget_json"], {}) if latest_round else _loads(row["budget_json"], {})
++        used = {
++            "requests": latest_round["used_requests"] if latest_round else 0,
++            "tools": latest_round["used_tools"] if latest_round else 0,
++            "checks": latest_round["used_checks"] if latest_round else 0,
++        }
++        deps_rows = conn.execute(
++            "SELECT d.depends_on, d.required_state, t.state AS dep_state "
++            "FROM tgw_task_deps d LEFT JOIN tgw_tasks t ON t.task_id=d.depends_on "
++            "WHERE d.task_id=? ORDER BY d.depends_on",
++            (row["task_id"],),
++        ).fetchall()
++        deps = [
++            {
++                "taskId": d["depends_on"],
++                "requiredState": d["required_state"],
++                "state": d["dep_state"],
++            }
++            for d in deps_rows
++        ]
++        cursor_row = conn.execute(
++            "SELECT COALESCE(MAX(seq), 0) AS c FROM tgw_events WHERE task_id=?", (row["task_id"],)
++        ).fetchone()
++        result = _loads(row["result_json"])
++        state = row["state"]
++        needs_action = state in NEEDS_ACTION_STATES or (
++            row["blocked_reason"] in ("budget_exhausted", "rejected")
++        )
++        wait_ms = int(max(0.0, now - row["queued_at"]) * 1000) if state == "queued" else 0
++        return {
++            "taskId": row["task_id"],
++            "planId": row["plan_id"],
++            "kind": row["kind"],
++            "trigger": row["trigger"],
++            "state": state,
++            "blockedReason": row["blocked_reason"],
++            "priority": row["priority"],
++            "projectId": row["project_id"] or None,
++            "workdir": row["workdir"],
++            "instruction": row["instruction"],
++            "title": row["title"],
++            "queuedAt": _ms(row["queued_at"]),
++            "waitMs": wait_ms,
++            "since": _ms(row["since"]),
++            "startedAt": _ms(row["started_at"]),
++            "finishedAt": _ms(row["finished_at"]),
++            "round": row["round"],
++            "attempt": row["attempt"],
++            "sessionId": row["session_id"],
++            "runId": row["run_id"],
++            "acceptanceMode": row["acceptance_mode"],
++            "acceptance": self._latest_acceptance(conn, row["task_id"]),
++            "budget": {"limit": budget, "used": used},
++            "result": result,
++            "error": row["error"],
++            "needsAction": bool(needs_action),
++            "dependencies": deps,
++            "eventsCursor": cursor_row["c"] if cursor_row else 0,
++            "version": row["version"],
++            "createdAt": _ms(row["created_at"]),
++            "updatedAt": _ms(row["updated_at"]),
++        }
++
++    # -- 计划校验 -------------------------------------------------------------------
++    def _normalize_plan_payload(self, payload: dict[str, Any], *, now: float) -> dict[str, Any]:
++        if not isinstance(payload, dict):
++            raise MalformedRequest("请求正文必须是 JSON 对象")
++        kind = payload.get("kind")
++        if kind not in PLAN_KINDS:
++            raise InvalidRequest("kind 取 instant、once 或 cron")
++        instruction = payload.get("instruction")
++        if not isinstance(instruction, str) or not instruction.strip():
++            raise InvalidRequest("instruction 不能为空")
++        instruction = instruction.strip()
++        priority = payload.get("priority") or "medium"
++        if priority not in PRIORITIES:
++            raise InvalidRequest("priority 取 high、medium 或 low")
++        acceptance = normalize_acceptance(payload.get("acceptance"))
++        budget = normalize_budget(payload.get("budget"))
++        project_id = payload.get("projectId") or ""
++        if not isinstance(project_id, str):
++            raise InvalidRequest("projectId 必须是字符串")
++        cron = None
++        tz_name = DEFAULT_TZ
++        once_at = None
++        once_at_ts = None
++        tz = resolve_tz(payload.get("tz"))
++        tz_name = payload.get("tz") or DEFAULT_TZ
++        if isinstance(tz_name, str):
++            tz_name = tz_name.strip() or DEFAULT_TZ
++        if kind == "cron":
++            cron = validate_cron(payload.get("cron"))
++        elif kind == "once":
++            once_at, once_at_ts = parse_once_at(payload.get("onceAt"), tz)
++            if once_at_ts <= now:
++                raise InvalidRequest("onceAt 已经过期")
++        next_run = compute_plan_next(kind, cron, tz, once_at_ts, now)
++        return {
++            "kind": kind,
++            "cron": cron,
++            "tz": tz_name,
++            "once_at": once_at,
++            "once_at_ts": once_at_ts,
++            "instruction": instruction,
++            "priority": priority,
++            "acceptance": acceptance,
++            "budget": budget,
++            "project_id": project_id,
++            "next_run": next_run,
++        }
++
++    # -- 任务建立（事务内） ---------------------------------------------------------
++    def _insert_task_tx(
++        self,
++        conn: Any,
++        *,
++        plan: Optional[Any],
++        owner_key: str,
++        kind: str,
++        trigger: str,
++        instruction: str,
++        priority: str,
++        acceptance: dict[str, Any],
++        budget: dict[str, int],
++        project_id: str,
++        now: float,
++        depends_on: Optional[list[str]] = None,
++        round_no: int = 1,
++        attempt: int = 1,
++        batch_id: Optional[str] = None,
++        create_run: bool = True,
++        plan_id: Optional[str] = None,
++    ) -> str:
++        task_id = new_task_id()
++        title = instruction.strip().splitlines()[0][:60] if instruction.strip() else ""
++        pid = plan_id if plan_id is not None else (plan["id"] if plan is not None else None)
++        state = "queued"
++        blocked_reason = None
++        deps = [d for d in (depends_on or []) if isinstance(d, str) and d]
++        if deps:
++            bad = [d for d in deps if not valid_task_id(d)]
++            if bad:
++                raise InvalidRequest(f"依赖的任务号不合法：{bad[0]}")
++            for dep in deps:
++                dep_row = conn.execute(
++                    "SELECT state FROM tgw_tasks WHERE task_id=?", (dep,)
++                ).fetchone()
++                if dep_row is None or dep_row["state"] != "done":
++                    state = "waiting_dep"
++                    blocked_reason = "waiting_dependency"
++        session_id = f"__run__{task_id}"
++        conn.execute(
++            "INSERT INTO tgw_tasks(task_id, plan_id, owner_key, kind, trigger, state, blocked_reason, "
++            "priority, project_id, workdir, instruction, title, queued_at, since, round, attempt, "
++            "session_id, run_id, acceptance_mode, acceptance_json, budget_json, version, created_at, updated_at) "
++            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
++            (
++                task_id,
++                pid,
++                owner_key,
++                kind,
++                trigger,
++                state,
++                blocked_reason,
++                priority,
++                project_id,
++                "",
++                instruction,
++                title,
++                now,
++                now,
++                round_no,
++                attempt,
++                session_id,
++                task_id,
++                acceptance.get("mode", "manual"),
++                _canonical(acceptance),
++                _canonical(budget),
++                now,
++                now,
++            ),
++        )
++        for dep in deps:
++            conn.execute(
++                "INSERT OR IGNORE INTO tgw_task_deps(task_id, depends_on, required_state, created_at) "
++                "VALUES (?, ?, 'done', ?)",
++                (task_id, dep, now),
++            )
++        conn.execute(
++            "INSERT INTO tgw_rounds(task_id, round, attempt, state, budget_json) VALUES (?, ?, ?, ?, ?)",
++            (task_id, round_no, attempt, state, _canonical(budget)),
++        )
++        if create_run and state != "waiting_dep":
++            self._ensure_run_tx(conn, pid or "", task_id, trigger, now, session_id=session_id)
++        self._event(
++            conn,
++            task_id,
++            pid,
++            round_no,
++            "task_created",
++            {"kind": kind, "trigger": trigger, "state": state, "owner": owner_key},
++            now=now,
++        )
++        if state == "waiting_dep":
++            self._event(
++                conn,
++                task_id,
++                pid,
++                round_no,
++                "task_dependency_blocked",
++                {"dependencies": deps},
++                now=now,
++            )
++        return task_id
++
++    def _ensure_run_tx(
++        self,
++        conn: Any,
++        plan_id: str,
++        task_id: str,
++        trigger: str,
++        now: float,
++        *,
++        session_id: str = "",
++    ) -> None:
++        existing = conn.execute("SELECT run_id FROM task_runs WHERE run_id=?", (task_id,)).fetchone()
++        if existing is not None:
++            return
++        run = TaskRun(
++            task_id=plan_id or task_id,
++            run_id=task_id,
++            started_at=now,
++            trigger=trigger,
++            status="running",
++            session_id=session_id or f"__run__{task_id}",
++        )
++        conn.execute(
++            "INSERT OR REPLACE INTO task_runs(run_id, task_id, started_at, data) VALUES (?, ?, ?, ?)",
++            (run.run_id, run.task_id, run.started_at, json.dumps(run.to_dict(), ensure_ascii=False)),
++        )
++
++    def ensure_workdir(self, task_id: str) -> str:
++        row = self._task_row(self.conn, task_id)
++        workdir = row["workdir"]
++        if not workdir:
++            workdir = str(state_dir() / "task-workspaces" / task_id)
++        Path(workdir).mkdir(parents=True, exist_ok=True)
++        with self._tx() as conn:
++            conn.execute(
++                "UPDATE tgw_tasks SET workdir=?, updated_at=? WHERE task_id=? AND workdir=''",
++                (workdir, self.now(), task_id),
++            )
++        return workdir
++
++    # -- 计划 API -------------------------------------------------------------------
++    def create_plan(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
++        if not isinstance(payload, dict):
++            raise MalformedRequest("请求正文必须是 JSON 对象")
++        request_id = self._request_id(payload)
++        if payload.get("confirm") is not True:
++            raise ConfirmRequired("创建计划前须确认（confirm: true）")
++        now = self.now()
++        normalized = self._normalize_plan_payload(payload, now=now)
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, "plans.create", request_id, payload)
++            if replay is not None:
++                return replay
++            plan_id = new_plan_id()
++            conn.execute(
++                "INSERT INTO tgw_plans(id, kind, cron, tz, once_at, once_at_ts, instruction, priority, "
++                "acceptance, budget, project_id, enabled, next_run, version, created_at, updated_at) "
++                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)",
++                (
++                    plan_id,
++                    normalized["kind"],
++                    normalized["cron"],
++                    normalized["tz"],
++                    normalized["once_at"],
++                    normalized["once_at_ts"],
++                    normalized["instruction"],
++                    normalized["priority"],
++                    _canonical(normalized["acceptance"]),
++                    _canonical(normalized["budget"]),
++                    normalized["project_id"],
++                    normalized["next_run"],
++                    now,
++                    now,
++                ),
++            )
++            self._event(conn, None, plan_id, None, "plan_created", {"kind": normalized["kind"]}, now=now)
++            task_id = None
++            if normalized["kind"] == "instant":
++                task_id = self._insert_task_tx(
++                    conn,
++                    plan=None,
++                    plan_id=plan_id,
++                    owner_key=f"plan:{plan_id}",
++                    kind="instant",
++                    trigger="instant",
++                    instruction=normalized["instruction"],
++                    priority=normalized["priority"],
++                    acceptance=normalized["acceptance"],
++                    budget=normalized["budget"],
++                    project_id=normalized["project_id"],
++                    now=now,
++                )
++                conn.execute(
++                    "UPDATE tgw_plans SET last_task_id=?, last_run_at=?, run_count=1, updated_at=? WHERE id=?",
++                    (task_id, now, now, plan_id),
++                )
++            body: dict[str, Any] = {"planId": plan_id}
++            if task_id:
++                body["taskId"] = task_id
++            self._idem_save(conn, "plans.create", request_id, payload, 201, body)
++            return 201, body
++
++    def update_plan(self, plan_id: str, payload: dict[str, Any]) -> dict[str, Any]:
++        if not isinstance(payload, dict):
++            raise MalformedRequest("请求正文必须是 JSON 对象")
++        request_id = self._request_id(payload)
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"plans.update:{plan_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]  # type: ignore[return-value]
++            row = self._plan_row(conn, plan_id)
++            if "version" not in payload or not isinstance(payload.get("version"), int) or isinstance(
++                payload.get("version"), bool
++            ):
++                raise MalformedRequest("修改计划需要当前版本 version（整数）")
++            if payload["version"] != row["version"]:
++                raise VersionConflict("计划已被修改，请重新读取", current=row["version"])
++            fields: dict[str, Any] = {}
++            if payload.get("instruction") is not None:
++                text = payload["instruction"]
++                if not isinstance(text, str) or not text.strip():
++                    raise InvalidRequest("instruction 不能为空")
++                fields["instruction"] = text.strip()
++            if payload.get("priority") is not None:
++                if payload["priority"] not in PRIORITIES:
++                    raise InvalidRequest("priority 取 high、medium 或 low")
++                fields["priority"] = payload["priority"]
++            if payload.get("acceptance") is not None:
++                fields["acceptance"] = _canonical(normalize_acceptance(payload["acceptance"]))
++                fields["acceptance_mode"] = normalize_acceptance(payload["acceptance"])["mode"]
++            if payload.get("projectId") is not None:
++                if not isinstance(payload["projectId"], str):
++                    raise InvalidRequest("projectId 必须是字符串")
++                fields["project_id"] = payload["projectId"]
++            if payload.get("budget") is not None:
++                budget = normalize_budget(payload["budget"])
++                current = _loads(row["budget"], dict(DEFAULT_BUDGET)) or {}
++                expanded = any(budget[k] > int(current.get(k, 0)) for k in budget)
++                if expanded and payload.get("confirm") is not True:
++                    raise ConfirmRequired("扩大预算须重新确认（confirm: true）")
++                fields["budget"] = _canonical(budget)
++            tz_name = row["tz"]
++            cron = row["cron"]
++            once_at = row["once_at"]
++            once_at_ts = row["once_at_ts"]
++            schedule_changed = False
++            if payload.get("tz") is not None:
++                resolve_tz(payload.get("tz"))
++                tz_name = str(payload.get("tz")).strip() or DEFAULT_TZ
++                fields["tz"] = tz_name
++                schedule_changed = True
++            if payload.get("cron") is not None:
++                if row["kind"] != "cron":
++                    raise InvalidRequest("只有周期计划可以改 cron")
++                cron = validate_cron(payload["cron"])
++                fields["cron"] = cron
++                schedule_changed = True
++            if payload.get("onceAt") is not None:
++                if row["kind"] != "once":
++                    raise InvalidRequest("只有一次性计划可以改 onceAt")
++                once_at, once_at_ts = parse_once_at(payload["onceAt"], resolve_tz(tz_name))
++                if once_at_ts <= now:
++                    raise InvalidRequest("onceAt 已经过期")
++                fields["once_at"] = once_at
++                fields["once_at_ts"] = once_at_ts
++                schedule_changed = True
++            enabled = bool(row["enabled"])
++            if "enabled" in payload:
++                if not isinstance(payload["enabled"], bool):
++                    raise InvalidRequest("enabled 必须是布尔值")
++                if payload["enabled"] and row["kind"] == "instant":
++                    raise InvalidRequest("即时计划不能重新启用")
++                enabled = payload["enabled"]
++                fields["enabled"] = 1 if enabled else 0
++                schedule_changed = True
++            if row["kind"] != "instant":
++                tz = resolve_tz(tz_name)
++                if enabled:
++                    next_run = compute_plan_next(
++                        row["kind"], cron, tz, once_at_ts, now
++                    )
++                    if row["kind"] == "once" and next_run is None:
++                        if payload.get("enabled") is True or schedule_changed:
++                            raise InvalidRequest("onceAt 已经过期，不能启用")
++                else:
++                    next_run = None
++                fields["next_run"] = next_run
++            if not fields:
++                raise InvalidRequest("没有要修改的字段")
++            fields["version"] = row["version"] + 1
++            fields["updated_at"] = now
++            sets = ", ".join(f"{k}=?" for k in fields)
++            conn.execute(
++                f"UPDATE tgw_plans SET {sets} WHERE id=?",
++                (*fields.values(), plan_id),
++            )
++            # 修改只影响未来运行，不改已生成的任务；扩权或改验收把模式同步给未来任务默认值。
++            self._event(
++                conn,
++                None,
++                plan_id,
++                None,
++                "plan_updated",
++                {"fields": sorted(k for k in fields if k not in ("updated_at", "version"))},
++                now=now,
++            )
++            fresh = conn.execute("SELECT * FROM tgw_plans WHERE id=?", (plan_id,)).fetchone()
++            body = self.plan_view(fresh)
++            self._idem_save(conn, f"plans.update:{plan_id}", request_id, payload, 200, body)
++            return body
++
++    def delete_plan(self, plan_id: str, payload: Optional[dict[str, Any]] = None) -> tuple[int, Any]:
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"plans.delete:{plan_id}", request_id, payload)
++            if replay is not None:
++                return replay
++            row = self._plan_row(conn, plan_id)
++            if payload.get("version") is not None:
++                if payload["version"] != row["version"]:
++                    raise VersionConflict("计划已被修改，请重新读取", current=row["version"])
++            # 删除只停止未来触发：保留计划记录与已生成任务、运行历史。
++            conn.execute(
++                "UPDATE tgw_plans SET deleted_at=?, enabled=0, next_run=NULL, version=version+1, updated_at=? "
++                "WHERE id=?",
++                (now, now, plan_id),
++            )
++            self._event(conn, None, plan_id, None, "plan_deleted", {}, now=now)
++            self._idem_save(conn, f"plans.delete:{plan_id}", request_id, payload, 204, None)
++            return 204, None
++
++    def run_plan(self, plan_id: str, payload: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
++        """手动立即运行：经同一受理建任务；与未收尾任务重叠时返回现有任务；不推迟下次计划。"""
++        payload = payload or {}
++        if not isinstance(payload, dict):
++            raise MalformedRequest("请求正文必须是 JSON 对象")
++        request_id = self._request_id(payload)
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"plans.run:{plan_id}", request_id, payload)
++            if replay is not None:
++                return replay  # type: ignore[return-value]
++            row = self._plan_row(conn, plan_id)
++            if payload.get("version") is not None and payload["version"] != row["version"]:
++                raise VersionConflict("计划已被修改，请重新读取", current=row["version"])
++            owner_key = f"plan:{plan_id}"
++            existing = conn.execute(
++                f"SELECT task_id FROM tgw_tasks WHERE owner_key=? AND state NOT IN {_TERMINAL_SQL}",
++                (owner_key,),
++            ).fetchone()
++            if existing is not None:
++                task_row = self._task_row(conn, existing["task_id"])
++                body = {
++                    "planId": plan_id,
++                    "taskId": existing["task_id"],
++                    "existing": True,
++                    "task": self.task_view(conn, task_row, now=now),
++                }
++                self._idem_save(conn, f"plans.run:{plan_id}", request_id, payload, 200, body)
++                return 200, body
++            instruction = row["instruction"]
++            if isinstance(payload.get("instruction"), str) and payload["instruction"].strip():
++                instruction = payload["instruction"].strip()
++            task_id = self._insert_task_tx(
++                conn,
++                plan=row,
++                owner_key=owner_key,
++                kind="manual",
++                trigger="manual",
++                instruction=instruction,
++                priority=row["priority"],
++                acceptance=_loads(row["acceptance"], {"mode": "manual"}) or {"mode": "manual"},
++                budget=_loads(row["budget"], dict(DEFAULT_BUDGET)) or dict(DEFAULT_BUDGET),
++                project_id=row["project_id"],
++                now=now,
++            )
++            self._event(
++                conn, task_id, plan_id, 1, "task_manual_run", {"existing": False}, now=now
++            )
++            # 手动运行不推进 next_run（下次计划照旧）。
++            task_row = self._task_row(conn, task_id)
++            body = {
++                "planId": plan_id,
++                "taskId": task_id,
++                "existing": False,
++                "task": self.task_view(conn, task_row, now=now),
++            }
++            self._idem_save(conn, f"plans.run:{plan_id}", request_id, payload, 201, body)
++            return 201, body
++
++    # -- 到期领取（同一事务：建任务、占位、运行登记、推进下次时间、写重叠记录） ---------
++    def claim_due(self, now: Optional[float] = None, *, trigger: str = "schedule") -> list[Claimed]:
++        now = self.now() if now is None else float(now)
++        claimed: list[Claimed] = []
++        with self._tx() as conn:
++            rows = conn.execute(
++                "SELECT * FROM tgw_plans WHERE enabled=1 AND deleted_at IS NULL "
++                "AND next_run IS NOT NULL AND next_run<=? ORDER BY next_run, created_at",
++                (now,),
++            ).fetchall()
++            for row in rows:
++                plan_id = row["id"]
++                tz = resolve_tz(row["tz"])
++                try:
++                    next_run = compute_plan_next(
++                        row["kind"], row["cron"], tz, row["once_at_ts"], now
++                    )
++                except InvalidRequest:
++                    next_run = None
++                next_run = self._clamp_next_run(row, next_run)
++                owner_key = f"plan:{plan_id}"
++                existing = conn.execute(
++                    f"SELECT task_id FROM tgw_tasks WHERE owner_key=? AND state NOT IN {_TERMINAL_SQL}",
++                    (owner_key,),
++                ).fetchone()
++                if existing is not None:
++                    # 到期重叠：记录跳过，推进下次时间；不新建任务。
++                    conn.execute(
++                        "INSERT INTO tgw_overlaps(plan_id, task_id, trigger, scheduled_for, skipped_at) "
++                        "VALUES (?, ?, ?, ?, ?)",
++                        (plan_id, existing["task_id"], trigger, row["next_run"], now),
++                    )
++                    conn.execute(
++                        "UPDATE tgw_plans SET next_run=?, updated_at=? WHERE id=?",
++                        (next_run, now, plan_id),
++                    )
++                    self._event(
++                        conn,
++                        existing["task_id"],
++                        plan_id,
++                        None,
++                        "plan_overlap_skipped",
++                        {"trigger": trigger, "scheduledFor": _ms(row["next_run"])},
++                        now=now,
++                    )
++                    continue
++                task_id = self._insert_task_tx(
++                    conn,
++                    plan=row,
++                    owner_key=owner_key,
++                    kind=row["kind"],
++                    trigger=trigger,
++                    instruction=row["instruction"],
++                    priority=row["priority"],
++                    acceptance=_loads(row["acceptance"], {"mode": "manual"}) or {"mode": "manual"},
++                    budget=_loads(row["budget"], dict(DEFAULT_BUDGET)) or dict(DEFAULT_BUDGET),
++                    project_id=row["project_id"],
++                    now=now,
++                )
++                conn.execute(
++                    "UPDATE tgw_plans SET next_run=?, last_task_id=?, last_run_at=?, "
++                    "run_count=run_count+1, updated_at=? WHERE id=?",
++                    (next_run, task_id, now, now, plan_id),
++                )
++                self._event(
++                    conn,
++                    task_id,
++                    plan_id,
++                    1,
++                    "plan_claimed",
++                    {"trigger": trigger, "scheduledFor": _ms(row["next_run"])},
++                    now=now,
++                )
++                claimed.append((row, task_id))
++        out: list[Claimed] = []
++        for row, task_id in claimed:
++            task_row = self._task_row(self.conn, task_id)
++            out.append(Claimed(task=self._task_dict(task_row), scheduled=self._scheduled_task(row, task_row)))
++        return out
++
++    def _clamp_next_run(self, row: Any, next_run: Optional[float]) -> Optional[float]:
++        """一次性计划的 next_run 在领取后清空；周期计划必须在未来。"""
++        if row["kind"] == "once":
++            return None
++        if row["kind"] == "instant":
++            return None
++        return next_run
++
++    def _task_dict(self, row: Any) -> dict[str, Any]:
++        return {
++            "taskId": row["task_id"],
++            "planId": row["plan_id"],
++            "round": row["round"],
++            "attempt": row["attempt"],
++            "priority": row["priority"],
++            "state": row["state"],
++        }
++
++    def _scheduled_task(self, plan_row: Any, task_row: Any) -> ScheduledTask:
++        schedule = Schedule(
++            kind="once" if plan_row["kind"] == "once" else "cron",
++            cron=plan_row["cron"],
++            fire_at=plan_row["once_at"],
++            timezone=plan_row["tz"] or DEFAULT_TZ,
++        )
++        task = ScheduledTask(
++            id=plan_row["id"],
++            title=task_row["title"] or plan_row["instruction"][:60],
++            instructions=plan_row["instruction"],
++            schedule=schedule,
++            workspace=task_row["workdir"],
++            origin_surface="tgw",
++            agent="cowork",
++        )
++        # 供 manager._run_scheduled_task 识别 v0.5 任务（不是上游 scheduled_tasks 的行）
++        task._tgw = {  # type: ignore[attr-defined]
++            "taskId": task_row["task_id"],
++            "round": task_row["round"],
++            "attempt": task_row["attempt"],
++            "trigger": task_row["trigger"],
++        }
++        return task
++
++    def claim_queued(self, now: Optional[float] = None) -> list[Claimed]:
++        """把已入队任务原子地从 queued 置为 running（替代进程内 _running_ids）。"""
++        now = self.now() if now is None else float(now)
++        out: list[Claimed] = []
++        with self._tx() as conn:
++            rows = conn.execute(
++                "SELECT * FROM tgw_tasks WHERE state='queued' ORDER BY queued_at, task_id"
++            ).fetchall()
++            rows = sorted(
++                rows,
++                key=lambda r: (
++                    PRIORITY_RANK.get(r["priority"], 1),
++                    r["queued_at"],
++                    r["task_id"],
++                ),
++            )
++            for row in rows:
++                deps = conn.execute(
++                    "SELECT d.depends_on, d.required_state, t.state AS dep_state "
++                    "FROM tgw_task_deps d LEFT JOIN tgw_tasks t ON t.task_id=d.depends_on "
++                    "WHERE d.task_id=?",
++                    (row["task_id"],),
++                ).fetchall()
++                blocked = [
++                    d["depends_on"]
++                    for d in deps
++                    if d["dep_state"] not in self._satisfying_states(d["required_state"])
++                ]
++                if blocked:
++                    conn.execute(
++                        "UPDATE tgw_tasks SET state='waiting_dep', blocked_reason='waiting_dependency', "
++                        "since=?, version=version+1, updated_at=? WHERE task_id=? AND state='queued'",
++                        (now, now, row["task_id"]),
++                    )
++                    self._event(
++                        conn,
++                        row["task_id"],
++                        row["plan_id"],
++                        row["round"],
++                        "task_dependency_blocked",
++                        {"dependencies": blocked},
++                        now=now,
++                    )
++                    continue
++                cur = conn.execute(
++                    "UPDATE tgw_tasks SET state='running', blocked_reason=NULL, started_at=?, since=?, "
++                    "version=version+1, updated_at=? WHERE task_id=? AND state='queued'",
++                    (now, now, now, row["task_id"]),
++                )
++                if cur.rowcount != 1:
++                    continue
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='running', started_at=? WHERE task_id=? AND round=?",
++                    (now, row["task_id"], row["round"]),
++                )
++                self._ensure_run_tx(
++                    conn,
++                    row["plan_id"] or "",
++                    row["task_id"],
++                    row["trigger"],
++                    now,
++                    session_id=row["session_id"],
++                )
++                self._event(
++                    conn,
++                    row["task_id"],
++                    row["plan_id"],
++                    row["round"],
++                    "task_started",
++                    {"attempt": row["attempt"], "trigger": row["trigger"]},
++                    now=now,
++                )
++                plan_row = None
++                if row["plan_id"]:
++                    plan_row = conn.execute(
++                        "SELECT * FROM tgw_plans WHERE id=?", (row["plan_id"],)
++                    ).fetchone()
++                fresh = conn.execute(
++                    "SELECT * FROM tgw_tasks WHERE task_id=?", (row["task_id"],)
++                ).fetchone()
++                out.append((fresh, plan_row))
++        claimed: list[Claimed] = []
++        for task_row, plan_row in out:
++            if plan_row is not None:
++                scheduled = self._scheduled_task(plan_row, task_row)
++            else:
++                scheduled = ScheduledTask(
++                    id=task_row["task_id"],
++                    title=task_row["title"],
++                    instructions=task_row["instruction"],
++                    schedule=Schedule(kind="once"),
++                    workspace=task_row["workdir"],
++                    origin_surface="tgw",
++                    agent="cowork",
++                )
++            scheduled._tgw = {  # type: ignore[attr-defined]
++                "taskId": task_row["task_id"],
++                "round": task_row["round"],
++                "attempt": task_row["attempt"],
++                "trigger": task_row["trigger"],
++            }
++            claimed.append(Claimed(task=self._task_dict(task_row), scheduled=scheduled))
++        return claimed
++
++    @staticmethod
++    def _satisfying_states(required: str) -> tuple[str, ...]:
++        if required in ("accepted", "passed", "done"):
++            return ("done",)
++        return (required, "done")
++
++    # -- 恢复 -----------------------------------------------------------------------
++    def recover(self, now: Optional[float] = None) -> dict[str, Any]:
++        """重启核对 v0.5 任务：已确认结果复用；遗留 running 不确定转 waiting_pending；
++        已领取未开始的保持 queued（占位保留，不重复领取）。不读旧库、不碰旧任务。"""
++        now = self.now() if now is None else float(now)
++        summary: dict[str, Any] = {"reused": [], "pending": [], "queued": [], "runs": []}
++        with self._tx() as conn:
++            # 上一进程的进程内领取记录全部作废，由持久化的 queued/running 状态决定去留。
++            conn.execute("DELETE FROM tgw_run_claims")
++            running = conn.execute("SELECT * FROM tgw_tasks WHERE state='running'").fetchall()
++            for row in running:
++                task_id = row["task_id"]
++                if row["result_confirmed"]:
++                    conn.execute(
++                        "UPDATE tgw_tasks SET state='done', finished_at=COALESCE(finished_at, ?), "
++                        "since=?, blocked_reason=NULL, version=version+1, updated_at=? WHERE task_id=?",
++                        (now, now, now, task_id),
++                    )
++                    conn.execute(
++                        "UPDATE tgw_rounds SET state='done', finished_at=COALESCE(finished_at, ?) "
++                        "WHERE task_id=? AND round=?",
++                        (now, task_id, row["round"]),
++                    )
++                    self._mark_run_tx(conn, task_id, status="ok", finished_at=now, result_text=self._result_text(row))
++                    self._event(conn, task_id, row["plan_id"], row["round"], "task_recovered_reused", {"state": "done"}, now=now)
++                    summary["reused"].append(task_id)
++                    continue
++                intentions = conn.execute(
++                    "SELECT COUNT(*) AS c FROM tgw_action_receipts WHERE task_id=? AND round=? AND state='intent'",
++                    (task_id, row["round"]),
++                ).fetchone()["c"]
++                conn.execute(
++                    "UPDATE tgw_tasks SET state='waiting_pending', blocked_reason='recovery_unconfirmed', "
++                    "since=?, version=version+1, updated_at=? WHERE task_id=?",
++                    (now, now, task_id),
++                )
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='waiting_pending' WHERE task_id=? AND round=?",
++                    (task_id, row["round"]),
++                )
++                run_row = conn.execute("SELECT data FROM task_runs WHERE run_id=?", (task_id,)).fetchone()
++                if run_row is not None:
++                    data = _loads(run_row["data"], {}) or {}
++                    if data.get("status") == "running":
++                        data["status"] = "error"
++                        data["error"] = "进程在结果确认前中止，待核对"
++                        data["finished_at"] = now
++                        conn.execute(
++                            "UPDATE task_runs SET data=? WHERE run_id=?",
++                            (json.dumps(data, ensure_ascii=False), task_id),
++                        )
++                        summary["runs"].append(task_id)
++                self._event(
++                    conn,
++                    task_id,
++                    row["plan_id"],
++                    row["round"],
++                    "task_recovered_unconfirmed",
++                    {"pendingIntents": intentions},
++                    now=now,
++                )
++                summary["pending"].append(task_id)
++            queued = conn.execute(
++                "SELECT task_id FROM tgw_tasks WHERE state='queued' AND started_at IS NULL"
++            ).fetchall()
++            for row in queued:
++                summary["queued"].append(row["task_id"])
++            # 遗留的 running 运行记录（属于 v0.5 任务）没有对应运行中任务的，收尾为不确定。
++            summary["pending"] = list(dict.fromkeys(summary["pending"]))
++        return summary
++
++    def _result_text(self, row: Any) -> Optional[str]:
++        result = _loads(row["result_json"], {}) or {}
++        return result.get("summary")
++
++    def _mark_run_tx(
++        self,
++        conn: Any,
++        task_id: str,
++        *,
++        status: str,
++        finished_at: float,
++        result_text: Optional[str] = None,
++        error: Optional[str] = None,
++        artifacts: Optional[list[str]] = None,
++    ) -> None:
++        run_row = conn.execute("SELECT data FROM task_runs WHERE run_id=?", (task_id,)).fetchone()
++        if run_row is None:
++            return
++        data = _loads(run_row["data"], {}) or {}
++        data["status"] = status
++        data["finished_at"] = finished_at
++        if result_text is not None:
++            data["result_text"] = result_text
++        if error is not None:
++            data["error"] = error
++        if artifacts is not None:
++            data["artifacts"] = artifacts
++        conn.execute(
++            "UPDATE task_runs SET data=? WHERE run_id=?",
++            (json.dumps(data, ensure_ascii=False), task_id),
++        )
++
++    # -- 任务 API -------------------------------------------------------------------
++    def get_task(self, task_id: str) -> dict[str, Any]:
++        with self.lock:
++            conn = self.conn
++            row = self._task_row(conn, task_id)
++            return self.task_view(conn, row)
++
++    def list_tasks(
++        self,
++        *,
++        state: Optional[str] = None,
++        project_id: Optional[str] = None,
++        needs_action: Optional[bool] = None,
++        after: Optional[str] = None,
++        limit: int = 50,
++    ) -> dict[str, Any]:
++        limit = max(1, min(int(limit or 50), 200))
++        clauses: list[str] = []
++        args: list[Any] = []
++        if state:
++            states = [s.strip() for s in str(state).split(",") if s.strip()]
++            bad = [s for s in states if s not in STATE_VALUES]
++            if bad:
++                raise InvalidRequest(f"未知的任务状态：{bad[0]}")
++            clauses.append("state IN (%s)" % ",".join("?" for _ in states))
++            args.extend(states)
++        if project_id:
++            clauses.append("project_id=?")
++            args.append(project_id)
++        if needs_action is not None:
++            marks = ",".join("?" for _ in NEEDS_ACTION_STATES)
++            if needs_action:
++                clauses.append(
++                    f"(state IN ({marks}) OR blocked_reason IN ('budget_exhausted','rejected'))"
++                )
++                args.extend(NEEDS_ACTION_STATES)
++            else:
++                clauses.append(
++                    f"state NOT IN ({marks}) AND COALESCE(blocked_reason,'') NOT IN ('budget_exhausted','rejected')"
++                )
++                args.extend(NEEDS_ACTION_STATES)
++        cursor_created: Optional[float] = None
++        cursor_task: Optional[str] = None
++        if after:
++            if valid_task_id(after):
++                cursor_task = after
++            else:
++                try:
++                    cursor_created = float(after) / 1000.0
++                except (TypeError, ValueError):
++                    raise InvalidRequest("after 不是合法的游标") from None
++        if cursor_created is not None:
++            clauses.append("created_at < ?")
++            args.append(cursor_created)
++        if cursor_task is not None:
++            with self.lock:
++                prow = self.conn.execute(
++                    "SELECT created_at FROM tgw_tasks WHERE task_id=?", (cursor_task,)
++                ).fetchone()
++            if prow is None:
++                raise NotFound("没有这个任务")
++            clauses.append("(created_at < ? OR (created_at = ? AND task_id < ?))")
++            args.extend([prow["created_at"], prow["created_at"], cursor_task])
++        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
++        sql = f"SELECT * FROM tgw_tasks{where} ORDER BY created_at DESC, task_id DESC LIMIT ?"
++        args.append(limit + 1)
++        with self.lock:
++            conn = self.conn
++            rows = conn.execute(sql, args).fetchall()
++            more = len(rows) > limit
++            rows = rows[:limit]
++            now = self.now()
++            tasks = [self.task_view(conn, r, now=now) for r in rows]
++        next_cursor = tasks[-1]["taskId"] if more and tasks else None
++        return {"tasks": tasks, "nextCursor": next_cursor, "hasMore": more}
++
++    def _control_precheck(self, conn: Any, task_id: str, payload: dict[str, Any]) -> Any:
++        row = self._task_row(conn, task_id)
++        if payload.get("version") is not None and payload["version"] != row["version"]:
++            raise VersionConflict("任务已被修改，请重新读取", current=row["version"])
++        return row
++
++    def _control_result(
++        self,
++        conn: Any,
++        operation: str,
++        task_id: str,
++        payload: dict[str, Any],
++        request_id: Optional[str],
++        now: float,
++    ) -> tuple[int, dict[str, Any]] | None:
++        replay = self._idem_replay(conn, operation, request_id, payload)
++        return replay
++
++    def pause_task(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        now = self.now()
++        interrupt = False
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.pause:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            row = self._control_precheck(conn, task_id, payload)
++            if row["state"] in TERMINAL_STATES:
++                raise VersionConflict("任务已经结束，不能暂停")
++            if row["state"] != "paused":
++                if row["state"] == "running":
++                    interrupt = True
++                conn.execute(
++                    "UPDATE tgw_tasks SET state='paused', blocked_reason='paused', since=?, "
++                    "version=version+1, updated_at=? WHERE task_id=?",
++                    (now, now, task_id),
++                )
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='paused' WHERE task_id=? AND round=?",
++                    (task_id, row["round"]),
++                )
++                self._event(conn, task_id, row["plan_id"], row["round"], "task_paused", {}, now=now)
++            fresh = self._task_row(conn, task_id)
++            body = self.task_view(conn, fresh, now=now)
++            self._idem_save(conn, f"tasks.pause:{task_id}", request_id, payload, 200, body)
++        if interrupt and self.on_interrupt is not None:
++            try:
++                self.on_interrupt(task_id)
++            except Exception:  # noqa: BLE001 - 中断信号是附带动作
++                pass
++        return body
++
++    def resume_task(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.resume:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            row = self._control_precheck(conn, task_id, payload)
++            if row["state"] != "paused":
++                raise VersionConflict("只有暂停中的任务可以继续")
++            conn.execute(
++                "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, queued_at=?, since=?, "
++                "version=version+1, updated_at=? WHERE task_id=?",
++                (now, now, now, task_id),
++            )
++            conn.execute(
++                "UPDATE tgw_rounds SET state='queued' WHERE task_id=? AND round=?",
++                (task_id, row["round"]),
++            )
++            self._event(conn, task_id, row["plan_id"], row["round"], "task_resumed", {}, now=now)
++            fresh = self._task_row(conn, task_id)
++            body = self.task_view(conn, fresh, now=now)
++            self._idem_save(conn, f"tasks.resume:{task_id}", request_id, payload, 200, body)
++            return body
++
++    def cancel_task(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        now = self.now()
++        interrupt = False
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.cancel:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            row = self._control_precheck(conn, task_id, payload)
++            if row["state"] in TERMINAL_STATES:
++                raise VersionConflict("任务已经结束")
++            if row["state"] == "running":
++                interrupt = True
++            conn.execute(
++                "UPDATE tgw_tasks SET state='cancelled', blocked_reason='cancelled', finished_at=?, since=?, "
++                "version=version+1, updated_at=? WHERE task_id=?",
++                (now, now, now, task_id),
++            )
++            conn.execute(
++                "UPDATE tgw_rounds SET state='cancelled', finished_at=? WHERE task_id=? AND round=?",
++                (now, task_id, row["round"]),
++            )
++            self._mark_run_tx(conn, task_id, status="error", finished_at=now, error="cancelled by user")
++            self._event(conn, task_id, row["plan_id"], row["round"], "task_cancelled", {}, now=now)
++            fresh = self._task_row(conn, task_id)
++            body = self.task_view(conn, fresh, now=now)
++            self._idem_save(conn, f"tasks.cancel:{task_id}", request_id, payload, 200, body)
++        if interrupt and self.on_interrupt is not None:
++            try:
++                self.on_interrupt(task_id)
++            except Exception:  # noqa: BLE001
++                pass
++        return body
++
++    def set_priority(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        priority = payload.get("priority")
++        if priority not in PRIORITIES:
++            raise InvalidRequest("priority 取 high、medium 或 low")
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.priority:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            row = self._control_precheck(conn, task_id, payload)
++            if row["state"] in TERMINAL_STATES:
++                raise VersionConflict("任务已经结束")
++            conn.execute(
++                "UPDATE tgw_tasks SET priority=?, version=version+1, updated_at=? WHERE task_id=?",
++                (priority, now, task_id),
++            )
++            self._event(
++                conn, task_id, row["plan_id"], row["round"], "task_priority_changed",
++                {"from": row["priority"], "to": priority}, now=now,
++            )
++            fresh = self._task_row(conn, task_id)
++            body = self.task_view(conn, fresh, now=now)
++            self._idem_save(conn, f"tasks.priority:{task_id}", request_id, payload, 200, body)
++            return body
++
++    def retry_task(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.retry:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            row = self._control_precheck(conn, task_id, payload)
++            if row["state"] == "waiting_pending":
++                raise VersionConflict("任务结果待核对，核对前不能安全重试")
++            if row["state"] not in ("failed", "cancelled"):
++                raise VersionConflict("只有失败或取消的任务可以重试")
++            attempt = row["attempt"] + 1
++            conn.execute(
++                "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, attempt=?, queued_at=?, since=?, "
++                "finished_at=NULL, started_at=NULL, error=NULL, result_json=NULL, result_confirmed=0, "
++                "version=version+1, updated_at=? WHERE task_id=?",
++                (attempt, now, now, now, task_id),
++            )
++            conn.execute(
++                "UPDATE tgw_rounds SET attempt=?, state='queued', finished_at=NULL WHERE task_id=? AND round=?",
++                (attempt, task_id, row["round"]),
++            )
++            self._ensure_run_tx(
++                conn, row["plan_id"] or "", task_id, row["trigger"], now, session_id=row["session_id"]
++            )
++            self._event(
++                conn, task_id, row["plan_id"], row["round"], "task_retry", {"attempt": attempt}, now=now
++            )
++            fresh = self._task_row(conn, task_id)
++            body = self.task_view(conn, fresh, now=now)
++            self._idem_save(conn, f"tasks.retry:{task_id}", request_id, payload, 200, body)
++            return body
++
++    def append_budget(
++        self, task_id: str, payload: Optional[dict[str, Any]] = None
++    ) -> dict[str, Any]:
++        """追加一整份预算；按（任务, 轮次, requestId）判重，重复请求只加一次。"""
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        if not request_id:
++            raise MalformedRequest("追加预算需要 requestId")
++        round_no = payload.get("round")
++        now = self.now()
++        with self._tx() as conn:
++            row = self._task_row(conn, task_id)
++            if round_no is None:
++                round_no = row["round"]
++            if not isinstance(round_no, int) or isinstance(round_no, bool) or round_no != row["round"]:
++                raise VersionConflict("轮次已变化", current=row["round"])
++            existing = conn.execute(
++                "SELECT added_json FROM tgw_budget_appends WHERE task_id=? AND round=? AND request_id=?",
++                (task_id, round_no, request_id),
++            ).fetchone()
++            if existing is None:
++                plan_budget = (
++                    _loads(
++                        conn.execute("SELECT budget FROM tgw_plans WHERE id=?", (row["plan_id"],)).fetchone()["budget"],
++                        dict(DEFAULT_BUDGET),
++                    )
++                    if row["plan_id"]
++                    and conn.execute("SELECT 1 FROM tgw_plans WHERE id=?", (row["plan_id"],)).fetchone()
++                    else None
++                )
++                pack = normalize_budget(plan_budget or _loads(row["budget_json"], dict(DEFAULT_BUDGET)))
++                rrow = conn.execute(
++                    "SELECT budget_json FROM tgw_rounds WHERE task_id=? AND round=?",
++                    (task_id, round_no),
++                ).fetchone()
++                current = _loads(rrow["budget_json"], dict(DEFAULT_BUDGET)) if rrow else dict(DEFAULT_BUDGET)
++                updated = {k: int(current.get(k, 0)) + int(pack[k]) for k in DEFAULT_BUDGET}
++                conn.execute(
++                    "UPDATE tgw_rounds SET budget_json=? WHERE task_id=? AND round=?",
++                    (_canonical(updated), task_id, round_no),
++                )
++                conn.execute(
++                    "INSERT INTO tgw_budget_appends(task_id, round, request_id, added_json, created_at) "
++                    "VALUES (?, ?, ?, ?, ?)",
++                    (task_id, round_no, request_id, _canonical(pack), now),
++                )
++                self._event(
++                    conn, task_id, row["plan_id"], round_no, "budget_appended",
++                    {"requestId": request_id, "added": pack}, now=now,
++                )
++                conn.execute(
++                    "UPDATE tgw_tasks SET version=version+1, updated_at=? WHERE task_id=?",
++                    (now, task_id),
++                )
++            fresh = self._task_row(conn, task_id)
++            return self.task_view(conn, fresh, now=now)
++
++    def rework_task(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        """确认退回后沿原任务号开新一轮并重新准入（不释放任务号）。"""
++        payload = payload or {}
++        request_id = self._request_id(payload)
++        reason = payload.get("reason")
++        now = self.now()
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.rework:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            row = self._control_precheck(conn, task_id, payload)
++            round_no = payload.get("round")
++            if round_no is not None and round_no != row["round"]:
++                raise VersionConflict("轮次已变化", current=row["round"])
++            latest = self._latest_acceptance(conn, task_id)
++            if row["state"] not in ("waiting_review", "waiting_pending") and not (
++                latest and latest["state"] == "rejected"
++            ):
++                raise VersionConflict("只有待验收或已退回的任务可以返工")
++            new_round = row["round"] + 1
++            conn.execute(
++                "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, round=?, attempt=1, "
++                "queued_at=?, since=?, started_at=NULL, finished_at=NULL, error=NULL, "
++                "result_json=NULL, result_confirmed=0, version=version+1, updated_at=? WHERE task_id=?",
++                (new_round, now, now, now, task_id),
++            )
++            budget = normalize_budget(_loads(row["budget_json"], dict(DEFAULT_BUDGET)))
++            conn.execute(
++                "INSERT OR REPLACE INTO tgw_rounds(task_id, round, attempt, state, budget_json) "
++                "VALUES (?, ?, 1, 'queued', ?)",
++                (task_id, new_round, _canonical(budget)),
++            )
++            self._ensure_run_tx(
++                conn, row["plan_id"] or "", task_id, "rework", now, session_id=row["session_id"]
++            )
++            self._event(
++                conn, task_id, row["plan_id"], new_round, "task_rework",
++                {"fromRound": row["round"], "reason": reason or ""}, now=now,
++            )
++            fresh = self._task_row(conn, task_id)
++            body = self.task_view(conn, fresh, now=now)
++            self._idem_save(conn, f"tasks.rework:{task_id}", request_id, payload, 200, body)
++            return body
++
++    # -- 执行收尾 -------------------------------------------------------------------
++    def finish_execution(
++        self,
++        task_id: str,
++        *,
++        ok: bool,
++        result_text: Optional[str] = None,
++        error: Optional[str] = None,
++        artifacts: Optional[list[str]] = None,
++        session_id: Optional[str] = None,
++        now: Optional[float] = None,
++        confirmed: bool = True,
++    ) -> dict[str, Any]:
++        """记录一次执行结果。成功进入 waiting_review 并建立验收版本；失败/取消为终态。
++        结果不明（confirmed=False）停在 waiting_pending，等待核对。"""
++        now = self.now() if now is None else float(now)
++        with self._tx() as conn:
++            row = self._task_row(conn, task_id)
++            if row["state"] in ("cancelled",):
++                body = self.task_view(conn, row, now=now)
++                return body
++            if row["state"] == "paused":
++                # 暂停中的运行被中断：保持暂停，结果不覆盖；核对由恢复处理。
++                body = self.task_view(conn, row, now=now)
++                return body
++            round_no = row["round"]
++            result: dict[str, Any] = {
++                "status": "ok" if ok else "error",
++                "summary": result_text,
++                "error": error,
++                "artifacts": artifacts or [],
++                "confirmed": bool(ok and confirmed),
++                "finishedAt": _ms(now),
++            }
++            if ok and confirmed:
++                state = "waiting_review"
++                blocked = None
++                finished = None
++                conn.execute(
++                    "UPDATE tgw_tasks SET state=?, blocked_reason=NULL, finished_at=NULL, result_json=?, "
++                    "result_confirmed=1, error=NULL, session_id=COALESCE(NULLIF(?,''), session_id), "
++                    "version=version+1, updated_at=? WHERE task_id=?",
++                    (state, _canonical(result), session_id or "", now, task_id),
++                )
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='waiting_review' WHERE task_id=? AND round=?",
++                    (task_id, round_no),
++                )
++                self._mark_run_tx(
++                    conn, task_id, status="ok", finished_at=now, result_text=result_text, artifacts=artifacts
++                )
++                self._create_acceptance_tx(conn, row, round_no, "execution", "pending", None, now)
++                self._event(
++                    conn, task_id, row["plan_id"], round_no, "task_waiting_review",
++                    {"summary": (result_text or "")[:500]}, now=now,
++                )
++            elif ok and not confirmed:
++                conn.execute(
++                    "UPDATE tgw_tasks SET state='waiting_pending', blocked_reason='unconfirmed', since=?, "
++                    "result_json=?, version=version+1, updated_at=? WHERE task_id=?",
++                    (now, _canonical(result), now, task_id),
++                )
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='waiting_pending' WHERE task_id=? AND round=?",
++                    (task_id, round_no),
++                )
++                self._mark_run_tx(
++                    conn, task_id, status="error", finished_at=now, error="result unconfirmed",
++                    result_text=result_text,
++                )
++                self._event(
++                    conn, task_id, row["plan_id"], round_no, "task_unconfirmed",
++                    {"reason": error or "not confirmed"}, now=now,
++                )
++            else:
++                state = "failed"
++                blocked = "execution_failed"
++                finished = now
++                conn.execute(
++                    "UPDATE tgw_tasks SET state='failed', blocked_reason=?, finished_at=?, since=?, "
++                    "result_json=?, result_confirmed=0, error=?, session_id=COALESCE(NULLIF(?,''), session_id), "
++                    "version=version+1, updated_at=? WHERE task_id=?",
++                    (blocked, finished, now, _canonical(result), error or "执行失败", session_id or "", now, task_id),
++                )
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='failed', finished_at=? WHERE task_id=? AND round=?",
++                    (now, task_id, round_no),
++                )
++                self._mark_run_tx(
++                    conn, task_id, status="error", finished_at=now, error=error or "执行失败",
++                    result_text=result_text, artifacts=artifacts,
++                )
++                self._event(
++                    conn, task_id, row["plan_id"], round_no, "task_failed",
++                    {"error": error or "执行失败"}, now=now,
++                )
++            if row["plan_id"]:
++                conn.execute(
++                    "UPDATE tgw_plans SET last_status=?, updated_at=? WHERE id=?",
++                    ("waiting_review" if state == "waiting_review" else state, now, row["plan_id"]),
++                )
++            self._resolve_waiting_dependents_tx(conn, task_id, now)
++            fresh = self._task_row(conn, task_id)
++            return self.task_view(conn, fresh, now=now)
++
++    def _create_acceptance_tx(
++        self,
++        conn: Any,
++        task_row: Any,
++        round_no: int,
++        action: str,
++        state: str,
++        reason: Optional[str],
++        now: float,
++        *,
++        digest: Optional[str] = None,
++        checks: Optional[list[dict[str, Any]]] = None,
++    ) -> dict[str, Any]:
++        row = conn.execute(
++            "SELECT COALESCE(MAX(version), 0) AS v FROM tgw_acceptances WHERE task_id=?",
++            (task_row["task_id"],),
++        ).fetchone()
++        version = int(row["v"]) + 1
++        acceptance_id = "acc-" + uuid.uuid4().hex[:12]
++        finished = None if state in ("pending", "running") else now
++        conn.execute(
++            "INSERT INTO tgw_acceptances(acceptance_id, task_id, round, version, action, state, reason, "
++            "digest, checks_json, created_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++            (
++                acceptance_id,
++                task_row["task_id"],
++                round_no,
++                version,
++                action,
++                state,
++                reason,
++                digest,
++                _canonical(checks or []),
++                now,
++                finished,
++            ),
++        )
++        self._event(
++            conn,
++            task_row["task_id"],
++            task_row["plan_id"],
++            round_no,
++            "acceptance_created",
++            {"version": version, "action": action, "state": state},
++            now=now,
++        )
++        return {"acceptanceId": acceptance_id, "version": version, "state": state}
++
++    def _resolve_waiting_dependents_tx(self, conn: Any, task_id: str, now: float) -> None:
++        """任务验收通过后，把待前置的后续任务重新置为 queued。"""
++        rows = conn.execute(
++            "SELECT d.task_id AS tid FROM tgw_task_deps d JOIN tgw_tasks t ON t.task_id=d.task_id "
++            "WHERE d.depends_on=? AND t.state='waiting_dep'",
++            (task_id,),
++        ).fetchall()
++        for r in rows:
++            deps = conn.execute(
++                "SELECT d.depends_on, t.state AS dep_state FROM tgw_task_deps d "
++                "LEFT JOIN tgw_tasks t ON t.task_id=d.depends_on WHERE d.task_id=?",
++                (r["tid"],),
++            ).fetchall()
++            if all(d["dep_state"] == "done" for d in deps):
++                conn.execute(
++                    "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, queued_at=?, since=?, "
++                    "version=version+1, updated_at=? WHERE task_id=? AND state='waiting_dep'",
++                    (now, now, now, r["tid"]),
++                )
++                self._event(
++                    conn, r["tid"], None, None, "task_dependency_ready", {"dependsOn": task_id}, now=now
++                )
++
++    def task_for_run_session(self, session_id: str) -> Optional[dict[str, Any]]:
++        """运行会话（`__run__ow-…`）对应的 v0.5 任务；不是则 None。"""
++        if not isinstance(session_id, str) or not session_id.startswith("__run__"):
++            return None
++        task_id = session_id[len("__run__") :]
++        if not valid_task_id(task_id):
++            return None
++        with self.lock:
++            row = self.conn.execute(
++                "SELECT task_id, round, attempt, state FROM tgw_tasks WHERE task_id=?", (task_id,)
++            ).fetchone()
++        if row is None:
++            return None
++        return {
++            "taskId": row["task_id"],
++            "round": row["round"],
++            "attempt": row["attempt"],
++            "state": row["state"],
++        }
++
++    # -- 进程内运行领取（沿用上游 scheduled_tasks 的去重，持久化替代 _running_ids） ------
++    def claim_run(self, key: str) -> bool:
++        """尝试领取一个运行键；上一进程遗留的记录由 recover() 在启动时清掉。"""
++        with self._tx() as conn:
++            row = conn.execute("SELECT 1 FROM tgw_run_claims WHERE task_id=?", (key,)).fetchone()
++            if row is not None:
++                return False
++            conn.execute(
++                "INSERT INTO tgw_run_claims(task_id, owner, claimed_at) VALUES (?, ?, ?)",
++                (key, f"pid:{_pid()}", self.now()),
++            )
++            return True
++
++    def release_run(self, key: str) -> None:
++        with self._tx() as conn:
++            conn.execute("DELETE FROM tgw_run_claims WHERE task_id=?", (key,))
++
++    # -- 占位 / 确认（供 0003 与测试使用） -------------------------------------------
++    def open_task_for(self, owner_key: str) -> Optional[str]:
++        with self.lock:
++            row = self.conn.execute(
++                f"SELECT task_id FROM tgw_tasks WHERE owner_key=? AND state NOT IN {_TERMINAL_SQL}",
++                (owner_key,),
++            ).fetchone()
++        return row["task_id"] if row else None
++
++    def overlaps(self, plan_id: Optional[str] = None) -> list[dict[str, Any]]:
++        with self.lock:
++            if plan_id:
++                rows = self.conn.execute(
++                    "SELECT * FROM tgw_overlaps WHERE plan_id=? ORDER BY id", (plan_id,)
++                ).fetchall()
++            else:
++                rows = self.conn.execute("SELECT * FROM tgw_overlaps ORDER BY id").fetchall()
++        return [
++            {
++                "planId": r["plan_id"],
++                "taskId": r["task_id"],
++                "trigger": r["trigger"],
++                "scheduledFor": _ms(r["scheduled_for"]),
++                "skippedAt": _ms(r["skipped_at"]),
++            }
++            for r in rows
++        ]
++
++    def plan_row(self, plan_id: str, *, allow_deleted: bool = True) -> Optional[dict[str, Any]]:
++        with self.lock:
++            row = self.conn.execute("SELECT * FROM tgw_plans WHERE id=?", (plan_id,)).fetchone()
++        if row is None or (row["deleted_at"] is not None and not allow_deleted):
++            return None
++        return self.plan_view(row)
++
++    def schema_version(self) -> int:
++        with self.lock:
++            row = self.conn.execute(
++                "SELECT COALESCE(MAX(version), 0) AS v FROM tgw_schema_migrations"
++            ).fetchone()
++        return int(row["v"])
++
++
++__all__ = [
++    "Claimed",
++    "WorkbenchStore",
++    "WorkbenchError",
++    "InvalidRequest",
++    "MalformedRequest",
++    "NotFound",
++    "VersionConflict",
++    "IdempotencyConflict",
++    "ConfirmRequired",
++    "DecisionSuperseded",
++    "DigestMismatch",
++    "BudgetExhausted",
++    "DependencyBlocked",
++    "NotWired",
++    "valid_task_id",
++]
+diff --git a/tests/test_tgw_durable_claim.py b/tests/test_tgw_durable_claim.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a080c9e1b283425921088384642db15ac97f2f4b
+--- /dev/null
++++ b/tests/test_tgw_durable_claim.py
+@@ -0,0 +1,478 @@
++"""补丁 0001-durable-claim 的用例：扩展表迁移、幂等、计划与任务事务、到期领取、重叠跳过、
++删除计划保留历史、恢复与内部 HTTP 路由。
++
++全部用临时 SQLite 与可控时钟，不发网络请求、不调用模型。
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++
++import pytest
++from fastapi.testclient import TestClient
++
++from coworker.automation import Schedule, ScheduledTask, Scheduler, TaskRun, TaskStore
++from coworker.tgw_workbench import (
++    ConfirmRequired,
++    IdempotencyConflict,
++    InvalidRequest,
++    NotFound,
++    VersionConflict,
++    WorkbenchStore,
++)
++
++BASE = 1767225600.0  # 2026-01-01T00:00:00Z
++
++
++class Clock:
++    def __init__(self, now: float = BASE) -> None:
++        self.t = now
++
++    def __call__(self) -> float:
++        return self.t
++
++    def advance(self, seconds: float) -> float:
++        self.t += seconds
++        return self.t
++
++
++def _wb(tmp_path, clock=None):
++    store = TaskStore(tmp_path / "automation.db")
++    wb = WorkbenchStore(store, clock=clock or Clock())
++    return store, wb
++
++
++def _plan(wb, **kw):
++    body = {
++        "kind": "instant",
++        "instruction": "整理今天的收件箱",
++        "priority": "medium",
++        "acceptance": {"mode": "manual"},
++        "budget": {"requests": 32, "tools": 64, "checks": 3},
++        "confirm": True,
++    }
++    body.update(kw)
++    status, out = wb.create_plan(body)
++    assert status == 201
++    return out
++
++
++# -- 迁移与旧库兼容 -------------------------------------------------------------
++
++
++def test_migration_versions_and_reopen_old_db(tmp_path):
++    store = TaskStore(tmp_path / "automation.db")
++    legacy = ScheduledTask(
++        title="legacy", instructions="old", schedule=Schedule(kind="cron", cron="0 9 * * *"),
++        workspace=str(tmp_path / "ws"),
++    )
++    store.save(legacy)
++    store.add_run(TaskRun(task_id=legacy.id, status="ok", result_text="old"))
++    wb = WorkbenchStore(store)
++    assert wb.schema_version() == 1
++    assert store.get(legacy.id).title == "legacy"
++    assert [r.status for r in store.runs(legacy.id)] == ["ok"]
++    # 重复打开同一个库不重复建表
++    wb2 = WorkbenchStore(TaskStore(tmp_path / "automation.db"))
++    assert wb2.schema_version() == 1
++    assert wb2._workspace() == wb._workspace()
++
++
++# -- 计划校验 -------------------------------------------------------------------
++
++
++def test_plan_validation_rejects_bad_tz_cron_and_past_once(tmp_path):
++    _store, wb = _wb(tmp_path)
++    with pytest.raises(InvalidRequest):
++        _plan(wb, kind="cron", cron="0 9 * * *", tz="Mars/Olympus")
++    with pytest.raises(InvalidRequest):
++        _plan(wb, kind="cron", cron="not a cron", tz="UTC")
++    with pytest.raises(InvalidRequest):
++        _plan(wb, kind="once", onceAt="2020-01-01T00:00:00Z")
++    with pytest.raises(InvalidRequest):
++        _plan(wb, kind="once", onceAt="not-a-date")
++    with pytest.raises(ConfirmRequired):
++        _plan(wb, confirm=False)
++    with pytest.raises(InvalidRequest):
++        _plan(wb, priority="urgent")
++    # 不静默回退本机时区：显式 local 也拒绝
++    with pytest.raises(InvalidRequest):
++        _plan(wb, kind="cron", cron="0 9 * * *", tz="local")
++
++
++def test_cron_plan_uses_declared_tz_for_next_run(tmp_path):
++    _store, wb = _wb(tmp_path)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "Asia/Shanghai", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    plan = wb.plan_row(out["planId"])
++    # 2026-01-01 08:00 上海时间 = BASE（00:00 UTC）
++    assert plan["nextRunAt"] == int((BASE + 3600) * 1000)
++
++
++# -- 幂等 -----------------------------------------------------------------------
++
++
++def test_lost_response_replay_returns_original_result(tmp_path):
++    _store, wb = _wb(tmp_path)
++    body = {"kind": "instant", "instruction": "跑一次", "confirm": True, "requestId": "req-1"}
++    status1, out1 = wb.create_plan(body)
++    # 丢响应重发：同 requestId 同内容返回原结果，不重复建任务
++    status2, out2 = wb.create_plan(dict(body))
++    assert (status1, status2) == (201, 201)
++    assert out1 == out2
++    _, tasks = None, wb.list_tasks()
++    assert len(tasks["tasks"]) == 1
++    # 同 requestId 异内容 409
++    with pytest.raises(IdempotencyConflict):
++        wb.create_plan({**body, "instruction": "别的内容"})
++
++
++# -- 到期领取、错过补一次、事务原子性 -------------------------------------------------
++
++
++def test_due_claim_creates_task_and_advances_in_one_tx(tmp_path):
++    clock = Clock()
++    store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    plan_id = out["planId"]
++    # 停机错过 3 次：时钟直接跳到第 4 天之后
++    clock.advance(3 * 86400 + 3600)
++    claimed = wb.claim_due()
++    assert len(claimed) == 1
++    task_id = claimed[0].task["taskId"]
++    assert task_id.startswith("ow-")
++    assert claimed[0].scheduled._tgw["taskId"] == task_id
++    plan = wb.plan_row(plan_id)
++    assert plan["nextRunAt"] > int(clock.t * 1000)  # 只补一次，下一次在将来
++    assert plan["runCount"] == 1 and plan["lastTaskId"] == task_id
++    assert wb.claim_due() == []  # 同一时刻不重复领取
++    task = wb.get_task(task_id)
++    assert task["state"] == "queued"
++    assert task["planId"] == plan_id
++    # 运行登记（task_runs）与任务在同一事务里建立
++    runs = store.runs(plan_id)
++    assert [r.run_id for r in runs] == [task_id]
++    events = wb.list_events(task_id)["events"]
++    assert [e["type"] for e in events][:2] == ["task_created", "plan_claimed"]
++
++
++def test_claim_rolls_back_when_interrupted_before_commit(tmp_path, monkeypatch):
++    clock = Clock()
++    store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    clock.advance(86400)
++    plan_before = wb.plan_row(out["planId"])
++    real = wb._insert_task_tx
++
++    def boom(*args, **kwargs):
++        raise RuntimeError("crash before commit")
++
++    monkeypatch.setattr(wb, "_insert_task_tx", boom)
++    with pytest.raises(RuntimeError):
++        wb.claim_due()
++    monkeypatch.setattr(wb, "_insert_task_tx", real)
++    assert wb.list_tasks()["tasks"] == []
++    plan_after = wb.plan_row(out["planId"])
++    assert plan_after["nextRunAt"] == plan_before["nextRunAt"]
++    assert plan_after["runCount"] == 0
++    # 恢复后仍能正常领取一次
++    assert len(wb.claim_due()) == 1
++
++
++async def test_scheduler_claims_runs_advances_and_skips_overlap(tmp_path):
++    clock = Clock()
++    store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    calls: list[tuple[str, str]] = []
++
++    async def runner(task, trigger):
++        info = task._tgw
++        calls.append((info["taskId"], trigger))
++        wb.finish_execution(info["taskId"], ok=True, result_text="完成")
++        return TaskRun(task_id=task.id, run_id=info["taskId"], status="ok", trigger=trigger)
++
++    sched = Scheduler(store, runner, tick_seconds=0.05, workbench=wb)
++    clock.advance(86400)
++    await sched._tick(trigger="schedule")
++    if sched._spawned:
++        await asyncio.gather(*list(sched._spawned))
++    assert len(calls) == 1 and calls[0][1] == "schedule"
++    task_id = calls[0][0]
++    assert wb.get_task(task_id)["state"] == "waiting_review"
++
++    # 待验收仍占计划占位：下一轮到期的运行记录重叠跳过，不新建任务
++    clock.advance(86400)
++    await sched._tick(trigger="schedule")
++    if sched._spawned:
++        await asyncio.gather(*list(sched._spawned))
++    assert len(calls) == 1
++    assert len(wb.overlaps(out["planId"])) == 1
++    assert len(wb.list_tasks()["tasks"]) == 1
++    plan = wb.plan_row(out["planId"])
++    assert plan["nextRunAt"] > int(clock.t * 1000)
++
++
++# -- 手动立即运行与删除 ----------------------------------------------------------
++
++
++def test_manual_run_overlap_returns_existing_and_keeps_next_run(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    plan_id = out["planId"]
++    next_before = wb.plan_row(plan_id)["nextRunAt"]
++    status, run1 = wb.run_plan(plan_id, {"requestId": "run-1"})
++    assert status == 201 and run1["existing"] is False
++    task_id = run1["taskId"]
++    # 手动运行不推迟下次计划
++    assert wb.plan_row(plan_id)["nextRunAt"] == next_before
++    # 丢响应重发同 requestId 返回原结果
++    assert wb.run_plan(plan_id, {"requestId": "run-1"})[1]["taskId"] == task_id
++    # 未收尾时再次立即运行：返回当前任务，不产生第二份
++    status2, run2 = wb.run_plan(plan_id, {"requestId": "run-2"})
++    assert status2 == 200 and run2["existing"] is True and run2["taskId"] == task_id
++    assert len(wb.list_tasks()["tasks"]) == 1
++
++
++def test_delete_plan_stops_future_runs_but_keeps_history(tmp_path):
++    clock = Clock()
++    store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    plan_id = out["planId"]
++    clock.advance(86400)
++    claimed = wb.claim_due()
++    task_id = claimed[0].task["taskId"]
++    status, _ = wb.delete_plan(plan_id, {"version": 1})
++    assert status == 204
++    assert wb.plan_row(plan_id)["deleted"] is True
++    # 历史任务与运行记录保留并可查
++    assert wb.get_task(task_id)["planId"] == plan_id
++    assert [r.run_id for r in store.runs(plan_id)] == [task_id]
++    # 删除后不触发未来运行，也不能再立即运行
++    clock.advance(3 * 86400)
++    assert wb.claim_due() == []
++    with pytest.raises(NotFound):
++        wb.run_plan(plan_id, {})
++
++
++# -- 恢复 -----------------------------------------------------------------------
++
++
++def test_recover_unconfirmed_running_goes_pending_and_is_not_reclaimed(tmp_path):
++    clock = Clock()
++    store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    clock.advance(86400)
++    task_id = wb.claim_due()[0].task["taskId"]
++    # 提交后中断：领取事务已提交，任务停在 queued；重启后保持 queued，不重复领取
++    wb2 = WorkbenchStore(TaskStore(tmp_path / "automation.db"), clock=clock)
++    summary = wb2.recover()
++    assert task_id in summary["queued"]
++    assert len(wb2.list_tasks()["tasks"]) == 1
++    assert wb2.claim_due() == []  # 到期不再补领第二份
++    claimed = wb2.claim_queued()
++    assert [c.task["taskId"] for c in claimed] == [task_id]
++    assert wb2.claim_queued() == []  # 已置为 running，不会重复派发
++    # 运行中强停：再次重启，未确认结果转 waiting_pending，不自动重做
++    wb3 = WorkbenchStore(TaskStore(tmp_path / "automation.db"), clock=clock)
++    summary = wb3.recover()
++    assert summary["pending"] == [task_id]
++    view = wb3.get_task(task_id)
++    assert view["state"] == "waiting_pending"
++    assert view["blockedReason"] == "recovery_unconfirmed"
++    assert view["needsAction"] is True
++    assert view["eventsCursor"] > 0
++    assert wb3.claim_queued() == []
++    run = store.runs(out["planId"])[0]
++    assert run.status == "error" and "待核对" in (run.error or "")
++
++
++def test_recover_reuses_confirmed_result(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    _, out = wb.create_plan(
++        {"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "日报",
++         "acceptance": {"mode": "manual"}, "confirm": True}
++    )
++    clock.advance(86400)
++    task_id = wb.claim_due()[0].task["taskId"]
++    wb.claim_queued()
++    # 结果已确认但进程未来得及改状态：恢复复用已确认结果，不重跑
++    with wb._tx() as conn:
++        result = {"status": "ok", "summary": "已确认", "confirmed": True, "finishedAt": 1}
++        conn.execute(
++            "UPDATE tgw_tasks SET result_json=?, result_confirmed=1 WHERE task_id=?",
++            (json.dumps(result, ensure_ascii=False), task_id),
++        )
++    wb2 = WorkbenchStore(TaskStore(tmp_path / "automation.db"), clock=clock)
++    summary = wb2.recover()
++    assert summary["reused"] == [task_id]
++    view = wb2.get_task(task_id)
++    assert view["state"] == "done"
++    assert view["result"]["summary"] == "已确认"
++    assert wb2.claim_queued() == []
++    run = TaskStore(tmp_path / "automation.db").runs(out["planId"])[0]
++    assert run.status == "ok"
++
++
++# -- 任务控制 -------------------------------------------------------------------
++
++
++def test_task_controls_priority_pause_resume_cancel_retry(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    out = _plan(wb)
++    task_id = out["taskId"]
++    assert wb.set_priority(task_id, {"priority": "high"})["priority"] == "high"
++    assert wb.pause_task(task_id)["state"] == "paused"
++    assert wb.resume_task(task_id)["state"] == "queued"
++    assert wb.cancel_task(task_id)["state"] == "cancelled"
++    retried = wb.retry_task(task_id)
++    assert retried["state"] == "queued" and retried["attempt"] == 2
++    # 版本冲突
++    with pytest.raises(VersionConflict):
++        wb.pause_task(task_id, {"version": 1})
++    # 追加预算按 requestId 判重
++    b1 = wb.append_budget(task_id, {"round": 1, "requestId": "b-1"})
++    b2 = wb.append_budget(task_id, {"round": 1, "requestId": "b-1"})
++    assert b1["budget"] == b2["budget"]
++    assert b1["budget"]["limit"]["requests"] == 64
++
++
++# -- 内部 HTTP 路由 -------------------------------------------------------------
++
++
++@pytest.fixture
++def api(tmp_path, monkeypatch):
++    from coworker.server.app import create_app
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    for name in ("COWORKER_API_TOKEN", "TGW_GATEWAY_BASE_URL", "TGW_WORKBENCH_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    manager = SessionManager(data_dir=tmp_path / "data")
++    manager.workbench.clock = Clock()
++    client = TestClient(create_app(manager))
++    return client, manager
++
++
++def test_internal_routes_plans_tasks_and_idempotency(api):
++    client, manager = api
++    body = {
++        "kind": "instant",
++        "instruction": "整理今天的收件箱",
++        "priority": "high",
++        "acceptance": {"mode": "manual"},
++        "budget": {"requests": 32, "tools": 64, "checks": 3},
++        "confirm": True,
++        "requestId": "http-1",
++    }
++    r1 = client.post("/internal/tgw/plans", json=body)
++    assert r1.status_code == 201
++    out = r1.json()
++    assert out["planId"].startswith("plan-") and out["taskId"].startswith("ow-")
++    # 同 requestId 重发返回原结果，只生成一份
++    r2 = client.post("/internal/tgw/plans", json=body)
++    assert r2.status_code == 201 and r2.json() == out
++    assert len(client.get("/internal/tgw/tasks").json()["tasks"]) == 1
++    # 详情与分页
++    task = client.get(f"/internal/tgw/tasks/{out['taskId']}").json()
++    assert task["state"] == "queued" and task["priority"] == "high"
++    assert task["planId"] == out["planId"]
++    assert client.get("/internal/tgw/tasks", params={"state": "queued", "projectId": "nope"}).json()["tasks"] == []
++    needs = client.get("/internal/tgw/tasks", params={"needsAction": "0"}).json()["tasks"]
++    assert [t["taskId"] for t in needs] == [out["taskId"]]
++    # 旧数字编号一律 404 not_found
++    old = client.get("/internal/tgw/tasks/42")
++    assert old.status_code == 404 and old.json()["error"]["code"] == "not_found"
++    assert client.post("/internal/tgw/tasks/42/cancel").json()["error"]["code"] == "not_found"
++    # 未接通的接口 501 not_wired
++    acc = client.post(f"/internal/tgw/tasks/{out['taskId']}/acceptance", json={})
++    assert acc.status_code == 501 and acc.json()["error"]["code"] == "not_wired"
++    dec = client.post(f"/internal/tgw/tasks/{out['taskId']}/decisions", json={})
++    assert dec.status_code == 501 and dec.json()["error"]["code"] == "not_wired"
++    draft = client.post("/internal/tgw/drafts/dispatch", json={})
++    assert draft.status_code == 501 and draft.json()["error"]["code"] == "not_wired"
++    # 立即运行返回未收尾的现有任务
++    run = client.post(f"/internal/tgw/plans/{out['planId']}/run", json={"requestId": "r1"})
++    assert run.status_code == 200 and run.json()["existing"] is True
++    assert run.json()["taskId"] == out["taskId"]
++    # PATCH 版本冲突 409 与成功修改
++    plan = client.get(f"/internal/tgw/plans/{out['planId']}").json()
++    bad = client.patch(f"/internal/tgw/plans/{out['planId']}", json={"version": 99, "priority": "low"})
++    assert bad.status_code == 409 and bad.json()["error"]["code"] == "version_conflict"
++    ok = client.patch(
++        f"/internal/tgw/plans/{out['planId']}",
++        json={"version": plan["version"], "priority": "low"},
++    )
++    assert ok.status_code == 200 and ok.json()["priority"] == "low" and ok.json()["version"] == plan["version"] + 1
++    # 删除返回 204，任务历史可查
++    deleted = client.delete(f"/internal/tgw/plans/{out['planId']}")
++    assert deleted.status_code == 204
++    assert client.get(f"/internal/tgw/tasks/{out['taskId']}").status_code == 200
++    assert client.post(f"/internal/tgw/plans/{out['planId']}/run", json={}).status_code == 404
++
++
++async def test_manager_runs_claimed_tgw_task_to_waiting_review(tmp_path, monkeypatch):
++    from coworker.providers import AssistantTurn, ModelCapabilities, ProviderClient
++    from coworker.server.manager import SessionManager
++
++    class ScriptedProvider(ProviderClient):
++        def __init__(self, turns):
++            self._turns = list(turns)
++
++        def complete(self, *, model, messages, tools=None, **settings):
++            return self._turns.pop(0)
++
++        def capabilities(self, model):
++            return ModelCapabilities()
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    manager = SessionManager(
++        data_dir=tmp_path / "data",
++        provider=ScriptedProvider([AssistantTurn(text="今天的收件箱已整理。", finish_reason="stop")]),
++    )
++    manager.workbench.clock = Clock()
++    status, out = manager.workbench.create_plan(
++        {"kind": "instant", "instruction": "整理今天的收件箱", "confirm": True,
++         "acceptance": {"mode": "manual"}}
++    )
++    assert status == 201
++    task_id = out["taskId"]
++    claimed = manager.workbench.claim_queued()
++    assert [c.task["taskId"] for c in claimed] == [task_id]
++    scheduled = claimed[0].scheduled
++    assert manager.workbench.ensure_workdir(task_id)
++    run = await manager._run_scheduled_task(scheduled, trigger="instant")
++    assert run.status == "ok" and run.result_text == "今天的收件箱已整理。"
++    view = manager.workbench.get_task(task_id)
++    assert view["state"] == "waiting_review"
++    assert view["result"]["summary"] == "今天的收件箱已整理。"
++    assert view["acceptance"]["version"] == 1 and view["acceptance"]["state"] == "pending"
++    assert view["sessionId"] == f"__run__{task_id}"
++    # 执行标识：任务号 + 轮次
++    ctx = manager._tgw_run_context(f"__run__{task_id}")
++    assert ctx == {"task": task_id, "round": 1}
++    # 运行历史可查
++    assert manager.task_store.runs(out["planId"])[0].status == "ok"

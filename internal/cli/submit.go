@@ -15,23 +15,29 @@ import (
 	"tgw/internal/model"
 )
 
-// submitOpts 是 parseSubmitArgs 的解析结果（拆出来便于 T121 单测参数校验）。
+// submitOpts 是 parseSubmitArgs 的解析结果。
 type submitOpts struct {
-	Acceptance *model.AcceptancePlan
-	Prompt     string
-	PromptFile string
-	Cwd        string
-	Priority   string
-	Agent      string
-	Project    string
-	Spec       string
-	NoSpec     bool
-	Title      string
-	Follow     bool
-	JSON       bool
-	URL        string
-	DataDir    string
-	// RequireFiles 是 --require-file 的原样输入（每个映射为 {path, change:"either"}，T510 契约第 6 节）。
+	Acceptance   *model.AcceptancePlan
+	Prompt       string
+	PromptFile   string
+	Cwd          string
+	Priority     string
+	Agent        string
+	Project      string
+	Spec         string
+	NoSpec       bool
+	Title        string
+	Kind         string
+	OnceAt       any
+	OnceAtRaw    string
+	Cron         string
+	TZ           string
+	Budget       *wbBudget
+	Follow       bool
+	JSON         bool
+	URL          string
+	DataDir      string
+	RequestID    string
 	RequireFiles []string
 	// RequiredFiles 是校验与规范化后的必交文件。
 	RequiredFiles []model.RequiredFile
@@ -48,6 +54,14 @@ var submitValueFlags = map[string]bool{
 	"spec":         true,
 	"prompt-file":  true,
 	"title":        true,
+	"kind":         true,
+	"once-at":      true,
+	"cron":         true,
+	"tz":           true,
+	"budget-model": true,
+	"budget-tool":  true,
+	"budget-debug": true,
+	"request-id":   true,
 	"url":          true,
 	"data-dir":     true,
 	"require-file": true,
@@ -62,7 +76,7 @@ func (f *requireFileFlag) Set(v string) error {
 	return nil
 }
 
-// normalizeRequireFiles 校验并规范化 --require-file（T510 契约第 6 节）：以工作根为基准的相对路径，
+// normalizeRequireFiles 校验并规范化 --require-file：以工作根为基准的相对路径，
 // 空值、绝对路径、父级穿越或规范化后重复都是用法错误（退出码 2）。
 func normalizeRequireFiles(raw []string) ([]model.RequiredFile, error) {
 	seen := map[string]bool{}
@@ -113,20 +127,32 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 	})
 	fs.StringVar(&o.Cwd, "cwd", "", "工作目录，默认当前目录")
 	fs.StringVar(&o.Priority, "priority", "medium", "优先级：high | medium | low")
-	fs.StringVar(&o.Agent, "agent", "", "指定 agent")
+	fs.StringVar(&o.Agent, "agent", "", "（已退役）v0.5 不再选择本机 agent")
 	fs.StringVar(&o.Project, "project", "", "指定项目（名称、UUID 或编号）；省略时按工作目录自动匹配已登记项目")
 	fs.StringVar(&o.Spec, "spec", "", "指定规格文档路径")
 	fs.BoolVar(&o.NoSpec, "no-spec", false, "跳过规格文档引导")
 	fs.StringVar(&o.PromptFile, "prompt-file", "", "从文件读任务描述")
 	fs.StringVar(&o.Title, "title", "", "任务标题")
+	fs.StringVar(&o.Kind, "kind", "", "任务类型：instant | once | cron（默认 instant）")
+	fs.StringVar(&o.OnceAtRaw, "once-at", "", "一次性计划的执行时间（RFC3339、YYYY-MM-DD HH:MM 或 Unix 毫秒）")
+	fs.StringVar(&o.Cron, "cron", "", "周期计划的 cron 表达式")
+	fs.StringVar(&o.TZ, "tz", "", "周期计划的 IANA 时区")
+	budgetModel := fs.Int("budget-model", 0, "单次预算：模型请求数")
+	budgetTool := fs.Int("budget-tool", 0, "单次预算：工具调用数")
+	budgetDebug := fs.Int("budget-debug", 0, "单次预算：调试检查数")
+	fs.StringVar(&o.RequestID, "request-id", "", "幂等请求号；省略时自动生成，重试会沿用同一个")
 	fs.BoolVar(&o.Follow, "follow", false, "提交后跟随直到终态")
 	fs.BoolVar(&o.JSON, "json", false, "以 JSON 输出")
 	fs.StringVar(&o.URL, "url", "", "TGW 地址")
 	fs.StringVar(&o.DataDir, "data-dir", "", "数据目录")
 	fs.Var((*requireFileFlag)(&o.RequireFiles), "require-file", "必交文件（工作根相对路径），可重复指定")
+	addApprovalFlags(fs)
 
 	if err := fs.Parse(reorderFlags(args, submitValueFlags)); err != nil {
 		return o, fmt.Errorf("参数错误：%w", err)
+	}
+	if err := checkApprovalFlags(fs); err != nil {
+		return o, err
 	}
 	pos := fs.Args()
 	if len(pos) > 1 {
@@ -153,6 +179,11 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 		}
 	} else {
 		o.Prompt = posPrompt
+	}
+
+	if strings.TrimSpace(o.Agent) != "" {
+		// FR-718：v0.5 不提供 Claude Code、Codex 等本机 agent 执行器，不隐式改派。
+		return o, fmt.Errorf("v0.5 的工作台任务不再选择本机 agent（--agent %s 已退役）：执行由 OpenWorker 统一负责", strings.TrimSpace(o.Agent))
 	}
 
 	o.Priority = strings.ToLower(strings.TrimSpace(o.Priority))
@@ -210,6 +241,59 @@ func parseSubmitArgs(args []string, getwd func() (string, error)) (submitOpts, e
 		}
 		o.RequiredFiles = files
 	}
+
+	// 计划类型与参数：--once-at/--cron 可省略 --kind 自动推断。
+	o.Kind = strings.ToLower(strings.TrimSpace(o.Kind))
+	o.OnceAtRaw = strings.TrimSpace(o.OnceAtRaw)
+	o.Cron = strings.TrimSpace(o.Cron)
+	o.TZ = strings.TrimSpace(o.TZ)
+	if o.Kind == "" {
+		switch {
+		case o.OnceAtRaw != "":
+			o.Kind = "once"
+		case o.Cron != "":
+			o.Kind = "cron"
+		default:
+			o.Kind = "instant"
+		}
+	}
+	switch o.Kind {
+	case "instant":
+		if o.OnceAtRaw != "" || o.Cron != "" {
+			return o, fmt.Errorf("instant 任务不能同时指定 --once-at 或 --cron")
+		}
+	case "once":
+		if o.OnceAtRaw == "" {
+			return o, fmt.Errorf("一次性计划需要 --once-at 指定执行时间")
+		}
+		if o.Cron != "" {
+			return o, fmt.Errorf("一次性计划不能指定 --cron")
+		}
+		v, err := normalizeOnceAt(o.OnceAtRaw)
+		if err != nil {
+			return o, err
+		}
+		o.OnceAt = v
+	case "cron":
+		if o.Cron == "" {
+			return o, fmt.Errorf("周期计划需要 --cron 表达式")
+		}
+		if o.OnceAtRaw != "" {
+			return o, fmt.Errorf("周期计划不能指定 --once-at")
+		}
+	default:
+		return o, fmt.Errorf("无效的 --kind「%s」：只能是 instant、once 或 cron", o.Kind)
+	}
+	if o.TZ != "" && o.Kind != "cron" {
+		return o, fmt.Errorf("--tz 只用于周期计划（--kind cron 或 --cron）")
+	}
+	if *budgetModel < 0 || *budgetTool < 0 || *budgetDebug < 0 {
+		return o, fmt.Errorf("预算不能为负数")
+	}
+	if *budgetModel > 0 || *budgetTool > 0 || *budgetDebug > 0 {
+		o.Budget = &wbBudget{Model: *budgetModel, Tool: *budgetTool, Debug: *budgetDebug}
+	}
+	o.RequestID = strings.TrimSpace(o.RequestID)
 	return o, nil
 }
 
@@ -229,31 +313,59 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	baseURL := ResolveEndpoint(EndpointOpts{FlagURL: o.URL, FlagDataDir: o.DataDir})
 	client := NewClient(baseURL)
 
+	requestID := o.RequestID
+	if requestID == "" {
+		requestID = newRequestID()
+	}
 	req := map[string]any{
-		"requireAcceptance": true,
-		"cwd":               o.Cwd,
-		"prompt":            o.Prompt,
-		"priority":          o.Priority,
-		"noSpec":            o.NoSpec,
+		"kind":        o.Kind,
+		"instruction": o.Prompt,
+		"priority":    o.Priority,
+		"confirm":     true,
+		"requestId":   requestID,
+		"cwd":         o.Cwd,
 	}
 	if o.Acceptance != nil {
 		req["acceptance"] = o.Acceptance
 	}
+	if o.Budget != nil {
+		// 命令行未指定的维度留给工作台默认值，不能把结构体零值传成限额 0。
+		b := make(map[string]int)
+		if o.Budget.Model > 0 {
+			b["requests"] = o.Budget.Model
+		}
+		if o.Budget.Tool > 0 {
+			b["tools"] = o.Budget.Tool
+		}
+		if o.Budget.Debug > 0 {
+			b["checks"] = o.Budget.Debug
+		}
+		req["budget"] = b
+	}
 	if strings.TrimSpace(o.Spec) != "" {
 		req["specPath"] = o.Spec
+	}
+	if o.NoSpec {
+		req["noSpec"] = true
 	}
 	if strings.TrimSpace(o.Title) != "" {
 		req["title"] = o.Title
 	}
-	if strings.TrimSpace(o.Agent) != "" {
-		aid, err := client.ResolveAgentID(ctx, o.Agent)
-		if err != nil {
-			return writeClientError(err, 0, stderr)
-		}
-		req["agentId"] = aid
+	if len(o.RequiredFiles) > 0 {
+		req["requiredFiles"] = o.RequiredFiles
 	}
+	switch o.Kind {
+	case "once":
+		req["onceAt"] = o.OnceAt
+	case "cron":
+		req["cron"] = o.Cron
+		if o.TZ != "" {
+			req["tz"] = o.TZ
+		}
+	}
+
 	// 项目（规格 FR-204）：显式 --project 时必须找到，找不到是用法错误；
-	// 省略时按工作目录自动匹配，匹配不到就是普通的自由任务（兼容 v0.2）
+	// 省略时按工作目录自动匹配，匹配不到就是普通的自由任务。
 	if strings.TrimSpace(o.Project) != "" {
 		pid, err := client.ResolveProjectID(ctx, o.Project)
 		if err != nil {
@@ -265,85 +377,99 @@ func runSubmit(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	} else if pid, err := client.AutoProjectID(ctx, o.Cwd); err == nil && pid > 0 {
 		req["projectId"] = pid
 	}
-	if len(o.RequiredFiles) > 0 {
-		req["execution"] = map[string]any{"requiredFiles": o.RequiredFiles}
-	}
 
-	// 受管任务先预览再提交（T510 契约第 6 节）：显式 --agent、项目继承与系统默认都由服务端解析后的
-	// 结果判断；预览只读，不建任务、不产生许可。旧服务没有预览接口时按不支持处理。
-	if info, ok, err := previewSubmit(ctx, client, req); err != nil {
-		return handleSubmitError(err, o, stderr)
-	} else if ok && info.Execution != nil {
-		printManagedPreview(stderr, info)
-		if info.PolicyDigest != "" {
-			req["policyDigest"] = info.PolicyDigest
-		}
-	}
-
-	raw, err := client.Post(ctx, "/api/tasks", req)
+	// 008 契约第 2 节：创建计划（instant 在同一事务生成任务）。不再调用旧 POST /api/tasks。
+	raw, err := client.PostIdempotent(ctx, "/api/workbench/plans", req, requestID)
 	if err != nil {
-		return handleSubmitError(err, o, stderr)
+		return handleSubmitError(err, o, requestID, stderr)
 	}
 
-	var created taskItem
-	if err := json.Unmarshal(raw, &created); err != nil {
+	var result wbPlanResult
+	if err := json.Unmarshal(raw, &result); err != nil {
 		fmt.Fprintf(stderr, "解析提交响应失败：%v\n", err)
 		return ExitTaskFailed
 	}
+	taskID := result.taskID()
 
 	if o.JSON && !o.Follow {
 		writeJSONLine(stdout, raw)
 		return ExitOK
 	}
 
-	// contracts/cli.md 4.1 节标准两行输出：编号在第一行 # 之后
+	if taskID != "" {
+		state := result.State
+		if result.Task != nil && result.Task.displayState() != "" {
+			state = result.Task.displayState()
+		}
+		if state == "" {
+			state = "queued"
+		}
+		prio := result.Priority
+		if result.Task != nil && result.Task.displayPriority() != "" {
+			prio = result.Task.displayPriority()
+		}
+		if prio == "" {
+			prio = o.Priority
+		}
+		executor := "openworker"
+		if result.Task != nil && strings.TrimSpace(result.Task.Executor) != "" {
+			executor = result.Task.Executor
+		}
+		sessionID := result.SessionID
+		if result.Task != nil && result.Task.displaySessionID() != "" {
+			sessionID = result.Task.displaySessionID()
+		}
+		if !o.JSON {
+			fmt.Fprintf(stdout, "任务 %s 已提交（%s，优先级：%s，执行器：%s）\n",
+				taskID, stateLabel(state), priorityLabel(prio), executor)
+			fmt.Fprintf(stdout, "  跟随进度：tgw task show %s --follow      查看详情：%s\n",
+				taskID, workbenchTaskURL(client.BaseURL, taskID))
+			if sessionID != "" {
+				fmt.Fprintf(stdout, "  会话：%s\n", workbenchSessionURL(client.BaseURL, sessionID))
+			}
+		}
+		if !o.Follow {
+			return ExitOK
+		}
+		return followTask(ctx, client, showOpts{ID: taskID, JSON: o.JSON, Tail: 40}, stdout, stderr)
+	}
+
+	// 计划（一次性/周期）：只有 planId，没有立即生成的任务。
+	planID := result.planID()
+	if planID == "" {
+		fmt.Fprintln(stderr, "提交响应缺少任务号或计划号。")
+		return ExitTaskFailed
+	}
 	if !o.JSON {
-		fmt.Fprintf(stdout, "任务 #%d 已提交（%s，优先级：%s，agent：%s）\n",
-			created.ID, stateLabel(created.State), priorityLabel(created.Priority), agentDisplayName(&created))
-		// 看板链接是页面地址 /tasks/<编号>（看板是 BrowserRouter，页面打开时弹出该任务的详情抽屉）。
-		// 不能写 #/tasks/<编号>：# 之后是 fragment，浏览器请求的是首页，到不了这个任务。
-		fmt.Fprintf(stdout, "  跟随进度：tgw task show %d --follow      查看详情：%s/tasks/%d\n",
-			created.ID, client.BaseURL, created.ID)
+		kindText := "计划"
+		switch o.Kind {
+		case "once":
+			kindText = "一次性计划"
+		case "cron":
+			kindText = "周期计划"
+		}
+		extra := ""
+		if o.Kind == "once" && o.OnceAtRaw != "" {
+			extra = "，执行时间：" + o.OnceAtRaw
+		}
+		if o.Kind == "cron" {
+			extra = "，表达式：" + o.Cron
+			if o.TZ != "" {
+				extra += "（时区：" + o.TZ + "）"
+			}
+		}
+		fmt.Fprintf(stdout, "计划 %s 已创建（%s%s）\n", planID, kindText, extra)
+		fmt.Fprintf(stdout, "  工作台：%s/workbench/\n", strings.TrimRight(client.BaseURL, "/"))
 	}
-
-	if !o.Follow {
-		return ExitOK
-	}
-	return followTask(ctx, client, showOpts{ID: created.ID, JSON: o.JSON, Tail: 40}, stdout, stderr)
+	return ExitOK
 }
 
-// previewSubmit 调用 POST /api/tasks/preview（T510 契约第 2 节）。旧服务没有这个接口时返回 supported=false；
-// 200 但不是预览 JSON（例如测试桩对未知路径回空 200）同样按不支持处理。
-func previewSubmit(ctx context.Context, client *Client, req map[string]any) (*previewInfo, bool, error) {
-	raw, err := client.Post(ctx, "/api/tasks/preview", req)
-	if err != nil {
-		if ae, ok := asAPIErr(err); ok && (ae.Status == http.StatusNotFound || ae.Status == http.StatusMethodNotAllowed) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	var probe map[string]json.RawMessage
-	if json.Unmarshal(raw, &probe) != nil {
-		return nil, false, nil
-	}
-	if _, has := probe["policyDigest"]; !has {
-		if _, hasAgent := probe["agentId"]; !hasAgent {
-			return nil, false, nil
-		}
-	}
-	var info previewInfo
-	if json.Unmarshal(raw, &info) != nil {
-		return nil, false, nil
-	}
-	return &info, true, nil
-}
-
-// handleSubmitError 按 contracts/cli.md 第 5 节把提交（或预览）的错误写到 stderr 并返回退出码。
-func handleSubmitError(err error, o submitOpts, stderr io.Writer) int {
+// handleSubmitError 按 contracts/cli.md 第 5 节把提交的错误写到 stderr 并返回退出码。
+func handleSubmitError(err error, o submitOpts, requestID string, stderr io.Writer) int {
 	if ae, ok := asAPIErr(err); ok && ae.Status == http.StatusUnprocessableEntity {
 		switch ae.Code {
 		case "spec_missing":
-			// 显式传了 --spec 但文件不存在时只打印具体消息；未传 --spec 时打印完整 spec kit 引导（4.1.1）
+			// 显式传了 --spec 但文件不存在时只打印具体消息；未传 --spec 时打印完整 spec kit 引导
 			if strings.TrimSpace(o.Spec) != "" {
 				fmt.Fprintln(stderr, ae.Error())
 			} else {
@@ -358,77 +484,21 @@ func handleSubmitError(err error, o submitOpts, stderr io.Writer) int {
 			return ExitUsage
 		}
 	}
-	return writeClientError(err, 0, stderr)
-}
-
-// printManagedPreview 把受管任务的最终范围、预算、验收与等待风险写到 stderr（T510 契约第 6 节）。
-func printManagedPreview(w io.Writer, info *previewInfo) {
-	list := func(items []string) string {
-		if len(items) == 0 {
-			return "无"
-		}
-		return strings.Join(items, "、")
+	if ae, ok := asAPIErr(err); ok && ae.Status == http.StatusConflict {
+		fmt.Fprintln(stderr, ae.Error())
+		fmt.Fprintf(stderr, "请求号 %s 的提交发生冲突（%s）：同一请求号只能提交相同内容；如内容已变化，请重新提交以生成新的请求号。\n", requestID, ae.Code)
+		return ExitRejected
 	}
-	fmt.Fprintln(w, "受管执行预览（提交前核对）：")
-	fmt.Fprintf(w, "  最终 agent：#%d\n", info.AgentID)
-	if ex := info.Execution; ex != nil {
-		fmt.Fprintf(w, "  读取范围：%s；写入范围：%s\n", list(ex.ReadRoots), list(ex.WriteRoots))
-		fmt.Fprintf(w, "  免批新建：%s；免批修改：%s\n", list(ex.CreateRoots), list(ex.ModifyRoots))
-		if len(ex.RequiredFiles) > 0 {
-			items := make([]string, 0, len(ex.RequiredFiles))
-			for _, rf := range ex.RequiredFiles {
-				items = append(items, rf.Path+"（"+rf.Change+"）")
-			}
-			fmt.Fprintf(w, "  必交文件：%s\n", strings.Join(items, "、"))
-		} else {
-			fmt.Fprintln(w, "  必交文件：无")
-		}
-		if len(ex.DebugCheckIDs) == 0 {
-			fmt.Fprintln(w, "  调试检查：未授权（默认未选）")
-		} else {
-			items := make([]string, 0, len(ex.DebugCheckIDs))
-			for _, id := range ex.DebugCheckIDs {
-				name := id
-				for _, c := range info.DebugChecks {
-					if c.ID == id && c.Name != "" {
-						name = c.Name + "（" + id + "）"
-					}
-				}
-				items = append(items, name)
-			}
-			fmt.Fprintf(w, "  调试检查：%s\n", strings.Join(items, "、"))
-		}
-	}
-	if info.Budget != nil {
-		fmt.Fprintf(w, "  预算：模型 %d / 工具 %d / 调试 %d\n", info.Budget.Model, info.Budget.Tool, info.Budget.Debug)
-	}
-	if info.Acceptance == nil {
-		fmt.Fprintln(w, "  验收：未设置验收方案")
-	} else {
-		fmt.Fprintf(w, "  验收：方式 %s", info.Acceptance.Mode)
-		if len(info.Acceptance.CheckIDs) > 0 {
-			fmt.Fprintf(w, "；检查 %s", strings.Join(info.Acceptance.CheckIDs, "、"))
-		}
-		if len(info.Acceptance.Criteria) > 0 {
-			fmt.Fprintf(w, "；人工标准 %d 条", len(info.Acceptance.Criteria))
-		}
-		fmt.Fprintln(w)
-	}
-	for _, warning := range info.Warnings {
-		fmt.Fprintf(w, "  提示：%s\n", warning)
-	}
-	fmt.Fprintln(w, "  等待风险：未预授权的写入会逐次暂停等待人工批准；已批准的调用才执行")
-	if info.PolicyDigest != "" {
-		fmt.Fprintf(w, "  预览摘要：%s\n", info.PolicyDigest)
-	}
+	return writeClientError(err, "", stderr)
 }
 
 const submitUsage = `用法：tgw task submit [任务描述] [选项]
 
+提交即时任务或创建计划（008 v0.5：经任务工作台的 POST /api/workbench/plans）。
+
 选项：
   --cwd <DIR>            工作目录，默认当前目录
   --priority <P>         high | medium | low，默认 medium
-  --agent <NAME>         指定 agent；省略为默认 agent
   --project <NAME>       指定项目（名称、UUID 或编号）；省略时按工作目录自动匹配已登记项目（含子目录）
   --spec <PATH>          指定规格文档
   --no-spec              跳过规格文档引导
@@ -437,9 +507,20 @@ const submitUsage = `用法：tgw task submit [任务描述] [选项]
   --acceptance <MODE>    manual 人工确认 | auto 自动检查 | both 两者都要，省略则使用项目默认
   --criteria <TEXT>      人工标准，逐行填写或重复指定
   --checks <ID,...>      项目检查预设 ID，逗号分隔
-  --require-file <PATH>  受管任务的必交文件（工作根相对路径，change 按 either），可重复指定
+  --require-file <PATH>  必交文件（工作根相对路径），可重复指定
+  --kind <KIND>          instant（默认）| once | cron
+  --once-at <TIME>       一次性计划的执行时间（RFC3339、YYYY-MM-DD HH:MM 或 Unix 毫秒）
+  --cron <EXPR>          周期计划的 cron 表达式
+  --tz <ZONE>            周期计划的 IANA 时区
+  --budget-model <N>     单次预算：模型请求数
+  --budget-tool <N>      单次预算：工具调用数
+  --budget-debug <N>     单次预算：调试检查数
+  --request-id <ID>      幂等请求号；省略时自动生成，网络重试沿用同一个
   --follow               提交后跟随执行直到终态
   --json                 以 JSON 输出
   --url <URL>            指定 TGW 地址
   --data-dir <DIR>       指定数据目录
+
+说明：--agent 已退役（v0.5 不再选择本机 agent，执行由 OpenWorker 统一负责）；
+命令行不代用户批准：--approve 一类的选项一律拒绝。
 `

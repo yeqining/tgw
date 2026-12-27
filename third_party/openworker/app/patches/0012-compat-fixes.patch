@@ -1,0 +1,43 @@
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 84b556f..0c6c241 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -9910,7 +9910,7 @@ class SessionManager:
+             elif interrupted:
+                 run.status, run.error = "error", "interrupted"
+                 failure_kind = "interrupted"
+-            elif engine.has_unfinished_subagents():
++            elif hasattr(engine, "has_unfinished_subagents") and engine.has_unfinished_subagents():
+                 # 补丁 0004：异步子 agent 未收尾时不算本轮执行结束，不得记成功交付。
+                 run.status, run.error = "error", "unfinished subagents"
+                 failure_kind = "unfinished_subagents"
+@@ -10051,7 +10051,7 @@ class SessionManager:
+                 run.status, run.error = "error", errored
+             elif interrupted:
+                 run.status, run.error = "error", "interrupted"
+-            elif engine.has_unfinished_subagents():
++            elif hasattr(engine, "has_unfinished_subagents") and engine.has_unfinished_subagents():
+                 # 补丁 0004：异步子 agent 未收尾时不算本轮执行结束，不得记成功交付。
+                 run.status, run.error = "error", "unfinished subagents"
+             else:
+diff --git a/tests/test_tgw_durable_claim.py b/tests/test_tgw_durable_claim.py
+index cc3db61..62a3624 100644
+--- a/tests/test_tgw_durable_claim.py
++++ b/tests/test_tgw_durable_claim.py
+@@ -408,14 +408,14 @@ def test_internal_routes_plans_tasks_and_idempotency(api):
+     old = client.get("/internal/tgw/tasks/42")
+     assert old.status_code == 404 and old.json()["error"]["code"] == "not_found"
+     assert client.post("/internal/tgw/tasks/42/cancel").json()["error"]["code"] == "not_found"
+-    # 验收路由已由补丁 0003 接通：缺动作 422；决定与草稿派发仍未接通，501 not_wired
++    # 验收路由由 0003 接通、决定路由由 0004 接通、草稿派发由 0011 接通：缺字段都是 4xx invalid_request/version_conflict
+     acc = client.post(f"/internal/tgw/tasks/{out['taskId']}/acceptance", json={})
+     assert acc.status_code in (409, 422) and acc.json()["error"]["code"] in (
+         "version_conflict",
+         "invalid_request",
+     )
+     dec = client.post(f"/internal/tgw/tasks/{out['taskId']}/decisions", json={})
+-    assert dec.status_code == 501 and dec.json()["error"]["code"] == "not_wired"
++    assert dec.status_code == 400 and dec.json()["error"]["code"] == "invalid_request"
+     # 草稿派发已由补丁 0011 接通：缺字段 400 invalid_request
+     draft = client.post("/internal/tgw/drafts/dispatch", json={})
+     assert draft.status_code == 400 and draft.json()["error"]["code"] == "invalid_request"

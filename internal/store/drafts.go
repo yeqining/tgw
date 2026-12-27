@@ -289,7 +289,7 @@ func (s *Store) UpdateDraftWithAttachments(ctx context.Context, id int64, title,
 		deps = acceptanceJSON(options[0].DependsOn)
 	}
 	err := s.InTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE task_drafts SET execution=COALESCE(?,execution),acceptance=COALESCE(?,acceptance),depends_on=COALESCE(?,depends_on),title = ?, user_prompt = ?, priority = ?, agent_id = ?, updated_at = ?
+		res, err := tx.ExecContext(ctx, `UPDATE task_drafts SET execution=COALESCE(?,execution),acceptance=COALESCE(?,acceptance),depends_on=COALESCE(?,depends_on),title = ?, user_prompt = ?, priority = ?, agent_id = ?, version = version + 1, updated_at = ?
 			WHERE id = ? AND status = 'draft'`,
 			execution, plan, deps, strings.TrimSpace(title), userPrompt, priority, nullInt64(agentID), s.Now(), id)
 		if err != nil {
@@ -311,7 +311,7 @@ func (s *Store) UpdateDraftWithAttachments(ctx context.Context, id int64, title,
 			}
 		}
 		if attachments != nil {
-			if _, err := tx.ExecContext(ctx, `UPDATE task_drafts SET attachment_ids = ?, updated_at = ? WHERE id = ? AND status = 'draft'`,
+			if _, err := tx.ExecContext(ctx, `UPDATE task_drafts SET attachment_ids = ?, version = version + 1, updated_at = ? WHERE id = ? AND status = 'draft'`,
 				attachmentIDsJSON(*attachments), s.Now(), id); err != nil {
 				return mapErr(err)
 			}

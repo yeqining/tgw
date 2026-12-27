@@ -654,3 +654,15 @@ TGW 自身采用 [Apache-2.0](LICENSE)。下列组件归各自权利人所有。
 | zerovec-derive | 0.11.6 | runner | [Unicode-3.0](licenses/openworker/zerovec-derive-0.11.6.txt) |
 | zerovec-derive | 0.11.7 | 宿主 | [Unicode-3.0](licenses/openworker/zerovec-derive-0.11.7.txt) |
 | zmij | 1.0.23 | 两者 | [MIT](licenses/openworker/zmij-1.0.23.txt) |
+
+## OpenWorker 任务工作台（v0.5）
+
+v0.5 的工作台侧车 `openworker-server` 与内嵌界面沿用 [third_party/openworker/app](third_party/openworker/app/) 的固定快照构建。上游 [OpenWorker](https://github.com/andrewyng/openworker)（提交 `388767af406ce95e714aff6b99e2c2ff0a481066`）采用 [MIT](third_party/openworker/app/upstream/LICENSE)，Copyright (c) 2024 Andrew Ng；随包副本是同目录的 [OpenWorker-MIT.txt](third_party/openworker/app/licenses/OpenWorker-MIT.txt)（与原文逐字节相同，SHA-256 `b874c49d0408b72b87638e9cab1349c12d9525e924d2e625525095430b88f449`）。TGW 对上游的改动以补丁形式保存在 [third_party/openworker/app/patches](third_party/openworker/app/patches/) 并登记在 [manifest.json](third_party/openworker/app/manifest.json)。
+
+工作台界面由上游 `surfaces/gui` 经 Vite 构建后嵌入 `tgw.exe`；随包许可清单在 [third_party/openworker/app/licenses](third_party/openworker/app/licenses/)，其中：
+
+- [python.md](third_party/openworker/app/licenses/python.md)：侧车 Python 依赖 82 个包，与 [requirements-lock.txt](third_party/openworker/app/requirements-lock.txt) 的 82 行锁定条目一一对应；各包自带的许可全文在 `licenses/python/<包名>@<版本>/`。
+- [npm.md](third_party/openworker/app/licenses/npm.md)：界面 Node 依赖 355 个包（上游 `surfaces/gui/package-lock.json` 的 packages 表含根与链接条目共 430 项）；各包自带的许可全文在 `licenses/npm/<包名>@<版本>/`。
+- 两份清单与 `licenses/README.md` 由 [scripts/workbench-licenses.py](scripts/workbench-licenses.py) 从本地锁定依赖生成（不联网），文本文件均为 LF、无 CRLF；需求见 [specs/008-openworker-workbench/tasks.md](specs/008-openworker-workbench/tasks.md)（T745、FR-722、SC-715）与 [plan.md](specs/008-openworker-workbench/plan.md)。
+
+PDF 附件沿用上游 `pyproject.toml` 的取舍：使用 BSD 许可的 pdfium（`pypdfium2`，元数据声明 BSD-3-Clause、Apache-2.0、dependency licenses），不使用 AGPL 许可的 PyMuPDF。v0.4 执行引擎的 Rust 依赖与说明保留在上方「OpenWorker 执行引擎（v0.4）」小节。

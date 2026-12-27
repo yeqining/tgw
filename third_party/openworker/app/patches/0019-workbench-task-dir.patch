@@ -1,0 +1,377 @@
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index 65050da1f20e528c9c65751c1a7fe0e7a79b8a32..42709039133ee4b715ea17bdc25cd51e779e1afd 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -352,6 +352,18 @@ def _fetch_tgw_evidence(execution: str, action: str) -> dict[str, Any]:
+     }
+ 
+ 
++def _normalize_cwd(value: Any) -> str:
++    """任务的执行目录（项目目录，补丁 0019）：缺省为空（侧车用独立任务工作区）；给了必须是绝对路径。"""
++    if value is None:
++        return ""
++    if not isinstance(value, str):
++        raise InvalidRequest("cwd 必须是字符串")
++    cwd = value.strip()
++    if cwd and not Path(cwd).is_absolute():
++        raise InvalidRequest("cwd 必须是绝对路径")
++    return cwd
++
++
+ def validate_cron(cron: Any) -> str:
+     from croniter import croniter
+ 
+@@ -579,6 +591,12 @@ MIGRATIONS: list[tuple[int, str]] = [
+         ALTER TABLE tgw_batches ADD COLUMN project_id TEXT NOT NULL DEFAULT '';
+         """,
+     ),
++    (
++        3,
++        """
++        ALTER TABLE tgw_plans ADD COLUMN workdir TEXT NOT NULL DEFAULT '';
++        """,
++    ),
+ ]
+ 
+ 
+@@ -819,6 +837,7 @@ class WorkbenchStore:
+             "acceptance": _loads(row["acceptance"], {}) or {},
+             "budget": _loads(row["budget"], dict(DEFAULT_BUDGET)) or dict(DEFAULT_BUDGET),
+             "projectId": row["project_id"] or None,
++            "workdir": row["workdir"],
+             "enabled": bool(row["enabled"]),
+             "deleted": row["deleted_at"] is not None,
+             "nextRunAt": _ms(row["next_run"]),
+@@ -976,6 +995,7 @@ class WorkbenchStore:
+             if once_at_ts <= now:
+                 raise InvalidRequest("onceAt 已经过期")
+         next_run = compute_plan_next(kind, cron, tz, once_at_ts, now)
++        workdir = _normalize_cwd(payload.get("cwd"))
+         return {
+             "kind": kind,
+             "cron": cron,
+@@ -987,6 +1007,7 @@ class WorkbenchStore:
+             "acceptance": acceptance,
+             "budget": budget,
+             "project_id": project_id,
++            "workdir": workdir,
+             "next_run": next_run,
+         }
+ 
+@@ -1005,6 +1026,7 @@ class WorkbenchStore:
+         budget: dict[str, int],
+         project_id: str,
+         now: float,
++        workdir: str = "",
+         depends_on: Optional[list[str]] = None,
+         round_no: int = 1,
+         attempt: int = 1,
+@@ -1045,7 +1067,7 @@ class WorkbenchStore:
+                 blocked_reason,
+                 priority,
+                 project_id,
+-                "",
++                workdir,
+                 instruction,
+                 title,
+                 now,
+@@ -1153,8 +1175,8 @@ class WorkbenchStore:
+             plan_id = new_plan_id()
+             conn.execute(
+                 "INSERT INTO tgw_plans(id, kind, cron, tz, once_at, once_at_ts, instruction, priority, "
+-                "acceptance, budget, project_id, enabled, next_run, version, created_at, updated_at) "
+-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)",
++                "acceptance, budget, project_id, workdir, enabled, next_run, version, created_at, updated_at) "
++                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)",
+                 (
+                     plan_id,
+                     normalized["kind"],
+@@ -1167,6 +1189,7 @@ class WorkbenchStore:
+                     _canonical(normalized["acceptance"]),
+                     _canonical(normalized["budget"]),
+                     normalized["project_id"],
++                    normalized["workdir"],
+                     normalized["next_run"],
+                     now,
+                     now,
+@@ -1188,6 +1211,7 @@ class WorkbenchStore:
+                     budget=normalized["budget"],
+                     project_id=normalized["project_id"],
+                     now=now,
++                    workdir=normalized["workdir"],
+                 )
+                 conn.execute(
+                     "UPDATE tgw_plans SET last_task_id=?, last_run_at=?, run_count=1, updated_at=? WHERE id=?",
+@@ -1232,6 +1256,8 @@ class WorkbenchStore:
+                 if not isinstance(payload["projectId"], str):
+                     raise InvalidRequest("projectId 必须是字符串")
+                 fields["project_id"] = payload["projectId"]
++            if "cwd" in payload:
++                fields["workdir"] = _normalize_cwd(payload.get("cwd"))
+             if payload.get("budget") is not None:
+                 budget = normalize_budget(payload["budget"])
+                 current = _loads(row["budget"], dict(DEFAULT_BUDGET)) or {}
+@@ -1375,6 +1401,7 @@ class WorkbenchStore:
+                 budget=_loads(row["budget"], dict(DEFAULT_BUDGET)) or dict(DEFAULT_BUDGET),
+                 project_id=row["project_id"],
+                 now=now,
++                workdir=row["workdir"],
+             )
+             self._event(
+                 conn, task_id, plan_id, 1, "task_manual_run", {"existing": False}, now=now
+@@ -1444,10 +1471,11 @@ class WorkbenchStore:
+                 budget=budget or dict(DEFAULT_BUDGET),
+                 project_id=project_id,
+                 now=now,
++                workdir=workdir,
+             )
+             conn.execute(
+-                "UPDATE tgw_tasks SET workdir=?, title=COALESCE(NULLIF(?, ''), title) WHERE task_id=?",
+-                (workdir, title or "", task_id),
++                "UPDATE tgw_tasks SET title=COALESCE(NULLIF(?, ''), title) WHERE task_id=?",
++                (title or "", task_id),
+             )
+             info = {
+                 "taskId": task_id,
+@@ -1519,6 +1547,7 @@ class WorkbenchStore:
+                     budget=_loads(row["budget"], dict(DEFAULT_BUDGET)) or dict(DEFAULT_BUDGET),
+                     project_id=row["project_id"],
+                     now=now,
++                    workdir=row["workdir"],
+                 )
+                 conn.execute(
+                     "UPDATE tgw_plans SET next_run=?, last_task_id=?, last_run_at=?, "
+@@ -2400,6 +2429,7 @@ class WorkbenchStore:
+             isinstance(top_project, bool) or not isinstance(top_project, (int, str))
+         ):
+             raise MalformedRequest("projectId 必须是整数或字符串")
++        workdir = _normalize_cwd(payload.get("cwd"))
+         seen: set[str] = set()
+         drafts: list[dict[str, Any]] = []
+         for i, item in enumerate(raw_drafts):
+@@ -2506,6 +2536,7 @@ class WorkbenchStore:
+             "requestId": request_id,
+             "drafts": drafts,
+             "projectId": str(top_project) if top_project is not None else "",
++            "workdir": workdir,
+         }
+ 
+     def dispatch_drafts(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+@@ -2563,6 +2594,7 @@ class WorkbenchStore:
+                     budget=d["budget"],
+                     project_id=d["projectId"],
+                     now=now,
++                    workdir=parsed["workdir"],
+                     create_run=False,
+                     batch_id=batch_id,
+                 )
+diff --git a/tests/test_tgw_draft_dispatch.py b/tests/test_tgw_draft_dispatch.py
+index 3a9560256f6cf9024f1f0df3affba0fb207c4473..bf30301cdd2ee76e08a45aa783a75ece19f18079 100644
+--- a/tests/test_tgw_draft_dispatch.py
++++ b/tests/test_tgw_draft_dispatch.py
+@@ -289,7 +289,7 @@ def test_dispatch_http_route(tmp_path, monkeypatch):
+ 
+ 
+ def test_migration_upgrades_version_1_db(tmp_path):
+-    """旧版本（迁移 1）的 automation.db 打开后自动升级到迁移 2，不丢已有数据。"""
++    """旧版本（迁移 1）的 automation.db 打开后自动升级到最新迁移，不丢已有数据。"""
+     from coworker.tgw_workbench import MIGRATIONS
+ 
+     store = TaskStore(tmp_path / "automation.db")
+@@ -306,7 +306,7 @@ def test_migration_upgrades_version_1_db(tmp_path):
+         )
+         conn.commit()
+     wb = WorkbenchStore(TaskStore(tmp_path / "automation.db"))
+-    assert wb.schema_version() == 2
++    assert wb.schema_version() == len(MIGRATIONS) == 3
+     assert wb._workspace() == "ws-old"
+     with wb.lock:
+         cols = {r["name"] for r in wb.conn.execute("PRAGMA table_info(tgw_task_draft_refs)")}
+@@ -314,3 +314,6 @@ def test_migration_upgrades_version_1_db(tmp_path):
+     with wb.lock:
+         batch_cols = {r["name"] for r in wb.conn.execute("PRAGMA table_info(tgw_batches)")}
+     assert {"drafts_json", "project_id"} <= batch_cols
++    with wb.lock:
++        plan_cols = {r["name"] for r in wb.conn.execute("PRAGMA table_info(tgw_plans)")}
++    assert "workdir" in plan_cols
+diff --git a/tests/test_tgw_workdir.py b/tests/test_tgw_workdir.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..20fb15610d8fbe19471ba67b05e8ecae145f5924
+--- /dev/null
++++ b/tests/test_tgw_workdir.py
+@@ -0,0 +1,175 @@
++"""补丁 0019-workbench-task-dir 的用例：计划、手动运行、到点领取与草稿派发把 cwd 写入
++任务 workdir（绑定项目目录）；缺省仍用独立任务工作区；非法 cwd 被拒绝；改计划只影响未来任务。"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from coworker.automation import TaskStore
++from coworker.secrets import state_dir
++from coworker.tgw_workbench import InvalidRequest, WorkbenchStore
++
++BASE = 1767225600.0  # 2026-01-01T00:00:00Z
++
++
++class Clock:
++    def __init__(self, now: float = BASE) -> None:
++        self.t = now
++
++    def __call__(self) -> float:
++        return self.t
++
++    def advance(self, seconds: float) -> float:
++        self.t += seconds
++        return self.t
++
++
++def _wb(tmp_path):
++    tmp_path.mkdir(parents=True, exist_ok=True)
++    store = TaskStore(tmp_path / "automation.db")
++    clock = Clock()
++    return WorkbenchStore(store, clock=clock), clock
++
++
++def _instant(wb, **extra):
++    body = {
++        "kind": "instant",
++        "instruction": "推送一次git",
++        "acceptance": {"mode": "manual"},
++        "confirm": True,
++    }
++    body.update(extra)
++    return wb.create_plan(body)
++
++
++def _cron(wb, **extra):
++    body = {
++        "kind": "cron",
++        "cron": "0 9 * * *",
++        "tz": "UTC",
++        "instruction": "整理今天的收件箱",
++        "acceptance": {"mode": "auto"},
++        "confirm": True,
++    }
++    body.update(extra)
++    return wb.create_plan(body)
++
++
++def _draft(did, **extra):
++    d = {
++        "draftId": str(did),
++        "version": 1,
++        "title": f"草稿 {did}",
++        "prompt": f"执行草稿 {did}",
++        "priority": "medium",
++        "dependsOn": [],
++        "acceptance": {"mode": "auto"},
++        "budget": {"requests": 8, "tools": 16, "checks": 2},
++        "projectId": 7,
++        "attachments": [],
++    }
++    d.update(extra)
++    return d
++
++
++def _dispatch(drafts, **extra):
++    body = {
++        "confirm": True,
++        "requestId": "dispatch-dir",
++        "projectId": 7,
++        "draftIds": [int(d["draftId"]) for d in drafts],
++        "drafts": drafts,
++    }
++    body.update(extra)
++    return body
++
++
++def test_instant_plan_cwd_written_to_plan_and_task(tmp_path):
++    wb, _ = _wb(tmp_path)
++    proj = str(tmp_path / "project")
++    status, out = _instant(wb, cwd=proj)
++    assert status == 201 and out["taskId"]
++    plan = wb.plan_row(out["planId"])
++    assert plan["workdir"] == proj
++    task = wb.get_task(out["taskId"])
++    assert task["workdir"] == proj
++    # 领取后给 runner 的工作目录就是项目目录（不再是独立任务工作区）
++    claimed = wb.claim_queued()
++    assert [c.task["taskId"] for c in claimed] == [out["taskId"]]
++    assert claimed[0].scheduled.workspace == proj
++    # ensure_workdir 不覆盖已绑定的目录
++    assert wb.ensure_workdir(out["taskId"]) == proj
++    assert Path(proj).is_dir()
++
++
++def test_cron_plan_run_and_update_cwd(tmp_path):
++    wb, clock = _wb(tmp_path)
++    proj_a = str(tmp_path / "project-a")
++    proj_b = str(tmp_path / "project-b")
++    status, out = _cron(wb, cwd=proj_a)
++    assert status == 201
++    plan_id = out["planId"]
++    # 到点领取生成的任务继承计划的目录
++    clock.advance(86400 * 2)
++    claimed = wb.claim_due()
++    assert len(claimed) == 1
++    first = claimed[0]
++    assert first.scheduled.workspace == proj_a
++    assert wb.get_task(first.task["taskId"])["workdir"] == proj_a
++    first_id = first.task["taskId"]
++    wb.finish_execution(first_id, ok=True, result_text="完成")
++    assert wb.acceptance_action(first_id, {"action": "rerun"})["task"]["state"] == "done"
++    # 改计划 cwd：计划视图更新，已生成的任务不变，手动运行生成新任务用新目录
++    updated = wb.update_plan(plan_id, {"version": 1, "cwd": proj_b})
++    assert updated["workdir"] == proj_b and updated["version"] == 2
++    assert wb.get_task(first.task["taskId"])["workdir"] == proj_a
++    status, run = wb.run_plan(plan_id, {"requestId": "run-b"})
++    assert status == 201
++    assert wb.get_task(run["taskId"])["workdir"] == proj_b
++    # 清空 cwd 回到独立任务工作区
++    cleared = wb.update_plan(plan_id, {"version": 2, "cwd": None})
++    assert cleared["workdir"] == ""
++
++
++def test_dispatch_cwd_written_to_every_task(tmp_path):
++    wb, _ = _wb(tmp_path)
++    proj = str(tmp_path / "project")
++    drafts = [_draft(1), _draft(2, dependsOn=["1"])]
++    status, body = wb.dispatch_drafts(_dispatch(drafts, cwd=proj))
++    assert status == 201
++    for t in body["tasks"]:
++        assert wb.get_task(t["taskId"])["workdir"] == proj
++    # 未带 cwd 时保持空：等 ensure_workdir 时才落到独立任务工作区
++    wb2, _ = _wb(tmp_path / "other")
++    status, body2 = wb2.dispatch_drafts(
++        _dispatch([_draft(1)], request_id="dispatch-none")
++    )
++    assert status == 201
++    tid = body2["tasks"][0]["taskId"]
++    assert wb2.get_task(tid)["workdir"] == ""
++    fallback = wb2.ensure_workdir(tid)
++    task_dir = Path(fallback).resolve()
++    assert task_dir == (state_dir() / "task-workspaces" / tid).resolve()
++    assert task_dir.is_dir()
++    assert wb2.get_task(tid)["workdir"] == fallback
++
++
++def test_invalid_cwd_rejected(tmp_path):
++    wb, _ = _wb(tmp_path)
++    rel = "relative/dir"
++    with pytest.raises(InvalidRequest):
++        _instant(wb, cwd=rel)
++    with pytest.raises(InvalidRequest):
++        _instant(wb, cwd=123)
++    with pytest.raises(InvalidRequest):
++        _cron(wb, cwd=rel)
++    status, out = _instant(wb)
++    assert status == 201
++    with pytest.raises(InvalidRequest):
++        wb.update_plan(out["planId"], {"version": 1, "cwd": rel})
++    with pytest.raises(InvalidRequest):
++        wb.dispatch_drafts(_dispatch([_draft(1)], cwd=rel))
++    with pytest.raises(InvalidRequest):
++        wb.dispatch_drafts(_dispatch([_draft(1)], cwd=123))

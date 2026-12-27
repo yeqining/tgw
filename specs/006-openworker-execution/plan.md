@@ -1,5 +1,7 @@
 # v0.4 融合方案 · 一次执行如何接入 OpenWorker
 
+> v0.5 阶段四（008 T740）退役说明：本方案描述的受管 Rust 引擎、宿主桥接与运行入口已随 008 阶段四从仓库删除；现行任务工作台见 `specs/008-openworker-workbench/`。
+
 [规格](spec.md) · [源码依据](../001-token-gateway/research/openworker-2026-12-18.md) · [执行契约](contracts/execution.md) · [数据与事务](data-model.md) · [实施顺序](tasks.md) · [Phase 1 实测](research/2026-12-18-engine-probe.md)
 
 截至 2026-12-25，T510 开发验证完成。现有[上游来源](../../third_party/openworker/)、[受管宿主](../../tools/openworker-bridge/)和[迁移](../../internal/store/migrations/)是后续接入基线。第 8、9 节分别规定待实施的 T511 与 T512。已完成部分的实测记录见[任务清单](tasks.md)。

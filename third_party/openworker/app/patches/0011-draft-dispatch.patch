@@ -1,0 +1,714 @@
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+index d243688713839d63f267b3abdb0f839e37d1b661..e797623f4fd4079ea89d5c086f0b8e949e9d22fe 100644
+--- a/coworker/server/tgw_workbench_routes.py
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -278,4 +278,9 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+ 
+     @app.post("/internal/tgw/drafts/dispatch")
+     async def tgw_drafts_dispatch(request: Request) -> Any:
+-        raise NotWired("草稿派发尚未接通（阶段三 T734）")
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        status, payload = _workbench(request).dispatch_drafts(body)
++        _wake(request)
++        return JSONResponse(payload, status_code=status)
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index efe67b42abe70eb40c50f45e39ebdeacb7049899..679e8169787046dfbdc133e7798a7dd15e32a93b 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -524,6 +524,18 @@ MIGRATIONS: list[tuple[int, str]] = [
+         );
+         """,
+     ),
++    (
++        2,
++        """
++        ALTER TABLE tgw_task_draft_refs ADD COLUMN project_id TEXT NOT NULL DEFAULT '';
++        ALTER TABLE tgw_task_draft_refs ADD COLUMN project_uuid TEXT NOT NULL DEFAULT '';
++        ALTER TABLE tgw_task_draft_refs ADD COLUMN title TEXT NOT NULL DEFAULT '';
++        ALTER TABLE tgw_task_draft_refs ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';
++        ALTER TABLE tgw_task_draft_refs ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]';
++        ALTER TABLE tgw_batches ADD COLUMN drafts_json TEXT NOT NULL DEFAULT '[]';
++        ALTER TABLE tgw_batches ADD COLUMN project_id TEXT NOT NULL DEFAULT '';
++        """,
++    ),
+ ]
+ 
+ 
+@@ -802,6 +814,24 @@ class WorkbenchStore:
+         cursor_row = conn.execute(
+             "SELECT COALESCE(MAX(seq), 0) AS c FROM tgw_events WHERE task_id=?", (row["task_id"],)
+         ).fetchone()
++        draft_rows = conn.execute(
++            "SELECT draft_id, draft_version, title, project_id, project_uuid, attachments_json "
++            "FROM tgw_task_draft_refs WHERE task_id=? ORDER BY draft_id",
++            (row["task_id"],),
++        ).fetchall()
++        drafts = [
++            {
++                "draftId": d["draft_id"],
++                "version": int(d["draft_version"])
++                if str(d["draft_version"]).isdigit()
++                else d["draft_version"],
++                "title": d["title"],
++                "projectId": d["project_id"],
++                "projectUuid": d["project_uuid"] or None,
++                "attachments": _loads(d["attachments_json"], []) or [],
++            }
++            for d in draft_rows
++        ]
+         result = _loads(row["result_json"])
+         state = row["state"]
+         needs_action = state in NEEDS_ACTION_STATES or (
+@@ -836,6 +866,8 @@ class WorkbenchStore:
+             "error": row["error"],
+             "needsAction": bool(needs_action),
+             "dependencies": deps,
++            "dependsOn": [d["taskId"] for d in deps],
++            "drafts": drafts,
+             "eventsCursor": cursor_row["c"] if cursor_row else 0,
+             "version": row["version"],
+             "createdAt": _ms(row["created_at"]),
+@@ -2255,6 +2287,281 @@ class WorkbenchStore:
+                     conn, r["tid"], None, None, "task_dependency_ready", {"dependsOn": task_id}, now=now
+                 )
+ 
++    # -- 草稿批量派发（补丁 0011-draft-dispatch，T734） --------------------------------
++    def _normalize_dispatch(self, payload: dict[str, Any]) -> dict[str, Any]:
++        if not isinstance(payload, dict):
++            raise MalformedRequest("请求正文必须是 JSON 对象")
++        if payload.get("confirm") is not True:
++            raise MalformedRequest("批量派发需要 confirm: true")
++        request_id = payload.get("requestId")
++        if not isinstance(request_id, str) or not REQUEST_ID_RE.match(request_id):
++            raise MalformedRequest("批量派发需要 requestId（1 到 128 位字母数字或 _ . : -）")
++        raw_drafts = payload.get("drafts")
++        if not isinstance(raw_drafts, list):
++            raise MalformedRequest("drafts 必须是数组")
++        if not raw_drafts:
++            raise InvalidRequest("drafts 不能为空")
++        top_project = payload.get("projectId")
++        if top_project is not None and (
++            isinstance(top_project, bool) or not isinstance(top_project, (int, str))
++        ):
++            raise MalformedRequest("projectId 必须是整数或字符串")
++        seen: set[str] = set()
++        drafts: list[dict[str, Any]] = []
++        for i, item in enumerate(raw_drafts):
++            if not isinstance(item, dict):
++                raise MalformedRequest(f"drafts[{i}] 必须是对象")
++            did = item.get("draftId")
++            if isinstance(did, bool) or not isinstance(did, (int, str)):
++                raise MalformedRequest(f"drafts[{i}].draftId 必须是正整数或数字字符串")
++            did_text = str(did).strip()
++            if not did_text.isdigit() or int(did_text) <= 0:
++                raise MalformedRequest(f"drafts[{i}].draftId 无效：{did!r}")
++            if did_text in seen:
++                raise MalformedRequest(f"重复的 draftId：{did_text}")
++            seen.add(did_text)
++            version = item.get("version")
++            if not isinstance(version, int) or isinstance(version, bool) or version < 0:
++                raise MalformedRequest(f"drafts[{i}].version 必须是非负整数")
++            prompt = item.get("prompt")
++            if not isinstance(prompt, str) or not prompt.strip():
++                raise MalformedRequest(f"drafts[{i}].prompt 不能为空")
++            prompt = prompt.strip()
++            title = item.get("title")
++            if title is None:
++                title = ""
++            if not isinstance(title, str):
++                raise MalformedRequest(f"drafts[{i}].title 必须是字符串")
++            title = title.strip() or prompt.splitlines()[0][:60]
++            priority = item.get("priority") if item.get("priority") is not None else "medium"
++            if priority not in PRIORITIES:
++                raise MalformedRequest(f"drafts[{i}].priority 取 high、medium 或 low")
++            try:
++                acceptance = normalize_acceptance(item.get("acceptance"))
++                budget = normalize_budget(item.get("budget"))
++            except WorkbenchError as exc:
++                raise MalformedRequest(f"drafts[{i}]：{exc}") from None
++            deps_raw = item.get("dependsOn")
++            if deps_raw is None:
++                deps_raw = []
++            if not isinstance(deps_raw, list):
++                raise MalformedRequest(f"drafts[{i}].dependsOn 必须是数组")
++            deps: list[str] = []
++            for dep in deps_raw:
++                if isinstance(dep, bool) or not isinstance(dep, (str, int)):
++                    raise MalformedRequest(f"drafts[{i}].dependsOn 的项必须是字符串")
++                dep_text = str(dep).strip()
++                if not dep_text:
++                    raise MalformedRequest(f"drafts[{i}].dependsOn 不能含空项")
++                if dep_text not in deps:
++                    deps.append(dep_text)
++            proj = item.get("projectId")
++            if proj is None:
++                proj = top_project if top_project is not None else ""
++            if isinstance(proj, bool) or not isinstance(proj, (int, str)):
++                raise MalformedRequest(f"drafts[{i}].projectId 必须是整数或字符串")
++            project_uuid = item.get("projectUuid") or ""
++            if not isinstance(project_uuid, str):
++                raise MalformedRequest(f"drafts[{i}].projectUuid 必须是字符串")
++            atts_raw = item.get("attachments")
++            if atts_raw is None:
++                atts_raw = []
++            if not isinstance(atts_raw, list):
++                raise MalformedRequest(f"drafts[{i}].attachments 必须是数组")
++            atts: list[dict[str, Any]] = []
++            for a in atts_raw:
++                if not isinstance(a, dict):
++                    raise MalformedRequest(f"drafts[{i}].attachments 的项必须是对象")
++                aid = a.get("id")
++                if isinstance(aid, bool) or not isinstance(aid, int) or aid <= 0:
++                    raise MalformedRequest(f"drafts[{i}].attachments.id 必须是正整数")
++                fname = a.get("fileName", "")
++                mime = a.get("mimeType", "")
++                size = a.get("sizeBytes", 0)
++                if not isinstance(fname, str) or not isinstance(mime, str):
++                    raise MalformedRequest(f"drafts[{i}].attachments 的 fileName/mimeType 必须是字符串")
++                if isinstance(size, bool) or not isinstance(size, int) or size < 0:
++                    raise MalformedRequest(f"drafts[{i}].attachments.sizeBytes 必须是非负整数")
++                # 附件只保存引用元数据，不读取文件。
++                atts.append({"id": aid, "fileName": fname, "mimeType": mime, "sizeBytes": size})
++            drafts.append(
++                {
++                    "draftId": did_text,
++                    "version": version,
++                    "title": title,
++                    "prompt": prompt,
++                    "priority": priority,
++                    "acceptance": acceptance,
++                    "budget": budget,
++                    "projectId": str(proj),
++                    "projectUuid": project_uuid,
++                    "dependsOn": deps,
++                    "attachments": atts,
++                }
++            )
++        if "draftIds" in payload:
++            raw_ids = payload.get("draftIds")
++            if not isinstance(raw_ids, list):
++                raise MalformedRequest("draftIds 必须是数组")
++            for rid in raw_ids:
++                if isinstance(rid, bool) or not isinstance(rid, (int, str)) or not str(rid).strip().isdigit():
++                    raise MalformedRequest("draftIds 的项必须是正整数")
++                if str(rid).strip() not in seen:
++                    raise MalformedRequest(f"draftIds 含未在 drafts 中出现的草稿：{rid}")
++        return {
++            "requestId": request_id,
++            "drafts": drafts,
++            "projectId": str(top_project) if top_project is not None else "",
++        }
++
++    def dispatch_drafts(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
++        """批量派发草稿（补丁 0011-draft-dispatch）：一个 SQLite 事务写批次、任务、依赖与草稿引用。
++
++        任一草稿校验失败或依赖无法解析整批回滚，不留下部分任务；派发阶段只写 tgw_* 表
++        （旧 scheduled_tasks / task_runs 不写，运行记录在任务被领取时建立）。重复 requestId
++        同内容返回原结果，异内容 409；同一草稿不能重复出现。"""
++        parsed = self._normalize_dispatch(payload)
++        request_id = parsed["requestId"]
++        drafts = parsed["drafts"]
++        now = self.now()
++        by_draft = {d["draftId"]: d for d in drafts}
++        # 批次内依赖先按草稿号查环（自依赖也是环）
++        marks: dict[str, int] = {}
++
++        def visit(did: str) -> None:
++            mark = marks.get(did, 0)
++            if mark == 1:
++                raise InvalidRequest("草稿依赖存在循环")
++            if mark == 2:
++                return
++            marks[did] = 1
++            for dep in by_draft[did]["dependsOn"]:
++                if dep == did:
++                    raise InvalidRequest(f"草稿 {did} 不能依赖自己")
++                if dep in by_draft:
++                    visit(dep)
++            marks[did] = 2
++
++        for d in drafts:
++            visit(d["draftId"])
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, "drafts.dispatch", request_id, payload)
++            if replay is not None:
++                return replay  # type: ignore[return-value]
++            batch_id = "batch-" + uuid.uuid4().hex[:12]
++            batch_project = parsed["projectId"] or (drafts[0]["projectId"] if drafts else "")
++            conn.execute(
++                "INSERT INTO tgw_batches(batch_id, version, state, request_id, digest, created_at, "
++                "updated_at, drafts_json, project_id) VALUES (?, 1, 'dispatched', ?, ?, ?, ?, ?, ?)",
++                (batch_id, request_id, _digest(payload), now, now, _canonical(drafts), batch_project),
++            )
++            created: dict[str, dict[str, Any]] = {}
++            for d in drafts:
++                task_id = self._insert_task_tx(
++                    conn,
++                    plan=None,
++                    owner_key=f"batch:{batch_id}:{d['draftId']}",
++                    kind="draft",
++                    trigger="draft",
++                    instruction=d["prompt"],
++                    priority=d["priority"],
++                    acceptance=d["acceptance"],
++                    budget=d["budget"],
++                    project_id=d["projectId"],
++                    now=now,
++                    create_run=False,
++                    batch_id=batch_id,
++                )
++                conn.execute("UPDATE tgw_tasks SET title=? WHERE task_id=?", (d["title"], task_id))
++                conn.execute(
++                    "INSERT INTO tgw_task_draft_refs(task_id, draft_id, draft_version, created_at, "
++                    "project_id, project_uuid, title, attachments_json, depends_on_json) "
++                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
++                    (
++                        task_id, d["draftId"], d["version"], now, d["projectId"],
++                        d["projectUuid"], d["title"], _canonical(d["attachments"]),
++                        _canonical(d["dependsOn"]),
++                    ),
++                )
++                created[d["draftId"]] = {"draft": d, "taskId": task_id, "dependsOn": []}
++            # 解析依赖：批次内草稿号 → 新任务号；已有 ow- 任务号；已派发草稿的历史映射。
++            for did in by_draft:
++                entry = created[did]
++                resolved: list[str] = []
++                for dep in entry["draft"]["dependsOn"]:
++                    if dep in created:
++                        target = created[dep]["taskId"]
++                    elif valid_task_id(dep):
++                        if (
++                            conn.execute("SELECT 1 FROM tgw_tasks WHERE task_id=?", (dep,)).fetchone()
++                            is None
++                        ):
++                            raise InvalidRequest(f"依赖的任务不存在：{dep}")
++                        target = dep
++                    elif dep.isdigit():
++                        row = conn.execute(
++                            "SELECT task_id FROM tgw_task_draft_refs WHERE draft_id=? "
++                            "ORDER BY created_at DESC, task_id DESC LIMIT 1",
++                            (dep,),
++                        ).fetchone()
++                        if row is None:
++                            raise InvalidRequest(f"依赖的草稿尚未派发或不存在：{dep}")
++                        target = row["task_id"]
++                    else:
++                        raise InvalidRequest(f"无效的依赖：{dep}")
++                    if target == entry["taskId"]:
++                        raise InvalidRequest(f"草稿 {did} 不能依赖自己")
++                    if target not in resolved:
++                        resolved.append(target)
++                entry["dependsOn"] = resolved
++                for target in resolved:
++                    conn.execute(
++                        "INSERT OR IGNORE INTO tgw_task_deps(task_id, depends_on, required_state, created_at) "
++                        "VALUES (?, ?, 'done', ?)",
++                        (entry["taskId"], target, now),
++                    )
++            # 初始状态：前置全部已完成才 queued，否则 waiting_dep（不占执行位）。
++            tasks_out: list[dict[str, Any]] = []
++            for d in drafts:
++                entry = created[d["draftId"]]
++                task_id = entry["taskId"]
++                pending: list[str] = []
++                for target in entry["dependsOn"]:
++                    row = conn.execute(
++                        "SELECT state FROM tgw_tasks WHERE task_id=?", (target,)
++                    ).fetchone()
++                    if row is None or row["state"] != "done":
++                        pending.append(target)
++                if pending:
++                    conn.execute(
++                        "UPDATE tgw_tasks SET state='waiting_dep', blocked_reason='waiting_dependency', "
++                        "version=version+1, updated_at=? WHERE task_id=?",
++                        (now, task_id),
++                    )
++                    conn.execute(
++                        "UPDATE tgw_rounds SET state='waiting_dep' WHERE task_id=? AND round=1",
++                        (task_id,),
++                    )
++                    self._event(
++                        conn, task_id, None, 1, "task_dependency_blocked",
++                        {"dependencies": pending}, now=now,
++                    )
++                    task_state = "waiting_dep"
++                else:
++                    task_state = "queued"
++                tasks_out.append(
++                    {
++                        "draftId": d["draftId"],
++                        "taskId": task_id,
++                        "version": d["version"],
++                        "state": task_state,
++                        "dependsOn": entry["dependsOn"],
++                    }
++                )
++            body = {"batchId": batch_id, "tasks": tasks_out}
++            self._idem_save(conn, "drafts.dispatch", request_id, payload, 201, body)
++            return 201, body
++
+     def task_for_run_session(self, session_id: str) -> Optional[dict[str, Any]]:
+         """会话对应的 v0.5 任务：运行会话占位（`__run__ow-…`）或任务写回的真实会话号。
+ 
+diff --git a/tests/test_tgw_draft_dispatch.py b/tests/test_tgw_draft_dispatch.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a9560256f6cf9024f1f0df3affba0fb207c4473
+--- /dev/null
++++ b/tests/test_tgw_draft_dispatch.py
+@@ -0,0 +1,316 @@
++"""补丁 0011-draft-dispatch 的用例：草稿批量派发的四项依赖图、整批回滚、幂等与冲突、
++旧任务表零触碰、批次内与已有任务映射、前置释放后继续准入。"""
++
++from __future__ import annotations
++
++import pytest
++from fastapi.testclient import TestClient
++
++from coworker.automation import TaskStore
++from coworker.tgw_workbench import WorkbenchStore
++
++
++class Clock:
++    def __init__(self, now: float = 1767225600.0) -> None:
++        self.t = now
++
++    def __call__(self) -> float:
++        return self.t
++
++    def advance(self, seconds: float) -> float:
++        self.t += seconds
++        return self.t
++
++
++def _wb(tmp_path):
++    store = TaskStore(tmp_path / "automation.db")
++    clock = Clock()
++    wb = WorkbenchStore(store, clock=clock)
++    return store, wb, clock
++
++
++def _draft(did, title=None, prompt=None, **kw):
++    d = {
++        "draftId": str(did),
++        "version": 1,
++        "title": title or f"草稿 {did}",
++        "prompt": prompt or f"执行草稿 {did}",
++        "priority": "medium",
++        "dependsOn": [],
++        "acceptance": {"mode": "auto"},
++        "budget": {"requests": 8, "tools": 16, "checks": 2},
++        "projectId": 7,
++        "attachments": [],
++    }
++    d.update(kw)
++    return d
++
++
++def _payload(drafts, request_id="dispatch-1", **kw):
++    body = {
++        "confirm": True,
++        "requestId": request_id,
++        "projectId": 7,
++        "draftIds": [
++            int(d["draftId"]) if str(d["draftId"]).isdigit() else d["draftId"] for d in drafts
++        ],
++        "drafts": drafts,
++    }
++    body.update(kw)
++    return body
++
++
++def _counts(store, wb):
++    with wb.lock:
++        conn = wb.conn
++        tgw = {
++            t: conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"]
++            for t in ("tgw_tasks", "tgw_batches", "tgw_task_draft_refs", "tgw_task_deps")
++        }
++        legacy = {
++            t: conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"]
++            for t in ("scheduled_tasks", "task_runs")
++        }
++    return tgw, legacy
++
++
++def _finish_and_pass(manager_or_wb, task_id, wb=None):
++    """成功收尾并走自动验收（auto 模式），使任务成为 done 并释放后继依赖。"""
++    wb = wb or manager_or_wb
++    wb.finish_execution(task_id, ok=True, result_text=f"{task_id} 完成")
++    out = wb.acceptance_action(task_id, {"action": "rerun"})
++    assert out["acceptance"]["state"] == "passed"
++    assert out["task"]["state"] == "done"
++
++
++def test_four_draft_dependency_graph(tmp_path):
++    store, wb, clock = _wb(tmp_path)
++    drafts = [
++        _draft(1, title="A", attachments=[{"id": 11, "fileName": "brief.txt", "mimeType": "text/plain", "sizeBytes": 5}]),
++        _draft(2, title="B", dependsOn=["1"]),
++        _draft(3, title="C", priority="high"),
++        _draft(4, title="D", dependsOn=["2", "3"]),
++    ]
++    status, body = wb.dispatch_drafts(_payload(drafts))
++    assert status == 201
++    assert body["batchId"].startswith("batch-")
++    by_draft = {t["draftId"]: t for t in body["tasks"]}
++    assert [t["draftId"] for t in body["tasks"]] == ["1", "2", "3", "4"]
++    assert by_draft["1"]["state"] == "queued" and by_draft["1"]["taskId"].startswith("ow-")
++    assert by_draft["2"]["state"] == "waiting_dep"
++    assert by_draft["3"]["state"] == "queued"
++    assert by_draft["4"]["state"] == "waiting_dep"
++    assert by_draft["2"]["dependsOn"] == [by_draft["1"]["taskId"]]
++    assert set(by_draft["4"]["dependsOn"]) == {by_draft["2"]["taskId"], by_draft["3"]["taskId"]}
++    # 批内草稿号映射到新建任务号；任务详情带草稿引用与附件元数据（只存引用，不读文件）
++    t1 = wb.get_task(by_draft["1"]["taskId"])
++    assert t1["title"] == "A" and t1["projectId"] == "7" and t1["state"] == "queued"
++    assert t1["drafts"][0]["draftId"] == "1" and t1["drafts"][0]["version"] == 1
++    assert t1["drafts"][0]["attachments"] == [
++        {"id": 11, "fileName": "brief.txt", "mimeType": "text/plain", "sizeBytes": 5}
++    ]
++    assert wb.get_task(by_draft["3"]["taskId"])["priority"] == "high"
++    assert set(wb.get_task(by_draft["4"]["taskId"])["dependsOn"]) == set(
++        by_draft["4"]["dependsOn"]
++    )
++    # 旧任务表零触碰：派发只写 tgw_* 表（task_runs 在领取后才建立）
++    tgw, legacy = _counts(store, wb)
++    assert legacy == {"scheduled_tasks": 0, "task_runs": 0}
++    assert tgw == {"tgw_tasks": 4, "tgw_batches": 1, "tgw_task_draft_refs": 4, "tgw_task_deps": 3}
++    # A 与 C 可先启动；B、D 待前置，不占执行位
++    first = wb.claim_queued()
++    assert {c.task["taskId"] for c in first} == {
++        by_draft["1"]["taskId"], by_draft["3"]["taskId"]
++    }
++    assert wb.claim_queued() == []
++    # A 完成并通过验收 → B 放行；C 完成但 B 未完成 → D 仍等
++    wb.finish_execution(by_draft["1"]["taskId"], ok=True, result_text="A 完成")
++    assert wb.get_task(by_draft["2"]["taskId"])["state"] == "waiting_dep"
++    out_a = wb.acceptance_action(by_draft["1"]["taskId"], {"action": "rerun"})
++    assert out_a["task"]["state"] == "done"
++    assert wb.get_task(by_draft["2"]["taskId"])["state"] == "queued"
++    wb.finish_execution(by_draft["3"]["taskId"], ok=True, result_text="C 完成")
++    out_c = wb.acceptance_action(by_draft["3"]["taskId"], {"action": "rerun"})
++    assert out_c["task"]["state"] == "done"
++    assert wb.get_task(by_draft["4"]["taskId"])["state"] == "waiting_dep"
++    # B 完成并通过 → D 放行并可领取
++    wb.finish_execution(by_draft["2"]["taskId"], ok=True, result_text="B 完成")
++    out_b = wb.acceptance_action(by_draft["2"]["taskId"], {"action": "rerun"})
++    assert out_b["task"]["state"] == "done"
++    assert wb.get_task(by_draft["4"]["taskId"])["state"] == "queued"
++    last = wb.claim_queued()
++    assert [c.task["taskId"] for c in last] == [by_draft["4"]["taskId"]]
++
++
++def test_dispatch_idempotent_and_conflict(tmp_path):
++    store, wb, clock = _wb(tmp_path)
++    drafts = [_draft(1), _draft(2, dependsOn=["1"])]
++    body = _payload(drafts, request_id="same-req")
++    s1, out1 = wb.dispatch_drafts(body)
++    assert s1 == 201
++    # 同 requestId 同内容：返回原结果，不新建任务
++    clock.advance(10)
++    s2, out2 = wb.dispatch_drafts(body)
++    assert s2 == 201 and out2 == out1
++    tgw, legacy = _counts(store, wb)
++    assert tgw["tgw_tasks"] == 2 and tgw["tgw_batches"] == 1
++    # 同 requestId 异内容：409，不写入
++    changed = _payload([_draft(1, title="改过的标题"), drafts[1]], request_id="same-req")
++    with pytest.raises(Exception) as exc:
++        wb.dispatch_drafts(changed)
++    assert getattr(exc.value, "status", None) == 409
++    assert getattr(exc.value, "code", None) == "invalid_request"
++    tgw2, _ = _counts(store, wb)
++    assert tgw2["tgw_tasks"] == 2 and tgw2["tgw_batches"] == 1
++
++
++@pytest.mark.parametrize(
++    "drafts,status",
++    [
++        ([_draft(1, priority="urgent")], 400),
++        ([_draft(1), _draft(1)], 400),
++        ([_draft("abc")], 400),
++        ([_draft(1, prompt="  ")], 400),
++        ([_draft(1, version=-1)], 400),
++        ([_draft(1, dependsOn=["ow-doesnotexist"])], 422),
++        ([_draft(1, dependsOn=["99"])], 422),
++        ([_draft(1, dependsOn=["garbage"])], 422),
++        ([_draft(1, dependsOn=["2"]), _draft(2, dependsOn=["1"])], 422),
++        ([_draft(1, dependsOn=["1"])], 422),
++        ([_draft(1, attachments=[{"id": "x"}])], 400),
++        ([], 422),
++    ],
++)
++def test_invalid_batch_rolls_back_everything(tmp_path, drafts, status):
++    store, wb, clock = _wb(tmp_path)
++    body = _payload(drafts) if drafts else _payload([], draftIds=[])
++    with pytest.raises(Exception) as exc:
++        wb.dispatch_drafts(body)
++    err = exc.value
++    assert getattr(err, "status", None) == status, (err, status)
++    assert getattr(err, "code", None) == "invalid_request"
++    tgw, legacy = _counts(store, wb)
++    assert tgw == {"tgw_tasks": 0, "tgw_batches": 0, "tgw_task_draft_refs": 0, "tgw_task_deps": 0}
++    assert legacy == {"scheduled_tasks": 0, "task_runs": 0}
++
++
++def test_dispatch_missing_and_bad_fields(tmp_path):
++    _store, wb, _clock = _wb(tmp_path)
++    drafts = [_draft(1)]
++    # 缺 confirm / requestId / drafts / 未知 draftIds
++    for body in (
++        {"requestId": "r", "drafts": drafts},
++        {"confirm": True, "drafts": drafts},
++        {"confirm": True, "requestId": "r"},
++        {"confirm": True, "requestId": "r", "drafts": drafts, "draftIds": [99]},
++    ):
++        with pytest.raises(Exception) as exc:
++            wb.dispatch_drafts(body)
++        assert getattr(exc.value, "status", None) == 400, body
++        assert getattr(exc.value, "code", None) == "invalid_request"
++    tgw, _ = _counts(_store, wb)
++    assert tgw["tgw_tasks"] == 0 and tgw["tgw_batches"] == 0
++
++
++def test_depends_on_existing_task_and_dispatched_draft(tmp_path):
++    store, wb, clock = _wb(tmp_path)
++    # 1) 依赖已有 ow- 任务（尚未完成 → waiting_dep；完成后放行）
++    _s, out = wb.create_plan(
++        {"kind": "instant", "instruction": "前置任务", "confirm": True,
++         "acceptance": {"mode": "manual"}}
++    )
++    upstream_task = out["taskId"]
++    status, body = wb.dispatch_drafts(_payload([_draft(1, dependsOn=[upstream_task])], request_id="d-ep"))
++    assert status == 201
++    t = body["tasks"][0]
++    assert t["state"] == "waiting_dep" and t["dependsOn"] == [upstream_task]
++    wb.finish_execution(upstream_task, ok=True, result_text="前置完成")
++    # 人工验收：重检通过但仍需确认，确认后才释放
++    rerun = wb.acceptance_action(upstream_task, {"action": "rerun"})
++    assert rerun["task"]["state"] == "waiting_review"
++    assert wb.get_task(t["taskId"])["state"] == "waiting_dep"
++    wb.acceptance_action(upstream_task, {"action": "confirm", "version": rerun["acceptance"]["version"]})
++    assert wb.get_task(t["taskId"])["state"] == "queued"
++    # 2) 依赖已派发过的草稿编号：映射到它派发出的任务；已完成则直接 queued
++    clock.advance(10)
++    s1, b1 = wb.dispatch_drafts(_payload([_draft(10)], request_id="d-10"))
++    t10 = b1["tasks"][0]["taskId"]
++    _finish_and_pass(wb, t10)
++    clock.advance(10)
++    s2, b2 = wb.dispatch_drafts(_payload([_draft(11, dependsOn=["10"])], request_id="d-11"))
++    assert s2 == 201
++    assert b2["tasks"][0]["dependsOn"] == [t10]
++    assert b2["tasks"][0]["state"] == "queued"
++    # 3) 依赖不存在的已有 ow- 任务整批回滚（前面的草稿也不落库）
++    before = _counts(store, wb)[0]["tgw_tasks"]
++    with pytest.raises(Exception) as exc:
++        wb.dispatch_drafts(
++            _payload([_draft(20), _draft(21, dependsOn=["ow-missing00000"])], request_id="d-bad")
++        )
++    assert getattr(exc.value, "status", None) == 422
++    assert _counts(store, wb)[0]["tgw_tasks"] == before
++
++
++def test_dispatch_http_route(tmp_path, monkeypatch):
++    from coworker.server.app import create_app
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    for name in ("COWORKER_API_TOKEN", "TGW_GATEWAY_BASE_URL", "TGW_WORKBENCH_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    manager = SessionManager(data_dir=tmp_path / "data")
++    client = TestClient(create_app(manager))
++    drafts = [_draft(1), _draft(2, dependsOn=["1"])]
++    body = _payload(drafts, request_id="http-d")
++    r1 = client.post("/internal/tgw/drafts/dispatch", json=body)
++    assert r1.status_code == 201
++    out = r1.json()
++    assert out["batchId"].startswith("batch-") and len(out["tasks"]) == 2
++    # 重复请求返回原结果
++    r2 = client.post("/internal/tgw/drafts/dispatch", json=body)
++    assert r2.status_code == 201 and r2.json() == out
++    # 异内容 409
++    r3 = client.post(
++        "/internal/tgw/drafts/dispatch",
++        json=_payload([_draft(1, title="变了"), drafts[1]], request_id="http-d"),
++    )
++    assert r3.status_code == 409 and r3.json()["error"]["code"] == "invalid_request"
++    # 缺失字段 400；drafts 为空 422
++    assert client.post("/internal/tgw/drafts/dispatch", json={"confirm": True}).status_code == 400
++    empty = client.post(
++        "/internal/tgw/drafts/dispatch",
++        json={"confirm": True, "requestId": "e", "drafts": []},
++    )
++    assert empty.status_code == 422 and empty.json()["error"]["code"] == "invalid_request"
++    # 任务详情含草稿引用
++    task = client.get(f"/internal/tgw/tasks/{out['tasks'][0]['taskId']}").json()
++    assert task["drafts"][0]["draftId"] == "1" and task["state"] == "queued"
++    assert client.get("/internal/tgw/tasks").json()["tasks"]
++
++
++def test_migration_upgrades_version_1_db(tmp_path):
++    """旧版本（迁移 1）的 automation.db 打开后自动升级到迁移 2，不丢已有数据。"""
++    from coworker.tgw_workbench import MIGRATIONS
++
++    store = TaskStore(tmp_path / "automation.db")
++    with store._lock:
++        conn = store._conn
++        for stmt in MIGRATIONS[0][1].split(";"):
++            if stmt.strip():
++                conn.execute(stmt)
++        conn.execute(
++            "INSERT INTO tgw_schema_migrations(version, applied_at) VALUES (1, 1.0)"
++        )
++        conn.execute(
++            "INSERT INTO tgw_meta(key, value) VALUES ('workspace', 'ws-old')"
++        )
++        conn.commit()
++    wb = WorkbenchStore(TaskStore(tmp_path / "automation.db"))
++    assert wb.schema_version() == 2
++    assert wb._workspace() == "ws-old"
++    with wb.lock:
++        cols = {r["name"] for r in wb.conn.execute("PRAGMA table_info(tgw_task_draft_refs)")}
++    assert {"project_id", "project_uuid", "title", "attachments_json", "depends_on_json"} <= cols
++    with wb.lock:
++        batch_cols = {r["name"] for r in wb.conn.execute("PRAGMA table_info(tgw_batches)")}
++    assert {"drafts_json", "project_id"} <= batch_cols
+diff --git a/tests/test_tgw_durable_claim.py b/tests/test_tgw_durable_claim.py
+index 52cea9f4508d83eef040e8c7419b18b246769a59..cc3db615f20695fd93f260ff79df1c9d8e2d38bd 100644
+--- a/tests/test_tgw_durable_claim.py
++++ b/tests/test_tgw_durable_claim.py
+@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
+ 
+ from coworker.automation import Schedule, ScheduledTask, Scheduler, TaskRun, TaskStore
+ from coworker.tgw_workbench import (
++    MIGRATIONS,
+     ConfirmRequired,
+     IdempotencyConflict,
+     InvalidRequest,
+@@ -70,12 +71,12 @@ def test_migration_versions_and_reopen_old_db(tmp_path):
+     store.save(legacy)
+     store.add_run(TaskRun(task_id=legacy.id, status="ok", result_text="old"))
+     wb = WorkbenchStore(store)
+-    assert wb.schema_version() == 1
++    assert wb.schema_version() == len(MIGRATIONS)
+     assert store.get(legacy.id).title == "legacy"
+     assert [r.status for r in store.runs(legacy.id)] == ["ok"]
+     # 重复打开同一个库不重复建表
+     wb2 = WorkbenchStore(TaskStore(tmp_path / "automation.db"))
+-    assert wb2.schema_version() == 1
++    assert wb2.schema_version() == len(MIGRATIONS)
+     assert wb2._workspace() == wb._workspace()
+ 
+ 
+@@ -415,8 +416,9 @@ def test_internal_routes_plans_tasks_and_idempotency(api):
+     )
+     dec = client.post(f"/internal/tgw/tasks/{out['taskId']}/decisions", json={})
+     assert dec.status_code == 501 and dec.json()["error"]["code"] == "not_wired"
++    # 草稿派发已由补丁 0011 接通：缺字段 400 invalid_request
+     draft = client.post("/internal/tgw/drafts/dispatch", json={})
+-    assert draft.status_code == 501 and draft.json()["error"]["code"] == "not_wired"
++    assert draft.status_code == 400 and draft.json()["error"]["code"] == "invalid_request"
+     # 立即运行返回未收尾的现有任务
+     run = client.post(f"/internal/tgw/plans/{out['planId']}/run", json={"requestId": "r1"})
+     assert run.status_code == 200 and run.json()["existing"] is True

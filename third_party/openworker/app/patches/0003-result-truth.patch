@@ -1,0 +1,1157 @@
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index c2a68abe10a5ffab078c544e1129926e976a66d7..4068259ab46299e0aa34e8df3a17cf385f7f301a 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -9799,6 +9799,9 @@ class SessionManager:
+                 if event.type is EventType.ERROR:
+                     errored = True
+                     error = str(data.get("error") or data.get("raw") or "模型调用失败")
++                    raw = data.get("raw")
++                    if raw and str(raw) not in error:
++                        error = f"{error}（{raw}）"
+                 elif event.type is EventType.INTERRUPTED:
+                     interrupted = True
+                 # 浏览器只订阅：把每个事件推给该会话的订阅者（关掉页面不影响运行）。
+@@ -9914,13 +9917,30 @@ class SessionManager:
+             # 1.3 (E26a): the run's own trigger (`catch_up` was recorded as `schedule`
+             # before), on the run's own turn and as its wake reason.
+             run_trigger = "catch_up" if trigger in ("catchup", "catch_up") else "schedule"
+-            async for _event in engine.run(opening, trigger="schedule", wake={"reason": run_trigger},
+-                                           automation={"task_id": task.id, "run_id": run.run_id,
+-                                                       "trigger": run_trigger}):
+-                pass
++            # 补丁 0003-result-truth：模型调用报错（ERROR 事件）或中断的运行不得记 ok。
++            from ..engine import EventType
++
++            errored: Optional[str] = None
++            interrupted = False
++            async for event in engine.run(opening, trigger="schedule", wake={"reason": run_trigger},
++                                          automation={"task_id": task.id, "run_id": run.run_id,
++                                                      "trigger": run_trigger}):
++                data = getattr(event, "data", None) or {}
++                if event.type is EventType.ERROR:
++                    errored = str(data.get("error") or data.get("raw") or "模型调用失败")
++                    raw = data.get("raw")
++                    if raw and str(raw) not in errored:
++                        errored = f"{errored}（{raw}）"
++                elif event.type is EventType.INTERRUPTED:
++                    interrupted = True
+             run.result_text = _last_assistant_text(engine.messages)
+             run.artifacts = _recent_files(task.workspace, since=run.started_at)
+-            run.status = "ok"
++            if errored:
++                run.status, run.error = "error", errored
++            elif interrupted:
++                run.status, run.error = "error", "interrupted"
++            else:
++                run.status = "ok"
+         except asyncio.CancelledError:
+             if engine is not None:
+                 engine.request_interrupt()
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+index a53efe7842c4db4d4c1a6279c5bce7ce744abe35..d243688713839d63f267b3abdb0f839e37d1b661 100644
+--- a/coworker/server/tgw_workbench_routes.py
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -11,12 +11,14 @@ TGW 的 `/api/workbench/*` 路由校验后调用这里的 `/internal/tgw/*`：
+ 
+ from __future__ import annotations
+ 
++import re
+ from typing import Any, Optional
+ 
+ from fastapi import FastAPI, Request
+ from fastapi.responses import JSONResponse, Response
+ 
+ from ..tgw_workbench import (
++    MalformedRequest,
+     NotFound,
+     NotWired,
+     WorkbenchError,
+@@ -24,6 +26,9 @@ from ..tgw_workbench import (
+     valid_task_id,
+ )
+ 
++# 会话号只接受安全字符（字母数字与 _. -，1..128）：WS 代理在升级受管会话前查询用。
++SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
++
+ 
+ def _error(status: int, code: str, message: str) -> JSONResponse:
+     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
+@@ -92,6 +97,20 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+             _wake(request)
+         return JSONResponse(payload, status_code=status)
+ 
++    @app.get("/internal/tgw/plans")
++    async def tgw_plans_list(request: Request) -> Any:
++        q = request.query_params
++        enabled: Optional[bool] = None
++        raw_enabled = q.get("enabled")
++        if raw_enabled is not None and raw_enabled != "":
++            enabled = str(raw_enabled).lower() in ("1", "true", "yes")
++        include_deleted = str(q.get("includeDeleted") or "").lower() in ("1", "true", "yes")
++        return _workbench(request).list_plans(
++            project_id=q.get("projectId") if q.get("projectId") is not None else None,
++            enabled=enabled,
++            include_deleted=include_deleted,
++        )
++
+     @app.get("/internal/tgw/plans/{plan_id}")
+     async def tgw_plans_get(request: Request, plan_id: str) -> Any:
+         plan = _workbench(request).plan_row(plan_id, allow_deleted=True)
+@@ -152,6 +171,11 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+         _check_old_task_id(task_id)
+         return _workbench(request).get_task(task_id)
+ 
++    @app.get("/internal/tgw/tasks/{task_id}/acceptance")
++    async def tgw_tasks_acceptance_view(request: Request, task_id: str) -> Any:
++        _check_old_task_id(task_id)
++        return _workbench(request).latest_acceptance_for(task_id)
++
+     @app.get("/internal/tgw/tasks/{task_id}/events")
+     async def tgw_tasks_events(request: Request, task_id: str) -> Any:
+         _check_old_task_id(task_id)
+@@ -224,11 +248,28 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+             return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
+         return _workbench(request).append_budget(task_id, body)
+ 
++    # -- 会话归属（T721：WS 代理在升级受管会话前查询，受管时只订阅） -------------------
++    @app.get("/internal/tgw/sessions/{session_id}/managed")
++    async def tgw_session_managed(request: Request, session_id: str) -> Any:
++        if not SESSION_ID_RE.match(session_id):
++            raise MalformedRequest("会话号不合法（只接受字母数字与 _ . -，1 到 128 位）")
++        info = _workbench(request).task_for_run_session(session_id)
++        return {
++            "managed": info is not None,
++            "taskId": info["taskId"] if info else None,
++            "state": info["state"] if info else None,
++        }
++
+     # -- 后续补丁接通（0003 验收、0004 决定、T734 草稿派发） ---------------------------
+     @app.post("/internal/tgw/tasks/{task_id}/acceptance")
+     async def tgw_tasks_acceptance(request: Request, task_id: str) -> Any:
+         _check_old_task_id(task_id)
+-        raise NotWired("验收接口尚未接通（补丁 0003-result-truth）")
++        body = await _json_body(request)
++        if not isinstance(body, dict):
++            return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
++        result = _workbench(request).acceptance_action(task_id, body)
++        _wake(request)
++        return result
+ 
+     @app.post("/internal/tgw/tasks/{task_id}/decisions")
+     async def tgw_tasks_decisions(request: Request, task_id: str) -> Any:
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index 7edc14e85a35030ec631ee3aeee3c14a40f268af..efe67b42abe70eb40c50f45e39ebdeacb7049899 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -19,6 +19,7 @@ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import os
+ import re
+ import time
+ import uuid
+@@ -258,6 +259,56 @@ def compute_plan_next(
+     return croniter(cron, base).get_next(datetime).timestamp()
+ 
+ 
++def _fetch_tgw_evidence(execution: str, action: str) -> dict[str, Any]:
++    """向 TGW 内部服务查询本次执行的模型调用证据（contracts/workbench-api.md 第 3 节 calls）。
++
++    没有配置 TGW_WORKBENCH_INTERNAL_URL 与令牌时返回 {"configured": False}（只按侧车本地
++    记录核对）；配置了但查询失败返回 configured=True、ok=False——验收停在检查异常，不谎报成功。
++    客户端直连（trust_env=False），避免系统代理把内部令牌带出本机。"""
++    base = os.environ.get("TGW_WORKBENCH_INTERNAL_URL", "").strip().rstrip("/")
++    token = os.environ.get("TGW_WORKBENCH_INTERNAL_TOKEN", "").strip()
++    if not base or not token:
++        return {"configured": False}
++    try:
++        import httpx
++
++        with httpx.Client(trust_env=False, timeout=5.0) as client:
++            resp = client.post(
++                base + "/internal/workbench/evidence",
++                headers={"X-TGW-Workbench-Token": token},
++                json={"kind": "calls", "execution": execution, "action": action},
++            )
++    except Exception as exc:  # noqa: BLE001 - 网络或代理问题
++        return {"configured": True, "ok": False, "error": f"证据服务不可达：{type(exc).__name__}"}
++    if resp.status_code != 200:
++        return {"configured": True, "ok": False, "error": f"证据服务回答 {resp.status_code}"}
++    try:
++        data = resp.json()
++    except ValueError:
++        return {"configured": True, "ok": False, "error": "证据应答不是 JSON"}
++    if not isinstance(data, dict):
++        return {"configured": True, "ok": False, "error": "证据应答格式不对"}
++    calls = data.get("calls")
++    quota = data.get("quota")
++    quota = quota if isinstance(quota, dict) else None
++    return {
++        "configured": True,
++        "ok": True,
++        "calls": len(calls) if isinstance(calls, list) else 0,
++        "quotaExhausted": bool(quota and quota.get("exhausted")),
++        "quota": quota,
++        "results": [
++            {
++                "result": c.get("result"),
++                "error": c.get("error"),
++                "status": c.get("status"),
++            }
++            for c in (calls or [])[-20:]
++            if isinstance(c, dict)
++        ],
++    }
++
++
+ def validate_cron(cron: Any) -> str:
+     from croniter import croniter
+ 
+@@ -2205,16 +2256,26 @@ class WorkbenchStore:
+                 )
+ 
+     def task_for_run_session(self, session_id: str) -> Optional[dict[str, Any]]:
+-        """运行会话（`__run__ow-…`）对应的 v0.5 任务；不是则 None。"""
+-        if not isinstance(session_id, str) or not session_id.startswith("__run__"):
+-            return None
+-        task_id = session_id[len("__run__") :]
+-        if not valid_task_id(task_id):
++        """会话对应的 v0.5 任务：运行会话占位（`__run__ow-…`）或任务写回的真实会话号。
++
++        普通对话会话查不到时返回 None。不读旧库、不碰旧任务。"""
++        if not isinstance(session_id, str) or not session_id or len(session_id) > 256:
+             return None
++        row = None
+         with self.lock:
+-            row = self.conn.execute(
+-                "SELECT task_id, round, attempt, state FROM tgw_tasks WHERE task_id=?", (task_id,)
+-            ).fetchone()
++            if session_id.startswith("__run__"):
++                task_id = session_id[len("__run__") :]
++                if valid_task_id(task_id):
++                    row = self.conn.execute(
++                        "SELECT task_id, round, attempt, state FROM tgw_tasks WHERE task_id=?",
++                        (task_id,),
++                    ).fetchone()
++            if row is None:
++                row = self.conn.execute(
++                    "SELECT task_id, round, attempt, state FROM tgw_tasks "
++                    "WHERE session_id=? AND session_id != '' ORDER BY updated_at DESC LIMIT 1",
++                    (session_id,),
++                ).fetchone()
+         if row is None:
+             return None
+         return {
+@@ -2224,7 +2285,350 @@ class WorkbenchStore:
+             "state": row["state"],
+         }
+ 
+-    # -- 进程内运行领取（沿用上游 scheduled_tasks 的去重，持久化替代 _running_ids） ------
++        # -- 验收（补丁 0003-result-truth） --------------------------------------------
++    def _snapshot_task(
++        self,
++        row: Any,
++        *,
++        tgw_evidence: Optional[dict[str, Any]] = None,
++        now: Optional[float] = None,
++    ) -> tuple[dict[str, Any], str, str, list[dict[str, Any]]]:
++        """按当前持久化记录核对一次交付，返回（快照、摘要、验收状态、逐项检查）。
++
++        只读数据库与工作目录，不启动模型（仅重检不重启模型）。检查异常（error）与
++        业务失败（failed）分列；待核对（pending）不算通过。"""
++        conn = self.conn
++        result = _loads(row["result_json"], {}) or {}
++        run_row = conn.execute(
++            "SELECT data FROM task_runs WHERE run_id=?", (row["run_id"] or row["task_id"],)
++        ).fetchone()
++        run_data = _loads(run_row["data"], {}) if run_row else {}
++        unresolved = [
++            dict(r)
++            for r in conn.execute(
++                "SELECT action_id, kind, target, state FROM tgw_action_receipts "
++                "WHERE task_id=? AND round=? AND state='intent' ORDER BY created_at",
++                (row["task_id"], row["round"]),
++            ).fetchall()
++        ]
++        spec = _loads(row["acceptance_json"], {}) or {}
++        required = spec.get("requiredFiles") or []
++        files: list[dict[str, Any]] = []
++        missing: list[str] = []
++        base = None
++        if row["workdir"]:
++            try:
++                base = Path(row["workdir"]).resolve()
++            except OSError:
++                base = None
++        for rel in required:
++            p = None
++            if base is not None:
++                try:
++                    p = (base / rel).resolve()
++                except OSError:
++                    p = None
++            if p is None or (p != base and base not in p.parents):
++                missing.append(rel)
++                continue
++            try:
++                if p.is_file():
++                    data = p.read_bytes()
++                    files.append(
++                        {"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
++                    )
++                else:
++                    missing.append(rel)
++            except OSError:
++                missing.append(rel)
++        evidence = tgw_evidence if tgw_evidence is not None else {"configured": False}
++        snapshot = {
++            "taskId": row["task_id"],
++            "round": row["round"],
++            "state": row["state"],
++            "result": {
++                "status": result.get("status"),
++                "summary": result.get("summary"),
++                "error": result.get("error"),
++                "confirmed": bool(result.get("confirmed")),
++            },
++            "artifacts": result.get("artifacts") or [],
++            "runStatus": (run_data or {}).get("status"),
++            "unresolvedActions": unresolved,
++            "requiredFiles": files,
++            "missingFiles": missing,
++            "tgwEvidence": evidence,
++        }
++        digest = _digest(snapshot)
++        checks: list[dict[str, Any]] = []
++        if row["state"] == "waiting_pending" and row["blocked_reason"] == "recovery_unconfirmed":
++            checks.append(
++                {
++                    "name": "execution_confirmed",
++                    "status": "pending",
++                    "detail": "进程在结果确认前中止，执行结果待核对",
++                }
++            )
++        elif not row["result_confirmed"] or result.get("status") != "ok":
++            checks.append(
++                {
++                    "name": "execution_completed",
++                    "status": "failed",
++                    "detail": result.get("error") or row["error"] or "执行未成功完成",
++                }
++            )
++        else:
++            checks.append({"name": "execution_completed", "status": "ok"})
++        if unresolved:
++            checks.append(
++                {
++                    "name": "unresolved_actions",
++                    "status": "failed",
++                    "detail": f"{len(unresolved)} 个动作回执未确认",
++                }
++            )
++        else:
++            checks.append({"name": "unresolved_actions", "status": "ok"})
++        if missing:
++            checks.append(
++                {
++                    "name": "required_files",
++                    "status": "failed",
++                    "detail": "缺少必交文件：" + "、".join(missing),
++                }
++            )
++        elif required:
++            checks.append(
++                {"name": "required_files", "status": "ok", "detail": f"{len(files)} 个必交文件齐全"}
++            )
++        if evidence.get("configured"):
++            if not evidence.get("ok"):
++                checks.append(
++                    {
++                        "name": "tgw_evidence",
++                        "status": "error",
++                        "detail": evidence.get("error") or "TGW 交付证据查询失败",
++                    }
++                )
++            elif evidence.get("quotaExhausted"):
++                checks.append(
++                    {
++                        "name": "tgw_evidence",
++                        "status": "failed",
++                        "detail": "网关调用证据显示额度耗尽",
++                        "quota": evidence.get("quota"),
++                    }
++                )
++            else:
++                checks.append(
++                    {
++                        "name": "tgw_evidence",
++                        "status": "ok",
++                        "detail": f"{int(evidence.get('calls') or 0)} 次模型调用",
++                    }
++                )
++        else:
++            checks.append(
++                {
++                    "name": "tgw_evidence",
++                    "status": "skipped",
++                    "detail": "未配置 TGW 内部证据服务：仅按侧车本地记录核对，不据此宣称网关侧已核实",
++                }
++            )
++        statuses = {c["status"] for c in checks}
++        if "error" in statuses:
++            state = "error"
++        elif "pending" in statuses:
++            state = "pending"
++        elif "failed" in statuses:
++            state = "failed"
++        else:
++            state = "passed"
++        return snapshot, digest, state, checks
++
++    def _apply_pass_tx(
++        self,
++        conn: Any,
++        row: Any,
++        round_no: int,
++        now: float,
++        *,
++        version: int,
++        digest: str,
++        action: str,
++        checks: list[dict[str, Any]],
++    ) -> None:
++        conn.execute(
++            "UPDATE tgw_acceptances SET state='passed', action=?, digest=?, checks_json=?, "
++            "finished_at=?, reason=NULL WHERE task_id=? AND version=?",
++            (action, digest, _canonical(checks), now, row["task_id"], version),
++        )
++        conn.execute(
++            "UPDATE tgw_tasks SET state='done', blocked_reason=NULL, finished_at=?, since=?, "
++            "version=version+1, updated_at=? WHERE task_id=?",
++            (now, now, now, row["task_id"]),
++        )
++        conn.execute(
++            "UPDATE tgw_rounds SET state='done', finished_at=? WHERE task_id=? AND round=?",
++            (now, row["task_id"], round_no),
++        )
++        if row["plan_id"]:
++            conn.execute(
++                "UPDATE tgw_plans SET last_status='done', updated_at=? WHERE id=?",
++                (now, row["plan_id"]),
++            )
++        self._event(
++            conn,
++            row["task_id"],
++            row["plan_id"],
++            round_no,
++            "acceptance_passed",
++            {"version": version, "action": action, "digest": digest},
++            now=now,
++        )
++        self._resolve_waiting_dependents_tx(conn, row["task_id"], now)
++
++    def acceptance_action(self, task_id: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
++        """验收动作：rerun（仅重检，不启动模型）、confirm（确认通过）、reject（退回，需原因）。
++
++        版本与证据漂移校验：confirm/reject 必须带当前验收版本；轮次、版本或交付摘要与
++        记录不一致时 409。检查异常或待核对时 confirm 拒绝，不谎报成功。"""
++        payload = payload or {}
++        if not isinstance(payload, dict):
++            raise MalformedRequest("请求正文必须是 JSON 对象")
++        action = payload.get("action")
++        if action not in ("rerun", "confirm", "reject"):
++            raise InvalidRequest("action 取 rerun、confirm 或 reject")
++        reason = payload.get("reason")
++        if action == "reject" and (not isinstance(reason, str) or not reason.strip()):
++            raise InvalidRequest("退回需要原因 reason")
++        request_id = self._request_id(payload)
++        now = self.now()
++        with self.lock:
++            row = self._task_row(self.conn, task_id)
++            replay = self._idem_replay(
++                self.conn, f"tasks.acceptance:{task_id}", request_id, payload
++            )
++            if replay is not None:
++                return replay[1]
++        round_no = row["round"]
++        if payload.get("round") is not None and payload.get("round") != round_no:
++            raise VersionConflict("轮次已变化", current=round_no)
++        if row["state"] in TERMINAL_STATES:
++            raise VersionConflict("任务已经结束")
++        if row["state"] not in ("waiting_review", "waiting_pending"):
++            raise VersionConflict("任务不在待验收状态")
++        requested_version = payload.get("version")
++        if action in ("confirm", "reject"):
++            if not isinstance(requested_version, int) or isinstance(requested_version, bool):
++                raise MalformedRequest("需要当前验收版本 version（整数）")
++        # 交付核对涉及网络与文件：不持有数据库事务。
++        evidence = _fetch_tgw_evidence(f"{task_id}/{round_no}", "acceptance")
++        _snapshot, digest, state, checks = self._snapshot_task(row, tgw_evidence=evidence, now=now)
++        with self._tx() as conn:
++            replay = self._idem_replay(conn, f"tasks.acceptance:{task_id}", request_id, payload)
++            if replay is not None:
++                return replay[1]
++            fresh = self._task_row(conn, task_id)
++            if fresh["round"] != round_no:
++                raise VersionConflict("轮次已变化", current=fresh["round"])
++            latest = conn.execute(
++                "SELECT * FROM tgw_acceptances WHERE task_id=? ORDER BY version DESC LIMIT 1",
++                (task_id,),
++            ).fetchone()
++            if action in ("confirm", "reject"):
++                if latest is None:
++                    raise VersionConflict("还没有验收版本")
++                if requested_version != latest["version"]:
++                    raise VersionConflict("验收版本已变化，请重新读取", current=latest["version"])
++                if latest["digest"] and latest["digest"] != digest:
++                    raise DigestMismatch("交付内容与验收记录不一致（漂移），请先重新检查")
++                if action == "confirm" and state != "passed":
++                    detail = "；".join(
++                        f"{c['name']}={c['status']}"
++                        + (f"（{c.get('detail')}）" if c.get("detail") else "")
++                        for c in checks
++                        if c["status"] != "ok"
++                    )
++                    raise DigestMismatch(f"交付核对未通过，不能确认：{detail or state}")
++            if action == "rerun":
++                created = self._create_acceptance_tx(
++                    conn,
++                    fresh,
++                    round_no,
++                    "rerun",
++                    state,
++                    None,
++                    now,
++                    digest=digest,
++                    checks=checks,
++                )
++                self._event(
++                    conn,
++                    task_id,
++                    fresh["plan_id"],
++                    round_no,
++                    "acceptance_rerun",
++                    {"version": created["version"], "state": state, "checks": checks},
++                    now=now,
++                )
++                if state == "passed" and fresh["acceptance_mode"] == "auto":
++                    self._apply_pass_tx(
++                        conn, fresh, round_no, now,
++                        version=created["version"], digest=digest, action="rerun", checks=checks,
++                    )
++            elif action == "confirm":
++                if latest is None:  # pragma: no cover - 上面已经检查
++                    raise VersionConflict("还没有验收版本")
++                self._apply_pass_tx(
++                    conn, fresh, round_no, now,
++                    version=latest["version"], digest=digest, action="confirm", checks=checks,
++                )
++            else:
++                if latest is None:  # pragma: no cover
++                    raise VersionConflict("还没有验收版本")
++                conn.execute(
++                    "UPDATE tgw_acceptances SET state='rejected', action='reject', reason=?, digest=?, "
++                    "checks_json=?, finished_at=? WHERE acceptance_id=?",
++                    (reason.strip(), digest, _canonical(checks), now, latest["acceptance_id"]),
++                )
++                conn.execute(
++                    "UPDATE tgw_tasks SET state='waiting_pending', blocked_reason='rejected', since=?, "
++                    "version=version+1, updated_at=? WHERE task_id=?",
++                    (now, now, task_id),
++                )
++                conn.execute(
++                    "UPDATE tgw_rounds SET state='waiting_pending' WHERE task_id=? AND round=?",
++                    (task_id, round_no),
++                )
++                if fresh["plan_id"]:
++                    conn.execute(
++                        "UPDATE tgw_plans SET last_status='rejected', updated_at=? WHERE id=?",
++                        (now, fresh["plan_id"]),
++                    )
++                self._event(
++                    conn,
++                    task_id,
++                    fresh["plan_id"],
++                    round_no,
++                    "acceptance_rejected",
++                    {"version": latest["version"], "reason": reason.strip()},
++                    now=now,
++                )
++            after = self._task_row(conn, task_id)
++            body = {
++                "taskId": task_id,
++                "round": round_no,
++                "action": action,
++                "acceptance": self._latest_acceptance(conn, task_id),
++                "digest": digest,
++                "checks": checks,
++                "task": self.task_view(conn, after, now=now),
++            }
++            self._idem_save(conn, f"tasks.acceptance:{task_id}", request_id, payload, 200, body)
++            return body
++
++# -- 进程内运行领取（沿用上游 scheduled_tasks 的去重，持久化替代 _running_ids） ------
+     def claim_run(self, key: str) -> bool:
+         """尝试领取一个运行键；上一进程遗留的记录由 recover() 在启动时清掉。"""
+         with self._tx() as conn:
+@@ -2269,6 +2673,46 @@ class WorkbenchStore:
+             for r in rows
+         ]
+ 
++    def list_plans(
++        self,
++        *,
++        project_id: Optional[str] = None,
++        enabled: Optional[bool] = None,
++        include_deleted: bool = False,
++    ) -> dict[str, Any]:
++        """计划列表（0009 界面与 TGW /api/workbench/plans 用），按 updated_at 倒序。"""
++        clauses: list[str] = []
++        args: list[Any] = []
++        if project_id is not None:
++            clauses.append("project_id=?")
++            args.append(project_id)
++        if enabled is not None:
++            clauses.append("enabled=?")
++            args.append(1 if enabled else 0)
++        if not include_deleted:
++            clauses.append("deleted_at IS NULL")
++        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
++        with self.lock:
++            rows = self.conn.execute(
++                f"SELECT * FROM tgw_plans{where} ORDER BY updated_at DESC, id DESC", args
++            ).fetchall()
++        return {"items": [self.plan_view(r) for r in rows]}
++
++    def latest_acceptance_for(self, task_id: str) -> dict[str, Any]:
++        """任务最新验收版本/状态（GET /internal/tgw/tasks/{id}/acceptance）。"""
++        with self.lock:
++            row = self._task_row(self.conn, task_id)
++            return {
++                "taskId": row["task_id"],
++                "state": row["state"],
++                "round": row["round"],
++                "needsAction": bool(
++                    row["state"] in NEEDS_ACTION_STATES
++                    or row["blocked_reason"] in ("budget_exhausted", "rejected")
++                ),
++                "acceptance": self._latest_acceptance(self.conn, task_id),
++            }
++
+     def plan_row(self, plan_id: str, *, allow_deleted: bool = True) -> Optional[dict[str, Any]]:
+         with self.lock:
+             row = self.conn.execute("SELECT * FROM tgw_plans WHERE id=?", (plan_id,)).fetchone()
+diff --git a/tests/test_tgw_durable_claim.py b/tests/test_tgw_durable_claim.py
+index a080c9e1b283425921088384642db15ac97f2f4b..52cea9f4508d83eef040e8c7419b18b246769a59 100644
+--- a/tests/test_tgw_durable_claim.py
++++ b/tests/test_tgw_durable_claim.py
+@@ -407,9 +407,12 @@ def test_internal_routes_plans_tasks_and_idempotency(api):
+     old = client.get("/internal/tgw/tasks/42")
+     assert old.status_code == 404 and old.json()["error"]["code"] == "not_found"
+     assert client.post("/internal/tgw/tasks/42/cancel").json()["error"]["code"] == "not_found"
+-    # 未接通的接口 501 not_wired
++    # 验收路由已由补丁 0003 接通：缺动作 422；决定与草稿派发仍未接通，501 not_wired
+     acc = client.post(f"/internal/tgw/tasks/{out['taskId']}/acceptance", json={})
+-    assert acc.status_code == 501 and acc.json()["error"]["code"] == "not_wired"
++    assert acc.status_code in (409, 422) and acc.json()["error"]["code"] in (
++        "version_conflict",
++        "invalid_request",
++    )
+     dec = client.post(f"/internal/tgw/tasks/{out['taskId']}/decisions", json={})
+     assert dec.status_code == 501 and dec.json()["error"]["code"] == "not_wired"
+     draft = client.post("/internal/tgw/drafts/dispatch", json={})
+diff --git a/tests/test_tgw_result_truth.py b/tests/test_tgw_result_truth.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..df91336a5303932d6f4693b2db38ab0780b01d78
+--- /dev/null
++++ b/tests/test_tgw_result_truth.py
+@@ -0,0 +1,487 @@
++"""补丁 0003-result-truth 的用例：provider 异常（ERROR 事件）、输出后断流与取消后的运行
++不得记 ok；验收 rerun 只重检不启动模型；confirm/reject 的版本与漂移校验；TGW 证据缺失
++或额度耗尽时不谎报成功；退回后返工沿原任务号开新轮并保留证据。"""
++
++from __future__ import annotations
++
++import asyncio
++import threading
++import time
++
++import pytest
++from fastapi.testclient import TestClient
++
++from coworker import tgw_workbench
++from coworker.automation import Schedule, ScheduledTask
++from coworker.providers import (
++    AssistantTurn,
++    ModelCapabilities,
++    ProviderClient,
++    StreamChunk,
++)
++from coworker.tgw_workbench import (
++    DigestMismatch,
++    InvalidRequest,
++    VersionConflict,
++    WorkbenchStore,
++)
++
++
++class BaseProvider(ProviderClient):
++    def capabilities(self, model):
++        return ModelCapabilities()
++
++
++class ScriptedProvider(BaseProvider):
++    def __init__(self, turns=None, *, fail_with: Exception | None = None):
++        self._turns = list(turns or [])
++        self._fail = fail_with
++        self.calls = 0
++
++    def complete(self, *, model, messages, tools=None, **settings):
++        self.calls += 1
++        if self._fail is not None:
++            raise self._fail
++        return self._turns.pop(0) if self._turns else AssistantTurn(text="done", finish_reason="stop")
++
++
++class CutAfterOutputProvider(BaseProvider):
++    """输出部分文本后断流（连接被重置）：引擎留下部分输出并发出 ERROR 事件。"""
++
++    def __init__(self) -> None:
++        self.calls = 0
++
++    def complete(self, *, model, messages, tools=None, **settings):  # pragma: no cover
++        raise AssertionError("stream 覆盖了 complete")
++
++    def stream(self, *, model, messages, tools=None, **settings):
++        self.calls += 1
++        yield StreamChunk(text_delta="部分输出……")
++        raise RuntimeError("peer closed connection after output")
++
++
++class InterruptibleProvider(BaseProvider):
++    """先给一段输出，然后等外部放行；配合取消（引擎中断）使用。"""
++
++    def __init__(self) -> None:
++        self.calls = 0
++        self.started = threading.Event()
++        self.release = threading.Event()
++
++    def complete(self, *, model, messages, tools=None, **settings):  # pragma: no cover
++        raise AssertionError("stream 覆盖了 complete")
++
++    def stream(self, *, model, messages, tools=None, **settings):
++        self.calls += 1
++        self.started.set()
++        yield StreamChunk(text_delta="开始处理……")
++        self.release.wait(timeout=5)
++        yield StreamChunk(text_delta="继续输出")
++
++
++def _manager(tmp_path, monkeypatch, provider):
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    for name in ("TGW_WORKBENCH_INTERNAL_URL", "TGW_WORKBENCH_INTERNAL_TOKEN"):
++        monkeypatch.delenv(name, raising=False)
++    return SessionManager(data_dir=tmp_path / "data", provider=provider)
++
++
++def _instant_task(manager, **acceptance):
++    _status, out = manager.workbench.create_plan(
++        {
++            "kind": "instant",
++            "instruction": "生成交付文件",
++            "confirm": True,
++            "acceptance": acceptance or {"mode": "manual"},
++        }
++    )
++    return out["planId"], out["taskId"]
++
++
++async def _run_claimed(manager, trigger="instant"):
++    claimed = manager.workbench.claim_queued()
++    assert len(claimed) == 1
++    return await manager._run_scheduled_task(claimed[0].scheduled, trigger=trigger)
++
++
++# -- provider 异常、输出后断流与取消不得记成功 ------------------------------------
++
++
++@pytest.mark.parametrize(
++    "message",
++    ["429 Too Many Requests", "401 Unauthorized: invalid api key"],
++)
++async def test_provider_errors_not_ok_and_not_replayed(tmp_path, monkeypatch, message):
++    provider = ScriptedProvider(fail_with=RuntimeError(message))
++    manager = _manager(tmp_path, monkeypatch, provider)
++    _plan_id, task_id = _instant_task(manager)
++    run = await _run_claimed(manager)
++    assert run.status == "error"
++    assert message in (run.error or "")
++    view = manager.workbench.get_task(task_id)
++    assert view["state"] == "failed"
++    assert view["result"]["status"] == "error" and view["result"]["confirmed"] is False
++    assert view["acceptance"] is None
++    assert provider.calls == 1  # 不重放
++
++
++async def test_stream_cut_after_output_not_ok_keeps_partial_only(tmp_path, monkeypatch):
++    provider = CutAfterOutputProvider()
++    manager = _manager(tmp_path, monkeypatch, provider)
++    _plan_id, task_id = _instant_task(manager)
++    run = await _run_claimed(manager)
++    assert run.status == "error"
++    assert "连接" in (run.error or "") or "closed" in (run.error or "") or "connection" in (run.error or "")
++    assert run.result_text == "部分输出……"  # 已输出部分保留为记录，但不是成功
++    view = manager.workbench.get_task(task_id)
++    assert view["state"] == "failed"
++    assert view["acceptance"] is None
++    assert provider.calls == 1  # 断流后不重放
++    record = manager.session_store.load(f"__run__{task_id}")
++    assert record is not None
++    assert any(m.get("role") == "notice" and m.get("kind") == "error" for m in record.messages)
++
++
++async def test_scheduled_error_not_ok_and_legacy_path_truth(tmp_path, monkeypatch):
++    # 1) TGW 计划到期路径：provider 报错 → 失败，不进待验收
++    provider = ScriptedProvider(fail_with=RuntimeError("429 rate limited"))
++    manager = _manager(tmp_path, monkeypatch, provider)
++    now = [1767225600.0]
++    manager.workbench.clock = lambda: now[0]
++    _status, out = manager.workbench.create_plan(
++        {
++            "kind": "cron",
++            "cron": "0 9 * * *",
++            "tz": "UTC",
++            "instruction": "定时日报",
++            "confirm": True,
++        }
++    )
++    now[0] += 86400
++    claimed = manager.workbench.claim_due()
++    manager.workbench.claim_queued()
++    run = await manager._run_scheduled_task(claimed[0].scheduled, trigger="schedule")
++    assert run.status == "error"
++    view = manager.workbench.get_task(claimed[0].task["taskId"])
++    assert view["state"] == "failed"
++    assert view["acceptance"] is None
++    assert provider.calls == 1
++
++    # 2) 沿用上游 scheduled_tasks 的定时路径同样：ERROR 事件不记 ok
++    legacy = ScheduledTask(
++        title="旧定时",
++        instructions="做点事",
++        schedule=Schedule(kind="cron", cron="0 9 * * *"),
++        workspace=str(tmp_path / "ws"),
++        agent="cowork",
++    )
++    (tmp_path / "ws").mkdir(exist_ok=True)
++    manager.task_store.save(legacy)
++    legacy_run = await manager._run_scheduled_task(legacy, trigger="schedule")
++    assert legacy_run.status == "error"
++    assert "429" in (legacy_run.error or "")
++
++
++async def test_cancelled_running_task_is_not_ok(tmp_path, monkeypatch):
++    provider = InterruptibleProvider()
++    manager = _manager(tmp_path, monkeypatch, provider)
++    _plan_id, task_id = _instant_task(manager)
++    claimed = manager.workbench.claim_queued()
++    running = asyncio.create_task(
++        manager._run_scheduled_task(claimed[0].scheduled, trigger="instant")
++    )
++    await asyncio.to_thread(provider.started.wait, 3)
++    # 取消正在运行的任务：释放占位（终态），中断引擎
++    manager.workbench.cancel_task(task_id)
++    provider.release.set()
++    run = await asyncio.wait_for(running, timeout=10)
++    assert run.status == "error"
++    assert "interrupted" in (run.error or "")
++    view = manager.workbench.get_task(task_id)
++    assert view["state"] == "cancelled"
++    assert view["result"] is None or view["result"].get("status") != "ok"
++    assert view["acceptance"] is None
++    assert provider.calls == 1
++
++
++# -- 验收：rerun 只重检、confirm/reject 版本与漂移、返工保留证据 -------------------
++
++
++async def test_acceptance_rerun_confirm_drift_and_auto(tmp_path, monkeypatch):
++    manager = _manager(
++        tmp_path, monkeypatch, ScriptedProvider([AssistantTurn(text="已生成", finish_reason="stop")] * 5)
++    )
++    provider = manager.provider
++    plan_id, task_id = _instant_task(
++        manager, mode="manual", requiredFiles=["out.txt"]
++    )
++    await _run_claimed(manager)
++    assert provider.calls == 1
++    view = manager.workbench.get_task(task_id)
++    assert view["state"] == "waiting_review"
++    assert view["acceptance"]["version"] == 1 and view["acceptance"]["state"] == "pending"
++
++    # 缺必交文件：仅重检（不启动模型）判失败；任务仍待验收
++    r1 = manager.workbench.acceptance_action(
++        task_id, {"round": 1, "action": "rerun", "requestId": "a1"}
++    )
++    assert r1["acceptance"]["version"] == 2
++    assert r1["acceptance"]["state"] == "failed"
++    assert any(c["name"] == "required_files" and c["status"] == "failed" for c in r1["checks"])
++    assert provider.calls == 1
++    # 同 requestId 重发返回原结果
++    again = manager.workbench.acceptance_action(
++        task_id, {"round": 1, "action": "rerun", "requestId": "a1"}
++    )
++    assert again["acceptance"]["version"] == 2
++    # 核对未通过时 confirm 不能谎报成功
++    with pytest.raises(DigestMismatch):
++        manager.workbench.acceptance_action(task_id, {"action": "confirm", "version": 2})
++
++    workdir = manager.workbench.ensure_workdir(task_id)
++    (tmp_path / "state" / "task-workspaces" / task_id / "out.txt").write_text("交付一", encoding="utf-8")
++    r2 = manager.workbench.acceptance_action(task_id, {"round": 1, "action": "rerun"})
++    assert r2["acceptance"]["version"] == 3 and r2["acceptance"]["state"] == "passed"
++    assert provider.calls == 1
++    assert r2["task"]["state"] == "waiting_review"  # 人工验收：仅重检通过不等于已确认
++
++    # 版本冲突
++    with pytest.raises(VersionConflict):
++        manager.workbench.acceptance_action(task_id, {"action": "confirm", "version": 2})
++    done = manager.workbench.acceptance_action(task_id, {"action": "confirm", "version": 3})
++    assert done["acceptance"]["state"] == "passed"
++    assert done["task"]["state"] == "done"
++    assert manager.workbench.open_task_for(f"plan:{plan_id}") is None  # 收尾释放计划占位
++    assert manager.workbench.plan_row(plan_id)["lastStatus"] == "done"
++    types = [e["type"] for e in manager.workbench.list_events(task_id)["events"]]
++    assert "acceptance_passed" in types and types.count("acceptance_rerun") == 2
++
++    # 交付漂移：确认前工作目录内容变了，摘要不一致 409 digest_mismatch
++    manager.workbench.clock = lambda: 1767225600.0 + 100
++    status, run = manager.workbench.run_plan(plan_id, {"requestId": "run-2"})
++    assert status == 201
++    t2 = run["taskId"]
++    _status, out = None, None
++    await _run_claimed(manager)
++    assert provider.calls == 2
++    d2 = manager.workbench.ensure_workdir(t2)
++    (tmp_path / "state" / "task-workspaces" / t2 / "out.txt").write_text("第一版", encoding="utf-8")
++    a = manager.workbench.acceptance_action(t2, {"round": 1, "action": "rerun"})
++    assert a["acceptance"]["state"] == "passed"
++    (tmp_path / "state" / "task-workspaces" / t2 / "out.txt").write_text("被改动的第二版", encoding="utf-8")
++    with pytest.raises(DigestMismatch):
++        manager.workbench.acceptance_action(
++            t2, {"action": "confirm", "version": a["acceptance"]["version"]}
++        )
++    b = manager.workbench.acceptance_action(t2, {"round": 1, "action": "rerun"})
++    assert b["acceptance"]["state"] == "passed"
++    done2 = manager.workbench.acceptance_action(
++        t2, {"action": "confirm", "version": b["acceptance"]["version"]}
++    )
++    assert done2["task"]["state"] == "done"
++    assert d2  # workdir 存在
++
++    # 自动验收：rerun 通过即通过，无需人工确认
++    plan_auto, task_auto = _instant_task(
++        manager, mode="auto", requiredFiles=["auto.txt"]
++    )
++    await _run_claimed(manager)
++    (tmp_path / "state" / "task-workspaces" / task_auto / "auto.txt").write_text("自动", encoding="utf-8")
++    auto = manager.workbench.acceptance_action(task_auto, {"round": 1, "action": "rerun"})
++    assert auto["acceptance"]["state"] == "passed"
++    assert auto["task"]["state"] == "done"
++    assert manager.workbench.open_task_for(f"plan:{plan_auto}") is None
++
++
++async def test_reject_requires_reason_and_rework_keeps_evidence(tmp_path, monkeypatch):
++    provider = ScriptedProvider(
++        [
++            AssistantTurn(text="第一轮", finish_reason="stop"),
++            AssistantTurn(text="第二轮", finish_reason="stop"),
++        ]
++    )
++    manager = _manager(tmp_path, monkeypatch, provider)
++    plan_id, task_id = _instant_task(manager)
++    await _run_claimed(manager)
++    view = manager.workbench.get_task(task_id)
++    assert view["state"] == "waiting_review"
++
++    with pytest.raises(InvalidRequest):
++        manager.workbench.acceptance_action(task_id, {"action": "reject", "version": 1})
++    with pytest.raises(VersionConflict):
++        manager.workbench.acceptance_action(
++            task_id, {"action": "reject", "version": 9, "reason": "不对"}
++        )
++    rejected = manager.workbench.acceptance_action(
++        task_id, {"action": "reject", "version": 1, "reason": "缺少摘要"}
++    )
++    assert rejected["acceptance"]["state"] == "rejected"
++    assert rejected["acceptance"]["reason"] == "缺少摘要"
++    assert rejected["task"]["state"] == "waiting_pending"
++    assert rejected["task"]["blockedReason"] == "rejected"
++    assert rejected["task"]["needsAction"] is True
++
++    # 返工：沿原任务号开第 2 轮，旧验收版本保留
++    reworked = manager.workbench.rework_task(task_id, {"round": 1, "reason": "缺少摘要"})
++    assert reworked["taskId"] == task_id and reworked["round"] == 2 and reworked["state"] == "queued"
++    await _run_claimed(manager, trigger="rework")
++    assert provider.calls == 2
++    view2 = manager.workbench.get_task(task_id)
++    assert view2["round"] == 2 and view2["state"] == "waiting_review"
++    acc2 = manager.workbench.acceptance_action(task_id, {"round": 2, "action": "rerun"})
++    assert acc2["acceptance"]["state"] == "passed"
++    done = manager.workbench.acceptance_action(
++        task_id, {"action": "confirm", "version": acc2["acceptance"]["version"]}
++    )
++    assert done["task"]["state"] == "done" and done["task"]["round"] == 2
++    # 验收历史全部保留（第 1 轮退回 + 第 2 轮各版本）
++    with manager.workbench.lock:
++        rows = manager.workbench.conn.execute(
++            "SELECT round, version, state FROM tgw_acceptances WHERE task_id=? ORDER BY version",
++            (task_id,),
++        ).fetchall()
++    assert [(r["round"], r["state"]) for r in rows] == [
++        (1, "rejected"),
++        (2, "pending"),
++        (2, "passed"),
++    ]
++    assert [r["version"] for r in rows] == [1, 2, 3]
++    del plan_id
++
++
++async def test_tgw_evidence_errors_do_not_claim_success(tmp_path, monkeypatch):
++    manager = _manager(
++        tmp_path, monkeypatch, ScriptedProvider([AssistantTurn(text="完成", finish_reason="stop")] * 3)
++    )
++    _plan_id, task_id = _instant_task(manager)
++    await _run_claimed(manager)
++
++    # 证据服务不可达：检查异常，不报成功，confirm 拒绝
++    monkeypatch.setattr(
++        tgw_workbench,
++        "_fetch_tgw_evidence",
++        lambda execution, action: {"configured": True, "ok": False, "error": "证据服务回答 401"},
++    )
++    r = manager.workbench.acceptance_action(task_id, {"round": 1, "action": "rerun"})
++    assert r["acceptance"]["state"] == "error"
++    assert any(c["name"] == "tgw_evidence" and c["status"] == "error" for c in r["checks"])
++    with pytest.raises(DigestMismatch):
++        manager.workbench.acceptance_action(
++            task_id, {"action": "confirm", "version": r["acceptance"]["version"]}
++        )
++
++    # 网关证据显示额度耗尽：失败
++    monkeypatch.setattr(
++        tgw_workbench,
++        "_fetch_tgw_evidence",
++        lambda execution, action: {
++            "configured": True, "ok": True, "calls": 2, "quotaExhausted": True,
++            "quota": {"exhausted": True, "kind": "key_threshold"},
++        },
++    )
++    r2 = manager.workbench.acceptance_action(task_id, {"round": 1, "action": "rerun"})
++    assert r2["acceptance"]["state"] == "failed"
++    assert any(c["name"] == "tgw_evidence" and c["status"] == "failed" for c in r2["checks"])
++    with pytest.raises(DigestMismatch):
++        manager.workbench.acceptance_action(
++            task_id, {"action": "confirm", "version": r2["acceptance"]["version"]}
++        )
++
++    # 证据正常：可以确认
++    monkeypatch.setattr(
++        tgw_workbench,
++        "_fetch_tgw_evidence",
++        lambda execution, action: {"configured": True, "ok": True, "calls": 2, "quotaExhausted": False},
++    )
++    r3 = manager.workbench.acceptance_action(task_id, {"round": 1, "action": "rerun"})
++    assert r3["acceptance"]["state"] == "passed"
++    done = manager.workbench.acceptance_action(
++        task_id, {"action": "confirm", "version": r3["acceptance"]["version"]}
++    )
++    assert done["task"]["state"] == "done"
++
++
++def test_acceptance_route_and_old_ids(tmp_path, monkeypatch):
++    from coworker.server.app import create_app
++
++    manager = _manager(tmp_path, monkeypatch, ScriptedProvider())
++    client = TestClient(create_app(manager))
++    old = client.post("/internal/tgw/tasks/123/acceptance", json={"action": "rerun"})
++    assert old.status_code == 404 and old.json()["error"]["code"] == "not_found"
++    out = client.post(
++        "/internal/tgw/plans", json={"kind": "instant", "instruction": "x", "confirm": True}
++    ).json()
++    queued = client.post(
++        f"/internal/tgw/tasks/{out['taskId']}/acceptance", json={"action": "rerun"}
++    )
++    assert queued.status_code == 409
++    assert queued.json()["error"]["code"] == "version_conflict"
++    assert (
++        client.post("/internal/tgw/tasks/not-a-task/acceptance", json={}).status_code == 404
++    )
++
++
++def test_session_managed_route_for_ws_proxy(tmp_path, monkeypatch):
++    """T721：WS 代理在升级会话前查询它是否受管；普通会话不匹配。"""
++    from coworker.server.app import create_app
++
++    manager = _manager(tmp_path, monkeypatch, ScriptedProvider())
++    client = TestClient(create_app(manager))
++    out = client.post(
++        "/internal/tgw/plans", json={"kind": "instant", "instruction": "x", "confirm": True}
++    ).json()
++    task_id = out["taskId"]
++    managed = client.get(f"/internal/tgw/sessions/__run__{task_id}/managed")
++    assert managed.status_code == 200
++    assert managed.json() == {"managed": True, "taskId": task_id, "state": "queued"}
++    plain = client.get("/internal/tgw/sessions/sess-abc_123/managed")
++    assert plain.status_code == 200
++    assert plain.json() == {"managed": False, "taskId": None, "state": None}
++    old = client.get("/internal/tgw/sessions/__run__123/managed")
++    assert old.status_code == 200 and old.json()["managed"] is False
++    bad = client.get("/internal/tgw/sessions/bad%20session/managed")
++    assert bad.status_code == 400 and bad.json()["error"]["code"] == "invalid_request"
++    long_id = client.get("/internal/tgw/sessions/" + "a" * 129 + "/managed")
++    assert long_id.status_code == 400
++
++
++async def test_plans_list_and_task_acceptance_routes(tmp_path, monkeypatch):
++    """0009 用：GET /internal/tgw/plans 列表（筛选与删除）与任务最新验收视图。"""
++    from coworker.server.app import create_app
++
++    manager = _manager(tmp_path, monkeypatch, ScriptedProvider())
++    tick = [1767225600.0]
++    manager.workbench.clock = lambda: tick[0]
++    client = TestClient(create_app(manager))
++    p1 = client.post(
++        "/internal/tgw/plans",
++        json={"kind": "cron", "cron": "0 9 * * *", "tz": "UTC", "instruction": "甲",
++              "projectId": "p-a", "confirm": True},
++    ).json()
++    tick[0] += 10
++    p2 = client.post(
++        "/internal/tgw/plans",
++        json={"kind": "instant", "instruction": "乙", "confirm": True, "acceptance": {"mode": "manual"}},
++    ).json()
++    items = client.get("/internal/tgw/plans").json()["items"]
++    assert [x["planId"] for x in items] == [p2["planId"], p1["planId"]]  # updated_at 倒序
++    assert [x["planId"] for x in client.get("/internal/tgw/plans", params={"projectId": "p-a"}).json()["items"]] == [p1["planId"]]
++    assert [x["planId"] for x in client.get("/internal/tgw/plans", params={"enabled": "0"}).json()["items"]] == []
++    client.delete(f"/internal/tgw/plans/{p1['planId']}")
++    assert [x["planId"] for x in client.get("/internal/tgw/plans").json()["items"]] == [p2["planId"]]
++    both = client.get("/internal/tgw/plans", params={"includeDeleted": "1"}).json()["items"]
++    assert {x["planId"] for x in both} == {p1["planId"], p2["planId"]}
++    assert {x["planId"]: x["deleted"] for x in both} == {p1["planId"]: True, p2["planId"]: False}
++
++    task_id = p2["taskId"]
++    view = client.get(f"/internal/tgw/tasks/{task_id}/acceptance")
++    assert view.status_code == 200
++    assert view.json()["acceptance"] is None and view.json()["state"] == "queued"
++    claimed = manager.workbench.claim_queued()
++    await manager._run_scheduled_task(claimed[0].scheduled, trigger="instant")
++    view2 = client.get(f"/internal/tgw/tasks/{task_id}/acceptance").json()
++    assert view2["state"] == "waiting_review"
++    assert view2["acceptance"]["version"] == 1 and view2["acceptance"]["state"] == "pending"
++    assert client.get("/internal/tgw/tasks/77/acceptance").status_code == 404

@@ -217,9 +217,11 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/calls?from&to&keyId&groupId&upstreamId&taskRunId&outcome&switched&probe&page&pageSize` | 调用日志，按开始时间倒序。`from`/`to` 可传任意起止时间（看板的自选时间精确到分钟）；可选字符串 taskRunId 按单次任务执行编号精确匹配，与其他筛选取交集 |
+| `GET /api/calls?from&to&keyId&groupId&upstreamId&taskRunId&workbenchSession&workbenchTask&workbenchRound&outcome&switched&probe&page&pageSize` | 调用日志，按开始时间倒序。`from`/`to` 可传任意起止时间（看板的自选时间精确到分钟）；可选字符串 taskRunId 按单次任务执行编号精确匹配，与其他筛选取交集。工作台归属筛选（v0.5，008 T714）：`workbenchSession`、`workbenchTask`、`workbenchRound` 分别按调用记录的同名字段精确匹配（空字符串不筛选），可单用或组合，与其余筛选取交集；历史调用与普通调用的三列为 NULL，不会被工作台筛选命中 |
 | `GET /api/calls/{requestId}` | 详情，含每次尝试与阈值扣减 |
 | `GET /api/events?from&to&type&objectType&objectId&page&pageSize` | 事件视图 |
+
+工作台归属（v0.5，008 FR-704、T714）：网关读取请求头 `X-TGW-Workbench-Session`（工作台对话总是带会话）、`X-TGW-Workbench-Task`（计划运行的任务号，形如 `ow-…`）、`X-TGW-Workbench-Round`（轮次），服务端只保留 `[A-Za-z0-9_.:-]` 并截到 128 个字符后写入调用记录的 `workbenchSession`、`workbenchTask`、`workbenchRound`（字符串或 null）。这些请求头只用于记录归属与筛选，不是凭据，不改变鉴权、授权组、阈值、选路或执行配置。既有 `taskRunId` 的含义不变：工作台计划运行另记为 `ow-<任务号>/<轮次>`，普通对话记为 `s-<会话号>`（已是 `s-` 开头则原样），没有工作台请求头时仍取 `X-TGW-Task-Run`。示例：`{"workbenchSession":"sess-1","workbenchTask":"ow-7","workbenchRound":"2","taskRunId":"ow-7/2"}`（三列缺失时为 null）。
 
 每次尝试带 `upstreamModel`（实际发往上游的模型名）与 `errorHint`（错误摘要，成功时为空；升级前的历史记录为空串）。调用记录带每次尝试与阈值扣减。列表项就包含 `attempts`（看板的调用日志要在每条记录上直接看到每次尝试的成员、结果与耗时，规格 FR-045）；`charges` 只在详情里返回：
 

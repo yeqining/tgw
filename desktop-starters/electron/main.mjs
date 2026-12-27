@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, Menu, screen, session } from 'electron';
 import windowStateKeeper from 'electron-window-state';
 import { join, resolve } from 'node:path';
-import { allowed, startGateway } from './gateway.mjs';
+import { allowed, allowedRequest, startGateway } from './gateway.mjs';
 
 app.setName('TGW Desktop');
 if (process.platform === 'win32') app.setAppUserModelId('dev.tgw.desktop');
@@ -58,7 +58,9 @@ async function openDashboard(origin) {
   browsing.setPermissionRequestHandler((contents, permission, reply, details) => {
     reply(details.isMainFrame && canCopy(contents, permission, details.requestingUrl));
   });
-  browsing.webRequest.onBeforeRequest(({ url }, reply) => reply({ cancel: !allowed(origin, url) }));
+  browsing.webRequest.onBeforeRequest(({ url, resourceType }, reply) =>
+    reply({ cancel: !allowedRequest(origin, url, resourceType) }),
+  );
   const { workAreaSize } = screen.getPrimaryDisplay();
   const bounds = windowStateKeeper({
     defaultWidth: Math.min(1280, workAreaSize.width),

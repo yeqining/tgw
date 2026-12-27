@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 
-	"tgw/internal/crypto"
 	"tgw/internal/model"
 )
 
@@ -78,14 +77,8 @@ func (s *Store) CreateKey(ctx context.Context, in KeyInput, plaintext string) (*
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO issued_keys (name, key_hash, key_hint, status, expires_at, created_at)
-		VALUES (?, ?, ?, 'active', ?, ?)`,
-		in.Name, crypto.HashKey(plaintext), crypto.Hint(plaintext), nullInt64(in.ExpiresAt), s.Now())
+	id, err := s.insertKeyTx(ctx, tx, in, plaintext)
 	if err != nil {
-		return nil, mapErr(err)
-	}
-	id, _ := res.LastInsertId()
-	if err := s.replaceKeyGroups(ctx, tx, id, in.GroupIDs); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

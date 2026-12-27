@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,15 +30,15 @@ import (
 	"tgw/internal/health"
 	"tgw/internal/model"
 	"tgw/internal/probe"
-	"tgw/internal/scheduler"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
+	"tgw/internal/workbench"
 	"tgw/internal/workspace"
 	"tgw/web"
 )
 
 // Version 是程序版本。
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 func main() { os.Exit(run()) }
 
@@ -172,18 +173,107 @@ func run() int {
 	}
 	probeSched := probe.NewScheduler(prober, holder, hm, clock)
 
+	// v0.5（008 T704、T705、T712）：OpenWorker 任务工作台。侧车随包放在 tgw.exe 旁的 workbench/，状态根在数据根的 workbench/；
+	// 浏览器只经同源入口 /workbench/ 访问，侧车令牌只留在 TGW 与侧车之间。启用与停用的接口在 T712：
+	// 专属 Key 的密文与启用状态存在 TGW 库里，启动时若已启用，等监听地址确定后自动拉起侧车（失败留在状态里，可重试）。
+	wbState, wbStateErr := st.GetWorkbenchState(ctx)
+	if wbStateErr != nil {
+		slog.Warn("读取工作台启用状态失败", "err", wbStateErr)
+	}
+	wbEnabled := wbStateErr == nil && wbState != nil && wbState.Enabled
+	var listen model.ListenSettings
+	// 桌面工作区、兼容数据目录及便携版解包目录可能各不相同，不能从工作区加载程序。
+	packageDir := ""
+	if executable, err := os.Executable(); err == nil {
+		packageDir = filepath.Join(filepath.Dir(executable), "workbench")
+	}
+	wb := workbench.New(workbench.Options{
+		Version:    Version,
+		PackageDir: packageDir,
+		StateDir:   filepath.Join(layout.TgwDir, workbench.StateDirName),
+		BaseURL:    func() string { return dashboardURL(listen.Address, listen.Port) },
+		Key: func() (string, error) {
+			return st.WorkbenchKey(context.Background())
+		},
+		Models: func() ([]string, string, error) {
+			names, err := st.WorkbenchModelNames(context.Background())
+			if err != nil {
+				return nil, "", err
+			}
+			if len(names) == 0 {
+				return nil, "", nil
+			}
+			return names, names[0], nil // TGW_WORKBENCH_MODEL 默认取授权组的第一个对外模型名
+		},
+	})
+	defer wb.Stop()
+	api.Workbench = wb
+
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", gw)
 	mux.Handle("/api/", api.Handler())
-	if *desktop {
-		mux.Handle("/", web.DesktopHandler())
-	} else {
-		mux.Handle("/", web.StaticHandler())
+	mux.Handle("/workbench/", api.WorkbenchHandler())
+	// 侧车回调 TGW 的无状态服务（排序与让路建议、网关调用记录、冻结检查证据与项目资料）：
+	// 只认本机回环上带本次启动令牌的请求，全部只读（008 T706、T735、T736）。
+	memoryIndex := func(ctx context.Context, uuid string) (string, error) {
+		return workspace.ReadMemoryIndex(layout, uuid)
 	}
+	taskMemoryList := func(ctx context.Context, uuid string) ([]string, error) {
+		infos, err := workspace.ListTaskMemoryInfos(layout, uuid)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(infos))
+		for _, info := range infos {
+			names = append(names, info.Name)
+		}
+		return names, nil
+	}
+	taskMemoryRead := func(ctx context.Context, uuid, name string) (string, error) {
+		return workspace.ReadTaskMemory(layout, uuid, name)
+	}
+	acceptanceStatus := func(ctx context.Context, taskID int64) (string, bool, error) {
+		a, err := st.Acceptance(ctx, taskID)
+		if err != nil || a == nil {
+			return "", false, err
+		}
+		return a.Status, true, nil
+	}
+	internalSvc := workbench.Service{
+		Calls: st.CallsForRun,
+		Check: &workbench.CheckService{
+			Project:          st.WorkbenchProject,
+			ProjectByCwd:     st.WorkbenchProjectByCwd,
+			AcceptanceConfig: st.AcceptanceConfig,
+			TaskProject:      wb.TaskProject,
+		},
+		Project: &workbench.ProjectService{
+			Project:          st.WorkbenchProject,
+			ProjectByUUID:    st.WorkbenchProjectByUUID,
+			TaskProject:      wb.TaskProject,
+			MemoryIndex:      memoryIndex,
+			TaskMemoryList:   taskMemoryList,
+			TaskMemoryRead:   taskMemoryRead,
+			AcceptanceStatus: acceptanceStatus,
+			SearchRAG: func(ctx context.Context, projectID int64, query string, limit int) ([]*model.RAGSearchHit, error) {
+				return st.SearchRAG(ctx, store.RAGQuery{ProjectID: &projectID, Q: query, Limit: limit, ExcludeGlobal: true})
+			},
+		},
+	}
+	mux.Handle("/internal/workbench/", wb.InternalHandler(internalSvc))
+	var dashboard http.Handler
+	if *desktop {
+		dashboard = web.DesktopHandler()
+	} else {
+		dashboard = web.StaticHandler()
+	}
+	// 精确匹配启用页，阻止 ServeMux 将它自动重定向到另一份文档 /workbench/。
+	mux.Handle("/workbench", dashboard)
+	mux.Handle("/", dashboard)
 	api.Start(ctx)
 
 	addr, port, _ := api.Listen()
-	listen := model.ListenSettings{Address: addr, Port: port}
+	listen = model.ListenSettings{Address: addr, Port: port}
 	addr = net.JoinHostPort(listen.Address, strconv.Itoa(listen.Port))
 	if ln == nil {
 		ln, err = net.Listen("tcp", addr)
@@ -196,30 +286,10 @@ func run() int {
 	api.EffectiveListen = func() (string, int) { return listen.Address, listen.Port }
 	probeSched.Reconfigure(ctx)
 
-	// 任务调度器（v0.2）：先做启动恢复（此时 HTTP 尚未开始对外服务，看板第一次拉取即见恢复后的状态），
-	// 再启动 HTTP 服务，最后起调度事件循环（第一轮调度立即启动的 agent 可马上连上本进程网关）。
-	// 放在监听成功之后——agent 要用本进程的接入地址（BaseURL），且监听失败时程序就要退出。
-	// api.GatewayBaseURL 此刻读的是 EffectiveListen（上面刚设过），即本进程实际监听的地址。
-	// DataDir 传数据根目录：调度器按 <DataDir>/agents/<名字>/config 定位各 agent 的隔离配置目录。
-	taskSched := scheduler.New(scheduler.Options{
-		Store:   st,
-		Clock:   clock,
-		DataDir: layout.TgwDir,
-		Layout:  layout,
-		BaseURL: api.GatewayBaseURL(),
-		Notify:  api.NotifyTask,
-		// T511：受管资料工具的检索由知识库服务提供（范围由服务端绑定，调度器不依赖 admin）。
-		ContextRetriever: api.RAG,
-	})
-	api.Scheduler = taskSched
-	if err := taskSched.Recover(ctx); err != nil {
-		slog.Error("启动恢复失败", "err", err)
-		fmt.Fprintln(os.Stderr, "启动恢复失败：", err)
-		return 1
-	}
-	// 重启先恢复已登记的私有会话清除（T510 数据模型 3.2）：覆盖「登记后未删」与「已删未记完成」两种窗口。
-	taskSched.SweepWorkerSessions(ctx)
-
+	// v0.5（008 T703、FR-719）：主程序不再装配旧任务调度器——不恢复、不接单、不清扫旧任务，也不读它们来派活。
+	// 新任务只由 OpenWorker 工作台受理（internal/workbench）。旧任务与 agent 接口整体停用
+	// （api.LegacyTasksRetired）；旧调度器、agent 适配器与受管 Rust 引擎已在 008 阶段四（T739、T740）删除。
+	api.LegacyTasksRetired = true
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 15 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() {
@@ -227,8 +297,16 @@ func run() int {
 			serveErr <- err
 		}
 	}()
-	taskSched.Start()
-	go retentionLoop(ctx, st, clock, taskSched)
+	go retentionLoop(ctx, st, clock)
+	// 启动恢复（T712）：上次已启用工作台时，在监听地址确定、HTTP 服务开始接受请求之后自动拉起侧车。
+	// 异步进行，不阻塞看板启动；失败（缺组件、启动失败等）留在 Status 里，由状态接口展示并可经重试接口重来。
+	if wbEnabled {
+		go func() {
+			if err := wb.Start(ctx); err != nil && ctx.Err() == nil {
+				slog.Warn("工作台自动启动失败", "err", err)
+			}
+		}()
+	}
 	// 每秒推进到期的健康状态迁移（限流退避结束、冷却结束、配额或阈值下架到期），
 	// 没有流量时看板与选路也能按时反映出来（规格 FR-049）。
 	go hm.RunRefreshLoop(ctx, time.Second)
@@ -258,16 +336,11 @@ func run() int {
 	case err := <-serveErr:
 		slog.Error("HTTP 服务异常退出", "err", err)
 	}
-	// 先关任务调度器：终止全部 agent 进程，执行中的任务回到排队（保留会话标识），执行记录写「进程重启」。
-	// 这一步放在 HTTP 服务之前——关闭期间看板还能访问，agent 在被终止前发出的最后几个请求也能正常落地。
-	// 下次启动时由 Recover 把它们重新调度。
-	if err := taskSched.Close(); err != nil {
-		slog.Warn("关闭任务调度器失败", "err", err)
-	}
 	probeSched.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	srv.Shutdown(shutdownCtx)
+	wb.Stop() // 先停受理，再结束侧车进程树（contracts/sidecar.md 第 5 节）
 	hm.Drain()
 	if err := api.CloseRAG(); err != nil {
 		slog.Warn("释放知识库向量文件映射失败", "err", err)
@@ -275,8 +348,8 @@ func run() int {
 	return 0
 }
 
-// retentionLoop 定期删除超过保留期的调用记录、事件与扣减记录，并维护受管私有会话的留存（T510）。
-func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock, taskSched *scheduler.Scheduler) {
+// retentionLoop 定期删除超过保留期的调用记录、事件与扣减记录。
+func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock) {
 	run := func() {
 		retentionMS, err := st.RetentionMS(ctx)
 		if err != nil {
@@ -288,8 +361,6 @@ func retentionLoop(ctx context.Context, st *store.Store, clock model.Clock, task
 		} else if n > 0 {
 			slog.Info("已清理超过保留期的调用记录", "count", n)
 		}
-		// 自动清理沿用日志清理周期：每次重新检查引用（数据模型 3.2）。
-		taskSched.SweepWorkerSessions(ctx)
 	}
 	select {
 	case <-time.After(10 * time.Second):

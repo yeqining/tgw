@@ -13,15 +13,18 @@ const OutcomePending = "pending"
 
 // StartCallTx 在请求被受理时写入一条结果待定的记录。它与随后的阈值扣减在同一个事务里，
 // 这样扣减记录可以引用这次调用（research.md D-8）。task_run_id 是调度器发起的调用所属的执行标识
-// （请求头 X-TGW-Task-Run，data-model.md 2.6 节）；其他调用为空。
+// （请求头 X-TGW-Task-Run，data-model.md 2.6 节）；workbench_session / workbench_task / workbench_round
+// 是工作台调用的归属（008 FR-704、T714，请求头 X-TGW-Workbench-*）；其他调用为空。
 func StartCallTx(ctx context.Context, tx *sql.Tx, call *model.Call) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO calls
 		(request_id, started_at, finished_at, key_id, key_name, token_group_id, model_name,
-		 inbound_protocol, converted, switched, outcome, is_probe, task_run_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 inbound_protocol, converted, switched, outcome, is_probe, task_run_id,
+		 workbench_session, workbench_task, workbench_round)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		call.RequestID, call.StartedAt, call.StartedAt, nullInt64(call.KeyID), call.KeyName,
 		nullInt64(call.TokenGroupID), call.ModelName, call.InboundProtocol,
-		call.Converted, call.Switched, OutcomePending, call.IsProbe, nullStr(call.TaskRunID))
+		call.Converted, call.Switched, OutcomePending, call.IsProbe, nullStr(call.TaskRunID),
+		nullStr(call.WorkbenchSession), nullStr(call.WorkbenchTask), nullStr(call.WorkbenchRound))
 	return err
 }
 
@@ -109,8 +112,13 @@ func redactHint(s string) string {
 }
 
 // CallFilter 是调用日志的筛选条件。From、To 为 Unix 毫秒。
+// WorkbenchSession / WorkbenchTask / WorkbenchRound 按工作台调用归属筛选（T714）；为空表示不筛选，
+// 历史行这几列为 NULL，不会被任何非空筛选命中。
 type CallFilter struct {
 	TaskRunID                  string
+	WorkbenchSession           string
+	WorkbenchTask              string
+	WorkbenchRound             string
 	From, To                   int64
 	KeyID, GroupID, UpstreamID *int64
 	Outcome                    string
@@ -157,6 +165,18 @@ func (f *CallFilter) where() (string, []any) {
 		conds = append(conds, "c.task_run_id = ?")
 		args = append(args, f.TaskRunID)
 	}
+	if f.WorkbenchSession != "" {
+		conds = append(conds, "c.workbench_session = ?")
+		args = append(args, f.WorkbenchSession)
+	}
+	if f.WorkbenchTask != "" {
+		conds = append(conds, "c.workbench_task = ?")
+		args = append(args, f.WorkbenchTask)
+	}
+	if f.WorkbenchRound != "" {
+		conds = append(conds, "c.workbench_round = ?")
+		args = append(args, f.WorkbenchRound)
+	}
 	if f.Switched != nil {
 		conds = append(conds, "c.switched = ?")
 		args = append(args, *f.Switched)
@@ -178,15 +198,17 @@ func (f *CallFilter) where() (string, []any) {
 const callColumns = `request_id, started_at, finished_at, key_id, key_name, token_group_id, model_name,
 	inbound_protocol, converted, switched, outcome, http_status, error_code, error_hint,
 	attempt_count, input_tokens, output_tokens, is_probe, task_run_id,
+	workbench_session, workbench_task, workbench_round,
 	cache_read_tokens, cache_write_tokens, routing_reason, session_source, session_hash, switch_reason, routing_strategy, affinity_hit, affinity_changed`
 
 func scanCall(sc rowScanner, c *model.Call) error {
 	var keyID, groupID, inTok, outTok sql.NullInt64
-	var taskRunID sql.NullString
+	var taskRunID, wbSession, wbTask, wbRound sql.NullString
 	var conv, switched, probe int64
 	if err := sc.Scan(&c.RequestID, &c.StartedAt, &c.FinishedAt, &keyID, &c.KeyName, &groupID, &c.ModelName,
 		&c.InboundProtocol, &conv, &switched, &c.Outcome, &c.HTTPStatus, &c.ErrorCode, &c.ErrorHint,
 		&c.AttemptCount, &inTok, &outTok, &probe, &taskRunID,
+		&wbSession, &wbTask, &wbRound,
 		&c.CacheReadTokens, &c.CacheWriteTokens, &c.RoutingReason,
 		&c.SessionSource, &c.SessionHash, &c.SwitchReason, &c.RoutingStrategy, &c.AffinityHit, &c.AffinityChanged); err != nil {
 		return mapErr(err)
@@ -194,6 +216,9 @@ func scanCall(sc rowScanner, c *model.Call) error {
 	c.KeyID = ptrI64(keyID)
 	c.TokenGroupID = ptrI64(groupID)
 	c.TaskRunID = ptrStrNull(taskRunID)
+	c.WorkbenchSession = ptrStrNull(wbSession)
+	c.WorkbenchTask = ptrStrNull(wbTask)
+	c.WorkbenchRound = ptrStrNull(wbRound)
 	c.InputTokens = ptrI64(inTok)
 	c.OutputTokens = ptrI64(outTok)
 	c.Converted = conv != 0
@@ -354,6 +379,23 @@ func (s *Store) AllCalls(ctx context.Context, f CallFilter) ([]*model.Call, erro
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// CallsForWorkbenchExecution 返回工作台某个执行标识（ow-<任务号> 或 ow-<任务号>/<轮次>）的调用记录，
+// 按开始时间升序。供内部 calls 证据使用（contracts/workbench-api.md 第 3 节）：不是 ow- 开头的旧执行
+// 标识不查询，返回空。
+func (s *Store) CallsForWorkbenchExecution(ctx context.Context, execution string) ([]*model.Call, error) {
+	if !strings.HasPrefix(execution, "ow-") {
+		return nil, nil
+	}
+	task, round := execution, ""
+	if i := strings.IndexByte(execution, '/'); i >= 0 {
+		task, round = execution[:i], execution[i+1:]
+	}
+	if task == "ow-" {
+		return nil, nil
+	}
+	return s.AllCalls(ctx, CallFilter{WorkbenchTask: task, WorkbenchRound: round})
 }
 
 // RunProject 只为使用该 Key 的活动执行提供项目偏好，查不到时仍按普通请求选路。

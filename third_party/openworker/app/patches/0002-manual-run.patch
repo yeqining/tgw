@@ -1,0 +1,631 @@
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index f3dfac9927a30dd06e9d135a9736a84a6436e2aa..c2a68abe10a5ffab078c544e1129926e976a66d7 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -9730,15 +9730,20 @@ class SessionManager:
+                 logger.exception("could not interrupt tgw task %s", task_id)
+ 
+     async def _run_tgw_task(self, task, trigger: str, info: dict[str, Any]) -> TaskRun:
+-        """执行一个 v0.5 任务（补丁 0001）：任务记录与运行登记已在领取事务里写入，
+-        这里只执行并把结果记回工作台（成功进入待验收；异常/断记为失败；关闭时不确定）。"""
++        """执行一个 v0.5 任务（补丁 0001 / 0002）：任务记录与运行登记已在受理事务里写入。
++
++        服务端执行并把事件广播给订阅该会话的页面（浏览器只订阅，不驱动运行）；
++        模型调用报错（ERROR 事件）或中断的运行不得记为 ok；成功进入待验收。"""
++        from ..engine import EventType
++
+         task_id = info["taskId"]
++        run_owner = info.get("automationId") or task.id
+         workbench = self.workbench
+         existing = next(
+-            (r for r in self.task_store.runs(task.id) if r.run_id == task_id), None
++            (r for r in self.task_store.runs(run_owner) if r.run_id == task_id), None
+         )
+         run = existing or TaskRun(
+-            task_id=task.id,
++            task_id=run_owner,
+             run_id=task_id,
+             trigger=trigger,
+             session_id=info.get("session_id") or f"__run__{task_id}",
+@@ -9750,6 +9755,7 @@ class SessionManager:
+         self.task_store.add_run(run)
+         engine = None
+         ok = False
++        error: Optional[str] = None
+         try:
+             workspace = workbench.ensure_workdir(task_id)
+             task.workspace = workspace
+@@ -9780,17 +9786,32 @@ class SessionManager:
+                 if trigger in ("catchup", "catch_up")
+                 else ("manual" if trigger in ("manual", "instant", "rework") else "schedule")
+             )
+-            async for _event in engine.run(
++            errored = False
++            interrupted = False
++            async for event in engine.run(
+                 opening,
+                 trigger="schedule",
+                 wake={"reason": run_trigger},
+                 automation={"task_id": task_id, "run_id": task_id, "trigger": run_trigger},
+             ):
+-                pass
++                etype = getattr(event.type, "value", None) or str(event.type)
++                data = getattr(event, "data", None) or {}
++                if event.type is EventType.ERROR:
++                    errored = True
++                    error = str(data.get("error") or data.get("raw") or "模型调用失败")
++                elif event.type is EventType.INTERRUPTED:
++                    interrupted = True
++                # 浏览器只订阅：把每个事件推给该会话的订阅者（关掉页面不影响运行）。
++                await self.broadcast_session(run.session_id, {"type": etype, "data": data})
+             run.result_text = _last_assistant_text(engine.messages)
+             run.artifacts = _recent_files(workspace, since=run.started_at)
+-            run.status = "ok"
+-            ok = True
++            if errored:
++                run.status, run.error = "error", error or "模型调用失败"
++            elif interrupted:
++                run.status, run.error = "error", "interrupted"
++            else:
++                run.status = "ok"
++                ok = True
+         except asyncio.CancelledError:
+             if engine is not None:
+                 engine.request_interrupt()
+@@ -9814,7 +9835,7 @@ class SessionManager:
+                 logger.exception("could not mark tgw task %s unconfirmed", task_id)
+             raise
+         except Exception as exc:
+-            run.status, run.error = "error", str(exc)
++            run.status, run.error = "error", str(exc) or type(exc).__name__
+         finally:
+             run.finished_at = run.finished_at or _epoch()
+             if engine is not None:
+@@ -9838,6 +9859,10 @@ class SessionManager:
+             )
+         except Exception:
+             logger.exception("could not record result of tgw task %s", task_id)
++        try:
++            await self.broadcast_session(run.session_id, {"type": "turn_done", "data": {}})
++        except Exception:
++            pass
+         if ok and task.notify_on_completion:
+             try:
+                 await self._notify_task_done(task, run)
+@@ -10083,30 +10108,41 @@ class SessionManager:
+         return {"ok": self.task_store.delete(task_id), "id": task_id}
+ 
+     def prepare_manual_run(self, task_id: str) -> dict[str, Any]:
+-        """Create a 'running' manual run and return its session, so the GUI can open it and
+-        drive the task LIVE over the normal session WS (you watch the agent + follow up). The
+-        automatic scheduler path stays headless (`_run_scheduled_task`)."""
++        """「立即运行」（补丁 0002）：经工作台同一受理建任务，由服务端执行；浏览器只订阅会话。
++
++        同一 automation 已有未收尾任务时返回它（重复点击不产生两份）；手动运行走与定时
++        运行相同的领取、防重与收尾。返回的 server_driven 为 True，界面打开会话只订阅、
++        不再代发提示词或代收尾。"""
+         task = self.task_store.get(task_id)
+         if task is None:
+             return {"ok": False, "error": "not found"}
+         Path(task.workspace).mkdir(parents=True, exist_ok=True)
+-        run = TaskRun(
+-            task_id=task.id, trigger="manual"
+-        )  # status "running", session_id auto
+-        self.task_store.add_run(run)
++        info = self.workbench.create_manual_task(
++            task_id,
++            instruction=task.instructions,
++            workdir=task.workspace,
++            title=task.title,
++        )
++        run_id = info["taskId"]
++        try:
++            self.scheduler.wake()
++        except Exception:  # noqa: BLE001 - 唤醒失败由下一轮 tick 或测试手动 tick 处理
++            logger.exception("could not wake scheduler for manual run of %s", task_id)
+         return {
+             "ok": True,
+-            "run_id": run.run_id,
+-            "session_id": run.session_id,
++            "run_id": run_id,
++            "session_id": info.get("sessionId") or f"__run__{run_id}",
+             "workspace": task.workspace,
+             "agent": task.agent,
+-            # Same execute-now framing as the headless path — manual runs ride a normal live
+-            # session whose engine DOES have scheduling tools, so be explicit.
++            # 保留 execute-now 的提示词（供非服务端执行的旧路径与测试参考）
+             "prompt": (
+                 f"⏰ Running automation '{task.title}' now. Carry out these instructions "
+                 "immediately and produce the result. The schedule already exists — do not create "
+                 f"or modify any scheduled tasks.\n\n{task.instructions}"
+             ),
++            "server_driven": True,
++            "existing": bool(info.get("existing")),
++            "task_id": run_id,
+         }
+ 
+     def _scan_evidence(self, session_id: str, space: str, actor_id: str, item: Optional[int]) -> list[dict[str, str]]:
+@@ -10242,27 +10278,77 @@ class SessionManager:
+         t.start()
+         return t
+ 
++    def _manual_run_outcome(
++        self, session_id: str, messages: list[dict[str, Any]]
++    ) -> tuple[str, Optional[str]]:
++        """一次手动运行的真实结果（补丁 0002）：返回 ('ok' | 'error' | 'pending', 原因)。
++
++        模型调用报错（ERROR 事件留下的 error 通知）或中断（interrupted）不得记 ok；
++        还没产生回合或仍在运行记 pending（不改成 ok，也不改成失败）。"""
++        if self.is_running(session_id):
++            return "pending", "run still in progress"
++        try:
++            turns = [
++                t
++                for t in (self.recordings_store.load_recording(session_id).get("turns") or [])
++                if t.get("status") not in (None, "running")
++            ]
++        except Exception:  # noqa: BLE001 - 没有录制时只按会话记录判断
++            turns = []
++        last_user = -1
++        for i, m in enumerate(messages or []):
++            if m.get("role") == "user":
++                last_user = i
++        tail = (messages or [])[last_user + 1 :]
++        for m in tail:
++            if m.get("role") == "notice" and m.get("kind") in ("error", "interrupted"):
++                return "error", str(m.get("text") or m.get("kind"))
++        if turns:
++            status = str(turns[-1].get("status") or "")
++            if status in ("error", "interrupted", "unknown", "cancelled", "failed"):
++                return "error", f"turn ended with status: {status}"
++            if status == "running":
++                return "pending", "turn still running"
++        if not tail:
++            return "pending", "no turn recorded yet"
++        if _last_assistant_text(tail) is None:
++            return "pending", "no assistant output yet"
++        return "ok", None
++
+     def finalize_manual_run(self, task_id: str, run_id: str) -> dict[str, Any]:
+-        """Mark a manual run complete once its first turn finished (the WS already saved the
+-        session). Pulls result text + artifacts from the persisted transcript/workspace.
+-        """
++        """收尾一次手动运行（补丁 0002）：不再无条件成功。按持久化的会话记录与回合状态
++        判定 ok / error；没有完成的回合时保持 running 并返回 ok False。"""
+         run = next(
+             (r for r in self.task_store.runs(task_id) if r.run_id == run_id), None
+         )
+         task = self.task_store.get(task_id)
+         if run is None or task is None:
+             return {"ok": False, "error": "not found"}
+-        if run.status == "running":
+-            record = self.session_store.load(run.session_id)
+-            run.result_text = _last_assistant_text(record.messages) if record else None
+-            run.artifacts = _recent_files(task.workspace, since=run.started_at)
+-            run.status = "ok"
+-            run.finished_at = _epoch()
+-            self.task_store.add_run(run)
+-            task.last_run, task.last_status = run.finished_at, "ok"
+-            task.run_count += 1
+-            self.task_store.save(task)
+-        return {"ok": True, "run": run.to_dict()}
++        if run.status != "running":
++            return {"ok": True, "run": run.to_dict(), "already": True}
++        record = self.session_store.load(run.session_id)
++        messages = record.messages if record else []
++        outcome, reason = self._manual_run_outcome(run.session_id, messages)
++        if outcome == "pending":
++            return {
++                "ok": False,
++                "error": reason or "run has not finished",
++                "run": run.to_dict(),
++            }
++        run.result_text = _last_assistant_text(messages)
++        run.artifacts = _recent_files(task.workspace, since=run.started_at)
++        run.finished_at = _epoch()
++        if outcome == "ok":
++            run.status, run.error = "ok", None
++        else:
++            run.status, run.error = "error", reason or "run failed"
++        self.task_store.add_run(run)
++        task.last_run, task.last_status = run.finished_at, run.status
++        task.run_count += 1
++        self.task_store.save(task)
++        if outcome != "ok":
++            return {"ok": False, "error": run.error, "run": run.to_dict(), "already": False}
++        return {"ok": True, "run": run.to_dict(), "already": False}
+ 
+     def save(self, session_id: str, engine: TurnEngine, touch: bool = True) -> None:
+         executor = getattr(engine, "executor", None)
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index 7bc218a4f49780c6990b17bd48778809355b0eba..7edc14e85a35030ec631ee3aeee3c14a40f268af 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -921,7 +921,11 @@ class WorkbenchStore:
+             (task_id, round_no, attempt, state, _canonical(budget)),
+         )
+         if create_run and state != "waiting_dep":
+-            self._ensure_run_tx(conn, pid or "", task_id, trigger, now, session_id=session_id)
++            # 上游 automation 的手动运行：task_runs.task_id 记归属的 automation 号。
++            run_owner = pid or (
++                owner_key.split(":", 1)[1] if owner_key.startswith("automation:") else ""
++            )
++            self._ensure_run_tx(conn, run_owner, task_id, trigger, now, session_id=session_id)
+         self._event(
+             conn,
+             task_id,
+@@ -1235,6 +1239,77 @@ class WorkbenchStore:
+             self._idem_save(conn, f"plans.run:{plan_id}", request_id, payload, 201, body)
+             return 201, body
+ 
++    def create_manual_task(
++        self,
++        automation_id: str,
++        *,
++        instruction: str,
++        workdir: str,
++        title: str = "",
++        request_id: Optional[str] = None,
++        priority: str = "medium",
++        acceptance: Optional[dict[str, Any]] = None,
++        budget: Optional[dict[str, int]] = None,
++        project_id: str = "",
++    ) -> dict[str, Any]:
++        """上游 automation 的「立即运行」：经同一受理建一条 v0.5 任务，由服务端执行。
++
++        同一 automation 已有未收尾任务时返回它（手动重叠不产生第二份，也不新建运行）；
++        重复请求（同 requestId 同内容）返回原结果。
++        """
++        now = self.now()
++        body = {"automationId": automation_id, "instruction": instruction}
++        with self._tx() as conn:
++            if request_id:
++                replay = self._idem_replay(conn, f"automation.manual:{automation_id}", request_id, body)
++                if replay is not None:
++                    return replay[1]
++            owner_key = f"automation:{automation_id}"
++            existing = conn.execute(
++                f"SELECT * FROM tgw_tasks WHERE owner_key=? AND state NOT IN {_TERMINAL_SQL}",
++                (owner_key,),
++            ).fetchone()
++            if existing is not None:
++                info = {
++                    "taskId": existing["task_id"],
++                    "existing": True,
++                    "state": existing["state"],
++                    "sessionId": existing["session_id"],
++                }
++                if request_id:
++                    self._idem_save(
++                        conn, f"automation.manual:{automation_id}", request_id, body, 200, info
++                    )
++                return info
++            task_id = self._insert_task_tx(
++                conn,
++                plan=None,
++                owner_key=owner_key,
++                kind="manual",
++                trigger="manual",
++                instruction=instruction,
++                priority=priority,
++                acceptance=acceptance or {"mode": "manual"},
++                budget=budget or dict(DEFAULT_BUDGET),
++                project_id=project_id,
++                now=now,
++            )
++            conn.execute(
++                "UPDATE tgw_tasks SET workdir=?, title=COALESCE(NULLIF(?, ''), title) WHERE task_id=?",
++                (workdir, title or "", task_id),
++            )
++            info = {
++                "taskId": task_id,
++                "existing": False,
++                "state": "queued",
++                "sessionId": f"__run__{task_id}",
++            }
++            if request_id:
++                self._idem_save(
++                    conn, f"automation.manual:{automation_id}", request_id, body, 201, info
++                )
++            return info
++
+     # -- 到期领取（同一事务：建任务、占位、运行登记、推进下次时间、写重叠记录） ---------
+     def claim_due(self, now: Optional[float] = None, *, trigger: str = "schedule") -> list[Claimed]:
+         now = self.now() if now is None else float(now)
+@@ -1444,8 +1519,13 @@ class WorkbenchStore:
+             if plan_row is not None:
+                 scheduled = self._scheduled_task(plan_row, task_row)
+             else:
++                automation_id = (
++                    task_row["owner_key"].split(":", 1)[1]
++                    if task_row["owner_key"].startswith("automation:")
++                    else ""
++                )
+                 scheduled = ScheduledTask(
+-                    id=task_row["task_id"],
++                    id=automation_id or task_row["task_id"],
+                     title=task_row["title"],
+                     instructions=task_row["instruction"],
+                     schedule=Schedule(kind="once"),
+@@ -1458,6 +1538,11 @@ class WorkbenchStore:
+                 "round": task_row["round"],
+                 "attempt": task_row["attempt"],
+                 "trigger": task_row["trigger"],
++                "automationId": (
++                    task_row["owner_key"].split(":", 1)[1]
++                    if task_row["owner_key"].startswith("automation:")
++                    else None
++                ),
+             }
+             claimed.append(Claimed(task=self._task_dict(task_row), scheduled=scheduled))
+         return claimed
+@@ -2027,7 +2112,26 @@ class WorkbenchStore:
+                 )
+             self._resolve_waiting_dependents_tx(conn, task_id, now)
+             fresh = self._task_row(conn, task_id)
+-            return self.task_view(conn, fresh, now=now)
++            body = self.task_view(conn, fresh, now=now)
++            automation_id = (
++                row["owner_key"].split(":", 1)[1]
++                if row["owner_key"].startswith("automation:")
++                else ""
++            )
++            automation_status = "ok" if state == "waiting_review" else state
++        # 上游 automation 的任务历史（scheduled_tasks 的 last_run/last_status/run_count）
++        # 在事务提交后更新，避免在事务内调用 TaskStore.save() 提前提交。
++        if automation_id:
++            auto = self.store.get(automation_id)
++            if auto is not None:
++                auto.last_run = now
++                auto.last_status = automation_status
++                auto.run_count += 1
++                try:
++                    self.store.save(auto)
++                except Exception:
++                    pass
++        return body
+ 
+     def _create_acceptance_tx(
+         self,
+diff --git a/surfaces/gui/src/App.tsx b/surfaces/gui/src/App.tsx
+index 5cae20cb5f61a1f2219367e23a92675e9de334ea..9bb9d35f0a0677683b4c3f039f5310b824f1a6b3 100644
+--- a/surfaces/gui/src/App.tsx
++++ b/surfaces/gui/src/App.tsx
+@@ -2060,6 +2060,14 @@ export function App() {
+   const runTaskNow = async (taskId: string, title?: string) => {
+     const r = await runAutomation(taskId);
+     if (!r || !r.ok) return;
++    if (r.server_driven) {
++      // 补丁 0002：服务端执行「立即运行」，浏览器只订阅会话——不发提示词，也不在
++      // turn_done 时代为收尾；关掉页面运行照常继续，重复点击拿回的是同一个会话。
++      pendingPromptRef.current = null;
++      activeRunRef.current = null;
++      openRunSession(r.session_id, r.workspace, r.agent, { id: taskId, title: title || "" });
++      return;
++    }
+     pendingPromptRef.current = { text: r.prompt };
+     activeRunRef.current = { taskId, runId: r.run_id, sessionId: r.session_id };
+     openRunSession(r.session_id, r.workspace, r.agent, { id: taskId, title: title || "" });
+diff --git a/surfaces/gui/src/api.ts b/surfaces/gui/src/api.ts
+index 40d117f4a4de83804607b4e9fa6738d87e0e8d31..e1992f2f143ef4c0f08d554c5a2188975d4d912f 100644
+--- a/surfaces/gui/src/api.ts
++++ b/surfaces/gui/src/api.ts
+@@ -3406,9 +3406,14 @@ export interface PreparedRun {
+   workspace: string;
+   agent: string;
+   prompt: string;
++  /** 服务端执行（补丁 0002）：界面只订阅会话，不代发提示词、不代收尾。 */
++  server_driven?: boolean;
++  existing?: boolean;
++  task_id?: string;
+ }
+ 
+-/** Prepare a live manual run: returns the session to open + the opening prompt to send. */
++/** Start a manual run on the server (or get the already-running one); open and subscribe to its
++ *  session. `server_driven` responses need no prompt from the browser and no finalize call. */
+ export async function runAutomation(id: string): Promise<PreparedRun> {
+   const res = await fetch(`${await automationBase(id)}/v1/automations/${encodeURIComponent(id)}/run`, { method: "POST" });
+   const body = await res.json();
+diff --git a/tests/test_automation.py b/tests/test_automation.py
+index eccff13a96753de535741d0d21aaf840e8cedb78..f1ca63281a7b836934e66edd4725dea6ecd0ef02 100644
+--- a/tests/test_automation.py
++++ b/tests/test_automation.py
+@@ -358,21 +358,25 @@ async def test_manual_run_prepare_and_finalize(tmp_path, monkeypatch):
+     task = _task(workspace=str(ws), agent="cowork")
+     manager.task_store.save(task)
+ 
+-    # prepare: a "running" run + a session to open live (NOT executed yet)
++    # prepare（补丁 0002）：经同一受理建任务，服务端执行、浏览器只订阅会话
+     prep = manager.prepare_manual_run(task.id)
+-    assert prep["ok"] and prep["session_id"] == f"__run__{prep['run_id']}"
+-    # The prompt wraps the instructions in execute-now framing (so the live agent runs the task
+-    # instead of re-scheduling it) and carries them verbatim.
++    assert prep["ok"] and prep["server_driven"] is True
++    assert prep["session_id"] == f"__run__{prep['run_id']}"
+     assert prep["agent"] == "cowork"
+     assert task.instructions in prep["prompt"]
+     assert "do not create or modify any scheduled tasks" in prep["prompt"]
+     assert manager.task_store.runs(task.id)[0].status == "running"
+-
+-    # the GUI drives the run live over the session, then finalize records the outcome
+-    engine = manager.get_engine(prep["session_id"], workspace=str(ws), agent="cowork")
+-    async for _ in engine.run(prep["prompt"]):
+-        pass
+-    manager.save(prep["session_id"], engine)
++    # 重复点击返回同一个未收尾运行，不产生第二份
++    again = manager.prepare_manual_run(task.id)
++    assert again["run_id"] == prep["run_id"] and again["existing"] is True
++    assert len(manager.task_store.runs(task.id)) == 1
++
++    # 服务端领取并执行（scheduler 的 queued → running 由同一事务保证只派发一次）
++    claimed = manager.workbench.claim_queued()
++    assert [c.task["taskId"] for c in claimed] == [prep["run_id"]]
++    assert manager.workbench.claim_queued() == []
++    run = await manager._run_scheduled_task(claimed[0].scheduled, trigger="manual")
++    assert run.status == "ok" and run.result_text == "Done — briefing ready."
+ 
+     out = manager.finalize_manual_run(task.id, prep["run_id"])
+     assert out["ok"] and out["run"]["status"] == "ok"
+diff --git a/tests/test_tgw_manual_run.py b/tests/test_tgw_manual_run.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..583dc80532e8322a446168e67b3c681c88399c68
+--- /dev/null
++++ b/tests/test_tgw_manual_run.py
+@@ -0,0 +1,157 @@
++"""补丁 0002-manual-run 的用例：立即运行经同一受理由服务端执行、浏览器只订阅会话、
++重复点击不产生两份、`finalize_manual_run` 不再无条件成功、失败不记 ok。"""
++
++from __future__ import annotations
++
++import pytest
++
++from coworker.automation import Schedule, ScheduledTask, TaskRun
++from coworker.providers import AssistantTurn, ModelCapabilities, ProviderClient
++
++
++class ScriptedProvider(ProviderClient):
++    def __init__(self, turns=None, *, fail_with: Exception | None = None):
++        self._turns = list(turns or [])
++        self._fail = fail_with
++
++    def complete(self, *, model, messages, tools=None, **settings):
++        if self._fail is not None:
++            raise self._fail
++        if not self._turns:
++            return AssistantTurn(text="done", finish_reason="stop")
++        return self._turns.pop(0)
++
++    def capabilities(self, model):
++        return ModelCapabilities()
++
++
++def _setup(tmp_path, monkeypatch, provider):
++    from coworker.server.manager import SessionManager
++
++    monkeypatch.setenv("COWORKER_STATE_DIR", str(tmp_path / "state"))
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    manager = SessionManager(data_dir=tmp_path / "data", provider=provider)
++    task = ScheduledTask(
++        title="每日简报",
++        instructions="整理今天的收件箱并给出简报",
++        schedule=Schedule(kind="cron", cron="0 9 * * *"),
++        workspace=str(ws),
++        agent="cowork",
++    )
++    manager.task_store.save(task)
++    return manager, task, ws
++
++
++async def test_manual_run_server_side_and_overlap(tmp_path, monkeypatch):
++    manager, task, ws = _setup(
++        tmp_path, monkeypatch,
++        ScriptedProvider([AssistantTurn(text="简报已完成。", finish_reason="stop")]),
++    )
++    prep = manager.prepare_manual_run(task.id)
++    assert prep["ok"] and prep["server_driven"] is True
++    run_id = prep["run_id"]
++    assert run_id.startswith("ow-")
++    assert prep["session_id"] == f"__run__{run_id}"
++
++    # 重复点击：返回同一个未收尾运行，不产生第二份
++    again = manager.prepare_manual_run(task.id)
++    assert again["run_id"] == run_id and again["existing"] is True
++    assert len(manager.task_store.runs(task.id)) == 1
++
++    claimed = manager.workbench.claim_queued()
++    assert [c.task["taskId"] for c in claimed] == [run_id]
++    assert manager.workbench.claim_queued() == []
++
++    # 关闭页面不取消：没有任何订阅者也会在服务端执行完
++    run = await manager._run_scheduled_task(claimed[0].scheduled, trigger="manual")
++    assert run.status == "ok" and run.result_text == "简报已完成。"
++    view = manager.workbench.get_task(run_id)
++    assert view["state"] == "waiting_review"
++    assert view["result"]["status"] == "ok" and view["result"]["summary"] == "简报已完成。"
++    assert view["acceptance"]["version"] == 1
++    # 会话已持久化，可重新打开
++    record = manager.session_store.load(prep["session_id"])
++    assert record is not None and any(
++        "简报已完成" in (m.get("content") or "") for m in record.messages
++    )
++    # 服务端已收尾 run；finalize 幂等返回同一份结果
++    out = manager.finalize_manual_run(task.id, run_id)
++    assert out["ok"] and out["run"]["status"] == "ok" and out["already"] is True
++    assert manager.task_store.get(task.id).run_count == 1
++    assert manager.task_store.get(task.id).last_status == "ok"
++
++
++async def test_manual_run_failure_is_not_recorded_ok(tmp_path, monkeypatch):
++    manager, task, ws = _setup(
++        tmp_path, monkeypatch,
++        ScriptedProvider(fail_with=RuntimeError("429 Too Many Requests")),
++    )
++    prep = manager.prepare_manual_run(task.id)
++    claimed = manager.workbench.claim_queued()
++    run = await manager._run_scheduled_task(claimed[0].scheduled, trigger="manual")
++    assert run.status == "error"
++    assert run.error and "429" in run.error
++    view = manager.workbench.get_task(prep["run_id"])
++    assert view["state"] == "failed"
++    assert view["result"]["status"] == "error"
++    assert view["result"]["confirmed"] is False
++    assert view["acceptance"] is None  # 失败的执行不建立验收版本，不冒充待验收成功
++    assert manager.task_store.get(task.id).last_status == "failed"
++    out = manager.finalize_manual_run(task.id, prep["run_id"])
++    assert out["run"]["status"] == "error"
++
++
++async def test_finalize_manual_run_is_not_unconditionally_ok(tmp_path, monkeypatch):
++    manager, task, ws = _setup(
++        tmp_path, monkeypatch,
++        ScriptedProvider(fail_with=RuntimeError("401 unauthorized")),
++    )
++    # 还没有任何回合：保持 running，不能记 ok
++    run = TaskRun(task_id=task.id, trigger="manual")
++    manager.task_store.add_run(run)
++    pending = manager.finalize_manual_run(task.id, run.run_id)
++    assert pending["ok"] is False
++    assert manager.task_store.find_run(run.run_id).status == "running"
++
++    # 引擎只留下 ERROR 通知（模型调用报错）后保存：finalize 记为 error，不是 ok
++    engine = manager.get_engine(run.session_id, workspace=str(ws), agent="cowork")
++    async for _event in engine.run("整理今天的收件箱"):
++        pass
++    manager.save(run.session_id, engine)
++    out = manager.finalize_manual_run(task.id, run.run_id)
++    assert out["ok"] is False
++    assert out["run"]["status"] == "error"
++    assert "401" in (out["run"]["error"] or "")
++    saved = manager.task_store.find_run(run.run_id)
++    assert saved.status == "error"
++    assert manager.task_store.get(task.id).last_status == "error"
++    # 再调用不会改回 ok
++    again = manager.finalize_manual_run(task.id, run.run_id)
++    assert again["ok"] is True and again["already"] is True
++    assert again["run"]["status"] == "error"
++
++
++async def test_interrupted_manual_run_is_not_ok(tmp_path, monkeypatch):
++    manager, task, ws = _setup(tmp_path, monkeypatch, ScriptedProvider())
++    run = TaskRun(task_id=task.id, trigger="manual")
++    manager.task_store.add_run(run)
++    # 会话记录里有 interrupted 通知（用户停止或中断）
++    from coworker.sessions import SessionRecord
++
++    record = SessionRecord(
++        session_id=run.session_id,
++        workspace=str(ws),
++        model="m",
++        mode="interactive",
++        messages=[
++            {"role": "user", "content": "整理今天的收件箱"},
++            {"role": "assistant", "content": "部分输出"},
++            {"role": "notice", "kind": "interrupted"},
++        ],
++    )
++    manager.session_store.save(record)
++    out = manager.finalize_manual_run(task.id, run.run_id)
++    assert out["ok"] is False
++    assert out["run"]["status"] == "error"
++    assert manager.task_store.find_run(run.run_id).status == "error"

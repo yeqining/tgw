@@ -1,9 +1,11 @@
 package cli
 
+// v0.5（008 T724、T742）：跟随工作台任务。
+// 旧 SSE /api/stream 属于网关事件，工作台任务改用轮询 GET /api/workbench/tasks/{taskId}
+// （契约要求状态变化 5 秒内可见）。命令行只读，不发送任何决定或批准。
+
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,23 +14,23 @@ import (
 	"time"
 )
 
+// followPollInterval 是跟随时的轮询间隔；测试里可以调小。
+var followPollInterval = time.Second
+
 // followTask 默认跟随到执行终态，--wait-acceptance 再等验收决定：
-//   - 订阅 GET /api/stream，收到 tasks.changed 且含本任务时重新拉取详情；
-//   - 追加打印新出现的输出行，并在状态变化时打印 `[HH:MM:SS] 状态：A → B（原因）`；
+//   - 轮询 GET /api/workbench/tasks/{taskId}；
+//   - 追加打印新出现的输出行，状态变化时打印 `[HH:MM:SS] 状态：A → B（原因）`；
+//   - 进入待办/待验收时打印中文细因与工作台深链，由使用者本人在工作台处理（不代批准）；
 //   - 到达终态后按结果码退出：done → 0，failed / cancelled → 1；
 //   - ctx 被取消（Ctrl+C）时立即断开跟随、返回退出码 130，不向服务端发取消请求。
 func followTask(ctx context.Context, client *Client, o showOpts, stdout, stderr io.Writer) int {
 	id, jsonMode := o.ID, o.JSON
-	fetch := func() (*taskDetail, []byte, error) {
-		raw, err := client.Get(ctx, fmt.Sprintf("/api/tasks/%d?tailLines=2000", id))
-		if err != nil {
-			return nil, nil, err
-		}
-		var d taskDetail
-		if err := json.Unmarshal(raw, &d); err != nil {
-			return nil, nil, fmt.Errorf("解析任务详情失败：%w", err)
-		}
-		return &d, raw, nil
+	hintW := stdout
+	if jsonMode {
+		hintW = stderr
+	}
+	fetch := func() (*wbTask, []byte, error) {
+		return fetchWorkbenchTask(ctx, client, id, o.WaitAcceptance)
 	}
 
 	cur, raw, err := fetch()
@@ -36,279 +38,164 @@ func followTask(ctx context.Context, client *Client, o showOpts, stdout, stderr 
 		return writeClientError(err, id, stderr)
 	}
 
-	var lastState = cur.State
-	var lastRunID = latestRunID(cur)
-	var printedLines = splitLines(cur.OutputTail)
+	lastState := canonicalState(cur.displayState())
+	printedLines := splitLines(cur.displayOutput())
+	var lastWaitKey string
+	reviewShown := false
+
 	if !jsonMode {
-		renderTaskDetail(stdout, cur, o.Tail, time.Now().UnixMilli())
+		renderWorkbenchDetail(stdout, client.BaseURL, cur, o.Tail, time.Now().UnixMilli())
 	}
-	// 每次进入待确认时给出直达看板的链接。JSON 模式只向标准输出发送最终详情。
-	var reviewShown bool
-	// 首次进入待办、等待原因改变或离开后再进入各提示一次（T510 契约第 6 节）；同一等待期间刷新、重连不重复。
-	var lastWaitReason string
-	// --json 的提示只写 stderr，stdout 只输出原约定的单个结果对象。
-	hintW := stdout
-	if jsonMode {
-		hintW = stderr
-	}
-	evaluate := func(d *taskDetail, raw []byte) (bool, int) {
-		wait := ""
-		if d.Execution != nil {
-			wait = d.Execution.WaitReason
+
+	evaluate := func(t *wbTask, raw []byte) (bool, int) {
+		state := canonicalState(t.displayState())
+		// 待办提示：首次进入、细因改变或离开后再进入各提示一次；不代答、不自动批准。
+		waitKey := t.waitReasonKey()
+		if state == "waiting_review" {
+			waitKey = "review"
 		}
-		if wait != "" && wait != lastWaitReason {
-			fmt.Fprintln(hintW, pendingHintText(d, client.BaseURL))
+		if waitKey != "" && waitKey != lastWaitKey {
+			if waitKey == "review" {
+				fmt.Fprintf(hintW, "待验收确认\n请在工作台确认：%s\n", workbenchLink(client.BaseURL, t))
+				reviewShown = true
+			} else {
+				fmt.Fprintln(hintW, pendingHintForState(t, client.BaseURL))
+			}
 		}
-		lastWaitReason = wait
-		reviewing := d.Acceptance != nil && d.Acceptance.Status == "reviewing"
-		if reviewing && !reviewShown && !jsonMode {
-			fmt.Fprintf(stdout, "请在看板确认：%s/tasks/%d\n", client.BaseURL, id)
+		lastWaitKey = waitKey
+
+		reviewing := t.acceptanceStatus() == "reviewing"
+		if reviewing && !reviewShown {
+			fmt.Fprintf(hintW, "请在工作台确认：%s\n", workbenchLink(client.BaseURL, t))
 		}
 		reviewShown = reviewing
-		done, code := followResult(&d.taskItem, o.WaitAcceptance)
+
+		done, code := followResultWb(t, o.WaitAcceptance)
 		if done && jsonMode {
 			writeJSONLine(stdout, raw)
 		}
 		return done, code
 	}
+
 	if done, code := evaluate(cur, raw); done {
 		return code
 	}
 
-	// 启动 SSE 订阅协程，把包含本任务的推送转为信号；同时有 2 秒兜底定时器防止极短窗口漏事件
-	changed := make(chan struct{}, 4)
-	streamErr := make(chan error, 1)
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
-
-	go watchTaskStream(streamCtx, client, id, changed, streamErr)
-
-	fallback := time.NewTicker(2 * time.Second)
-	defer fallback.Stop()
-
-	refresh := func() (done bool, exitCode int) {
-		d, rawNext, err := fetch()
-		if err != nil {
-			return true, writeClientError(err, id, stderr)
-		}
-		runID := latestRunID(d)
-		newLines := splitLines(d.OutputTail)
-		if !jsonMode {
-			if runID != lastRunID {
-				// 进入了新一次执行（重试/续接）：打印这次执行的全部输出
-				for _, line := range newLines {
-					fmt.Fprintln(stdout, line)
-				}
-			} else {
-				for _, line := range diffNewLines(printedLines, newLines) {
-					fmt.Fprintln(stdout, line)
-				}
-			}
-			if d.State != lastState {
-				reason := latestTransitionReason(d, d.State)
-				ts := formatClockMS(d.StateSince)
-				if reason != "" {
-					fmt.Fprintf(stdout, "[%s] 状态：%s → %s（%s）\n", ts, stateLabel(lastState), stateLabel(d.State), reason)
-				} else {
-					fmt.Fprintf(stdout, "[%s] 状态：%s → %s\n", ts, stateLabel(lastState), stateLabel(d.State))
-				}
-			}
-			if acceptanceLabel(&cur.taskItem) != acceptanceLabel(&d.taskItem) || !slices.Equal(cur.BlockedBy, d.BlockedBy) {
-				renderAcceptance(stdout, &d.taskItem)
-			}
-		}
-		cur = d
-		lastState = d.State
-		lastRunID = runID
-		printedLines = newLines
-
-		return evaluate(d, rawNext)
-	}
+	ticker := time.NewTicker(followPollInterval)
+	defer ticker.Stop()
+	consecutiveFails := 0
 
 	for {
 		select {
 		case <-ctx.Done():
 			if !jsonMode {
-				fmt.Fprintf(stderr, "\n已断开跟随（任务 #%d 仍在后台运行，未被取消）。\n", id)
+				fmt.Fprintf(stderr, "\n已断开跟随（任务 %s 仍在后台运行，未被取消）。\n", id)
 			}
 			return ExitInterrupted
-		case err := <-streamErr:
-			// SSE 断开且无法重连时，先做最后一次拉取看任务是否恰好已结束，否则按连接失败退出
-			if done, code := refresh(); done {
-				return code
+		case <-ticker.C:
+			next, rawNext, err := fetch()
+			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					continue
+				}
+				if _, isConnect := isConnectErr(err); isConnect && consecutiveFails < 2 {
+					consecutiveFails++
+					continue
+				}
+				return writeClientError(err, id, stderr)
 			}
-			return writeClientError(err, id, stderr)
-		case <-changed:
-			if done, code := refresh(); done {
-				return code
-			}
-		case <-fallback.C:
-			if done, code := refresh(); done {
-				return code
-			}
-		}
-	}
-}
+			consecutiveFails = 0
 
-func followResult(t *taskItem, waitAcceptance bool) (bool, int) {
-	if t.State == "failed" || t.State == "cancelled" {
-		return true, ExitTaskFailed
-	}
-	// 等待人工处理时挂起不退出：不读 stdin 代答，也不发送决定（T510 契约第 6 节）。
-	if waitAcceptance && t.Execution != nil && t.Execution.WaitReason != "" {
-		return false, ExitOK
-	}
-	if !waitAcceptance {
-		return isTerminalState(t.State), ExitOK
-	}
-	if t.Acceptance == nil {
-		return true, ExitTaskFailed
-	}
-	switch t.Acceptance.Status {
-	case "passed":
-		if t.State == "done" {
-			return true, ExitOK
-		}
-	case "pending", "checking", "reviewing":
-		return false, ExitOK
-	}
-	return true, ExitTaskFailed
-}
-
-// watchTaskStream 订阅 /api/stream，每收到含 taskID 的 tasks.changed 就发信号到 changed。
-// 遇到瞬时断连时短暂重连；ctx 取消则直接退出，彻底连不上时把错误送到 errCh。
-func watchTaskStream(ctx context.Context, client *Client, taskID int64, changed chan<- struct{}, errCh chan<- error) {
-	consecutiveFails := 0
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		resp, err := client.OpenStream(ctx)
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				return
-			}
-			consecutiveFails++
-			if consecutiveFails >= 3 {
-				errCh <- err
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(500 * time.Millisecond):
-			}
-			continue
-		}
-		consecutiveFails = 0
-		readSSEEvents(resp.Body, func(name, data string) {
-			if name != "tasks.changed" {
-				return
-			}
-			if ssePayloadHasTask(data, taskID) {
-				select {
-				case changed <- struct{}{}:
-				default:
+			prev := cur
+			newLines := splitLines(next.displayOutput())
+			if !jsonMode {
+				if next.taskID() != prev.taskID() {
+					for _, line := range newLines {
+						fmt.Fprintln(stdout, line)
+					}
+				} else {
+					for _, line := range diffNewLines(printedLines, newLines) {
+						fmt.Fprintln(stdout, line)
+					}
+				}
+				if canonicalState(next.displayState()) != lastState {
+					reason := latestWbTransitionReason(next, next.displayState())
+					ts := formatClockMS(next.firstTimeMS())
+					if reason != "" {
+						fmt.Fprintf(stdout, "[%s] 状态：%s → %s（%s）\n", ts, stateLabel(lastState), stateLabel(next.displayState()), reason)
+					} else {
+						fmt.Fprintf(stdout, "[%s] 状态：%s → %s\n", ts, stateLabel(lastState), stateLabel(next.displayState()))
+					}
+				}
+				if acceptanceLabelWb(prev) != acceptanceLabelWb(next) || !slices.Equal(prev.displayDeps(), next.displayDeps()) {
+					renderAcceptanceWb(stdout, next)
 				}
 			}
-		})
-		resp.Body.Close()
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
-}
-
-// readSSEEvents 逐事件读取 SSE 流，空行作为一个事件的边界。
-func readSSEEvents(r io.Reader, onEvent func(name, data string)) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	var name string
-	var data []string
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" {
-			if name != "" || len(data) > 0 {
-				onEvent(name, strings.Join(data, "\n"))
-				name = ""
-				data = data[:0]
+			cur = next
+			lastState = canonicalState(next.displayState())
+			printedLines = newLines
+			if done, code := evaluate(next, rawNext); done {
+				return code
 			}
-			continue
-		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		if v, ok := strings.CutPrefix(line, "event:"); ok {
-			name = strings.TrimSpace(v)
-		} else if v, ok := strings.CutPrefix(line, "data:"); ok {
-			data = append(data, strings.TrimSpace(v))
 		}
 	}
 }
 
-func ssePayloadHasTask(data string, taskID int64) bool {
-	var payload struct {
-		TaskIDs []int64 `json:"taskIds"`
-	}
-	if err := json.Unmarshal([]byte(data), &payload); err != nil {
-		return false
-	}
-	return slices.Contains(payload.TaskIDs, taskID)
-}
-
-func latestRunID(d *taskDetail) string {
-	if len(d.Runs) == 0 {
-		return ""
-	}
-	return d.Runs[len(d.Runs)-1].RunID
-}
-
-// waitReasonLabel 是受管执行等待细因的中文名（T510 契约第 6 节）。
-func waitReasonLabel(r string) string {
-	switch r {
-	case "approval":
-		return "待批准"
-	case "question":
-		return "待回答"
-	case "budget":
-		return "待追加预算"
-	case "reconcile":
-		return "待核对"
-	case "safety":
-		return "安全检查"
-	}
-	return r
-}
-
-// pendingHintText 是遇到待办时打印的中文细因与看板链接（链接不带 #、会话凭证或查询正文）。
-func pendingHintText(d *taskDetail, baseURL string) string {
-	reason := ""
-	summary := ""
-	if d.Execution != nil {
-		reason = d.Execution.WaitReason
-		if len(d.Execution.Pending) > 0 {
-			summary = d.Execution.Pending[0].Summary
+// pendingHintForState 在等待前置、待验收时给出更具体的说明，其余沿用待办提示。
+func pendingHintForState(t *wbTask, baseURL string) string {
+	if canonicalState(t.displayState()) == "waiting_dep" {
+		deps := "等待前置任务通过"
+		if d := t.displayDeps(); len(d) > 0 {
+			deps += "（" + strings.Join(d, "、") + "）"
 		}
+		return fmt.Sprintf("需要人工处理：%s\n请在工作台处理：%s", deps, workbenchLink(baseURL, t))
 	}
-	line := "需要人工处理：" + waitReasonLabel(reason)
-	if summary != "" {
-		line += "（" + summary + "）"
-	}
-	return fmt.Sprintf("%s\n请在看板处理：%s/tasks/%d", line, strings.TrimRight(baseURL, "/"), d.ID)
+	return pendingHintText(t, baseURL)
 }
 
-func latestTransitionReason(d *taskDetail, state string) string {
-	for i := len(d.Events) - 1; i >= 0; i-- {
-		if d.Events[i].ToState == state && d.Events[i].Reason != "" {
-			return d.Events[i].Reason
-		}
+// followResultWb 判定跟随是否结束以及退出码。
+// 等待验收时：执行成功且验收 passed → 0；执行失败/取消、验收失败/异常/退回、缺少验收方案 → 1；
+// 检查中、待确认、待人工、等额度等非终态继续等待。挂起不退出，不读 stdin 代答。
+func followResultWb(t *wbTask, waitAcceptance bool) (bool, int) {
+	if t == nil {
+		return true, ExitTaskFailed
 	}
-	return ""
+	state := canonicalState(t.displayState())
+	if state == "failed" || state == "cancelled" {
+		return true, ExitTaskFailed
+	}
+	if !waitAcceptance {
+		if state == "done" {
+			return true, ExitOK
+		}
+		if isTerminalState(state) {
+			return true, ExitTaskFailed
+		}
+		return false, ExitOK
+	}
+	// 等待人工处理（批准、回答、核对）时挂起不退出：命令行不代用户批准。
+	acc := t.Acceptance
+	if acc == nil {
+		if isTerminalState(state) {
+			return true, ExitTaskFailed
+		}
+		return false, ExitOK
+	}
+	switch normalizeAcceptanceStatus(acc.Status) {
+	case "passed":
+		if isTerminalState(state) {
+			if state == "done" {
+				return true, ExitOK
+			}
+			return true, ExitTaskFailed
+		}
+		return false, ExitOK
+	case "", "pending", "checking", "reviewing":
+		return false, ExitOK
+	default:
+		// failed、error、rejected 等：验收已有否定结论
+		return true, ExitTaskFailed
+	}
 }
 
 func splitLines(s string) []string {

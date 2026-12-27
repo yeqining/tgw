@@ -1,0 +1,536 @@
+diff --git a/surfaces/gui/e2e/tgw-shell.spec.ts b/surfaces/gui/e2e/tgw-shell.spec.ts
+index fbb523b6a44542588ddee74f92d8f8a8fb1052bd..4648199d6733d684628366608c55c429ec0a9254 100644
+--- a/surfaces/gui/e2e/tgw-shell.spec.ts
++++ b/surfaces/gui/e2e/tgw-shell.spec.ts
+@@ -128,18 +128,25 @@ test("the shell is TGW's: Chinese by default, TGW's name, and the model picker f
+   await expect(page.getByTestId("model-picker-option-gw-c")).toContainText("备用组");
+ });
+ 
+-test("the sidebar offers the gateway, projects and about — no sign-in, connectors or automations", async ({ page }) => {
++test("the top bar offers the gateway and workbench modes; the account menu keeps projects and about — no gateway entry, sign-in, connectors or automations", async ({ page }) => {
+   const seen: Seen[] = [];
+   await mockTgw(page, seen);
+   await openShell(page);
+ 
+   await expect(page.getByTestId("nav-automations")).toHaveCount(0);
++  // 统一顶栏（补丁 0018）：「网关管理」在顶栏，不再放进账号菜单。
++  const bar = page.getByTestId("tgw-topbar");
++  await expect(bar.getByTestId("tgw-brand")).toContainText("TGW");
++  await expect(bar.getByTestId("tgw-mode-gateway")).toHaveText("网关管理");
++  await expect(bar.getByTestId("tgw-mode-gateway")).toHaveAttribute("href", "/");
++  await expect(bar.getByTestId("tgw-mode-workbench")).toHaveAttribute("aria-current", "page");
++  await expect(bar).toContainText("v0.9.9");
+   await page.getByTestId("account-row").click();
+   const menu = page.getByTestId("account-menu");
+   await expect(menu).toBeVisible();
+   await expect(page.getByTestId("account-sign-in")).toHaveCount(0);
+   await expect(menu).toContainText("TGW 网关");
+-  await expect(menu.getByText("返回网关管理")).toBeVisible();
++  await expect(menu.getByText("返回网关管理")).toHaveCount(0);
+   await expect(menu.getByText("项目", { exact: true })).toBeVisible();
+   await expect(menu.getByText("关于 TGW")).toBeVisible();
+   await expect(menu).not.toContainText("连接器");
+@@ -155,6 +162,16 @@ test("the sidebar offers the gateway, projects and about — no sign-in, connect
+   await expect(about).toHaveCount(0);
+ });
+ 
++test("the top bar's gateway entry returns to the dashboard page we came from", async ({ page }) => {
++  const seen: Seen[] = [];
++  await mockTgw(page, seen);
++  await page.addInitScript(() => sessionStorage.setItem("tgw.workbench.return", "/calls?range=7d"));
++  await openShell(page);
++
++  await expect(page.getByTestId("tgw-mode-gateway")).toHaveAttribute("href", "/calls?range=7d");
++  await expect(page.getByTestId("tgw-brand")).toHaveAttribute("href", "/calls?range=7d");
++});
++
+ test("every call stays same-origin on TGW's proxy, carries the dashboard session and a bound ticket", async ({ page }) => {
+   const seen: Seen[] = [];
+   await mockTgw(page, seen);
+diff --git a/surfaces/gui/src/App.tsx b/surfaces/gui/src/App.tsx
+index fb572902153c7527af6729ddf25faac2e4604ada..30e6a46c9267062fb82f9a5b3a1ed31f74b46999 100644
+--- a/surfaces/gui/src/App.tsx
++++ b/surfaces/gui/src/App.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
++import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+ import { autoSwitchTarget } from "./modelSwitch";
+ import { traceRows, type TraceRow } from "./obs3";
+ import { useTranslation } from "react-i18next";
+@@ -99,6 +99,7 @@ import { Onboarding } from "./components/Onboarding";
+ import { UpdateBanner } from "./components/UpdateBanner";
+ import { flattenGroups, isWorkbench, tgwModels, chatPersonas } from "./tgw";
+ import { TgwProjectStart } from "./components/TgwProjectStart";
++import { TgwTopBar } from "./components/TgwTopBar";
+ import { reconcileResolvedGates, retireFinishedGate } from "./gateReconciliation";
+ import { ScheduledView } from "./components/ScheduledView";
+ import { RightRail } from "./components/RightRail";
+@@ -231,6 +232,17 @@ function fallbackWorkspace(current: string | null, projects: RecentWorkspace[]):
+   return existing?.path || projects[0]?.path || "";
+ }
+ 
++/** TGW 统一外壳（补丁 0018-gui-tgw-topbar）：由 TGW 在 /workbench/ 托管时把界面放进顶栏下方；上游模式原样返回。 */
++function TgwFrame({ children }: { children: ReactNode }) {
++  if (!isWorkbench()) return <>{children}</>;
++  return (
++    <div className="tgw-frame">
++      <TgwTopBar />
++      <div className="tgw-frame-body">{children}</div>
++    </div>
++  );
++}
++
+ export function App() {
+   const { t } = useTranslation();
+   const [workspace, setWorkspace] = useState<string | null>(null);
+@@ -2196,6 +2208,7 @@ export function App() {
+ 
+   if (unauthorized) {
+     return (
++      <TgwFrame>
+       <div className="app boot-splash" data-testid="unauthorized-gate">
+         <div className="boot-mark">
+           <Icon name="logo" size={28} className="mark" />
+@@ -2210,11 +2223,13 @@ export function App() {
+           </button>
+         </div>
+       </div>
++      </TgwFrame>
+     );
+   }
+ 
+   if (booting || !uiReady) {
+     return (
++      <TgwFrame>
+       <div className={"app boot-splash" + overlayClass}>
+         {/* overlay (not desktop): ?overlay=1 previews the splash's top-left in the browser
+             too — the wordmark/traffic-light alignment is exactly what it exists to tune. */}
+@@ -2245,10 +2260,12 @@ export function App() {
+           {!isWorkbench() && <span className="beta-tag">beta</span>}
+         </div>
+       </div>
++      </TgwFrame>
+     );
+   }
+ 
+   return (
++    <TgwFrame>
+     <TaskBoardContext.Provider value={{ board: boardOwner === sessionId ? board : null, sessionId }}>
+     <div
+       className={
+@@ -3046,6 +3063,7 @@ export function App() {
+       )}
+     </div>
+     </TaskBoardContext.Provider>
++    </TgwFrame>
+   );
+ }
+ 
+diff --git a/surfaces/gui/src/components/Sidebar.tsx b/surfaces/gui/src/components/Sidebar.tsx
+index 0ac06e792e42b3ecc3bc8a43fca8d321bbde508d..edd28325d7c7de0fca0df5cdaf0a510744e3c500 100644
+--- a/surfaces/gui/src/components/Sidebar.tsx
++++ b/surfaces/gui/src/components/Sidebar.tsx
+@@ -28,7 +28,7 @@ import { Icon, type IconName } from "./Icon";
+ import { personaGlyph } from "./personaIcon";
+ import { SearchModal } from "./SearchModal";
+ import { baseName } from "../paths";
+-import { GATEWAY_URL, PROJECTS_URL, isWorkbench } from "../tgw";
++import { PROJECTS_URL, isWorkbench } from "../tgw";
+ import { TgwAbout } from "./TgwAbout";
+ 
+ // Session surfaces shown as accordions, in display order. The surfaced personas drive this list
+@@ -1099,11 +1099,7 @@ export function Sidebar(props: Props) {
+             <Icon name="sidebar" size={16} />
+           </button>
+         )}
+-        {wb ? (
+-          <div className="brand-wordmark text-body" data-testid="tgw-brand">
+-            TGW<span className="beta-tag">{t("tgw.workbench_tag")}</span>
+-          </div>
+-        ) : (
++        {!wb && (
+           <div className="brand-wordmark text-body">OpenWorker<span className="beta-tag">beta</span></div>
+         )}
+       </div>
+@@ -1366,7 +1362,6 @@ export function Sidebar(props: Props) {
+                   <>
+                     <div className="h-px bg-line my-1 mx-2" />
+                     {appMenuItem("clock", t("tgw_ext.plans"), props.onOpenScheduled, props.scheduledActive)}
+-                    {appMenuItem("plug", t("tgw.back_to_gateway"), () => window.location.assign(GATEWAY_URL))}
+                     {appMenuItem("book", t("tgw.projects"), () => window.location.assign(PROJECTS_URL))}
+                     {appMenuItem("shield", t("tgw.about"), () => setAboutOpen(true))}
+                   </>
+diff --git a/surfaces/gui/src/components/TgwTopBar.tsx b/surfaces/gui/src/components/TgwTopBar.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f3c185465dc39d55d90ddcad72af6969b2a3b43
+--- /dev/null
++++ b/surfaces/gui/src/components/TgwTopBar.tsx
+@@ -0,0 +1,115 @@
++// TGW 统一顶栏（补丁 0018-gui-tgw-topbar；008 T753 / FR-701）。
++//
++// 由 TGW 在 /workbench/ 托管时渲染在界面顶部：与 TGW 看板同一条顶栏——品牌标识、版本号与
++// 「网关管理」「任务工作台」模式切换器（当前模式高亮）。「网关管理」回到看板进入工作台前的来源页面
++// （看板把来源写在 sessionStorage 的 tgw.workbench.return；没有记录或无效时回总览）。
++// 不在 /workbench/ 下（上游桌面壳、独立部署、上游测试）不渲染，上游界面原样保留。
++
++import { useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++
++import { gatewayReturnUrl, tgwSessionInfo } from "../tgw";
++
++/** TGW 的 logo（与看板 web/src/assets/tgw-logo.svg 同一份图形）。 */
++function TgwLogo() {
++  return (
++    <svg className="tgw-brand-logo" viewBox="56 104 888 756" aria-hidden="true" focusable="false">
++      <defs>
++        <clipPath id="tgw-w-clip">
++          <rect x="550" y="508" width="410" height="330" rx="12" />
++        </clipPath>
++        <mask id="tgw-gable-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
++          <rect width="1000" height="900" fill="white" />
++          <path
++            d="M 134 418 L 866 418 L 890 490 L 554 490 L 554 796 A 54 54 0 0 1 446 796 L 446 490 L 110 490 Z"
++            fill="black"
++            stroke="black"
++            strokeWidth="32"
++            strokeLinejoin="round"
++          />
++        </mask>
++        <mask id="tgw-g-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
++          <rect width="1000" height="900" fill="white" />
++          <path d="M 104 672 L 202 642" fill="none" stroke="black" strokeWidth="15" strokeLinecap="butt" />
++          <path
++            d="M 256 630 L 364 630 L 364 606 L 424 652 L 364 698 L 364 674 L 256 674 A 22 22 0 0 1 256 630 Z"
++            fill="black"
++            stroke="black"
++            strokeWidth="20"
++            strokeLinejoin="round"
++          />
++        </mask>
++        <mask id="tgw-t-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="900">
++          <rect width="1000" height="900" fill="white" />
++          <path d="M 500 490 L 500 860" fill="none" stroke="black" strokeWidth="16" strokeLinecap="butt" />
++        </mask>
++      </defs>
++      <g fill="#FBB01B">
++        <circle cx="500" cy="132" r="18" />
++        <path d="M 500 138 C 554 198, 650 254, 764 252 C 706 292, 594 274, 500 214 C 406 274, 294 292, 236 252 C 350 254, 446 198, 500 138 Z" />
++        <path d="M 500 234 C 584 300, 754 364, 932 356 C 854 408, 642 374, 500 302 C 358 374, 146 408, 68 356 C 246 364, 416 300, 500 234 Z" />
++      </g>
++      <path
++        d="M 500 324 C 580 364, 672 386, 764 396 C 674 406, 588 402, 500 402 C 412 402, 326 406, 236 396 C 328 386, 420 364, 500 324 Z"
++        fill="#0068FF"
++        mask="url(#tgw-gable-mask)"
++      />
++      <path
++        d="M 134 418 L 866 418 L 890 490 L 554 490 L 554 796 A 54 54 0 0 1 446 796 L 446 490 L 110 490 Z"
++        fill="#0068FF"
++        mask="url(#tgw-t-mask)"
++      />
++      <path
++        d="M 389.5 577.6 A 148 148 0 1 0 397 720.9 L 330.5 688.4 A 74 74 0 1 1 326.8 616.8 Z"
++        fill="#0068FF"
++        mask="url(#tgw-g-mask)"
++      />
++      <path
++        d="M 256 630 L 364 630 L 364 606 L 424 652 L 364 698 L 364 674 L 256 674 A 22 22 0 0 1 256 630 Z"
++        fill="#FBB01B"
++      />
++      <g clipPath="url(#tgw-w-clip)">
++        <path
++          d="M 592 470 L 643.5 748 C 650.5 780, 678.5 780, 686.5 748 L 731 627.7 C 735 607.7, 743 607.7, 747 627.7 L 791.5 748 C 799.5 780, 827.5 780, 834.5 748 L 886 470"
++          fill="none"
++          stroke="#0068FF"
++          strokeWidth="60"
++          strokeLinecap="butt"
++          strokeLinejoin="round"
++        />
++      </g>
++    </svg>
++  );
++}
++
++export function TgwTopBar() {
++  const { t } = useTranslation();
++  const [version, setVersion] = useState("");
++  useEffect(() => {
++    let alive = true;
++    tgwSessionInfo().then((info) => {
++      if (alive) setVersion(info.version || "");
++    });
++    return () => {
++      alive = false;
++    };
++  }, []);
++  const gatewayUrl = gatewayReturnUrl();
++  return (
++    <header className="tgw-topbar" data-testid="tgw-topbar">
++      <a className="tgw-brand" href={gatewayUrl} data-testid="tgw-brand">
++        <TgwLogo />
++        <span>TGW</span>
++      </a>
++      <nav className="tgw-modes" aria-label={t("tgw.modes_aria")}>
++        <a className="tgw-mode" href={gatewayUrl} data-testid="tgw-mode-gateway">
++          {t("tgw.mode_gateway")}
++        </a>
++        <a className="tgw-mode" href="/workbench/" aria-current="page" data-testid="tgw-mode-workbench">
++          {t("tgw.mode_workbench")}
++        </a>
++      </nav>
++      <div className="tgw-topbar-meta">{version && <span className="tgw-version">v{version}</span>}</div>
++    </header>
++  );
++}
+diff --git a/surfaces/gui/src/locales/en.json b/surfaces/gui/src/locales/en.json
+index 9b4d35074c9f32b2d61048bbb07406d1c9c271c8..855762a86804f7ba52eb489beeb2cccd72ebbf11 100644
+--- a/surfaces/gui/src/locales/en.json
++++ b/surfaces/gui/src/locales/en.json
+@@ -4372,7 +4372,10 @@
+     "about_title": "TGW Workbench",
+     "about_version": "TGW {{version}}",
+     "about_engine": "The workbench is built on an upstream open-source project under its MIT license; copyright and license notices are in TGW's license list.",
+-    "close": "Close"
++    "close": "Close",
++    "modes_aria": "Mode switch",
++    "mode_gateway": "Gateway",
++    "mode_workbench": "Task workbench"
+   }
+ ,
+   "tgw_ext": {
+diff --git a/surfaces/gui/src/locales/zh.json b/surfaces/gui/src/locales/zh.json
+index 3eec37edefc5cec351f14f1615c44335e5e3b9f3..405ef7d49e9a15cb5011bff7a56743f1853f13a9 100644
+--- a/surfaces/gui/src/locales/zh.json
++++ b/surfaces/gui/src/locales/zh.json
+@@ -4292,7 +4292,10 @@
+     "about_title": "TGW 任务工作台",
+     "about_version": "TGW {{version}}",
+     "about_engine": "任务工作台基于上游开源项目，按其 MIT 许可使用；版权与许可声明见 TGW 的许可清单。",
+-    "close": "关闭"
++    "close": "关闭",
++    "modes_aria": "模式切换",
++    "mode_gateway": "网关管理",
++    "mode_workbench": "任务工作台"
+   }
+ ,
+   "tgw_ext": {
+diff --git a/surfaces/gui/src/styles.css b/surfaces/gui/src/styles.css
+index cdda7ad73b9cecb239cc51c78f3d2010d7fb0b73..65e68a18172ac8865eca21655221da384e261388 100644
+--- a/surfaces/gui/src/styles.css
++++ b/surfaces/gui/src/styles.css
+@@ -2873,3 +2873,94 @@ html[data-theme="dark"] { --bar-model:#4c8dff; --bar-tool:#3fb8ad; --bar-wait:#3
+ .p3-note:focus { border-color:var(--accent); }
+ .sched-run-health { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; padding:0 2px 8px; font-size:var(--fs-meta); }
+ .steps-turn-wake { margin-left:6px; font-size:var(--fs-meta); }
++
++/* ---------- TGW unified top bar (patch 0018-gui-tgw-topbar; 008 T753 / FR-701) ---------- */
++/* The same 48px bar and mode switcher as the TGW dashboard (web/src/styles.css): brand, version
++   and 网关管理 / 任务工作台. Only rendered under /workbench/ (see TgwFrame in App.tsx). */
++.tgw-frame { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
++.tgw-frame-body { position: relative; flex: 1 1 0; min-height: 0; }
++.tgw-frame .app { height: 100%; }
++.tgw-frame .nav-reveal-btn { top: 58px; }
++.tgw-topbar {
++  display: flex;
++  align-items: center;
++  flex: none;
++  flex-wrap: wrap;
++  gap: 6px 14px;
++  min-height: 48px;
++  padding: 6px 16px;
++  box-sizing: border-box;
++  background: #fff;
++  border-bottom: 1px solid #e0e8f1;
++  color: #192d44;
++  font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
++  font-size: 14px;
++  line-height: 1.4;
++  position: relative;
++  z-index: 70;
++}
++.tgw-brand {
++  display: inline-flex;
++  align-items: center;
++  gap: 8px;
++  color: #192d44;
++  font-size: 18px;
++  font-weight: 750;
++  letter-spacing: 0.04em;
++  text-decoration: none;
++  white-space: nowrap;
++}
++.tgw-brand:hover { color: #192d44; }
++.tgw-brand-logo { display: block; height: 26px; width: auto; }
++.tgw-modes {
++  display: inline-flex;
++  align-items: center;
++  gap: 4px;
++  padding: 3px;
++  background: #f3f6fa;
++  border: 1px solid #e0e8f1;
++  border-radius: 9px;
++}
++.tgw-mode {
++  display: inline-flex;
++  align-items: center;
++  height: 28px;
++  padding: 0 12px;
++  border-radius: 6px;
++  color: #40556b;
++  font-size: 13px;
++  font-weight: 500;
++  text-decoration: none;
++  white-space: nowrap;
++}
++.tgw-mode:hover { background: #e7f1fc; color: #0c5da8; }
++.tgw-mode[aria-current='page'],
++.tgw-mode[aria-current='page']:hover { background: #1166b1; color: #fff; font-weight: 600; }
++.tgw-topbar-meta {
++  margin-left: auto;
++  min-width: 0;
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 4px 12px;
++  color: #52677d;
++  font-size: 13px;
++}
++.tgw-version {
++  font-size: 12px;
++  color: #52677d;
++  border-radius: 5px;
++  padding: 1px 7px;
++  background: #edf2f7;
++  white-space: nowrap;
++}
++html[data-theme='dark'] .tgw-topbar { background: var(--chrome); border-bottom-color: var(--line); color: var(--ink); }
++html[data-theme='dark'] .tgw-brand { color: var(--ink); }
++html[data-theme='dark'] .tgw-brand:hover { color: var(--ink); }
++html[data-theme='dark'] .tgw-modes { background: var(--paper); border-color: var(--line); }
++html[data-theme='dark'] .tgw-mode { color: var(--muted); }
++html[data-theme='dark'] .tgw-mode:hover { background: var(--chrome-hover); color: var(--ink); }
++html[data-theme='dark'] .tgw-mode[aria-current='page'],
++html[data-theme='dark'] .tgw-mode[aria-current='page']:hover { background: var(--accent); color: #fff; }
++html[data-theme='dark'] .tgw-topbar-meta { color: var(--muted); }
++html[data-theme='dark'] .tgw-version { background: var(--paper); color: var(--muted); }
+diff --git a/surfaces/gui/src/tgw.ts b/surfaces/gui/src/tgw.ts
+index 9e5f7ed74fcbdee02aa305491f3f06d2ae3880c4..9a410892adea9373abd2ef73ceb045a4eb18751d 100644
+--- a/surfaces/gui/src/tgw.ts
++++ b/surfaces/gui/src/tgw.ts
+@@ -13,6 +13,25 @@ export function isWorkbench(): boolean {
+ export const GATEWAY_URL = "/";
+ export const PROJECTS_URL = "/projects";
+ 
++/** 工作台顶栏「网关管理」返回看板来源页面用的会话存储键；与 web/src/lib/workbenchNav.ts 一致。 */
++export const GATEWAY_RETURN_KEY = "tgw.workbench.return";
++
++/** 是否是看板自己的页面地址：以单个 / 开头，不是工作台入口页或工作台文档。 */
++export function isGatewayPath(path: string): boolean {
++  return path.startsWith("/") && !path.startsWith("//") && !/^\/workbench(?:\/|$|[?#])/.test(path);
++}
++
++/** 工作台顶栏「网关管理」要回到的看板地址：看板进入前记下的来源页面；缺失或无效时回总览。 */
++export function gatewayReturnUrl(): string {
++  try {
++    const saved = globalThis.sessionStorage?.getItem(GATEWAY_RETURN_KEY) ?? "";
++    if (isGatewayPath(saved)) return saved;
++  } catch {
++    // 读不到会话存储就按默认回总览。
++  }
++  return GATEWAY_URL;
++}
++
+ /** TGW 模式下普通对话可用的 coworker：需要工作目录的角色（Code 等）不出现在新建会话的选择器里，
+  * 项目目录由 TGW 项目里的任务或计划绑定（规格 FR-703；补丁 0017-gui-project-start）。 */
+ export function chatPersonas<T extends { requires_folder?: boolean }>(
+diff --git a/surfaces/gui/src/tgwShell.test.tsx b/surfaces/gui/src/tgwShell.test.tsx
+index 3ddc25955fa66506e2339cdbd38b0e9b1f90164b..4633fd926df12c2f899920c81b43213934b587a0 100644
+--- a/surfaces/gui/src/tgwShell.test.tsx
++++ b/surfaces/gui/src/tgwShell.test.tsx
+@@ -6,10 +6,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
+ import en from "./locales/en.json";
+ import zh from "./locales/zh.json";
+ import { getSettings, Session } from "./api";
+-import { flattenGroups, isWorkbench, resetTgwSession, tgwModels, wsTarget } from "./tgw";
++import { flattenGroups, gatewayReturnUrl, isGatewayPath, isWorkbench, resetTgwSession, tgwModels, wsTarget } from "./tgw";
+ import { Sidebar } from "./components/Sidebar";
+ import { visibleSettingsGroups } from "./components/SettingsView";
+ import { TgwAbout } from "./components/TgwAbout";
++import { TgwTopBar } from "./components/TgwTopBar";
+ 
+ const ORIGIN = "http://localhost:3000";
+ 
+@@ -25,6 +26,7 @@ afterEach(() => {
+   window.history.replaceState(null, "", "/");
+   resetTgwSession();
+   localStorage.clear();
++  sessionStorage.clear();
+ });
+ 
+ describe("workbench shell transport", () => {
+@@ -227,19 +229,21 @@ describe("workbench shell chrome", () => {
+     inboxActive: false,
+   });
+ 
+-  it("shows TGW's brand, the gateway and projects links and the about dialog; no cloud, connectors or automations", async () => {
++  it("keeps the sidebar free of TGW's brand (it lives in the top bar) and offers projects and about; no gateway entry, cloud, connectors or automations", async () => {
+     toWorkbench();
+     stubApi();
+     const { container } = render(<Sidebar {...sidebarProps()} />);
+ 
+-    expect(screen.getByTestId("tgw-brand").textContent).toMatch(/^TGW/);
++    expect(screen.queryByTestId("tgw-brand")).toBeNull();
+     expect(container.textContent).not.toContain("OpenWorker");
+     await waitFor(() => expect(screen.queryByTestId("nav-automations")).toBeNull());
+     expect(screen.queryByTestId("account-sign-in")).toBeNull();
+ 
+     fireEvent.click(screen.getByTestId("account-row"));
+-    expect(screen.getByText("TGW gateway console")).toBeTruthy();
++    expect(screen.getAllByText("TGW gateway").length).toBeGreaterThan(0);
+     expect(screen.getByText("Projects")).toBeTruthy();
++    // 「返回网关管理」移到了顶栏（补丁 0018），账号菜单里不再重复。
++    expect(screen.queryByText("TGW gateway console")).toBeNull();
+     expect(screen.queryByText("Connectors")).toBeNull();
+     expect(screen.queryByText(/Sign in/)).toBeNull();
+ 
+@@ -249,6 +253,41 @@ describe("workbench shell chrome", () => {
+     await waitFor(() => expect(screen.getByTestId("tgw-about-version").textContent).toContain("0.5.0"));
+   });
+ 
++  it("shows the unified TGW top bar with the two mode entries and the gateway version", async () => {
++    toWorkbench();
++    stubApi();
++    render(<TgwTopBar />);
++
++    expect(screen.getByTestId("tgw-topbar")).toBeTruthy();
++    expect(screen.getByTestId("tgw-brand").textContent).toBe("TGW");
++    expect(screen.getByTestId("tgw-mode-gateway").textContent).toBe("Gateway");
++    expect(screen.getByTestId("tgw-mode-gateway").getAttribute("href")).toBe("/");
++    expect(screen.getByTestId("tgw-mode-workbench").textContent).toBe("Task workbench");
++    expect(screen.getByTestId("tgw-mode-workbench").getAttribute("aria-current")).toBe("page");
++    await waitFor(() => expect(screen.getByText("v0.5.0")).toBeTruthy());
++  });
++
++  it("returns to the gateway page the dashboard came from", async () => {
++    toWorkbench();
++    stubApi();
++    sessionStorage.setItem("tgw.workbench.return", "/calls?range=7d");
++    render(<TgwTopBar />);
++
++    expect(screen.getByTestId("tgw-mode-gateway").getAttribute("href")).toBe("/calls?range=7d");
++    expect(screen.getByTestId("tgw-brand").getAttribute("href")).toBe("/calls?range=7d");
++  });
++
++  it("falls back to the overview when the saved page is missing or not a gateway page", () => {
++    expect(gatewayReturnUrl()).toBe("/");
++    for (const bad of ["//evil.example/", "https://evil.example/", "/workbench", "/workbench/", "/workbench/#/s/1"]) {
++      sessionStorage.setItem("tgw.workbench.return", bad);
++      expect(isGatewayPath(bad)).toBe(false);
++      expect(gatewayReturnUrl()).toBe("/");
++    }
++    sessionStorage.setItem("tgw.workbench.return", "/projects/3?tab=tasks");
++    expect(gatewayReturnUrl()).toBe("/projects/3?tab=tasks");
++  });
++
+   it("keeps the upstream sidebar outside the workbench", async () => {
+     stubApi();
+     const { container } = render(<Sidebar {...sidebarProps()} />);

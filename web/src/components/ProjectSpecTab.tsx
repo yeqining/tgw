@@ -24,9 +24,7 @@ import {
 } from 'antd';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AcceptanceField, cleanPlan, modeNames, useProjectAcceptance } from './AcceptanceFields';
-import { DispatchBatchModal } from './DispatchBatchModal';
-import { ExecutionPolicyFields } from './ExecutionPolicyFields';
+import { AcceptanceField, acceptanceId, cleanPlan, modeNames, useProjectAcceptance } from './AcceptanceFields';
 import { api, errorMessage } from '../api';
 import type {
   AcceptancePlan,
@@ -85,7 +83,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const { message } = App.useApp();
   const { run, busy } = useAction();
   const { config, error: configError } = useProjectAcceptance(project.id);
-  const [dispatchIds, setDispatchIds] = useState<number[]>([]);
   const enabledAgents = agents.filter((a) => a.enabled);
   const finalAgentForDraft = (agentId?: number | null): AgentProfile | null => {
     const id = agentId ?? project.defaultAgentId ?? enabledAgents[0]?.id ?? null;
@@ -137,7 +134,13 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
 
   // 草稿队列状态
   const [showDispatched, setShowDispatched] = useState(false);
+  // 开始调度（v0.5 起经任务工作台批量派发，008 FR-715）：勾选部分草稿或全部待调度草稿。
   const [selectedDraftIds, setSelectedDraftIds] = useState<number[]>([]);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [dispatchTargets, setDispatchTargets] = useState<number[]>([]);
+  const [dispatchRequestId, setDispatchRequestId] = useState('');
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const [dispatching, setDispatching] = useState(false);
   const [draftModalOpen, setDraftModalOpen] = useState(false);
   const [editingDraft, setEditingDraft] = useState<TaskDraft | null>(null);
   const [draftForm] = Form.useForm<DraftFormValues>();
@@ -158,6 +161,11 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
   const specDetail = specDetailRes.data;
   const allDrafts = draftsRes.data?.items ?? [];
   const pendingDrafts = allDrafts.filter((d) => d.status === 'draft');
+  const pendingDraftIds = new Set(pendingDrafts.map((d) => d.id));
+  // 已删除或已派发的草稿不留在勾选里。
+  const selectedPendingIds = selectedDraftIds.filter((id) => pendingDraftIds.has(id));
+  const draftMap = new Map(pendingDrafts.map((d) => [d.id, d]));
+  const allDraftMap = new Map(allDrafts.map((d) => [d.id, d]));
   const visibleDrafts = showDispatched ? allDrafts : pendingDrafts;
   const allAttachments = attachmentsRes.data?.items ?? [];
 
@@ -363,34 +371,62 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
     reorderPendingDraft(fromIndex, toIndex);
   };
 
-  const batch = pendingDrafts.filter((d) => dispatchIds.includes(d.id));
-  const draftMap = new Map(pendingDrafts.map((d) => [d.id, d]));
-  const required = new Set<number>();
-  const visiting = new Set<number>();
-  const missing = new Set<number>();
-  let cycle: number | undefined;
-  function walk(id: number) {
-    if (visiting.has(id)) {
-      cycle = id;
-      return;
+  // 开始调度：选中部分草稿或全部待调度草稿，补入同项目仍在待调度的前置后，打开确认框。
+  const openDispatch = () => {
+    if (busy || pendingDrafts.length === 0) return;
+    const base = selectedPendingIds.length > 0 ? selectedPendingIds : pendingDrafts.map((d) => d.id);
+    const wanted = new Set<number>();
+    const queue = [...base];
+    while (queue.length > 0) {
+      const id = queue.shift() as number;
+      if (wanted.has(id)) continue;
+      const d = draftMap.get(id);
+      if (!d) continue;
+      wanted.add(id);
+      for (const dep of d.dependsOn ?? []) {
+        if (draftMap.has(dep) && !wanted.has(dep)) queue.push(dep);
+      }
     }
-    if (required.has(id)) return;
-    required.add(id);
-    const draft = draftMap.get(id);
-    if (!draft) {
-      missing.add(id);
-      return;
-    }
-    visiting.add(id);
-    draft.dependsOn?.forEach(walk);
-    visiting.delete(id);
-  }
-  dispatchIds.forEach(walk);
-  const extra = Array.from(required).filter((id) => !dispatchIds.includes(id) && draftMap.has(id));
-  const needsPlan = batch.some((d) => !d.acceptance);
-  const handleDispatch = () => {
-    setDispatchIds(selectedDraftIds.length ? selectedDraftIds : pendingDrafts.map((d) => d.id));
+    const targets = pendingDrafts.filter((d) => wanted.has(d.id)).map((d) => d.id);
+    if (targets.length === 0) return;
+    setDispatchTargets(targets);
+    setDispatchRequestId(`web-dispatch-${acceptanceId()}`);
+    setDispatchError(null);
+    setDispatchOpen(true);
   };
+
+  const closeDispatch = () => {
+    if (dispatching) return;
+    setDispatchOpen(false);
+  };
+
+  const handleDispatch = async () => {
+    if (dispatching || dispatchTargets.length === 0) return;
+    setDispatching(true);
+    setDispatchError(null);
+    try {
+      const res = await api.dispatchProjectDrafts(project.id, dispatchTargets, dispatchRequestId);
+      setDispatchOpen(false);
+      setSelectedDraftIds([]);
+      draftsRes.refresh();
+      onProjectChanged();
+      message.success(`已将 ${res.items?.length ?? dispatchTargets.length} 条草稿派发到任务工作台`);
+    } catch (err) {
+      // 失败后刷新队列：版本冲突、已派发等情况卡片状态会随之更新。
+      draftsRes.refresh();
+      setDispatchError(errorMessage(err));
+    } finally {
+      setDispatching(false);
+    }
+  };
+
+  // 确认框里显示的验收方式：草稿单独指定 → 项目默认 → 人工验收（侧车的缺省值）。
+  const effectiveAcceptanceLabel = (d: TaskDraft) =>
+    d.acceptance
+      ? modeNames[d.acceptance.mode]
+      : config?.defaultPlan
+        ? '项目默认 · ' + modeNames[config.defaultPlan.mode]
+        : '人工确认（默认）';
 
   const triggerDraftUpload = (draftId: number) => {
     setUploadDraftId(draftId);
@@ -681,11 +717,11 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             <Button
               size="small"
               type="primary"
-              loading={busy}
+              loading={dispatching}
               disabled={pendingDrafts.length === 0}
-              onClick={handleDispatch}
+              onClick={openDispatch}
             >
-              {selectedDraftIds.length > 0 ? `开始调度所选（${selectedDraftIds.length}）` : '开始调度全部'}
+              {selectedPendingIds.length > 0 ? `开始调度所选（${selectedPendingIds.length}）` : '开始调度全部'}
             </Button>
           </Space>
         }
@@ -782,10 +818,12 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
                       {isDraft && (
                         <Checkbox
                           aria-label={`选择草稿 ${d.title}`}
-                          checked={selectedDraftIds.includes(d.id)}
+                          checked={selectedPendingIds.includes(d.id)}
                           onChange={(e) =>
                             setSelectedDraftIds((prev) =>
-                              e.target.checked ? [...prev, d.id] : prev.filter((x) => x !== d.id),
+                              e.target.checked
+                                ? [...prev.filter((id) => id !== d.id), d.id]
+                                : prev.filter((id) => id !== d.id),
                             )
                           }
                         />
@@ -1062,29 +1100,6 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
         </Form>
       </Modal>
 
-      {dispatchIds.length > 0 && (
-        <DispatchBatchModal
-          project={project}
-          agents={agents}
-          batch={batch}
-          draftMap={draftMap}
-          extra={extra}
-          missing={missing}
-          cycle={cycle}
-          needsPlan={needsPlan}
-          config={config}
-          configError={configError}
-          onCancel={() => setDispatchIds([])}
-          onAddExtra={() => setDispatchIds([...dispatchIds, ...extra])}
-          onDispatched={(res) => {
-            setSelectedDraftIds([]);
-            setDispatchIds([]);
-            draftsRes.refresh();
-            onProjectChanged();
-            message.success(`已将 ${res.items.length} 条草稿转正入队，项目并发上限为 ${project.maxConcurrent}`);
-          }}
-        />
-      )}
       {/* 新增 / 编辑草稿弹窗 */}
       <Modal
         {...FORM_MODAL_PROPS}
@@ -1150,26 +1165,13 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             />
           </Form.Item>
           <AcceptanceField config={config} optional projectId={project.id} error={configError} />
-          {draftManaged ? (
-            <Form.Item
-              name="execution"
-              label="执行范围（受管引擎）"
-              extra="继承默认时沿用项目与系统默认（可读可写工作根、逐次批准）；也可以单独指定读写与免批边界、必交文件、调试检查与知识库检索授权。"
-            >
-              <ExecutionPolicyFields
-                allowInherit
-                presets={config?.presets}
-                projectId={project.id}
-                showKnowledge={draftContextCapable}
-              />
-            </Form.Item>
-          ) : (
+          {draftManaged && (
             <Alert
               type="info"
               showIcon
               style={{ marginBottom: 16 }}
-              message="非受管 agent 不使用执行范围"
-              description="当前最终 agent 不是受管引擎（OpenWorker）；保存草稿时会清除执行范围覆盖。"
+              message="执行范围编辑已随旧调度器退役"
+              description="新任务由 OpenWorker 任务工作台受理与执行；草稿保存时保留已有的执行范围覆盖，不再在这里编辑或调度。"
             />
           )}
           {draftManaged && !draftContextCapable && (
@@ -1241,6 +1243,61 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
             </Form.Item>
           </Space>
         </Form>
+      </Modal>
+
+      {/* 开始调度确认：列出本批草稿与各自生效的验收方式，确认后交给任务工作台批量受理。 */}
+      <Modal
+        {...FORM_MODAL_PROPS}
+        open={dispatchOpen}
+        title={`确认调度 · ${dispatchTargets.length} 项任务`}
+        okText="确认调度"
+        cancelText="取消"
+        confirmLoading={dispatching}
+        okButtonProps={{ disabled: dispatchTargets.length === 0 }}
+        onCancel={closeDispatch}
+        onOk={() => void handleDispatch()}
+        width={720}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <Alert
+            type="info"
+            showIcon
+            message="由 OpenWorker 任务工作台受理"
+            description="派发后草稿转为已入队并在任务工作台创建任务；未单独指定验收方式的草稿沿用项目默认方案，两者都没有按人工验收。批次中任一草稿失效、依赖缺失或已派发时整批拒绝。"
+          />
+          {dispatchTargets.map((id) => {
+            const d = allDraftMap.get(id);
+            if (!d) return null;
+            return (
+              <div
+                key={id}
+                data-testid={`dispatch-target-${id}`}
+                style={{ border: '1px solid #f0f0f0', borderRadius: 6, padding: '8px 10px' }}
+              >
+                <Space size={6} wrap>
+                  <Typography.Text strong>
+                    #{d.id} {d.title}
+                  </Typography.Text>
+                  <Tag color={TASK_PRIORITY_COLOR[d.priority]} style={{ margin: 0 }}>
+                    {TASK_PRIORITY_LABEL[d.priority]}
+                  </Tag>
+                  <Tag style={{ margin: 0 }}>{effectiveAcceptanceLabel(d)}</Tag>
+                  {selectedPendingIds.length > 0 && !selectedPendingIds.includes(d.id) && (
+                    <Tag color="orange" style={{ margin: 0 }}>
+                      前置草稿
+                    </Tag>
+                  )}
+                </Space>
+                {!!d.dependsOn?.length && (
+                  <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '4px 0 0' }}>
+                    前置任务：{d.dependsOn.map((dep) => allDraftMap.get(dep)?.title ?? `#${dep}`).join('、')}
+                  </Typography.Paragraph>
+                )}
+              </div>
+            );
+          })}
+          {dispatchError && <Alert type="error" showIcon message="调度被拒绝" description={dispatchError} />}
+        </Space>
       </Modal>
     </div>
   );

@@ -7,10 +7,10 @@ import (
 	"errors"
 	"strings"
 
+	"tgw/internal/acceptance"
 	"tgw/internal/model"
 	"tgw/internal/ragvec"
 	"tgw/internal/store"
-	"tgw/internal/workertools"
 )
 
 // T511 受管资料工具 context.search 的检索实现（specs/006-openworker-execution/contracts/t511.md 第 3.2 节）。
@@ -36,18 +36,18 @@ func (s *RAGService) ContextSearch(ctx context.Context, req model.ContextSearchR
 	}
 	query := strings.TrimSpace(req.Query)
 	if s == nil || s.store == nil || query == "" || req.ProjectID <= 0 {
-		return fail(workertools.CodeDenied)
+		return fail(acceptance.CodeDenied)
 	}
 	if err := ctx.Err(); err != nil {
-		return fail(workertools.CodeInterrupted)
+		return fail(acceptance.CodeInterrupted)
 	}
 	// 范围由服务端绑定：项目必须存在（无法确认范围按 denied，不当作零命中）。
 	proj, err := s.store.GetProject(ctx, req.ProjectID)
 	if err != nil || proj == nil {
 		if ctx.Err() != nil {
-			return fail(workertools.CodeInterrupted)
+			return fail(acceptance.CodeInterrupted)
 		}
-		return fail(workertools.CodeDenied)
+		return fail(acceptance.CodeDenied)
 	}
 	pid := proj.ID
 	limit := req.Limit
@@ -96,7 +96,7 @@ func (s *RAGService) ContextSearch(ctx context.Context, req model.ContextSearchR
 			hit, ok := s.contextHit(ctx, &pid, h.Doc, h.Snippet, []string{"keyword"}, 0, 0)
 			if !ok {
 				if ctx.Err() != nil {
-					return fail(workertools.CodeInterrupted)
+					return fail(acceptance.CodeInterrupted)
 				}
 				continue
 			}
@@ -138,13 +138,13 @@ func (s *RAGService) ContextSearch(ctx context.Context, req model.ContextSearchR
 	}
 
 	// 对外发出前检查查询。
-	if workertools.ContainsForbiddenExfil(query) {
-		return fail(workertools.CodeDenied)
+	if acceptance.ContainsForbiddenExfil(query) {
+		return fail(acceptance.CodeDenied)
 	}
 	qVecs, qDim, err := s.client.Embed(ctx, ragvec.Endpoint{BaseURL: embedCfg.BaseURL, Model: embedCfg.Model, APIKey: embedCfg.APIKey}, []string{query})
 	if err != nil {
 		if ctx.Err() != nil {
-			return fail(workertools.CodeInterrupted)
+			return fail(acceptance.CodeInterrupted)
 		}
 		return keywordOnly(contextReasonEmbeddingFailed)
 	}
@@ -173,7 +173,7 @@ func (s *RAGService) ContextSearch(ctx context.Context, req model.ContextSearchR
 		if !contextInScope(c.doc, &pid) {
 			continue
 		}
-		if workertools.ContainsForbiddenExfil(c.snippet) || (c.child != nil && workertools.ContainsForbiddenExfil(c.child.Content)) {
+		if acceptance.ContainsForbiddenExfil(c.snippet) || (c.child != nil && acceptance.ContainsForbiddenExfil(c.child.Content)) {
 			continue
 		}
 		scoped = append(scoped, c)
@@ -196,7 +196,7 @@ func (s *RAGService) ContextSearch(ctx context.Context, req model.ContextSearchR
 		scores, rErr := s.client.Rerank(ctx, ragvec.Endpoint{BaseURL: rerankCfg.BaseURL, Model: rerankCfg.Model, APIKey: rerankCfg.APIKey}, query, texts, len(cands))
 		switch {
 		case rErr != nil && ctx.Err() != nil:
-			return fail(workertools.CodeInterrupted)
+			return fail(acceptance.CodeInterrupted)
 		case rErr != nil:
 			res.Degraded, res.Reason = true, contextReasonRerankFailed
 		default:
@@ -248,7 +248,7 @@ func (s *RAGService) ContextSearch(ctx context.Context, req model.ContextSearchR
 		hit, ok := s.contextHit(ctx, &pid, c.doc, snippet, c.sources(), parentID, chunkID)
 		if !ok {
 			if ctx.Err() != nil {
-				return fail(workertools.CodeInterrupted)
+				return fail(acceptance.CodeInterrupted)
 			}
 			continue
 		}
@@ -271,7 +271,7 @@ func (s *RAGService) contextHit(ctx context.Context, pid *int64, doc *model.RAGD
 	}
 	title := model.MaskKeyInText(fresh.Title)
 	text := model.MaskKeyInText(snippet)
-	if workertools.ContainsForbiddenExfil(fresh.Title) || workertools.ContainsForbiddenExfil(snippet) {
+	if acceptance.ContainsForbiddenExfil(fresh.Title) || acceptance.ContainsForbiddenExfil(snippet) {
 		return model.ContextSearchHit{}, false
 	}
 	sum := sha256.Sum256([]byte(fresh.Content))
@@ -299,7 +299,7 @@ func contextInScope(doc *model.RAGDocument, pid *int64) bool {
 // contextFailureCode 把内部错误归成工具失败码：取消优先，其余按 io。
 func contextFailureCode(ctx context.Context, err error) string {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return workertools.CodeInterrupted
+		return acceptance.CodeInterrupted
 	}
-	return workertools.CodeIO
+	return acceptance.CodeIO
 }

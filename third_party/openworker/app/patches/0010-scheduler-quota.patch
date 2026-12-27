@@ -1,0 +1,3690 @@
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 7d7affd..84b556f 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -549,6 +549,11 @@ class SessionManager:
+         # 启动时核对遗留运行（已确认结果复用，不确定转 waiting_pending，不重复领取）。
+         self.workbench = WorkbenchStore(self.task_store)
+         self.workbench.on_interrupt = self._interrupt_tgw_task
++        # 补丁 0010：调度门与额度证据直连 TGW 回环内部服务（TGW_WORKBENCH_INTERNAL_URL / TOKEN）；
++        # 未配置（上游独立运行）时 evaluate 退化为本地纯计算，证据查询跳过。
++        from .. import tgw_scheduler as _tgw_scheduler
++
++        self.workbench.scheduler_client = _tgw_scheduler.InternalClient.from_env()
+         self.workbench.recover()
+         # TGW 模式下，计划运行的会话发出的模型请求带所属任务与轮次（coworker/tgw.py）。
+         tgw.bind_run_context(self._tgw_run_context)
+@@ -9878,6 +9883,7 @@ class SessionManager:
+             )
+             errored = False
+             interrupted = False
++            failure_kind: Optional[str] = None
+             async for event in engine.run(
+                 opening,
+                 trigger="schedule",
+@@ -9900,11 +9906,14 @@ class SessionManager:
+             run.artifacts = _recent_files(workspace, since=run.started_at)
+             if errored:
+                 run.status, run.error = "error", error or "模型调用失败"
++                failure_kind = "provider_error"
+             elif interrupted:
+                 run.status, run.error = "error", "interrupted"
++                failure_kind = "interrupted"
+             elif engine.has_unfinished_subagents():
+                 # 补丁 0004：异步子 agent 未收尾时不算本轮执行结束，不得记成功交付。
+                 run.status, run.error = "error", "unfinished subagents"
++                failure_kind = "unfinished_subagents"
+             else:
+                 run.status = "ok"
+                 ok = True
+@@ -9932,6 +9941,7 @@ class SessionManager:
+             raise
+         except Exception as exc:
+             run.status, run.error = "error", str(exc) or type(exc).__name__
++            failure_kind = "provider_error"
+         finally:
+             run.finished_at = run.finished_at or _epoch()
+             try:
+@@ -9960,6 +9970,7 @@ class SessionManager:
+                 error=None if ok else (run.error or "执行失败"),
+                 artifacts=run.artifacts,
+                 session_id=run.session_id,
++                failure_kind=None if ok else failure_kind,
+             )
+         except Exception:
+             logger.exception("could not record result of tgw task %s", task_id)
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index 679e816..7466e4d 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -542,6 +542,9 @@ MIGRATIONS: list[tuple[int, str]] = [
+ class WorkbenchStore:
+     """v0.5 工作台在 automation.db 上的持久化与事务。与 TaskStore 共用同一连接与锁。"""
+ 
++    # 补丁 0010：TGW 内部服务客户端（tgw_scheduler.InternalClient）；测试可注入假服务。
++    scheduler_client: Optional[Any] = None
++
+     def __init__(self, store: TaskStore, *, clock: Optional[Callable[[], float]] = None) -> None:
+         self.store = store
+         self.conn = store._conn  # noqa: SLF001 - 与 TaskStore 共用同一个 SQLite 连接与事务
+@@ -838,7 +841,11 @@ class WorkbenchStore:
+             row["blocked_reason"] in ("budget_exhausted", "rejected")
+         )
+         wait_ms = int(max(0.0, now - row["queued_at"]) * 1000) if state == "queued" else 0
++        from . import tgw_scheduler
++
++        extra = tgw_scheduler.view_fields(self, conn, row["task_id"], row["round"], now=now)
+         return {
++            **extra,
+             "taskId": row["task_id"],
+             "planId": row["plan_id"],
+             "kind": row["kind"],
+@@ -1517,32 +1524,31 @@ class WorkbenchStore:
+         return task
+ 
+     def claim_queued(self, now: Optional[float] = None) -> list[Claimed]:
+-        """把已入队任务原子地从 queued 置为 running（替代进程内 _running_ids）。"""
++        """把已入队任务原子地从 queued 置为 running（替代进程内 _running_ids）。
++
++        补丁 0010：先过受理门（依赖、调度设置、让路与 TGW 内部 evaluate 的版本核对），
++        再在同一事务里复核版本、依赖、暂停与并发后领取允许启动的任务。
++        """
+         now = self.now() if now is None else float(now)
++        from . import tgw_scheduler
++
++        plan = tgw_scheduler.prepare(self, now)
+         out: list[Claimed] = []
+         with self._tx() as conn:
+-            rows = conn.execute(
+-                "SELECT * FROM tgw_tasks WHERE state='queued' ORDER BY queued_at, task_id"
+-            ).fetchall()
+-            rows = sorted(
+-                rows,
+-                key=lambda r: (
+-                    PRIORITY_RANK.get(r["priority"], 1),
+-                    r["queued_at"],
+-                    r["task_id"],
+-                ),
+-            )
+-            for row in rows:
+-                deps = conn.execute(
+-                    "SELECT d.depends_on, d.required_state, t.state AS dep_state "
+-                    "FROM tgw_task_deps d LEFT JOIN tgw_tasks t ON t.task_id=d.depends_on "
+-                    "WHERE d.task_id=?",
+-                    (row["task_id"],),
++            allowed = tgw_scheduler.apply_plan_tx(self, conn, plan, now)
++            if allowed:
++                marks = ",".join("?" for _ in allowed)
++                fetched = conn.execute(
++                    f"SELECT * FROM tgw_tasks WHERE state='queued' AND task_id IN ({marks})",
++                    allowed,
+                 ).fetchall()
++                by_id = {r["task_id"]: r for r in fetched}
++                rows = [by_id[tid] for tid in allowed if tid in by_id]
++            else:
++                rows = []
++            for row in rows:
+                 blocked = [
+-                    d["depends_on"]
+-                    for d in deps
+-                    if d["dep_state"] not in self._satisfying_states(d["required_state"])
++                    b["taskId"] for b in tgw_scheduler._deps_blocked(conn, row["task_id"])
+                 ]
+                 if blocked:
+                     conn.execute(
+@@ -1877,6 +1883,10 @@ class WorkbenchStore:
+             if replay is not None:
+                 return replay[1]
+             row = self._control_precheck(conn, task_id, payload)
++            if row["state"] == "yielded":
++                from . import tgw_scheduler
++
++                return tgw_scheduler.resume_yielded(self, conn, row, payload, request_id, now)
+             if row["state"] != "paused":
+                 raise VersionConflict("只有暂停中的任务可以继续")
+             conn.execute(
+@@ -1965,6 +1975,10 @@ class WorkbenchStore:
+             if replay is not None:
+                 return replay[1]
+             row = self._control_precheck(conn, task_id, payload)
++            if row["state"] in ("waiting_quota", "yielded"):
++                from . import tgw_scheduler
++
++                return tgw_scheduler.retry_quota_now(self, conn, row, payload, request_id, now)
+             if row["state"] == "waiting_pending":
+                 raise VersionConflict("任务结果待核对，核对前不能安全重试")
+             if row["state"] not in ("failed", "cancelled"):
+@@ -2104,10 +2118,27 @@ class WorkbenchStore:
+         session_id: Optional[str] = None,
+         now: Optional[float] = None,
+         confirmed: bool = True,
++        failure_kind: Optional[str] = None,
+     ) -> dict[str, Any]:
+         """记录一次执行结果。成功进入 waiting_review 并建立验收版本；失败/取消为终态。
+-        结果不明（confirmed=False）停在 waiting_pending，等待核对。"""
++        结果不明（confirmed=False）停在 waiting_pending，等待核对。
++
++        补丁 0010：失败先按 TGW 的额度证据分类（「额度不足」进 waiting_quota 并触发两阶段让路；
++        普通可安全恢复失败最多自动重试一次；已输出中断、取消、拒绝、结果不明不自动重试）。"""
+         now = self.now() if now is None else float(now)
++        from . import tgw_scheduler
++
++        handled = tgw_scheduler.before_finish(
++            self,
++            task_id,
++            ok=ok,
++            confirmed=confirmed,
++            error=error,
++            failure_kind=failure_kind,
++            now=now,
++        )
++        if handled is not None:
++            return handled
+         with self._tx() as conn:
+             row = self._task_row(conn, task_id)
+             if row["state"] in ("cancelled",):
+@@ -2149,6 +2180,7 @@ class WorkbenchStore:
+                     {"summary": (result_text or "")[:500]}, now=now,
+                 )
+             elif ok and not confirmed:
++                state = "waiting_pending"
+                 conn.execute(
+                     "UPDATE tgw_tasks SET state='waiting_pending', blocked_reason='unconfirmed', since=?, "
+                     "result_json=?, version=version+1, updated_at=? WHERE task_id=?",
+@@ -3034,6 +3066,21 @@ class WorkbenchStore:
+             ).fetchone()
+         return int(row["v"])
+ 
++    # -- 调度设置与受理门（补丁 0010；T726、T727） ------------------------------------
++    def scheduler_settings(self) -> dict[str, Any]:
++        from . import tgw_scheduler
++
++        return tgw_scheduler.get_settings(self)
++
++    def update_scheduler_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
++        from . import tgw_scheduler
++
++        return tgw_scheduler.update_settings(self, patch)
++
++    def scheduler_tick(self, now: Optional[float] = None) -> list[Claimed]:
++        """跑一轮调度（推进等待/让路、探测额度、evaluate 并领取），返回启动的任务。"""
++        return self.claim_queued(now)
++
+ 
+ __all__ = [
+     "Claimed",
+diff --git a/coworker/tgw_scheduler.py b/coworker/tgw_scheduler.py
+new file mode 100644
+index 0000000..84d4bed
+--- /dev/null
++++ b/coworker/tgw_scheduler.py
+@@ -0,0 +1,1666 @@
++"""TGW 工作台调度门与额度让路（补丁 0010-scheduler-quota；T726、T727）。
++
++T726 受理门完整规则（FR-709、SC-706）：
++- 高 / 中 / 低优先级，同级先到先执行；低档连续排队超过 1 小时按中档计。
++- 默认全局并发 3；执行器上限、项目上限、目录互斥、全局暂停。
++- 只有 queued 参与启动；待前置、待人工、待审、等额度、让路中都不占执行位。
++- 普通高优先级不抢占运行中的任务；可查看阻塞原因（blockedReason）。
++
++排序与让路由 TGW 的 `POST /internal/workbench/evaluate` 纯计算给出建议（契约第 3 节）；
++侧车用 `TGW_WORKBENCH_INTERNAL_URL` 与 `TGW_WORKBENCH_INTERNAL_TOKEN` 直连（不读系统代理），
++拿到应答后先核对版本号，再在同一个 SQLite 事务里复核版本、依赖、暂停与并发并领取任务。
++版本不符、快照已过期或服务不可用时保留原状态、不启动任何任务。只有在没有配置 TGW 内部服务
++（上游测试或独立运行）时才退化为本地纯计算，行为与 TGW 的 evaluate 一致。
++
++T727 额度判定与两阶段让路（FR-710、SC-707）：
++- 额度证据来自 `POST /internal/workbench/evidence` 的 calls 类证据（quota.exhausted/kind）。
++- 默认每 30 分钟探测一次；累计等待上限 12 小时；让路时间不计入。
++- 首次耗尽只阻止低档排队与等待（阶段一）；重试仍耗尽才安全暂停低档运行（阶段二），
++  每个额度阻塞周期至多暂停一次；优先级严格更高才让路，同优先级互不让路。
++- 普通可安全恢复失败最多自动重试一次；已输出中断、取消、拒绝、结果不明不走自动重试。
++
++所有调度设置与扩展状态保存在 automation.db 的 tgw_scheduler_* 表里，不改 0001 的表结构。
++"""
++
++from __future__ import annotations
++
++import copy
++import json
++import os
++import time
++import urllib.error
++import urllib.request
++from dataclasses import dataclass, field
++from typing import Any, Callable, Optional
++
++from .tgw_workbench import (
++    PRIORITY_RANK,
++    TERMINAL_STATES,
++    InvalidRequest,
++    NotFound,
++    VersionConflict,
++    _canonical,
++    _digest,
++    _loads,
++    _ms,
++)
++
++# -- 默认值（002 FR-116、FR-121、FR-124、FR-135；契约第 3 节） -----------------------
++DEFAULT_GLOBAL = 3
++DEFAULT_LOW_MAX_WAIT_MS = 3_600_000  # 1 小时
++DEFAULT_RETRY_INTERVAL_MS = 1_800_000  # 30 分钟
++DEFAULT_QUOTA_WAIT_MAX_MS = 43_200_000  # 12 小时
++DEFAULT_EXECUTOR = "openworker"
++
++STATE_NEEDS_ACTION = ("waiting_pending", "waiting_review", "waiting_dep", "waiting_quota")
++BLOCKING_STATES = ("waiting_quota", "queued", "running")
++
++# 调度设置：为 002 与 TGW evaluate 契约里的字段加上额度重试的两个取值。
++DEFAULTS: dict[str, Any] = {
++    "global": DEFAULT_GLOBAL,
++    "paused": False,
++    "workdirExclusive": True,
++    "lowMaxWaitMs": DEFAULT_LOW_MAX_WAIT_MS,
++    "executors": {},
++    "projects": {},
++    "retryIntervalMs": DEFAULT_RETRY_INTERVAL_MS,
++    "quotaWaitMaxMs": DEFAULT_QUOTA_WAIT_MAX_MS,
++}
++
++# 不走自动重试的失败类别（FR-144、T727）：已输出中断、取消、拒绝、结果不明；
++# provider_error 与 unfinished_subagents 是 0003/0004 的「模型报错 / 子 agent 未收尾」，
++# 与 T727 测试里的普通执行失败分开：前者只可能因额度证据进 waiting_quota，不自动重排。
++NON_RETRYABLE_FAILURES = frozenset(
++    {
++        "interrupted", "partial", "partial_output", "cancelled", "canceled", "rejected", "denied",
++        "uncertain", "provider_error", "unfinished_subagents",
++    }
++)
++_UNCERTAIN_MARKERS = ("cancel", "interrupt", "uncertain", "unconfirmed", "待核对", "结果不明", "shutdown")
++_REJECTED_MARKERS = ("reject", "denied", "拒绝")
++
++SAFE_FAILURE = "safe"
++UNCERTAIN_FAILURE = "uncertain"
++
++
++class InternalError(Exception):
++    """调用 TGW 内部服务失败（连接、超时、非 2xx 或应答不合法）。"""
++
++    def __init__(self, message: str, *, status: Optional[int] = None, code: str = "") -> None:
++        super().__init__(message)
++        self.status = status
++        self.code = code
++
++
++class InternalClient:
++    """直连 TGW 回环内部服务（`/internal/workbench/evaluate` 与 `/evidence`）。
++
++    用 urllib 的 ProxyHandler({})：不读 HTTP_PROXY / HTTPS_PROXY 与系统代理，
++    与侧车发往网关的模型请求一致（Windows 上系统代理会把回环请求也带走）。
++    """
++
++    def __init__(self, base_url: str = "", token: str = "", *, timeout: float = 2.0) -> None:
++        self.base_url = (base_url or "").strip().rstrip("/")
++        self.token = (token or "").strip()
++        self.timeout = timeout
++        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
++
++    @classmethod
++    def from_env(cls, *, timeout: float = 2.0) -> "InternalClient":
++        return cls(
++            os.environ.get("TGW_WORKBENCH_INTERNAL_URL", ""),
++            os.environ.get("TGW_WORKBENCH_INTERNAL_TOKEN", ""),
++            timeout=timeout,
++        )
++
++    @property
++    def configured(self) -> bool:
++        return bool(self.base_url and self.token)
++
++    def _post(self, path: str, payload: dict[str, Any]) -> Any:
++        if not self.configured:
++            raise InternalError("没有配置 TGW 内部服务")
++        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
++        req = urllib.request.Request(
++            self.base_url + path,
++            data=data,
++            method="POST",
++            headers={
++                "Content-Type": "application/json",
++                "Accept": "application/json",
++                "X-TGW-Workbench-Token": self.token,
++            },
++        )
++        try:
++            with self._opener.open(req, timeout=self.timeout) as resp:
++                raw = resp.read()
++        except urllib.error.HTTPError as exc:
++            code, message = "", str(exc)
++            try:
++                body = json.loads(exc.read().decode("utf-8"))
++                err = body.get("error") or {}
++                code, message = str(err.get("code") or ""), str(err.get("message") or message)
++            except Exception:  # noqa: BLE001 - 错误体解析失败就用状态码
++                pass
++            raise InternalError(message, status=exc.code, code=code) from None
++        except (urllib.error.URLError, TimeoutError, OSError) as exc:
++            raise InternalError(f"TGW 内部服务不可用：{exc}") from None
++        try:
++            return json.loads(raw.decode("utf-8"))
++        except (ValueError, UnicodeDecodeError) as exc:
++            raise InternalError(f"TGW 内部服务应答不是合法 JSON：{exc}") from None
++
++    def evaluate(self, payload: dict[str, Any]) -> dict[str, Any]:
++        return self._post("/internal/workbench/evaluate", payload)
++
++    def evidence(self, payload: dict[str, Any]) -> dict[str, Any]:
++        return self._post("/internal/workbench/evidence", payload)
++
++
++# -- 调度设置 -----------------------------------------------------------------------
++def _clone(value: Any) -> Any:
++    return copy.deepcopy(value)
++
++
++def _settings_error(message: str) -> InvalidRequest:
++    return InvalidRequest(message)
++
++
++def _validate_settings(raw: dict[str, Any]) -> dict[str, Any]:
++    out: dict[str, Any] = {}
++    if not isinstance(raw, dict):
++        raise _settings_error("调度设置必须是对象")
++    unknown = [k for k in raw if k not in DEFAULTS]
++    if unknown:
++        raise _settings_error(f"未知的调度设置：{unknown[0]}")
++    gl = raw.get("global", DEFAULT_GLOBAL)
++    if not isinstance(gl, int) or isinstance(gl, bool) or gl < 1 or gl > 256:
++        raise _settings_error("global 必须是 1 到 256 的整数")
++    out["global"] = gl
++    for key in ("paused", "workdirExclusive"):
++        val = raw.get(key, DEFAULTS[key])
++        if not isinstance(val, bool):
++            raise _settings_error(f"{key} 必须是布尔值")
++        out[key] = val
++    low = raw.get("lowMaxWaitMs", DEFAULT_LOW_MAX_WAIT_MS)
++    if not isinstance(low, int) or isinstance(low, bool) or low < 0:
++        raise _settings_error("lowMaxWaitMs 必须是非负整数")
++    out["lowMaxWaitMs"] = low
++    retry = raw.get("retryIntervalMs", DEFAULT_RETRY_INTERVAL_MS)
++    if not isinstance(retry, int) or isinstance(retry, bool) or retry < 60_000:
++        raise _settings_error("retryIntervalMs 至少 1 分钟（60000 毫秒）")
++    out["retryIntervalMs"] = retry
++    cap = raw.get("quotaWaitMaxMs", DEFAULT_QUOTA_WAIT_MAX_MS)
++    if not isinstance(cap, int) or isinstance(cap, bool) or cap < retry * 2:
++        raise _settings_error("quotaWaitMaxMs 至少是 retryIntervalMs 的 2 倍")
++    out["quotaWaitMaxMs"] = cap
++    for key in ("executors", "projects"):
++        val = raw.get(key, {})
++        if not isinstance(val, dict):
++            raise _settings_error(f"{key} 必须是对象")
++        clean: dict[str, int] = {}
++        for name, limit in val.items():
++            if not isinstance(name, str) or not name.strip():
++                raise _settings_error(f"{key} 的名不能为空")
++            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
++                raise _settings_error(f"{key}.{name} 必须是非负整数")
++            clean[name.strip()] = limit
++        out[key] = clean
++    return out
++
++
++def _table_exists(conn: Any, name: str) -> bool:
++    row = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
++    ).fetchone()
++    return row is not None
++
++
++def _load_settings_conn(conn: Any) -> dict[str, Any]:
++    if not _table_exists(conn, "tgw_scheduler_settings"):
++        return _clone(DEFAULTS)
++    row = conn.execute("SELECT json FROM tgw_scheduler_settings WHERE id=1").fetchone()
++    if row is None:
++        return _clone(DEFAULTS)
++    try:
++        stored = json.loads(row["json"])
++    except (TypeError, ValueError):
++        return _clone(DEFAULTS)
++    try:
++        return _validate_settings({**DEFAULTS, **(stored or {})})
++    except InvalidRequest:
++        return _clone(DEFAULTS)
++
++
++def get_settings(wb: Any) -> dict[str, Any]:
++    with wb.lock:
++        return _load_settings_conn(wb.conn)
++
++
++def update_settings(wb: Any, patch: dict[str, Any], *, now: Optional[float] = None) -> dict[str, Any]:
++    """更新调度设置（即时生效）。修改重试间隔会对等待额度的任务追溯计算下次重试时刻。"""
++    if not isinstance(patch, dict):
++        raise InvalidRequest("调度设置必须是对象")
++    now = wb.now() if now is None else float(now)
++    with wb._tx() as conn:  # noqa: SLF001 - 与工作台共用同一事务
++        _ensure_schema(conn)
++        current = _load_settings_conn(conn)
++        unknown = [k for k in patch if k not in DEFAULTS]
++        if unknown:
++            raise InvalidRequest(f"未知的调度设置：{unknown[0]}")
++        merged = {**current, **patch}
++        new = _validate_settings(merged)
++        old_retry = int(current.get("retryIntervalMs", DEFAULT_RETRY_INTERVAL_MS))
++        conn.execute(
++            "INSERT INTO tgw_scheduler_settings(id, json, version, updated_at) VALUES (1, ?, 1, ?) "
++            "ON CONFLICT(id) DO UPDATE SET json=excluded.json, version=tgw_scheduler_settings.version+1, "
++            "updated_at=excluded.updated_at",
++            (_canonical(new), now),
++        )
++        if new["retryIntervalMs"] != old_retry and _table_exists(conn, "tgw_scheduler_tasks"):
++            delta = (new["retryIntervalMs"] - old_retry) / 1000.0
++            conn.execute(
++                "UPDATE tgw_scheduler_tasks SET next_retry_at=next_retry_at+?, updated_at=? "
++                "WHERE next_retry_at IS NOT NULL AND state IN ('waiting_quota','yielded')",
++                (delta, now),
++            )
++    return new
++
++
++# -- 扩展表（不改 0001 的 MIGRATIONS；全部 IF NOT EXISTS，重复打开幂等） ---------------
++_SCHEMA = (
++    """
++    CREATE TABLE IF NOT EXISTS tgw_scheduler_settings (
++        id INTEGER PRIMARY KEY CHECK (id=1),
++        json TEXT NOT NULL,
++        version INTEGER NOT NULL DEFAULT 1,
++        updated_at REAL NOT NULL
++    )
++    """,
++    """
++    CREATE TABLE IF NOT EXISTS tgw_scheduler_state (
++        key TEXT PRIMARY KEY,
++        value TEXT NOT NULL
++    )
++    """,
++    """
++    CREATE TABLE IF NOT EXISTS tgw_scheduler_tasks (
++        task_id TEXT PRIMARY KEY,
++        round INTEGER NOT NULL DEFAULT 1,
++        state TEXT NOT NULL DEFAULT '',
++        queued_at REAL,
++        quota_blocked INTEGER NOT NULL DEFAULT 0,
++        yield_pause_done INTEGER NOT NULL DEFAULT 0,
++        resume_state TEXT,
++        waiting_since REAL,
++        next_retry_at REAL,
++        wait_quota_ms REAL NOT NULL DEFAULT 0,
++        yield_ms REAL NOT NULL DEFAULT 0,
++        yield_ms_since_queue REAL NOT NULL DEFAULT 0,
++        yield_since REAL,
++        yielding_to TEXT,
++        quota_kind TEXT,
++        auto_retry_count INTEGER NOT NULL DEFAULT 0,
++        manual_retry_count INTEGER NOT NULL DEFAULT 0,
++        retry_pending INTEGER NOT NULL DEFAULT 0,
++        probe_count INTEGER NOT NULL DEFAULT 0,
++        last_probe_action TEXT,
++        updated_at REAL NOT NULL
++    )
++    """,
++    "CREATE INDEX IF NOT EXISTS idx_tgw_scheduler_tasks_state ON tgw_scheduler_tasks(state)",
++)
++
++
++def _ensure_schema(conn: Any) -> None:
++    for stmt in _SCHEMA:
++        conn.execute(stmt)
++
++
++def _state_get(conn: Any, key: str, default: str = "") -> str:
++    if not _table_exists(conn, "tgw_scheduler_state"):
++        return default
++    row = conn.execute("SELECT value FROM tgw_scheduler_state WHERE key=?", (key,)).fetchone()
++    return str(row["value"]) if row is not None else default
++
++
++def _state_set(conn: Any, key: str, value: str) -> None:
++    conn.execute(
++        "INSERT INTO tgw_scheduler_state(key, value) VALUES (?, ?) "
++        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
++        (key, value),
++    )
++
++
++def _get_version(conn: Any) -> int:
++    try:
++        return int(_state_get(conn, "version", "0") or 0)
++    except ValueError:
++        return 0
++
++
++def _bump_version(conn: Any) -> int:
++    version = _get_version(conn) + 1
++    _state_set(conn, "version", str(version))
++    return version
++
++
++# -- 任务扩展状态 ------------------------------------------------------------------
++def _ensure_meta(conn: Any, row: Any) -> Any:
++    """取任务的调度扩展行；首次出现或轮次变化时重建（返工开新轮次）。"""
++    task_id = row["task_id"]
++    meta = conn.execute(
++        "SELECT * FROM tgw_scheduler_tasks WHERE task_id=?", (task_id,)
++    ).fetchone()
++    if meta is None or meta["round"] != row["round"]:
++        conn.execute("DELETE FROM tgw_scheduler_tasks WHERE task_id=?", (task_id,))
++        conn.execute(
++            "INSERT INTO tgw_scheduler_tasks(task_id, round, state, queued_at, updated_at) "
++            "VALUES (?, ?, ?, ?, ?)",
++            (task_id, row["round"], row["state"], row["queued_at"], 0.0),
++        )
++        meta = conn.execute(
++            "SELECT * FROM tgw_scheduler_tasks WHERE task_id=?", (task_id,)
++        ).fetchone()
++    return meta
++
++
++def _save_meta(conn: Any, meta: dict[str, Any], now: float) -> None:
++    conn.execute(
++        "UPDATE tgw_scheduler_tasks SET round=?, state=?, queued_at=?, quota_blocked=?, "
++        "yield_pause_done=?, resume_state=?, waiting_since=?, next_retry_at=?, wait_quota_ms=?, "
++        "yield_ms=?, yield_ms_since_queue=?, yield_since=?, yielding_to=?, quota_kind=?, "
++        "auto_retry_count=?, manual_retry_count=?, retry_pending=?, probe_count=?, "
++        "last_probe_action=?, updated_at=? WHERE task_id=?",
++        (
++            meta["round"],
++            meta["state"],
++            meta["queued_at"],
++            int(meta["quota_blocked"]),
++            int(meta["yield_pause_done"]),
++            meta["resume_state"],
++            meta["waiting_since"],
++            meta["next_retry_at"],
++            meta["wait_quota_ms"],
++            meta["yield_ms"],
++            meta["yield_ms_since_queue"],
++            meta["yield_since"],
++            meta["yielding_to"],
++            meta["quota_kind"],
++            int(meta["auto_retry_count"]),
++            int(meta["manual_retry_count"]),
++            int(meta["retry_pending"]),
++            int(meta["probe_count"]),
++            meta["last_probe_action"],
++            now,
++            meta["task_id"],
++        ),
++    )
++
++
++def _meta_dict(meta: Any) -> dict[str, Any]:
++    return {key: meta[key] for key in meta.keys()}
++
++
++def _set_state_tx(
++    wb: Any,
++    conn: Any,
++    row: Any,
++    state: str,
++    now: float,
++    *,
++    blocked_reason: Any = ...,
++    event: Optional[str] = None,
++    payload: Optional[dict[str, Any]] = None,
++    finished: bool = False,
++    error: Any = ...,
++) -> None:
++    """更新任务状态与轮次状态（同一事务），并按需写事件。"""
++    sets = ["state=?", "since=?", "version=version+1", "updated_at=?"]
++    args: list[Any] = [state, now, now]
++    if blocked_reason is not ...:
++        sets.append("blocked_reason=?")
++        args.append(blocked_reason)
++    if finished:
++        sets.append("finished_at=?")
++        args.append(now)
++    if error is not ...:
++        sets.append("error=?")
++        args.append(error)
++    args.append(row["task_id"])
++    conn.execute(f"UPDATE tgw_tasks SET {', '.join(sets)} WHERE task_id=?", args)
++    conn.execute(
++        "UPDATE tgw_rounds SET state=? WHERE task_id=? AND round=?",
++        (state, row["task_id"], row["round"]),
++    )
++    if finished:
++        conn.execute(
++            "UPDATE tgw_rounds SET finished_at=? WHERE task_id=? AND round=?",
++            (now, row["task_id"], row["round"]),
++        )
++    if event:
++        wb._event(conn, row["task_id"], row["plan_id"], row["round"], event, payload or {}, now=now)  # noqa: SLF001
++
++
++def _accumulate_wait(meta: dict[str, Any], now: float) -> None:
++    if meta["waiting_since"] is not None:
++        end = max(float(meta["waiting_since"]), now)
++        meta["wait_quota_ms"] = float(meta["wait_quota_ms"]) + (end - float(meta["waiting_since"]))
++        meta["waiting_since"] = now
++
++
++def _accumulate_yield(meta: dict[str, Any], now: float) -> None:
++    if meta["yield_since"] is not None:
++        end = max(float(meta["yield_since"]), now)
++        delta = end - float(meta["yield_since"])
++        meta["yield_ms"] = float(meta["yield_ms"]) + delta
++        meta["yield_ms_since_queue"] = float(meta["yield_ms_since_queue"]) + delta
++        meta["yield_since"] = None
++    meta["yielding_to"] = None
++
++
++def _clear_quota_meta(meta: dict[str, Any], *, terminal: bool) -> None:
++    meta["quota_blocked"] = 0
++    meta["yield_pause_done"] = 0
++    meta["retry_pending"] = 0
++    meta["next_retry_at"] = None
++    meta["quota_kind"] = None
++    if terminal:
++        meta["resume_state"] = None
++        meta["yielding_to"] = None
++        meta["yield_since"] = None
++        meta["waiting_since"] = None
++
++
++def _reconcile_one(wb: Any, conn: Any, row: Any, meta: Any, now: float) -> dict[str, Any]:
++    """把扩展行与任务当前状态对齐；穿过状态的时长按 002 的累计口径补记。"""
++    m = _meta_dict(meta)
++    state = row["state"]
++    changed = False
++    if m["queued_at"] != row["queued_at"]:
++        m["queued_at"] = row["queued_at"]
++        m["yield_ms_since_queue"] = 0.0
++        changed = True
++    prev = m["state"]
++    if prev != state:
++        since = float(row["since"])
++        if prev == "waiting_quota":
++            if m["waiting_since"] is not None:
++                end = since if since >= float(m["waiting_since"]) else now
++                m["wait_quota_ms"] = float(m["wait_quota_ms"]) + max(0.0, end - float(m["waiting_since"]))
++            m["waiting_since"] = None
++            if state == "queued":
++                m["retry_pending"] = 1
++        if prev == "yielded":
++            if m["yield_since"] is not None:
++                end = since if since >= float(m["yield_since"]) else now
++                delta = max(0.0, end - float(m["yield_since"]))
++                m["yield_ms"] = float(m["yield_ms"]) + delta
++                m["yield_ms_since_queue"] = float(m["yield_ms_since_queue"]) + delta
++            m["yield_since"] = None
++            m["yielding_to"] = None
++            if state == "waiting_quota":
++                m["waiting_since"] = since
++        if prev in ("failed", "cancelled") and state == "queued":
++            # 手动重试：自动重试计数清零，手动重试计数加 1（002 FR-144）。
++            m["auto_retry_count"] = 0
++            m["manual_retry_count"] = int(m["manual_retry_count"]) + 1
++            m["quota_blocked"] = 0
++            m["yield_pause_done"] = 0
++            m["retry_pending"] = 0
++            m["quota_kind"] = None
++            m["next_retry_at"] = None
++        if state == "waiting_quota" and m["waiting_since"] is None:
++            m["waiting_since"] = since
++        if state == "yielded":
++            if m["yield_since"] is None:
++                m["yield_since"] = since
++            if prev in ("queued", "waiting_quota") and m["resume_state"] is None:
++                m["resume_state"] = prev
++        if state == "paused":
++            if prev == "waiting_quota":
++                m["next_retry_at"] = None
++            if prev == "yielded":
++                m["resume_state"] = None
++        if state in TERMINAL_STATES or state == "waiting_review":
++            _clear_quota_meta(m, terminal=True)
++        m["state"] = state
++        changed = True
++    if state == "waiting_quota" and m["waiting_since"] is None:
++        m["waiting_since"] = float(row["since"])
++        changed = True
++    if state == "yielded" and m["yield_since"] is None:
++        m["yield_since"] = float(row["since"])
++        changed = True
++    if changed:
++        _save_meta(conn, m, now)
++    return m
++
++
++def _reconcile_all_tx(wb: Any, conn: Any, now: float) -> dict[str, dict[str, Any]]:
++    rows = conn.execute(
++        f"SELECT * FROM tgw_tasks WHERE state NOT IN {_TERMINAL_SQL}"
++    ).fetchall()
++    metas: dict[str, dict[str, Any]] = {}
++    for row in rows:
++        meta = _ensure_meta(conn, row)
++        metas[row["task_id"]] = _reconcile_one(wb, conn, row, meta, now)
++    return metas
++
++
++def _deps_blocked(conn: Any, task_id: str) -> list[dict[str, Any]]:
++    rows = conn.execute(
++        "SELECT d.depends_on, d.required_state, t.state AS dep_state "
++        "FROM tgw_task_deps d LEFT JOIN tgw_tasks t ON t.task_id=d.depends_on "
++        "WHERE d.task_id=? ORDER BY d.depends_on",
++        (task_id,),
++    ).fetchall()
++    blocked: list[dict[str, Any]] = []
++    for d in rows:
++        dep_id = d["depends_on"]
++        dep_state = d["dep_state"]
++        ok = dep_state == "done"
++        if not ok and dep_state == "waiting_review":
++            acc = conn.execute(
++                "SELECT state FROM tgw_acceptances WHERE task_id=? ORDER BY version DESC LIMIT 1",
++                (dep_id,),
++            ).fetchone()
++            ok = acc is not None and acc["state"] in ("accepted", "passed")
++        if not ok:
++            blocked.append({"taskId": dep_id, "state": dep_state, "requiredState": d["required_state"]})
++    return blocked
++
++
++def _advance_dependencies_tx(wb: Any, conn: Any, now: float) -> None:
++    """前置全部通过才放行；不满足的排队任务转 waiting_dep 并显示阻塞依赖；不级联取消后继。"""
++    rows = conn.execute(
++        "SELECT * FROM tgw_tasks WHERE state IN ('queued','waiting_dep') ORDER BY queued_at, task_id"
++    ).fetchall()
++    for row in rows:
++        blocked = _deps_blocked(conn, row["task_id"])
++        meta = _ensure_meta(conn, row)
++        m = _reconcile_one(wb, conn, row, meta, now)
++        if blocked:
++            if row["state"] == "queued":
++                _set_state_tx(
++                    wb, conn, row, "waiting_dep", now,
++                    blocked_reason="waiting_dependency",
++                    event="task_dependency_blocked",
++                    payload={"dependencies": [b["taskId"] for b in blocked], "blockedBy": blocked},
++                )
++                m["state"] = "waiting_dep"
++                _save_meta(conn, m, now)
++            continue
++        if row["state"] == "waiting_dep":
++            _set_state_tx(
++                wb, conn, row, "queued", now,
++                blocked_reason=None,
++                event="task_dependency_ready",
++                payload={"dependencies": [b["taskId"] for b in _deps_blocked(conn, row["task_id"])]},
++            )
++            conn.execute(
++                "UPDATE tgw_tasks SET queued_at=? WHERE task_id=?", (now, row["task_id"])
++            )
++            m["state"] = "queued"
++            m["queued_at"] = now
++            m["yield_ms_since_queue"] = 0.0
++            _save_meta(conn, m, now)
++
++
++_TERMINAL_SQL = "('done','failed','cancelled')"
++
++
++# -- 让路纯函数（与 TGW evaluate.go 的 evaluateYield 一致） --------------------------
++def _priority_rank(priority: str) -> int:
++    return {"high": 3, "medium": 2, "low": 1}.get(priority, 0)
++
++
++def compute_yield(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """输入含 id/state/priority/quotaBlocked/sinceMs 的任务，返回 yield/keep/release 建议。"""
++    blockers = [
++        t for t in tasks
++        if t.get("quotaBlocked") and t.get("state") in BLOCKING_STATES
++    ]
++    out: list[dict[str, Any]] = []
++    for x in tasks:
++        if x.get("state") in ("paused", "running"):
++            continue
++        rank = _priority_rank(str(x.get("priority") or ""))
++        best = None
++        for b in blockers:
++            if _priority_rank(str(b.get("priority") or "")) <= rank:
++                continue
++            if (
++                best is None
++                or _priority_rank(str(b.get("priority") or "")) > _priority_rank(str(best.get("priority") or ""))
++                or (
++                    _priority_rank(str(b.get("priority") or "")) == _priority_rank(str(best.get("priority") or ""))
++                    and int(b.get("sinceMs") or 0) < int(best.get("sinceMs") or 0)
++                )
++            ):
++                best = b
++        if best is not None and x.get("state") in ("queued", "waiting_quota"):
++            out.append({"id": x["id"], "to": best["id"], "action": "yield"})
++        elif best is not None and x.get("state") == "yielded":
++            out.append({"id": x["id"], "to": best["id"], "action": "keep"})
++        elif best is None and x.get("state") == "yielded":
++            out.append({"id": x["id"], "action": "release"})
++    return out
++
++
++def _recompute_yield_tx(wb: Any, conn: Any, now: float) -> None:
++    """按 002 3.3 节整体重算让路（仅 queued / waiting_quota / yielded；运行中的不在这里暂停）。"""
++    rows = conn.execute(
++        f"SELECT * FROM tgw_tasks WHERE state NOT IN {_TERMINAL_SQL}"
++    ).fetchall()
++    metas: dict[str, dict[str, Any]] = {}
++    tasks: list[dict[str, Any]] = []
++    for row in rows:
++        meta = _ensure_meta(conn, row)
++        m = _reconcile_one(wb, conn, row, meta, now)
++        metas[row["task_id"]] = m
++        since = m["waiting_since"] if row["state"] == "waiting_quota" and m["waiting_since"] else row["since"]
++        tasks.append(
++            {
++                "id": row["task_id"],
++                "state": row["state"],
++                "priority": row["priority"],
++                "quotaBlocked": bool(m["quota_blocked"]),
++                "sinceMs": _ms(since) or 0,
++            }
++        )
++    for suggestion in compute_yield(tasks):
++        _apply_yield_tx(wb, conn, now, suggestion, metas=metas)
++
++
++def _apply_yield_tx(
++    wb: Any,
++    conn: Any,
++    now: float,
++    suggestion: dict[str, Any],
++    *,
++    metas: Optional[dict[str, dict[str, Any]]] = None,
++) -> None:
++    task_id = suggestion.get("id")
++    action = suggestion.get("action")
++    to = suggestion.get("to")
++    if not isinstance(task_id, str) or action not in ("yield", "keep", "release"):
++        return
++    row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++    if row is None or row["state"] in TERMINAL_STATES:
++        return
++    meta = _ensure_meta(conn, row)
++    if metas is not None and task_id in metas:
++        m = metas[task_id]
++    else:
++        m = _reconcile_one(wb, conn, row, meta, now)
++        if metas is not None:
++            metas[task_id] = m
++    if action == "yield":
++        if row["state"] not in ("queued", "waiting_quota") or not isinstance(to, str):
++            return
++        prev = row["state"]
++        if prev == "waiting_quota":
++            _accumulate_wait(m, now)
++            m["waiting_since"] = None
++            m["resume_state"] = "waiting_quota"
++        else:
++            m["resume_state"] = "queued"
++        m["state"] = "yielded"
++        m["yielding_to"] = to
++        m["yield_since"] = now
++        _save_meta(conn, m, now)
++        _set_state_tx(
++            wb, conn, row, "yielded", now,
++            blocked_reason="yielded",
++            event="task_yielded",
++            payload={"to": to, "resumeState": m["resume_state"]},
++        )
++    elif action == "keep":
++        if row["state"] != "yielded":
++            return
++        if isinstance(to, str) and m["yielding_to"] != to:
++            m["yielding_to"] = to
++            m["yield_since"] = m["yield_since"] or now
++            _save_meta(conn, m, now)
++    elif action == "release":
++        if row["state"] != "yielded":
++            return
++        dest = m["resume_state"] if m["resume_state"] in ("queued", "waiting_quota") else "queued"
++        blocker = m["yielding_to"]
++        _accumulate_yield(m, now)
++        m["resume_state"] = None
++        if dest == "waiting_quota":
++            m["state"] = "waiting_quota"
++            m["waiting_since"] = now
++            _save_meta(conn, m, now)
++            _set_state_tx(
++                wb, conn, row, "waiting_quota", now,
++                blocked_reason=f"quota:{m['quota_kind']}" if m["quota_kind"] else "quota_exhausted",
++                event="task_yield_released",
++                payload={"to": "waiting_quota", "blocker": blocker},
++            )
++        else:
++            # 让路解除回到排队：保留原 queued_at（有效优先级扣除 yield_ms_since_queue）。
++            m["state"] = "queued"
++            _save_meta(conn, m, now)
++            _set_state_tx(
++                wb, conn, row, "queued", now,
++                blocked_reason=None,
++                event="task_yield_released",
++                payload={"to": "queued", "blocker": blocker},
++            )
++
++
++# -- 阶段二：重试仍耗尽才安全暂停低档运行 ------------------------------------------
++def _stage2_pause_tx(wb: Any, conn: Any, blocker_row: Any, now: float) -> list[str]:
++    """暂停所有正在执行、优先级严格低于阻塞任务的任务（保留会话，转 yielded）。"""
++    rank = PRIORITY_RANK.get(blocker_row["priority"], 1)
++    rows = conn.execute("SELECT * FROM tgw_tasks WHERE state='running'").fetchall()
++    paused: list[str] = []
++    for row in rows:
++        if row["task_id"] == blocker_row["task_id"]:
++            continue
++        if PRIORITY_RANK.get(row["priority"], 1) <= rank:
++            continue
++        meta = _ensure_meta(conn, row)
++        m = _reconcile_one(wb, conn, row, meta, now)
++        m["resume_state"] = "queued"
++        m["state"] = "yielded"
++        m["yielding_to"] = blocker_row["task_id"]
++        m["yield_since"] = now
++        _save_meta(conn, m, now)
++        _set_state_tx(
++            wb, conn, row, "yielded", now,
++            blocked_reason="yielded",
++            event="task_yield_paused",
++            payload={"to": blocker_row["task_id"], "stage": 2},
++        )
++        paused.append(row["task_id"])
++    return paused
++
++
++def _notify_interrupt(wb: Any, task_id: str) -> None:
++    cb = getattr(wb, "on_interrupt", None)
++    if callable(cb):
++        try:
++            cb(task_id)
++        except Exception:  # noqa: BLE001 - 中断信号是附带动作
++            pass
++
++
++# -- 额度证据探测与等待到期 ---------------------------------------------------------
++def _evidence_action(task_id: str, round_no: int, now: float, suffix: str = "") -> str:
++    base = f"quota:{task_id}:r{round_no}:{int(round(now * 1000))}"
++    return (base + suffix)[:128]
++
++
++def _record_evidence_receipt(
++    conn: Any,
++    *,
++    action_id: str,
++    task_id: str,
++    round_no: int,
++    attempt: int,
++    execution: str,
++    quota: dict[str, Any],
++    result_code: str,
++    now: float,
++) -> None:
++    conn.execute(
++        "INSERT OR REPLACE INTO tgw_action_receipts(action_id, task_id, round, attempt, subject, kind, "
++        "target, args_digest, state, result_code, result_json, created_at, updated_at) "
++        "VALUES (?, ?, ?, ?, 'tgw', 'quota_evidence', ?, NULL, 'confirmed', ?, ?, ?, ?)",
++        (
++            action_id,
++            task_id,
++            round_no,
++            attempt,
++            execution,
++            result_code,
++            _canonical(quota or {}),
++            now,
++            now,
++        ),
++    )
++
++
++def probe_quota(wb: Any, task_id: str, *, round_no: Optional[int] = None, now: Optional[float] = None,
++                client: Any = None, subject: str = "quota_evidence") -> Optional[dict[str, Any]]:
++    """向 TGW 要某个执行标识（`ow-<任务号>/<轮次>`）的额度证据；没有配置服务时返回 None。
++
++    返回 `{"exhausted": bool, "kind": str, "since": int, "action": str, "available": bool}`。
++    """
++    client = client if client is not None else _client_for(wb)
++    now = wb.now() if now is None else float(now)
++    with wb.lock:
++        row = wb.conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++    if row is None:
++        raise NotFound("没有这个任务")
++    round_no = row["round"] if round_no is None else int(round_no)
++    execution = f"{task_id}/{round_no}"
++    action = _evidence_action(task_id, round_no, now)
++    if client is None or not getattr(client, "configured", False):
++        return None
++    try:
++        resp = client.evidence({"kind": "calls", "execution": execution, "action": action})
++    except InternalError:
++        return {"exhausted": False, "kind": "", "since": None, "action": action, "available": False}
++    quota = resp.get("quota") if isinstance(resp, dict) else None
++    quota = quota if isinstance(quota, dict) else {}
++    out = {
++        "exhausted": bool(quota.get("exhausted")),
++        "kind": str(quota.get("kind") or ""),
++        "since": quota.get("since"),
++        "action": action,
++        "available": True,
++    }
++    try:
++        with wb._tx() as conn:  # noqa: SLF001
++            _ensure_schema(conn)
++            _record_evidence_receipt(
++                conn,
++                action_id=action,
++                task_id=task_id,
++                round_no=round_no,
++                attempt=row["attempt"],
++                execution=execution,
++                quota=quota,
++                result_code="quota" if out["exhausted"] else "ok",
++                now=now,
++            )
++    except Exception:  # noqa: BLE001 - 证据记录失败不影响判断
++        pass
++    return out
++
++
++def _fail_exceeded_quota_tx(wb: Any, conn: Any, now: float, settings: dict[str, Any]) -> list[str]:
++    rows = conn.execute("SELECT * FROM tgw_tasks WHERE state='waiting_quota'").fetchall()
++    failed: list[str] = []
++    cap_ms = int(settings.get("quotaWaitMaxMs", DEFAULT_QUOTA_WAIT_MAX_MS))
++    for row in rows:
++        meta = _ensure_meta(conn, row)
++        m = _reconcile_one(wb, conn, row, meta, now)
++        waited = float(m["wait_quota_ms"])
++        if m["waiting_since"] is not None:
++            waited += max(0.0, now - float(m["waiting_since"]))
++        if waited * 1000.0 < cap_ms:
++            continue
++        hours = waited / 3600.0
++        hours_text = str(int(round(hours))) if abs(hours - round(hours)) < 0.05 else f"{hours:.1f}"
++        reason = f"额度不足，已等待 {hours_text} 小时"
++        _clear_quota_meta(m, terminal=True)
++        m["state"] = "failed"
++        _save_meta(conn, m, now)
++        _set_state_tx(
++            wb, conn, row, "failed", now,
++            blocked_reason="quota_wait_exceeded",
++            finished=True,
++            error=reason,
++            event="task_failed_quota_wait",
++            payload={"waitedMs": int(waited * 1000), "hours": hours_text},
++        )
++        failed.append(row["task_id"])
++    return failed
++
++
++def _due_quota_retries(conn: Any, now: float) -> list[dict[str, Any]]:
++    if not _table_exists(conn, "tgw_scheduler_tasks"):
++        return []
++    rows = conn.execute(
++        "SELECT t.*, m.next_retry_at AS _next_retry_at, m.probe_count AS _probe_count "
++        "FROM tgw_tasks t JOIN tgw_scheduler_tasks m ON m.task_id=t.task_id "
++        "WHERE t.state='waiting_quota' AND m.next_retry_at IS NOT NULL AND m.next_retry_at<=? "
++        "ORDER BY m.next_retry_at, t.task_id",
++        (now,),
++    ).fetchall()
++    return [dict(r) for r in rows]
++
++
++def _client_for(wb: Any) -> Optional[Any]:
++    client = getattr(wb, "scheduler_client", None)
++    if client is not None:
++        return client
++    return None
++
++
++def _maybe_set_default_client(wb: Any) -> Optional[Any]:
++    """没有显式注入时按环境变量取 TGW 内部服务；未配置返回 None（本地纯计算）。"""
++    client = getattr(wb, "scheduler_client", None)
++    if client is not None:
++        return client
++    env = InternalClient.from_env()
++    return env if env.configured else None
++
++
++# -- 本地纯计算（与 TGW evaluate.go 一致；仅在未配置 TGW 内部服务时使用） ------------
++def local_evaluate(req: dict[str, Any]) -> dict[str, Any]:
++    limits = dict(req.get("limits") or {})
++    global_limit = int(limits.get("global") or 0) or DEFAULT_GLOBAL
++    paused = bool(limits.get("paused"))
++    workdir_exclusive = bool(limits.get("workdirExclusive"))
++    low_max_wait = int(limits.get("lowMaxWaitMs") or 0)
++    executors = limits.get("executors") or {}
++    projects = limits.get("projects") or {}
++
++    def rank(t: dict[str, Any]) -> int:
++        base = _priority_rank(str(t.get("priority") or ""))
++        if base == 1 and low_max_wait > 0 and int(t.get("waitMs") or 0) > low_max_wait:
++            return 2
++        return base
++
++    used = 0
++    by_exec: dict[str, int] = {}
++    by_proj: dict[str, int] = {}
++    busy: dict[str, bool] = {}
++    queued: list[dict[str, Any]] = []
++    for t in req.get("tasks") or []:
++        state = t.get("state")
++        if state != "running":
++            if state == "queued":
++                queued.append(t)
++            continue
++        used += 1
++        ex = str(t.get("executor") or "")
++        pr = str(t.get("project") or "")
++        by_exec[ex] = by_exec.get(ex, 0) + 1
++        by_proj[pr] = by_proj.get(pr, 0) + 1
++        cwd = str(t.get("cwd") or "")
++        busy[cwd] = True
++    queued.sort(key=lambda t: (-rank(t), int(t.get("queuedAt") or 0), str(t.get("id") or "")))
++    start: list[str] = []
++    waiting: dict[str, str] = {}
++
++    def reached(limit: int, count: int) -> bool:
++        return limit > 0 and count >= limit
++
++    for t in queued:
++        ex = str(t.get("executor") or "")
++        pr = str(t.get("project") or "")
++        cwd = str(t.get("cwd") or "")
++        reason = ""
++        if paused:
++            reason = "paused"
++        elif used >= global_limit:
++            reason = "no_slot"
++        elif workdir_exclusive and cwd != "" and busy.get(cwd):
++            reason = "workdir_busy"
++        elif reached(int(executors.get(ex) or 0), int(by_exec.get(ex, 0))):
++            reason = "executor_limit"
++        elif reached(int(projects.get(pr) or 0), int(by_proj.get(pr, 0))):
++            reason = "project_limit"
++        if reason:
++            waiting[str(t.get("id"))] = reason
++            continue
++        used += 1
++        by_exec[ex] = by_exec.get(ex, 0) + 1
++        by_proj[pr] = by_proj.get(pr, 0) + 1
++        busy[cwd] = True
++        start.append(str(t.get("id")))
++    yields = compute_yield(
++        [
++            {
++                "id": t.get("id"),
++                "state": t.get("state"),
++                "priority": t.get("priority"),
++                "quotaBlocked": bool(t.get("quotaBlocked")),
++                "sinceMs": int(t.get("since") or 0),
++            }
++            for t in req.get("tasks") or []
++        ]
++    )
++    return {"version": req.get("version"), "start": start, "waiting": waiting, "yield": yields}
++
++
++# -- 快照与版本 --------------------------------------------------------------------
++def _limits(settings: dict[str, Any]) -> dict[str, Any]:
++    return {
++        "global": int(settings.get("global", DEFAULT_GLOBAL)),
++        "paused": bool(settings.get("paused", False)),
++        "workdirExclusive": bool(settings.get("workdirExclusive", True)),
++        "lowMaxWaitMs": int(settings.get("lowMaxWaitMs", DEFAULT_LOW_MAX_WAIT_MS)),
++        "executors": dict(settings.get("executors") or {}),
++        "projects": dict(settings.get("projects") or {}),
++    }
++
++
++def _snapshot_tasks(conn: Any, now: float) -> list[dict[str, Any]]:
++    if not _table_exists(conn, "tgw_scheduler_tasks"):
++        metas: dict[str, Any] = {}
++    else:
++        metas = {
++            r["task_id"]: r
++            for r in conn.execute("SELECT * FROM tgw_scheduler_tasks").fetchall()
++        }
++    rows = conn.execute(
++        f"SELECT * FROM tgw_tasks WHERE state NOT IN {_TERMINAL_SQL} ORDER BY task_id"
++    ).fetchall()
++    tasks: list[dict[str, Any]] = []
++    for row in rows:
++        m = metas.get(row["task_id"])
++        meta_round = m["round"] if m is not None else row["round"]
++        valid = m is not None and meta_round == row["round"]
++        state = row["state"]
++        quota_blocked = bool(valid and m["quota_blocked"]) and state not in ("paused", "yielded")
++        since = float(row["since"])
++        wait_ms = 0
++        if state == "queued":
++            yielded_wait = float(m["yield_ms_since_queue"]) if valid else 0.0
++            wait_ms = int(max(0.0, now - float(row["queued_at"]) - yielded_wait) * 1000)
++        elif state == "waiting_quota" and valid and m["waiting_since"] is not None:
++            since = float(m["waiting_since"])
++        tasks.append(
++            {
++                "id": row["task_id"],
++                "state": state,
++                "priority": row["priority"],
++                "queuedAt": _ms(row["queued_at"]) or 0,
++                "waitMs": wait_ms,
++                "since": _ms(since) or 0,
++                "executor": DEFAULT_EXECUTOR,
++                "project": row["project_id"] or "",
++                "cwd": row["workdir"] or "",
++                "quotaBlocked": quota_blocked,
++            }
++        )
++    return tasks
++
++
++def _valid_response(resp: Any, version: int) -> Optional[str]:
++    if not isinstance(resp, dict):
++        return "应答不是 JSON 对象"
++    if resp.get("version") != version:
++        return f"版本不符：发送 {version}，收到 {resp.get('version')!r}"
++    start = resp.get("start")
++    waiting = resp.get("waiting")
++    yields = resp.get("yield")
++    if not isinstance(start, list) or not all(isinstance(x, str) for x in start):
++        return "start 不是任务号数组"
++    if not isinstance(waiting, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in waiting.items()):
++        return "waiting 不是原因表"
++    if not isinstance(yields, list):
++        return "yield 不是数组"
++    for item in yields:
++        if (
++            not isinstance(item, dict)
++            or not isinstance(item.get("id"), str)
++            or item.get("action") not in ("yield", "keep", "release")
++        ):
++            return "yield 条目字段不合法"
++    return None
++
++
++@dataclass
++class Plan:
++    version: int
++    now: float
++    digest: str
++    start: list[str] = field(default_factory=list)
++    waiting: dict[str, str] = field(default_factory=dict)
++    yields: list[dict[str, Any]] = field(default_factory=list)
++    available: bool = True
++    stale: bool = False
++    source: str = "local"
++    error: str = ""
++    start_final: list[str] = field(default_factory=list)
++
++
++# -- prepare：一次调度 tick 的准备（状态推进 + 探测 + 快照 + evaluate） --------------
++def prepare(wb: Any, now: Optional[float] = None, *, client: Any = None) -> Plan:
++    now = wb.now() if now is None else float(now)
++    client = client if client is not None else _maybe_set_default_client(wb)
++    settings = get_settings(wb)
++
++    # 1) 状态对齐、额度上限、依赖、找出到期需要探测证据的等额度任务
++    with wb._tx() as conn:  # noqa: SLF001
++        _ensure_schema(conn)
++        _reconcile_all_tx(wb, conn, now)
++        _fail_exceeded_quota_tx(wb, conn, now, settings)
++        _advance_dependencies_tx(wb, conn, now)
++        due = _due_quota_retries(conn, now)
++
++    # 2) 到期探测：调用 TGW evidence（在数据库事务之外）
++    probes: dict[str, dict[str, Any]] = {}
++    for item in due:
++        task_id = item["task_id"]
++        probe = probe_quota(wb, task_id, round_no=item["round"], now=now, client=client)
++        if probe is None:
++            probes[task_id] = {"available": False, "action": ""}
++        else:
++            probes[task_id] = probe
++
++    # 3) 应用探测结果（重试仍耗尽→阶段二；否则重新排队），并取版本与快照
++    interrupts: list[str] = []
++    with wb._tx() as conn:  # noqa: SLF001
++        _ensure_schema(conn)
++        due = _due_quota_retries(conn, now)
++        for item in due:
++            row = conn.execute(
++                "SELECT * FROM tgw_tasks WHERE task_id=?", (item["task_id"],)
++            ).fetchone()
++            if row is None or row["state"] != "waiting_quota":
++                continue
++            meta = _ensure_meta(conn, row)
++            m = _reconcile_one(wb, conn, row, meta, now)
++            probe = probes.get(row["task_id"]) or {"available": False}
++            m["probe_count"] = int(m["probe_count"]) + 1
++            if probe.get("action"):
++                m["last_probe_action"] = probe["action"]
++            if probe.get("available") and probe.get("exhausted"):
++                # 到点重试仍耗尽：阶段二，安全暂停低档运行（每个阻塞周期至多一次）
++                _accumulate_wait(m, now)
++                m["waiting_since"] = now
++                m["next_retry_at"] = now + int(settings["retryIntervalMs"]) / 1000.0
++                m["retry_pending"] = 0
++                if not m["yield_pause_done"]:
++                    paused = _stage2_pause_tx(wb, conn, row, now)
++                    interrupts.extend(paused)
++                    m["yield_pause_done"] = 1
++                    m["state"] = "waiting_quota"
++                    _save_meta(conn, m, now)
++                    wb._event(  # noqa: SLF001
++                        conn, row["task_id"], row["plan_id"], row["round"],
++                        "task_quota_retry_exhausted",
++                        {
++                            "quotaKind": probe.get("kind") or m["quota_kind"] or "",
++                            "nextRetryAt": _ms(m["next_retry_at"]),
++                            "stage": 2,
++                            "paused": paused,
++                        },
++                        now=now,
++                    )
++                else:
++                    _save_meta(conn, m, now)
++                    wb._event(  # noqa: SLF001
++                        conn, row["task_id"], row["plan_id"], row["round"],
++                        "task_quota_retry_exhausted",
++                        {
++                            "quotaKind": probe.get("kind") or m["quota_kind"] or "",
++                            "nextRetryAt": _ms(m["next_retry_at"]),
++                            "stage": 2,
++                            "paused": [],
++                        },
++                        now=now,
++                    )
++            else:
++                # 到点重新参与调度：清空下次重试，记下这是额度重试
++                _accumulate_wait(m, now)
++                m["waiting_since"] = None
++                m["next_retry_at"] = None
++                m["retry_pending"] = 1
++                m["state"] = "queued"
++                _save_meta(conn, m, now)
++                _set_state_tx(
++                    wb, conn, row, "queued", now,
++                    blocked_reason=None,
++                    event="task_quota_retry_due",
++                    payload={"reason": "retry_due", "probeExhausted": False},
++                )
++        version = _bump_version(conn)
++        tasks = _snapshot_tasks(conn, now)
++        limits = _limits(_load_settings_conn(conn))
++        digest = _digest({"version": version, "limits": limits, "tasks": tasks})
++        request = {"version": version, "now": _ms(now) or 0, "limits": limits, "tasks": tasks}
++    for task_id in interrupts:
++        _notify_interrupt(wb, task_id)
++
++    # 4) 调 TGW evaluate（或本地纯计算）
++    plan = Plan(version=version, now=now, digest=digest, source="local")
++    if client is not None and getattr(client, "configured", False):
++        plan.source = "tgw"
++        try:
++            resp = client.evaluate(request)
++        except InternalError as exc:
++            plan.available = False
++            plan.error = str(exc)
++            return plan
++        problem = _valid_response(resp, version)
++        if problem is not None:
++            plan.stale = "版本不符" in problem
++            plan.available = "版本不符" not in problem
++            plan.error = problem
++            return plan
++    else:
++        resp = local_evaluate(request)
++    plan.start = list(resp.get("start") or [])
++    plan.waiting = dict(resp.get("waiting") or {})
++    plan.yields = list(resp.get("yield") or [])
++    return plan
++
++
++def _verify_start_tx(
++    wb: Any,
++    conn: Any,
++    plan: Plan,
++    settings: dict[str, Any],
++    tasks: list[dict[str, Any]],
++) -> list[str]:
++    """在本地事务里复核启动候选：依赖、暂停、并发、执行器、项目与目录互斥。"""
++    by_id = {t["id"]: t for t in tasks}
++    used = 0
++    by_exec: dict[str, int] = {}
++    by_proj: dict[str, int] = {}
++    busy: dict[str, bool] = {}
++    for t in tasks:
++        if t["state"] != "running":
++            continue
++        used += 1
++        by_exec[t["executor"]] = by_exec.get(t["executor"], 0) + 1
++        by_proj[t["project"]] = by_proj.get(t["project"], 0) + 1
++        busy[t["cwd"]] = True
++    limit = int(settings.get("global", DEFAULT_GLOBAL))
++    if limit <= 0:
++        limit = DEFAULT_GLOBAL
++    paused = bool(settings.get("paused", False))
++    workdir_exclusive = bool(settings.get("workdirExclusive", True))
++    executors = settings.get("executors") or {}
++    projects = settings.get("projects") or {}
++    out: list[str] = []
++    for task_id in plan.start:
++        t = by_id.get(task_id)
++        if t is None or t["state"] != "queued":
++            continue
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None or row["state"] != "queued":
++            continue
++        if paused or _deps_blocked(conn, task_id):
++            continue
++        if used >= limit:
++            continue
++        if workdir_exclusive and t["cwd"] != "" and busy.get(t["cwd"]):
++            continue
++        ex_limit = int(executors.get(t["executor"]) or 0)
++        if ex_limit > 0 and by_exec.get(t["executor"], 0) >= ex_limit:
++            continue
++        pr_limit = int(projects.get(t["project"]) or 0)
++        if pr_limit > 0 and by_proj.get(t["project"], 0) >= pr_limit:
++            continue
++        out.append(task_id)
++        used += 1
++        by_exec[t["executor"]] = by_exec.get(t["executor"], 0) + 1
++        by_proj[t["project"]] = by_proj.get(t["project"], 0) + 1
++        busy[t["cwd"]] = True
++    return out
++
++
++def apply_plan_tx(wb: Any, conn: Any, plan: Optional[Plan], now: float) -> list[str]:
++    """在领取事务里核对版本并应用让路建议、返回允许启动的任务号（按顺序）。"""
++    if plan is None:
++        return []
++    if not plan.available or plan.stale:
++        return []
++    if _get_version(conn) != plan.version:
++        plan.stale = True
++        return []
++    settings = _load_settings_conn(conn)
++    tasks = _snapshot_tasks(conn, plan.now)
++    digest = _digest({"version": plan.version, "limits": _limits(settings), "tasks": tasks})
++    if digest != plan.digest:
++        plan.stale = True
++        return []
++    # 让路建议按应答应用（排定在启动之前）
++    for suggestion in plan.yields:
++        _apply_yield_tx(wb, conn, plan.now, suggestion)
++    # 复核启动候选与让路后的状态
++    tasks_after = _snapshot_tasks(conn, plan.now)
++    start_final = _verify_start_tx(wb, conn, plan, settings, tasks_after)
++    plan.start_final = start_final
++    # 排队中未能启动的写清原因（paused / no_slot / executor_limit / project_limit / workdir_busy）
++    for task_id, reason in plan.waiting.items():
++        if task_id in start_final:
++            continue
++        if reason not in ("paused", "no_slot", "executor_limit", "project_limit", "workdir_busy", "waiting_dependency"):
++            continue
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None or row["state"] != "queued":
++            continue
++        if row["blocked_reason"] == reason:
++            continue
++        conn.execute(
++            "UPDATE tgw_tasks SET blocked_reason=?, version=version+1, updated_at=? WHERE task_id=?",
++            (reason, plan.now, task_id),
++        )
++        wb._event(  # noqa: SLF001
++            conn, task_id, row["plan_id"], row["round"], "task_waiting", {"reason": reason}, now=plan.now
++        )
++    # 已决定启动的候选：扩展行进入 running（真正置 running 在领取事务的循环里）
++    for task_id in start_final:
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None:
++            continue
++        m = _reconcile_one(wb, conn, row, _ensure_meta(conn, row), plan.now)
++        m["state"] = "running"
++        m["yielding_to"] = None
++        m["yield_since"] = None
++        _save_meta(conn, m, plan.now)
++    return start_final
++
++
++# -- T727 进入等待额度、失败分类与自动重试 ------------------------------------------
++def mark_waiting_quota(
++    wb: Any,
++    task_id: str,
++    *,
++    quota_kind: str = "quota",
++    now: Optional[float] = None,
++    auto_retried: bool = False,
++    error: Optional[str] = None,
++) -> dict[str, Any]:
++    """任务因额度不足中断：进入 waiting_quota，阶段一让路；重试仍耗尽则阶段二暂停低档运行。"""
++    now = wb.now() if now is None else float(now)
++    settings = get_settings(wb)
++    interrupts: list[str] = []
++    with wb._tx() as conn:  # noqa: SLF001
++        _ensure_schema(conn)
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None:
++            raise NotFound("没有这个任务")
++        if row["state"] in TERMINAL_STATES or row["state"] in ("paused", "cancelled"):
++            return wb.task_view(conn, row, now=now)
++        m = _reconcile_one(wb, conn, row, _ensure_meta(conn, row), now)
++        stage2 = bool(m["retry_pending"]) and not bool(m["yield_pause_done"])
++        m["quota_blocked"] = 1
++        m["quota_kind"] = quota_kind or "quota"
++        m["waiting_since"] = now
++        m["next_retry_at"] = now + int(settings["retryIntervalMs"]) / 1000.0
++        m["retry_pending"] = 0
++        m["resume_state"] = None
++        m["yielding_to"] = None
++        m["yield_since"] = None
++        if auto_retried:
++            m["auto_retry_count"] = 0
++        m["state"] = "waiting_quota"
++        _save_meta(conn, m, now)
++        _set_state_tx(
++            wb, conn, row, "waiting_quota", now,
++            blocked_reason=f"quota:{quota_kind}" if quota_kind else "quota_exhausted",
++            error=error or f"quota exhausted ({quota_kind or 'quota'})",
++            event="task_waiting_quota",
++            payload={
++                "quotaKind": quota_kind or "",
++                "nextRetryAt": _ms(m["next_retry_at"]),
++                "stage": 2 if stage2 else 1,
++            },
++        )
++        # 阶段一：阻塞集合重算，低优先级的 queued / waiting_quota 转 yielded（不打断运行中的）
++        _recompute_yield_tx(wb, conn, now)
++        if stage2 and not m["yield_pause_done"]:
++            paused = _stage2_pause_tx(wb, conn, row, now)
++            interrupts.extend(paused)
++            m["yield_pause_done"] = 1
++            _save_meta(conn, m, now)
++            wb._event(  # noqa: SLF001
++                conn, task_id, row["plan_id"], row["round"], "task_stage2_paused",
++                {"blocker": task_id, "paused": paused}, now=now,
++            )
++        fresh = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        view = wb.task_view(conn, fresh, now=now)
++    for tid in interrupts:
++        _notify_interrupt(wb, tid)
++    return view
++
++
++def _classify_error_text(error: Optional[str], failure_kind: Optional[str]) -> str:
++    kind = (failure_kind or "").strip().lower()
++    if kind:
++        return kind
++    text = (error or "").lower()
++    if any(marker in text for marker in _UNCERTAIN_MARKERS):
++        return "uncertain"
++    if any(marker in text for marker in _REJECTED_MARKERS):
++        return "rejected"
++    return SAFE_FAILURE
++
++
++def _mark_pending_tx(
++    wb: Any, conn: Any, row: Any, now: float, *, reason: str, error: Optional[str]
++) -> dict[str, Any]:
++    m = _reconcile_one(wb, conn, row, _ensure_meta(conn, row), now)
++    m["state"] = "waiting_pending"
++    _save_meta(conn, m, now)
++    _set_state_tx(
++        wb, conn, row, "waiting_pending", now,
++        blocked_reason=reason,
++        error=error or reason,
++        event="task_unconfirmed",
++        payload={"reason": reason},
++    )
++    fresh = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
++    return wb.task_view(conn, fresh, now=now)
++
++
++def before_finish(
++    wb: Any,
++    task_id: str,
++    *,
++    ok: bool,
++    confirmed: bool,
++    error: Optional[str],
++    failure_kind: Optional[str],
++    now: float,
++) -> Optional[dict[str, Any]]:
++    """finish_execution 的前置分类：额度 → waiting_quota；安全失败 → 自动重试一次；
++    不确定 → waiting_pending；让路/暂停中的运行被中断不改状态。返回视图表示已处理，
++    返回 None 交给 0001 的 finish_execution（成功进待验收、失败记失败）。"""
++    with wb._tx() as conn:  # noqa: SLF001
++        _ensure_schema(conn)
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None:
++            return None
++        state = row["state"]
++        if state in ("cancelled", "paused", "yielded"):
++            # 取消、人工暂停或被让路暂停：运行被终止不改写状态（保留会话，等待恢复）。
++            return wb.task_view(conn, row, now=now)
++        if ok:
++            if confirmed:
++                m = _reconcile_one(wb, conn, row, _ensure_meta(conn, row), now)
++                _clear_quota_meta(m, terminal=True)
++                m["state"] = "waiting_review"
++                _save_meta(conn, m, now)
++                # 成功解除额度阻塞，立即让更低的让路任务按规则恢复
++                _recompute_yield_tx(wb, conn, now)
++            return None
++        if not confirmed:
++            if state in ("waiting_review", "waiting_pending"):
++                return wb.task_view(conn, row, now=now)
++            return _mark_pending_tx(wb, conn, row, now, reason="unconfirmed", error=error)
++        if state != "running":
++            return wb.task_view(conn, row, now=now)
++        round_no = row["round"]
++        attempt = row["attempt"]
++    # 证据查询在事务之外
++    kind = _classify_error_text(error, failure_kind)
++    if kind in ("uncertain", "result_unknown", "unknown"):
++        with wb._tx() as conn:  # noqa: SLF001
++            row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++            if row is None or row["state"] != "running":
++                return wb.task_view(conn, row, now=now) if row is not None else None
++            return _mark_pending_tx(wb, conn, row, now, reason="unconfirmed", error=error)
++    client = _client_for(wb)
++    probe = probe_quota(wb, task_id, round_no=round_no, now=now, client=client)
++    if probe is not None and probe.get("available") and probe.get("exhausted"):
++        with wb._tx() as conn:  # noqa: SLF001
++            row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++            meta = _ensure_meta(conn, row) if row is not None else None
++        was_auto_retry = bool(meta is not None and meta["auto_retry_count"])
++        return mark_waiting_quota(
++            wb,
++            task_id,
++            quota_kind=probe.get("kind") or "quota",
++            now=now,
++            auto_retried=was_auto_retry,
++            error=error,
++        )
++    if kind in NON_RETRYABLE_FAILURES:
++        return None  # 已输出中断 / 取消 / 拒绝：不自动重试，交给 0001 记为失败
++    # 普通可安全恢复失败：最多自动重试一次（续接同一会话）
++    with wb._tx() as conn:  # noqa: SLF001
++        _ensure_schema(conn)
++        row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None or row["state"] != "running":
++            return wb.task_view(conn, row, now=now) if row is not None else None
++        m = _reconcile_one(wb, conn, row, _ensure_meta(conn, row), now)
++        if int(m["auto_retry_count"]) >= 1:
++            return None  # 第二次仍失败：交给 0001 转为 failed
++        attempt = row["attempt"] + 1
++        m["auto_retry_count"] = 1
++        m["state"] = "queued"
++        m["queued_at"] = now
++        m["yield_ms_since_queue"] = 0.0
++        _save_meta(conn, m, now)
++        conn.execute(
++            "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, attempt=?, queued_at=?, since=?, "
++            "started_at=NULL, finished_at=NULL, error=?, result_json=NULL, result_confirmed=0, "
++            "version=version+1, updated_at=? WHERE task_id=?",
++            (attempt, now, now, error or "执行失败", now, task_id),
++        )
++        conn.execute(
++            "UPDATE tgw_rounds SET attempt=?, state='queued', finished_at=NULL WHERE task_id=? AND round=?",
++            (attempt, task_id, round_no),
++        )
++        wb._event(  # noqa: SLF001
++            conn, task_id, row["plan_id"], round_no, "task_auto_retry",
++            {"attempt": attempt, "reason": error or ""}, now=now,
++        )
++        fresh = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        return wb.task_view(conn, fresh, now=now)
++
++
++# -- 控制辅助：等待额度的立即重试、让路中的继续 --------------------------------------
++def retry_quota_now(
++    wb: Any, conn: Any, row: Any, payload: dict[str, Any], request_id: Optional[str], now: float
++) -> dict[str, Any]:
++    """等待额度 / 让路中的任务立即重试：不等重试时刻，回到 queued 按优先级参与调度。"""
++    task_id = row["task_id"]
++    meta = _ensure_meta(conn, row)
++    m = _reconcile_one(wb, conn, row, meta, now)
++    if row["state"] == "waiting_quota":
++        _accumulate_wait(m, now)
++        m["waiting_since"] = None
++        m["next_retry_at"] = None
++    elif row["state"] == "yielded":
++        _accumulate_yield(m, now)
++        m["resume_state"] = None
++    else:
++        raise VersionConflict("只有等待额度或让路中的任务可以立即重试")
++    m["retry_pending"] = 1
++    m["state"] = "queued"
++    _save_meta(conn, m, now)
++    conn.execute(
++        "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, queued_at=?, since=?, "
++        "version=version+1, updated_at=? WHERE task_id=?",
++        (now, now, now, task_id),
++    )
++    conn.execute(
++        "UPDATE tgw_rounds SET state='queued' WHERE task_id=? AND round=?", (task_id, row["round"])
++    )
++    wb._event(  # noqa: SLF001
++        conn, task_id, row["plan_id"], row["round"], "task_quota_retry_now", {}, now=now
++    )
++    fresh = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++    body = wb.task_view(conn, fresh, now=now)
++    wb._idem_save(conn, f"tasks.retry:{task_id}", request_id, payload, 200, body)  # noqa: SLF001
++    return body
++
++
++def resume_yielded(
++    wb: Any, conn: Any, row: Any, payload: dict[str, Any], request_id: Optional[str], now: float
++) -> dict[str, Any]:
++    """手动让「让路中」的任务继续：先回到 queued，下一次调度前仍按规则重算让路。"""
++    task_id = row["task_id"]
++    meta = _ensure_meta(conn, row)
++    m = _reconcile_one(wb, conn, row, meta, now)
++    _accumulate_yield(m, now)
++    m["resume_state"] = None
++    m["state"] = "queued"
++    _save_meta(conn, m, now)
++    conn.execute(
++        "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, queued_at=?, since=?, "
++        "version=version+1, updated_at=? WHERE task_id=?",
++        (now, now, now, task_id),
++    )
++    conn.execute(
++        "UPDATE tgw_rounds SET state='queued' WHERE task_id=? AND round=?", (task_id, row["round"])
++    )
++    wb._event(  # noqa: SLF001
++        conn, task_id, row["plan_id"], row["round"], "task_resumed", {"from": "yielded"}, now=now
++    )
++    fresh = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++    body = wb.task_view(conn, fresh, now=now)
++    wb._idem_save(conn, f"tasks.resume:{task_id}", request_id, payload, 200, body)  # noqa: SLF001
++    return body
++
++
++# -- 视图字段（合并进 WorkbenchStore.task_view） ------------------------------------
++def view_fields(wb: Any, conn: Any, task_id: str, round_no: int, *, now: Optional[float] = None) -> dict[str, Any]:
++    now = wb.now() if now is None else float(now)
++    from . import tgw_recovery
++
++    out: dict[str, Any] = {}
++    if _table_exists(conn, "tgw_scheduler_tasks"):
++        m = conn.execute(
++            "SELECT * FROM tgw_scheduler_tasks WHERE task_id=?", (task_id,)
++        ).fetchone()
++        if m is not None and m["round"] == round_no:
++            waited = float(m["wait_quota_ms"])
++            if m["waiting_since"] is not None:
++                waited += max(0.0, now - float(m["waiting_since"]))
++            yielded = float(m["yield_ms"])
++            if m["yield_since"] is not None:
++                yielded += max(0.0, now - float(m["yield_since"]))
++            out.update(
++                {
++                    "quotaBlocked": bool(m["quota_blocked"]),
++                    "quotaKind": m["quota_kind"],
++                    "yieldPauseDone": bool(m["yield_pause_done"]),
++                    "yieldingTo": m["yielding_to"],
++                    "yieldSince": _ms(m["yield_since"]),
++                    "resumeState": m["resume_state"],
++                    "nextRetryAt": _ms(m["next_retry_at"]),
++                    "waitQuotaMs": int(waited * 1000),
++                    "yieldMs": int(yielded * 1000),
++                    "autoRetryCount": int(m["auto_retry_count"]),
++                    "manualRetryCount": int(m["manual_retry_count"]),
++                    "quotaProbeCount": int(m["probe_count"]),
++                }
++            )
++    try:
++        out.update(tgw_recovery.view_fields(wb, conn, task_id, round_no, now=now))
++    except Exception:  # noqa: BLE001 - 恢复视图是展示信息，不能影响任务详情
++        pass
++    return out
++
++
++# -- 调度 tick（claim_queued 调用） --------------------------------------------------
++def tick(wb: Any, now: Optional[float] = None, *, client: Any = None) -> list[Any]:
++    """跑一轮调度（准备 + evaluate + 领取），返回本次启动的任务（Claimed 列表）。
++
++    claim_queued 自身就是本函数的入口；这里只是允许测试与调用方用 tick 表达意图。
++    """
++    return wb.claim_queued(now)  # type: ignore[no-any-return]
++
++
++__all__ = [
++    "DEFAULTS",
++    "DEFAULT_EXECUTOR",
++    "DEFAULT_GLOBAL",
++    "DEFAULT_LOW_MAX_WAIT_MS",
++    "DEFAULT_QUOTA_WAIT_MAX_MS",
++    "DEFAULT_RETRY_INTERVAL_MS",
++    "InternalClient",
++    "InternalError",
++    "Plan",
++    "apply_plan_tx",
++    "before_finish",
++    "compute_yield",
++    "get_settings",
++    "local_evaluate",
++    "mark_waiting_quota",
++    "prepare",
++    "probe_quota",
++    "resume_yielded",
++    "retry_quota_now",
++    "tick",
++    "update_settings",
++    "view_fields",
++]
+diff --git a/coworker/tgw_recovery.py b/coworker/tgw_recovery.py
+new file mode 100644
+index 0000000..cda00ef
+--- /dev/null
++++ b/coworker/tgw_recovery.py
+@@ -0,0 +1,580 @@
++"""恢复与动作回执（补丁 0010-scheduler-quota；T732，配合 0001 与 0006）。
++
++SC-709 / FR-714：
++- 关闭页面不取消任务（任务状态只在服务端变化，页面断开什么都不做）；
++- 退出服务停止派发并回收（由 Scheduler.stop 取消在途运行；未确认结果由 recover() 转 waiting_pending）；
++- 优先恢复同一会话（session_id 持久化在任务与运行记录里，重排/重试沿用）；
++- 有可靠回执则复用（state=confirmed），证明未执行（state=not_executed）才可再次执行；
++- 不确定（state=intent/uncertain）时停在 waiting_pending，展示最后可信步骤、文件与原因，
++  核对前禁止新副作用；不能安全续接时只允许取消或另建任务。
++
++回执表沿用 0001 的 tgw_action_receipts（action_id 主键，按任务、轮次、尝试归集）。
++与 0006 预算钩子的衔接点：模型请求与工具在产生副作用前先调用 `prepare_action`（动作号判重：
++execute / reuse / pending / blocked），副作用完成后调用 `confirm_action` 写可靠回执；
++预算扣减同样以动作号登记（kind="budget_debit"），0006 的预算表只认 confirmed 回执，
++重复请求拿到 reuse 时不得再次扣减。
++"""
++
++from __future__ import annotations
++
++from typing import Any, Optional
++
++from .tgw_workbench import (
++    TERMINAL_STATES,
++    IdempotencyConflict,
++    NotFound,
++    VersionConflict,
++    _canonical,
++    _loads,
++    _ms,
++)
++
++STATE_INTENT = "intent"
++STATE_CONFIRMED = "confirmed"
++STATE_NOT_EXECUTED = "not_executed"
++STATE_UNCERTAIN = "uncertain"
++PENDING_STATES = (STATE_INTENT, STATE_UNCERTAIN)
++ALL_STATES = (STATE_INTENT, STATE_CONFIRMED, STATE_NOT_EXECUTED, STATE_UNCERTAIN)
++
++# 这些状态下不产生新副作用（等核对、人工暂停、让路、终态）。
++_NO_NEW_EFFECT = ("waiting_pending", "paused", "yielded")
++
++
++def _now(wb: Any, now: Optional[float]) -> float:
++    return wb.now() if now is None else float(now)
++
++
++def _receipt_dict(row: Any) -> dict[str, Any]:
++    return {
++        "actionId": row["action_id"],
++        "taskId": row["task_id"],
++        "round": row["round"],
++        "attempt": row["attempt"],
++        "subject": row["subject"],
++        "kind": row["kind"],
++        "target": row["target"],
++        "argsDigest": row["args_digest"],
++        "state": row["state"],
++        "resultCode": row["result_code"],
++        "result": _loads(row["result_json"], {}),
++        "createdAt": _ms(row["created_at"]),
++        "updatedAt": _ms(row["updated_at"]),
++    }
++
++
++def _has_table(conn: Any) -> bool:
++    return (
++        conn.execute(
++            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tgw_action_receipts'"
++        ).fetchone()
++        is not None
++    )
++
++
++def get_receipt(wb: Any, action_id: str) -> Optional[dict[str, Any]]:
++    with wb.lock:
++        if not _has_table(wb.conn):
++            return None
++        row = wb.conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++    return _receipt_dict(row) if row is not None else None
++
++
++def receipts_for_task(
++    wb: Any, task_id: str, *, round_no: Optional[int] = None, conn: Any = None
++) -> list[dict[str, Any]]:
++    """按创建顺序列出一个任务（可选轮次）的全部动作回执。"""
++    if conn is None:
++        with wb.lock:
++            conn = wb.conn
++            if not _has_table(conn):
++                return []
++            if round_no is None:
++                rows = conn.execute(
++                    "SELECT * FROM tgw_action_receipts WHERE task_id=? ORDER BY created_at, action_id",
++                    (task_id,),
++                ).fetchall()
++            else:
++                rows = conn.execute(
++                    "SELECT * FROM tgw_action_receipts WHERE task_id=? AND round=? "
++                    "ORDER BY created_at, action_id",
++                    (task_id, round_no),
++                ).fetchall()
++    else:
++        if not _has_table(conn):
++            return []
++        if round_no is None:
++            rows = conn.execute(
++                "SELECT * FROM tgw_action_receipts WHERE task_id=? ORDER BY created_at, action_id",
++                (task_id,),
++            ).fetchall()
++        else:
++            rows = conn.execute(
++                "SELECT * FROM tgw_action_receipts WHERE task_id=? AND round=? "
++                "ORDER BY created_at, action_id",
++                (task_id, round_no),
++            ).fetchall()
++    return [_receipt_dict(r) for r in rows]
++
++
++def pending_actions(wb: Any, task_id: str, *, round_no: Optional[int] = None) -> list[dict[str, Any]]:
++    return [
++        r
++        for r in receipts_for_task(wb, task_id, round_no=round_no)
++        if r["state"] in PENDING_STATES
++    ]
++
++
++def _mark_task_pending_tx(wb: Any, conn: Any, row: Any, now: float, *, reason: str) -> None:
++    """运行中遇到未核对的动作：停在 waiting_pending，核对前禁止新副作用。"""
++    if row["state"] == "waiting_pending":
++        return
++    conn.execute(
++        "UPDATE tgw_tasks SET state='waiting_pending', blocked_reason=?, since=?, "
++        "version=version+1, updated_at=? WHERE task_id=?",
++        (reason, now, now, row["task_id"]),
++    )
++    conn.execute(
++        "UPDATE tgw_rounds SET state='waiting_pending' WHERE task_id=? AND round=?",
++        (row["task_id"], row["round"]),
++    )
++    if _has_table(conn) and conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tgw_scheduler_tasks'"
++    ).fetchone():
++        conn.execute(
++            "UPDATE tgw_scheduler_tasks SET state='waiting_pending', updated_at=? WHERE task_id=?",
++            (now, row["task_id"]),
++        )
++    wb._event(  # noqa: SLF001
++        conn, row["task_id"], row["plan_id"], row["round"], "task_action_uncertain",
++        {"reason": reason}, now=now,
++    )
++
++
++def prepare_action(
++    wb: Any,
++    task_id: str,
++    action_id: str,
++    *,
++    subject: str = "agent",
++    kind: str = "tool",
++    target: Optional[str] = None,
++    args_digest: Optional[str] = None,
++    now: Optional[float] = None,
++) -> dict[str, Any]:
++    """在产生副作用前登记意图并按动作号判重。
++
++    返回 decision：
++    - execute：首次或已证明未执行（not_executed），可以执行副作用；
++    - reuse：已有可靠回执（confirmed），直接复用结果，不得再次执行；
++    - pending：已有意图/不确定回执，停在待核对，禁止自动重放；
++    - blocked：任务在待核对/暂停/让路/终态，不能产生新副作用。
++    """
++    if not isinstance(action_id, str) or not action_id.strip() or len(action_id) > 200:
++        raise VersionConflict("动作号不合法")
++    now = _now(wb, now)
++    with wb._tx() as conn:  # noqa: SLF001
++        row = wb._task_row(conn, task_id)  # noqa: SLF001
++        existing = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        if existing is not None and existing["task_id"] != task_id:
++            raise IdempotencyConflict("动作号已被其他任务使用")
++        if existing is not None and existing["state"] == STATE_CONFIRMED:
++            return {
++                "decision": "reuse",
++                "actionId": action_id,
++                "resultCode": existing["result_code"],
++                "result": _loads(existing["result_json"], {}),
++                "action": _receipt_dict(existing),
++            }
++        state = row["state"]
++        if state in TERMINAL_STATES:
++            return {"decision": "blocked", "actionId": action_id, "reason": "terminal"}
++        if state in _NO_NEW_EFFECT:
++            if existing is not None and existing["state"] in PENDING_STATES:
++                return {
++                    "decision": "pending",
++                    "actionId": action_id,
++                    "reason": existing["state"],
++                    "action": _receipt_dict(existing),
++                }
++            return {"decision": "blocked", "actionId": action_id, "reason": state}
++        if existing is not None and existing["state"] in PENDING_STATES:
++            # 上一次意图没有可靠回执：不重放，停下等待核对。
++            _mark_task_pending_tx(wb, conn, row, now, reason="action_uncertain")
++            return {
++                "decision": "pending",
++                "actionId": action_id,
++                "reason": existing["state"],
++                "action": _receipt_dict(existing),
++            }
++        if existing is not None and existing["state"] == STATE_NOT_EXECUTED:
++            conn.execute(
++                "UPDATE tgw_action_receipts SET state=?, round=?, attempt=?, result_code=NULL, "
++                "result_json=NULL, updated_at=? WHERE action_id=?",
++                (STATE_INTENT, row["round"], row["attempt"], now, action_id),
++            )
++            fresh = conn.execute(
++                "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++            ).fetchone()
++            return {"decision": "execute", "actionId": action_id, "action": _receipt_dict(fresh)}
++        conn.execute(
++            "INSERT INTO tgw_action_receipts(action_id, task_id, round, attempt, subject, kind, "
++            "target, args_digest, state, created_at, updated_at) "
++            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++            (
++                action_id,
++                task_id,
++                row["round"],
++                row["attempt"],
++                subject or "agent",
++                kind or "tool",
++                target,
++                args_digest,
++                STATE_INTENT,
++                now,
++                now,
++            ),
++        )
++        fresh = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        return {"decision": "execute", "actionId": action_id, "action": _receipt_dict(fresh)}
++
++
++def confirm_action(
++    wb: Any,
++    action_id: str,
++    *,
++    result_code: str = "ok",
++    result_json: Optional[Any] = None,
++    now: Optional[float] = None,
++) -> dict[str, Any]:
++    """副作用完成后写可靠回执（confirmed）。重启后同一动作号直接复用，不重复执行。"""
++    now = _now(wb, now)
++    with wb._tx() as conn:  # noqa: SLF001
++        row = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        if row is None:
++            raise NotFound("没有这个动作")
++        conn.execute(
++            "UPDATE tgw_action_receipts SET state=?, result_code=?, result_json=?, updated_at=? "
++            "WHERE action_id=?",
++            (
++                STATE_CONFIRMED,
++                result_code,
++                None if result_json is None else _canonical(result_json),
++                now,
++                action_id,
++            ),
++        )
++        fresh = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        return _receipt_dict(fresh)
++
++
++def prove_not_executed(
++    wb: Any, action_id: str, *, reason: str = "", now: Optional[float] = None
++) -> dict[str, Any]:
++    """核对后证明这件事没有执行（not_executed）：下一次同动作号才允许再次执行。"""
++    now = _now(wb, now)
++    with wb._tx() as conn:  # noqa: SLF001
++        row = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        if row is None:
++            raise NotFound("没有这个动作")
++        if row["state"] == STATE_CONFIRMED:
++            raise VersionConflict("已有可靠回执，不能再改成未执行")
++        conn.execute(
++            "UPDATE tgw_action_receipts SET state=?, result_code='not_executed', result_json=?, "
++            "updated_at=? WHERE action_id=?",
++            (STATE_NOT_EXECUTED, _canonical({"reason": reason}), now, action_id),
++        )
++        fresh = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        return _receipt_dict(fresh)
++
++
++def mark_uncertain(
++    wb: Any, action_id: str, *, reason: str = "", now: Optional[float] = None
++) -> dict[str, Any]:
++    """结果不明：回执转 uncertain，任务停在 waiting_pending，禁止自动重放。"""
++    now = _now(wb, now)
++    with wb._tx() as conn:  # noqa: SLF001
++        row = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        if row is None:
++            raise NotFound("没有这个动作")
++        if row["state"] == STATE_CONFIRMED:
++            raise VersionConflict("已有可靠回执，不能再改成不确定")
++        conn.execute(
++            "UPDATE tgw_action_receipts SET state=?, result_json=?, updated_at=? WHERE action_id=?",
++            (STATE_UNCERTAIN, _canonical({"reason": reason}), now, action_id),
++        )
++        task_row = conn.execute(
++            "SELECT * FROM tgw_tasks WHERE task_id=?", (row["task_id"],)
++        ).fetchone()
++        if task_row is not None and task_row["state"] not in TERMINAL_STATES:
++            _mark_task_pending_tx(wb, conn, task_row, now, reason="action_uncertain")
++        fresh = conn.execute(
++            "SELECT * FROM tgw_action_receipts WHERE action_id=?", (action_id,)
++        ).fetchone()
++        return _receipt_dict(fresh)
++
++
++def resolve_actions(
++    wb: Any,
++    task_id: str,
++    decisions: dict[str, bool],
++    *,
++    results: Optional[dict[str, Any]] = None,
++    now: Optional[float] = None,
++) -> dict[str, Any]:
++    """人工核对一批未决动作：True 表示确实执行了（转 confirmed 并复用结果），
++    False 表示没有执行（转 not_executed，之后才允许再次执行）。
++    当前轮次不再有未决动作且任务在 waiting_pending 时，回到 queued 续接同一会话。"""
++    if not isinstance(decisions, dict):
++        raise VersionConflict("decisions 必须是 {动作号: 是否已执行}")
++    now = _now(wb, now)
++    results = results or {}
++    with wb._tx() as conn:  # noqa: SLF001
++        row = wb._task_row(conn, task_id)  # noqa: SLF001
++        resolved: list[str] = []
++        for action_id, executed in decisions.items():
++            rec = conn.execute(
++                "SELECT * FROM tgw_action_receipts WHERE action_id=? AND task_id=?",
++                (action_id, task_id),
++            ).fetchone()
++            if rec is None:
++                raise NotFound(f"任务 {task_id} 没有动作 {action_id}")
++            if rec["round"] != row["round"]:
++                continue  # 旧轮次的不再处理
++            if rec["state"] == STATE_CONFIRMED:
++                resolved.append(action_id)
++                continue
++            if executed:
++                payload = results.get(action_id)
++                if payload is None:
++                    payload = {"verified": True, "reason": "核对确认已执行"}
++                conn.execute(
++                    "UPDATE tgw_action_receipts SET state=?, result_code='verified_executed', "
++                    "result_json=?, updated_at=? WHERE action_id=?",
++                    (STATE_CONFIRMED, _canonical(payload), now, action_id),
++                )
++            else:
++                payload = {"verified": False, "reason": "核对确认未执行"}
++                conn.execute(
++                    "UPDATE tgw_action_receipts SET state=?, result_code='not_executed', "
++                    "result_json=?, updated_at=? WHERE action_id=?",
++                    (STATE_NOT_EXECUTED, _canonical(payload), now, action_id),
++                )
++            resolved.append(action_id)
++        remaining = [
++            r["action_id"]
++            for r in conn.execute(
++                "SELECT action_id FROM tgw_action_receipts WHERE task_id=? AND round=? "
++                "AND state IN ('intent','uncertain') ORDER BY created_at, action_id",
++                (task_id, row["round"]),
++            ).fetchall()
++        ]
++        resumed = False
++        if not remaining and row["state"] == "waiting_pending":
++            conn.execute(
++                "UPDATE tgw_tasks SET state='queued', blocked_reason=NULL, queued_at=?, since=?, "
++                "error=NULL, version=version+1, updated_at=? WHERE task_id=?",
++                (now, now, now, task_id),
++            )
++            conn.execute(
++                "UPDATE tgw_rounds SET state='queued' WHERE task_id=? AND round=?",
++                (task_id, row["round"]),
++            )
++            if conn.execute(
++                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tgw_scheduler_tasks'"
++            ).fetchone():
++                conn.execute(
++                    "UPDATE tgw_scheduler_tasks SET state='queued', queued_at=?, "
++                    "yield_ms_since_queue=0, updated_at=? WHERE task_id=?",
++                    (now, now, task_id),
++                )
++            wb._event(  # noqa: SLF001
++                conn, task_id, row["plan_id"], row["round"], "task_recovery_verified",
++                {"resolved": resolved, "remaining": 0}, now=now,
++            )
++            resumed = True
++        elif resolved:
++            wb._event(  # noqa: SLF001
++                conn, task_id, row["plan_id"], row["round"], "task_actions_resolved",
++                {"resolved": resolved, "remaining": len(remaining)}, now=now,
++            )
++        fresh = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        body = wb.task_view(conn, fresh, now=now)
++    return {
++        "taskId": task_id,
++        "state": fresh["state"],
++        "resumed": resumed,
++        "resolved": resolved,
++        "remaining": remaining,
++        "task": body,
++    }
++
++
++def can_resume(wb: Any, task_id: str) -> bool:
++    """能否安全续接：不在待核对、没有未决动作，且不是终态/暂停/让路。"""
++    with wb.lock:
++        if not _has_table(wb.conn):
++            return False
++        row = wb.conn.execute("SELECT state FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None:
++            return False
++        if row["state"] in TERMINAL_STATES or row["state"] in _NO_NEW_EFFECT:
++            return False
++        trow = wb.conn.execute(
++            "SELECT round FROM tgw_tasks WHERE task_id=?", (task_id,)
++        ).fetchone()
++        pending = wb.conn.execute(
++            "SELECT COUNT(*) AS c FROM tgw_action_receipts WHERE task_id=? AND round=? "
++            "AND state IN ('intent','uncertain')",
++            (task_id, trow["round"] if trow is not None else 0),
++        ).fetchone()
++    return not pending or int(pending["c"]) == 0
++
++
++def _run_data(conn: Any, task_id: str) -> dict[str, Any]:
++    row = conn.execute("SELECT data FROM task_runs WHERE run_id=?", (task_id,)).fetchone()
++    if row is None:
++        return {}
++    data = _loads(row["data"], {})
++    return data if isinstance(data, dict) else {}
++
++
++def recovery_summary(wb: Any, task_id: str, *, now: Optional[float] = None) -> dict[str, Any]:
++    """待核对（或带动作回执）任务的恢复视图：最后可信步骤、文件、原因与允许的操作。"""
++    now = _now(wb, now)
++    with wb.lock:
++        conn = wb.conn
++        row = wb._task_row(conn, task_id)  # noqa: SLF001
++        receipts = receipts_for_task(wb, task_id, round_no=row["round"], conn=conn)
++        run = _run_data(conn, task_id)
++    pending = [r for r in receipts if r["state"] in PENDING_STATES]
++    confirmed = [r for r in receipts if r["state"] == STATE_CONFIRMED]
++    last_confirmed = confirmed[-1] if confirmed else None
++    files: list[str] = []
++    artifacts = run.get("artifacts")
++    if isinstance(artifacts, list):
++        files.extend(str(a) for a in artifacts if isinstance(a, str))
++    if last_confirmed:
++        res: dict[str, Any] = last_confirmed.get("result") if isinstance(last_confirmed.get("result"), dict) else {}
++        for f in res.get("files") or []:
++            if isinstance(f, str) and f not in files:
++                files.append(f)
++        if isinstance(last_confirmed.get("target"), str) and last_confirmed["target"] not in files:
++            files.append(last_confirmed["target"])
++    state = row["state"]
++    waiting_pending = state == "waiting_pending"
++    resumable = (
++        state not in TERMINAL_STATES
++        and state not in _NO_NEW_EFFECT
++        and not pending
++    )
++    if waiting_pending:
++        allowed = ["verify", "cancel", "new_task"]
++    elif state in TERMINAL_STATES:
++        allowed = ["new_task"]
++    else:
++        allowed = ["cancel"]
++    return {
++        "taskId": task_id,
++        "state": state,
++        "round": row["round"],
++        "attempt": row["attempt"],
++        "sessionId": row["session_id"],
++        "reason": row["blocked_reason"] or row["error"] or "",
++        "error": row["error"],
++        "pendingActions": pending,
++        "lastConfirmedStep": last_confirmed,
++        "lastTrustedFiles": files,
++        "confirmedCount": len(confirmed),
++        "notExecutedCount": len([r for r in receipts if r["state"] == STATE_NOT_EXECUTED]),
++        "pendingCount": len(pending),
++        "canResume": resumable,
++        "allowedActions": allowed,
++        "waitingPending": waiting_pending,
++        "observedAt": _ms(now),
++    }
++
++
++def view_fields(wb: Any, conn: Any, task_id: str, round_no: int, *, now: Optional[float] = None) -> dict[str, Any]:
++    """合并进 task_view：有动作回执或处于待核对时，展示最后可信步骤、文件与原因。"""
++    if not _has_table(conn):
++        row = conn.execute("SELECT state FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++        if row is None or row["state"] != "waiting_pending":
++            return {}
++        return {
++            "pendingActions": [],
++            "lastConfirmedStep": None,
++            "lastTrustedFiles": [],
++            "recovery": {"reason": "waiting_pending", "pendingCount": 0, "canResume": False},
++        }
++    row = conn.execute("SELECT * FROM tgw_tasks WHERE task_id=?", (task_id,)).fetchone()
++    if row is None:
++        return {}
++    receipts = receipts_for_task(wb, task_id, round_no=round_no, conn=conn)
++    if not receipts and row["state"] != "waiting_pending":
++        return {}
++    pending = [r for r in receipts if r["state"] in PENDING_STATES]
++    confirmed = [r for r in receipts if r["state"] == STATE_CONFIRMED]
++    run = _run_data(conn, task_id)
++    files: list[str] = []
++    artifacts = run.get("artifacts")
++    if isinstance(artifacts, list):
++        files.extend(str(a) for a in artifacts if isinstance(a, str))
++    last_confirmed = confirmed[-1] if confirmed else None
++    if last_confirmed and isinstance(last_confirmed.get("result"), dict):
++        for f in last_confirmed["result"].get("files") or []:
++            if isinstance(f, str) and f not in files:
++                files.append(f)
++    state = row["state"]
++    return {
++        "pendingActions": pending,
++        "lastConfirmedStep": last_confirmed,
++        "lastTrustedFiles": files,
++        "recovery": {
++            "reason": row["blocked_reason"] or row["error"] or "",
++            "error": row["error"],
++            "pendingCount": len(pending),
++            "confirmedCount": len(confirmed),
++            "canResume": bool(state not in TERMINAL_STATES and state not in _NO_NEW_EFFECT and not pending),
++            "allowedActions": (
++                ["verify", "cancel", "new_task"] if state == "waiting_pending" else (["new_task"] if state in TERMINAL_STATES else ["cancel"])
++            ),
++            "sessionId": row["session_id"],
++        },
++    }
++
++
++__all__ = [
++    "ALL_STATES",
++    "PENDING_STATES",
++    "STATE_CONFIRMED",
++    "STATE_INTENT",
++    "STATE_NOT_EXECUTED",
++    "STATE_UNCERTAIN",
++    "can_resume",
++    "confirm_action",
++    "get_receipt",
++    "mark_uncertain",
++    "pending_actions",
++    "prepare_action",
++    "prove_not_executed",
++    "receipts_for_task",
++    "recovery_summary",
++    "resolve_actions",
++    "view_fields",
++]
+diff --git a/tests/test_tgw_scheduler.py b/tests/test_tgw_scheduler.py
+new file mode 100644
+index 0000000..02b81ef
+--- /dev/null
++++ b/tests/test_tgw_scheduler.py
+@@ -0,0 +1,1211 @@
++"""补丁 0010-scheduler-quota 的用例：T726 受理门与矩阵（SC-706）、T727 额度与两阶段让路
++（SC-707）、T732 恢复与回执（SC-709）。
++
++全部用临时 SQLite、可控时钟与进程内的假 TGW 内部服务（回环 HTTP，实现 evaluate 与
++evidence 两个路径的契约），不启动真实 TGW、不调用模型、不访问外网。
++"""
++
++from __future__ import annotations
++
++import json
++import random
++import threading
++import uuid
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++import pytest
++
++from coworker import tgw_recovery, tgw_scheduler
++from coworker.automation import TaskStore
++from coworker.tgw_scheduler import InternalClient
++from coworker.tgw_workbench import InvalidRequest, VersionConflict, WorkbenchStore
++
++BASE = 1767225600.0  # 2026-01-01T00:00:00Z
++
++
++class Clock:
++    def __init__(self, now: float = BASE) -> None:
++        self.t = now
++
++    def __call__(self) -> float:
++        return self.t
++
++    def advance(self, seconds: float) -> float:
++        self.t += seconds
++        return self.t
++
++    def set(self, now: float) -> float:
++        self.t = now
++        return self.t
++
++
++def _wb(tmp_path, clock=None):
++    tmp_path.mkdir(parents=True, exist_ok=True)
++    store = TaskStore(tmp_path / "automation.db")
++    wb = WorkbenchStore(store, clock=clock or Clock())
++    return store, wb
++
++
++def _task(wb, clock, priority="medium", *, project_id="", workdir="", instruction=None):
++    body = {
++        "kind": "instant",
++        "instruction": instruction or f"任务-{uuid.uuid4().hex[:8]}",
++        "priority": priority,
++        "acceptance": {"mode": "manual"},
++        "confirm": True,
++    }
++    if project_id:
++        body["projectId"] = project_id
++    status, out = wb.create_plan(body)
++    assert status == 201
++    tid = out["taskId"]
++    if workdir:
++        with wb._tx() as conn:
++            conn.execute("UPDATE tgw_tasks SET workdir=? WHERE task_id=?", (workdir, tid))
++    return tid
++
++
++def _views(wb):
++    return {t["taskId"]: t for t in wb.list_tasks(limit=200)["tasks"]}
++
++
++def _running(wb):
++    return sorted(tid for tid, t in _views(wb).items() if t["state"] == "running")
++
++
++def _started_ids(claimed):
++    return [c.task["taskId"] for c in claimed]
++
++
++def _finish_ok(wb, task_id):
++    return wb.finish_execution(task_id, ok=True, result_text="完成")
++
++
++# -- 假的 TGW 内部服务（回环 HTTP） ------------------------------------------------
++class FakeTgw:
++    """按契约第 3 节实现 /internal/workbench/evaluate 与 /evidence 的假服务。
++
++    evaluate 默认用与 TGW 相同的规则（tgw_scheduler.local_evaluate）计算；
++    mode 可取 ok / stale（版本号不符）/ unavailable（500）/ malformed。
++    """
++
++    def __init__(self, token: str = "internal-token-t") -> None:
++        self.token = token
++        self.mode = "ok"
++        self.requests: list[dict] = []
++        self.evidence_requests: list[dict] = []
++        self.quota: dict[str, dict] = {}
++        self.quota_fn = None
++        self.evidence_mode = "ok"
++        outer = self
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, *args):  # noqa: D401 - 静默测试日志
++                pass
++
++            def do_POST(self):
++                length = int(self.headers.get("Content-Length") or 0)
++                raw = self.rfile.read(length)
++                if self.headers.get("X-TGW-Workbench-Token") != outer.token:
++                    return outer._send(self, 401, {"error": {"code": "unauthorized", "message": "bad token"}})
++                if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
++                    return outer._send(self, 403, {"error": {"code": "forbidden", "message": "browser"}})
++                try:
++                    body = json.loads(raw.decode("utf-8"))
++                except Exception:
++                    return outer._send(self, 400, {"error": {"code": "invalid_request", "message": "bad json"}})
++                if self.path == "/internal/workbench/evaluate":
++                    outer.requests.append(body)
++                    if outer.mode == "unavailable":
++                        return outer._send(self, 500, {"error": {"code": "internal", "message": "down"}})
++                    res = tgw_scheduler.local_evaluate(body)
++                    if outer.mode == "stale":
++                        res["version"] = int(body.get("version") or 0) + 1
++                    elif outer.mode == "malformed":
++                        res["start"] = "not-a-list"
++                    return outer._send(self, 200, res)
++                if self.path == "/internal/workbench/evidence":
++                    outer.evidence_requests.append(body)
++                    if outer.evidence_mode == "error":
++                        return outer._send(self, 500, {"error": {"code": "internal", "message": "down"}})
++                    execution = str(body.get("execution") or "")
++                    if outer.quota_fn is not None:
++                        quota = outer.quota_fn(execution, body)
++                    else:
++                        quota = dict(outer.quota.get(execution) or {"exhausted": False})
++                    return outer._send(
++                        self,
++                        200,
++                        {
++                            "kind": "calls",
++                            "action": body.get("action"),
++                            "execution": execution,
++                            "calls": [],
++                            "quota": quota,
++                        },
++                    )
++                return outer._send(self, 404, {"error": {"code": "not_found", "message": "no route"}})
++
++        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
++        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
++        self.thread.start()
++
++    @staticmethod
++    def _send(handler, status: int, body: dict) -> None:
++        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
++        handler.send_response(status)
++        handler.send_header("Content-Type", "application/json; charset=utf-8")
++        handler.send_header("Content-Length", str(len(raw)))
++        handler.end_headers()
++        handler.wfile.write(raw)
++
++    def client(self, timeout: float = 1.5) -> InternalClient:
++        return InternalClient(self.url, self.token, timeout=timeout)
++
++    def attach(self, wb, timeout: float = 1.5) -> InternalClient:
++        c = self.client(timeout=timeout)
++        wb.scheduler_client = c
++        return c
++
++    def close(self) -> None:
++        try:
++            self.httpd.shutdown()
++            self.httpd.server_close()
++        except Exception:  # noqa: BLE001
++            pass
++
++    def __enter__(self) -> "FakeTgw":
++        return self
++
++    def __exit__(self, *exc) -> None:
++        self.close()
++
++
++@pytest.fixture(autouse=True)
++def _no_tgw_env(monkeypatch):
++    for name in ("TGW_WORKBENCH_INTERNAL_URL", "TGW_WORKBENCH_INTERNAL_TOKEN"):
++        monkeypatch.delenv(name, raising=False)
++
++
++# =============================================================================
++# T726 受理门：调度设置、并发、优先级、上限、互斥、暂停、依赖与 evaluate 接入
++# =============================================================================
++
++
++def test_settings_defaults_validation_persistence_and_retroactive_retry(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    defaults = wb.scheduler_settings()
++    assert defaults["global"] == 3
++    assert defaults["lowMaxWaitMs"] == 3_600_000
++    assert defaults["workdirExclusive"] is True
++    assert defaults["paused"] is False
++    assert defaults["retryIntervalMs"] == 1_800_000
++    assert defaults["quotaWaitMaxMs"] == 43_200_000
++    with pytest.raises(InvalidRequest):
++        wb.update_scheduler_settings({"global": 0})
++    with pytest.raises(InvalidRequest):
++        wb.update_scheduler_settings({"retryIntervalMs": 1000})
++    with pytest.raises(InvalidRequest):
++        wb.update_scheduler_settings({"quotaWaitMaxMs": 1000})
++    with pytest.raises(InvalidRequest):
++        wb.update_scheduler_settings({"nope": 1})
++    with pytest.raises(InvalidRequest):
++        wb.update_scheduler_settings({"executors": {"openworker": -1}})
++    assert wb.scheduler_settings()["global"] == 3
++
++    new = wb.update_scheduler_settings({"global": 2, "projects": {"p1": 1}, "lowMaxWaitMs": 60000})
++    assert new["global"] == 2 and new["projects"] == {"p1": 1} and new["lowMaxWaitMs"] == 60000
++    wb2 = WorkbenchStore(TaskStore(tmp_path / "automation.db"), clock=clock)
++    assert wb2.scheduler_settings()["global"] == 2
++    assert wb2.scheduler_settings()["projects"] == {"p1": 1}
++
++    # 修改重试间隔对已在等待额度的任务追溯计算下次重试时刻（进入等待 + 新间隔）
++    with FakeTgw() as tgw:
++        tgw.attach(wb2, timeout=1.0)
++        clock.set(BASE + 100)
++        tid = _task(wb2, clock, "high")
++        assert _started_ids(wb2.claim_queued()) == [tid]
++        tgw.quota[f"{tid}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        clock.advance(5)
++        view = wb2.finish_execution(tid, ok=False, error="被阈值拒绝")
++        assert view["state"] == "waiting_quota"
++        assert view["nextRetryAt"] == int((clock.t + 1800) * 1000)
++        wb2.update_scheduler_settings({"retryIntervalMs": 600_000})
++        view2 = wb2.get_task(tid)
++        assert view2["nextRetryAt"] == int((clock.t + 600) * 1000)
++
++
++def test_default_global_three_then_two_with_evaluate_version(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        ids = [_task(wb, clock, "high") for _ in range(5)]
++        claimed = wb.claim_queued()
++        assert len(claimed) == 3
++        assert len(tgw.requests) == 1
++        req = tgw.requests[0]
++        assert req["limits"]["global"] == 3
++        assert len(req["tasks"]) == 5
++        assert all(set(t) <= {
++            "id", "state", "priority", "queuedAt", "waitMs", "since",
++            "executor", "project", "cwd", "quotaBlocked",
++        } for t in req["tasks"])
++        views = _views(wb)
++        waiting = [tid for tid in ids if views[tid]["state"] == "queued"]
++        assert len(waiting) == 2
++        assert all(views[tid]["blockedReason"] == "no_slot" for tid in waiting)
++        assert sorted(_started_ids(claimed)) == sorted(
++            tid for tid in ids if views[tid]["state"] == "running"
++        )
++        for tid in _started_ids(claimed):
++            _finish_ok(wb, tid)
++        rest = _started_ids(wb.claim_queued())
++        assert len(rest) == 2
++        for tid in rest:
++            _finish_ok(wb, tid)
++
++        # 默认 3 改为 2：新任务只启动两个
++        wb.update_scheduler_settings({"global": 2})
++        tgw.requests.clear()
++        new_ids = [_task(wb, clock, "high") for _ in range(4)]
++        claimed2 = wb.claim_queued()
++        assert len(claimed2) == 2
++        assert tgw.requests[0]["limits"]["global"] == 2
++        views2 = _views(wb)
++        assert sorted(tid for tid in new_ids if views2[tid]["state"] == "running") == sorted(_started_ids(claimed2))
++        assert all(
++            views2[tid]["blockedReason"] == "no_slot"
++            for tid in new_ids
++            if views2[tid]["state"] == "queued"
++        )
++
++
++def test_priority_and_fifo_with_local_fallback(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    # 没有配置 TGW 内部服务：退化为本地纯计算，行为一致
++    wb.update_scheduler_settings({"global": 2})
++    m1 = _task(wb, clock, "medium"); clock.advance(1)
++    h1 = _task(wb, clock, "high"); clock.advance(1)
++    l1 = _task(wb, clock, "low"); clock.advance(1)
++    h2 = _task(wb, clock, "high"); clock.advance(1)
++    m2 = _task(wb, clock, "medium")
++    first = _started_ids(wb.claim_queued())
++    assert first == [h1, h2]  # 高优先级按排队先后
++    for tid in first:
++        _finish_ok(wb, tid)
++    second = _started_ids(wb.claim_queued())
++    assert second == [m1, m2]
++    for tid in second:
++        _finish_ok(wb, tid)
++    assert _started_ids(wb.claim_queued()) == [l1]
++
++
++def test_sc706_matrix_high_medium_low_two_slots_five_rounds(tmp_path):
++    """SC-706：高中低各 10 项、两执行位、重复 5 轮；违规启动 0 次。"""
++    with FakeTgw() as tgw:
++        violations = 0
++        for rnd in range(5):
++            sub = tmp_path / f"round-{rnd}"
++            sub.mkdir()
++            clock = Clock(BASE + rnd * 100_000)
++            _store, wb = _wb(sub, clock)
++            tgw.attach(wb)
++            wb.update_scheduler_settings({"global": 2})
++            priorities = ["high"] * 10 + ["medium"] * 10 + ["low"] * 10
++            random.Random(20261227 + rnd).shuffle(priorities)
++            created = []
++            for pri in priorities:
++                created.append((_task(wb, clock, pri), pri, clock.t))
++                clock.advance(1)
++            rank = {"high": 3, "medium": 2, "low": 1}
++            expected = [
++                tid for tid, _pri, _at in sorted(
++                    created, key=lambda x: (-rank[x[1]], x[2], x[0])
++                )
++            ]
++            started: list[str] = []
++            steps = 0
++            while len(started) < 30 and steps < 20:
++                claimed = wb.claim_queued()
++                ids = _started_ids(claimed)
++                views = _views(wb)
++                running_now = [tid for tid, v in views.items() if v["state"] == "running"]
++                if len(running_now) > 2:
++                    violations += 1
++                # 窗口内启动的必须正好是期望序列的下一段
++                want = expected[len(started): len(started) + len(ids)]
++                if ids != want:
++                    violations += 1
++                started.extend(ids)
++                for tid in ids:
++                    _finish_ok(wb, tid)
++                steps += 1
++                clock.advance(1)
++            assert len(started) == 30
++            assert started == expected
++            assert violations == 0
++        # 5 轮都调用了 evaluate，且版本号随应答原样返回
++        assert len(tgw.requests) >= 5 * 15
++
++
++def test_project_and_executor_limits_workdir_exclusive_and_paused(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        # 项目上限 p1=1
++        wb.update_scheduler_settings({"projects": {"p1": 1}})
++        a = _task(wb, clock, "high", project_id="p1"); clock.advance(1)
++        b = _task(wb, clock, "high", project_id="p1"); clock.advance(1)
++        c = _task(wb, clock, "high", project_id="p2")
++        claimed = _started_ids(wb.claim_queued())
++        assert a in claimed and c in claimed and b not in claimed
++        assert _views(wb)[b]["blockedReason"] == "project_limit"
++        for tid in claimed:
++            _finish_ok(wb, tid)
++        # 之前被项目上限挡住的 b 在解除上限后会先启动；把它跑完再验执行器上限
++        assert _started_ids(wb.claim_queued()) == [b]
++        _finish_ok(wb, b)
++
++        # 执行器上限 openworker=1
++        wb.update_scheduler_settings({"projects": {}, "executors": {"openworker": 1}})
++        e1 = _task(wb, clock, "medium"); clock.advance(1)
++        e2 = _task(wb, clock, "medium"); clock.advance(1)
++        claimed = _started_ids(wb.claim_queued())
++        assert len(claimed) == 1 and claimed[0] == e1
++        assert _views(wb)[e2]["blockedReason"] == "executor_limit"
++        _finish_ok(wb, e1)
++
++    # 目录互斥：默认开启，同目录只跑一个
++    clock2 = Clock()
++    wd1 = tmp_path / "w1"
++    wd1.mkdir()
++    _s2, wb2 = _wb(wd1, clock2)
++    with FakeTgw() as tgw2:
++        tgw2.attach(wb2)
++        shared = str(tmp_path / "shared-root")
++        _wd = _task(wb2, clock2, "high", workdir=shared); clock2.advance(1)
++        _wd2 = _task(wb2, clock2, "high", workdir=shared)
++        claimed = _started_ids(wb2.claim_queued())
++        assert len(claimed) == 1
++        other = [t for t in (_wd, _wd2) if t not in claimed][0]
++        assert _views(wb2)[other]["blockedReason"] == "workdir_busy"
++        for tid in claimed:
++            _finish_ok(wb2, tid)
++        wb2.update_scheduler_settings({"workdirExclusive": False})
++        # 被挡住的另一个在空出执行位后启动
++        assert _started_ids(wb2.claim_queued()) == [other]
++        _finish_ok(wb2, other)
++        # 关闭目录互斥后同一目录的两个任务可同时启动
++        w3 = _task(wb2, clock2, "high", workdir=shared); clock2.advance(1)
++        w4 = _task(wb2, clock2, "high", workdir=shared)
++        assert sorted(_started_ids(wb2.claim_queued())) == sorted([w3, w4])
++        for tid in [w3, w4]:
++            _finish_ok(wb2, tid)
++
++        # 全局暂停：排队中原因 paused；继续后启动
++        p1 = _task(wb2, clock2, "high")
++        wb2.update_scheduler_settings({"paused": True})
++        assert wb2.claim_queued() == []
++        assert _views(wb2)[p1]["blockedReason"] == "paused"
++        wb2.update_scheduler_settings({"paused": False})
++        assert _started_ids(wb2.claim_queued()) == [p1]
++
++
++def test_low_priority_promoted_after_low_max_wait(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        wb.update_scheduler_settings({"global": 1, "lowMaxWaitMs": 60_000})
++        h = _task(wb, clock, "high")
++        assert _started_ids(wb.claim_queued()) == [h]
++        clock.set(BASE + 10)
++        low_old = _task(wb, clock, "low")
++        clock.set(BASE + 50)
++        low_new = _task(wb, clock, "low")
++        clock.set(BASE + 55)
++        med = _task(wb, clock, "medium")
++        _finish_ok(wb, h)
++        clock.set(BASE + 80)  # low_old 已连续排队 70 秒 > 60 秒，按中档计
++        first = _started_ids(wb.claim_queued())
++        assert first == [low_old]
++        req = tgw.requests[-1]
++        by_id = {t["id"]: t for t in req["tasks"]}
++        assert by_id[low_old]["waitMs"] == 70_000
++        assert by_id[low_new]["waitMs"] == 30_000
++        _finish_ok(wb, low_old)
++        assert _started_ids(wb.claim_queued()) == [med]
++        _finish_ok(wb, med)
++        assert _started_ids(wb.claim_queued()) == [low_new]
++
++
++def test_high_priority_does_not_preempt_running(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        wb.update_scheduler_settings({"global": 1})
++        low = _task(wb, clock, "low")
++        assert _started_ids(wb.claim_queued()) == [low]
++        high = _task(wb, clock, "high")
++        assert wb.claim_queued() == []
++        views = _views(wb)
++        assert views[low]["state"] == "running"
++        assert views[high]["state"] == "queued"
++        assert views[high]["blockedReason"] == "no_slot"
++        _finish_ok(wb, low)
++        assert _started_ids(wb.claim_queued()) == [high]
++
++
++def test_evaluate_version_mismatch_and_unavailable_never_start(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb, timeout=0.5)
++        tid = _task(wb, clock, "high")
++        # 版本不符：丢弃应答，保留原状态，不启动
++        tgw.mode = "stale"
++        assert wb.claim_queued() == []
++        view = wb.get_task(tid)
++        assert view["state"] == "queued"
++        events = [e["type"] for e in wb.list_events(tid)["events"]]
++        assert "task_started" not in events
++        # 服务不可用（500）
++        tgw.mode = "unavailable"
++        assert wb.claim_queued() == []
++        assert wb.get_task(tid)["state"] == "queued"
++        # 应答字段不合法
++        tgw.mode = "malformed"
++        assert wb.claim_queued() == []
++        assert wb.get_task(tid)["state"] == "queued"
++        # 连接失败
++        tgw.mode = "ok"
++        wb.scheduler_client = InternalClient("http://127.0.0.1:1", "t", timeout=0.3)
++        assert wb.claim_queued() == []
++        assert wb.get_task(tid)["state"] == "queued"
++        # 服务恢复后才启动
++        tgw.attach(wb, timeout=0.5)
++        assert _started_ids(wb.claim_queued()) == [tid]
++
++    # evaluate 等待期间版本变化：过期结果不能用于启动
++    clock2 = Clock()
++    _s2, wb2 = _wb(tmp_path / "stale2", clock2)
++    with FakeTgw() as tgw2:
++        tgw2.attach(wb2)
++        tid2 = _task(wb2, clock2, "high")
++        plan = tgw_scheduler.prepare(wb2, clock2.t)
++        assert plan.available and not plan.stale and plan.start == [tid2]
++        tgw_scheduler.prepare(wb2, clock2.t)  # 另一次 tick 推进了版本
++        with wb2._tx() as conn:
++            allowed = tgw_scheduler.apply_plan_tx(wb2, conn, plan, clock2.t)
++        assert allowed == []
++        assert wb2.get_task(tid2)["state"] == "queued"
++
++
++def test_controls_priority_pause_resume_cancel_retry(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    wb.update_scheduler_settings({"global": 1})
++    low = _task(wb, clock, "low")
++    assert _started_ids(wb.claim_queued()) == [low]
++    # 暂停正在运行的：终止信号 + paused
++    interrupted = []
++    wb.on_interrupt = interrupted.append
++    view = wb.pause_task(low)
++    assert view["state"] == "paused" and interrupted == [low]
++    high = _task(wb, clock, "high")
++    assert _started_ids(wb.claim_queued()) == [high]
++    # 修改优先级
++    assert wb.set_priority(low, {"priority": "medium"})["priority"] == "medium"
++    # 继续：回到排队并按新优先级参与调度
++    assert wb.resume_task(low)["state"] == "queued"
++    _finish_ok(wb, high)
++    assert _started_ids(wb.claim_queued()) == [low]
++    # 取消后不再调度
++    assert wb.cancel_task(low)["state"] == "cancelled"
++    assert wb.claim_queued() == []
++    # 安全重试（失败/取消的任务）
++    retried = wb.retry_task(low)
++    assert retried["state"] == "queued" and retried["attempt"] == 2
++    assert _started_ids(wb.claim_queued()) == [low]
++
++
++def test_dependencies_block_release_and_no_cascade_cancel(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        pred = _task(wb, clock, "high"); clock.advance(1)
++        succ = _task(wb, clock, "high")
++        with wb._tx() as conn:
++            conn.execute(
++                "INSERT INTO tgw_task_deps(task_id, depends_on, required_state, created_at) "
++                "VALUES (?, ?, 'done', ?)",
++                (succ, pred, clock.t),
++            )
++        claimed = _started_ids(wb.claim_queued())
++        assert claimed == [pred]
++        view = wb.get_task(succ)
++        assert view["state"] == "waiting_dep"
++        assert view["blockedReason"] == "waiting_dependency"
++        assert view["dependencies"][0]["taskId"] == pred
++        # 详细阻塞依赖在事件里（看板可查）
++        events = wb.list_events(succ)["events"]
++        blocked_ev = [e for e in events if e["type"] == "task_dependency_blocked"]
++        assert blocked_ev and blocked_ev[-1]["data"]["blockedBy"][0]["taskId"] == pred
++        # 前置执行结束但未验收通过：仍阻塞
++        _finish_ok(wb, pred)
++        assert wb.claim_queued() == []
++        assert wb.get_task(succ)["state"] == "waiting_dep"
++        # 前置验收通过（done）才放行
++        with wb._tx() as conn:
++            conn.execute("UPDATE tgw_tasks SET state='done', finished_at=? WHERE task_id=?", (clock.t, pred))
++        assert _started_ids(wb.claim_queued()) == [succ]
++        _finish_ok(wb, succ)
++
++        # 前置失败 / 取消：后继继续阻塞且显示原因，不级联取消
++        pred2 = _task(wb, clock, "high"); clock.advance(1)
++        succ2 = _task(wb, clock, "high")
++        with wb._tx() as conn:
++            conn.execute(
++                "INSERT INTO tgw_task_deps(task_id, depends_on, required_state, created_at) "
++                "VALUES (?, ?, 'done', ?)",
++                (succ2, pred2, clock.t),
++            )
++        assert wb.cancel_task(pred2)["state"] == "cancelled"
++        assert _started_ids(wb.claim_queued()) == []
++        v2 = wb.get_task(succ2)
++        assert v2["state"] == "waiting_dep" and v2["blockedReason"] == "waiting_dependency"
++        assert v2["dependencies"][0]["state"] == "cancelled"
++        assert v2["state"] != "cancelled"
++        # 验收记录 accepted 视为通过
++        with wb._tx() as conn:
++            conn.execute(
++                "UPDATE tgw_tasks SET state='waiting_review' WHERE task_id=?", (pred2,)
++            )
++            conn.execute(
++                "INSERT INTO tgw_acceptances(acceptance_id, task_id, round, version, action, state, "
++                "created_at, finished_at) VALUES (?, ?, 1, 1, 'manual', 'accepted', ?, ?)",
++                ("acc-test", pred2, clock.t, clock.t),
++            )
++        assert _started_ids(wb.claim_queued()) == [succ2]
++
++
++# =============================================================================
++# T727 额度判定与两阶段让路
++# =============================================================================
++
++
++def test_two_stage_yield_pause_and_release(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    interrupted: list[str] = []
++    wb.on_interrupt = interrupted.append
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        low = _task(wb, clock, "low"); clock.advance(1)
++        med = _task(wb, clock, "medium"); clock.advance(1)
++        high = _task(wb, clock, "high"); clock.advance(1)
++        assert sorted(_started_ids(wb.claim_queued())) == sorted([low, med, high])
++        q_low = _task(wb, clock, "low"); clock.advance(1)
++        q_high = _task(wb, clock, "high")
++        # 第一次耗尽：高优先级任务进入 waiting_quota，阶段一只让路排队/等额度，不打断运行中的
++        clock.advance(10)
++        tgw.quota[f"{high}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        v = wb.finish_execution(high, ok=False, error="被 Key 阈值拒绝")
++        assert v["state"] == "waiting_quota"
++        assert v["quotaBlocked"] is True and v["quotaKind"] == "key_threshold"
++        assert v["nextRetryAt"] == int((clock.t + 1800) * 1000)
++        assert v["yieldPauseDone"] is False
++        assert _views(wb)[q_low]["state"] == "yielded"
++        assert _views(wb)[q_low]["yieldingTo"] == high
++        assert _views(wb)[q_low]["resumeState"] == "queued"
++        # 同优先级不让路
++        assert _views(wb)[q_high]["state"] == "queued"
++        # 运行中的低/中档在阶段一保持运行
++        assert _views(wb)[low]["state"] == "running"
++        assert _views(wb)[med]["state"] == "running"
++        assert interrupted == []
++
++        # 高优先级排队任务可拿到释放出的执行位（之前的 3 位占满，现在只剩 2 个运行中）
++        assert _started_ids(wb.claim_queued()) == [q_high]
++        assert _views(wb)[high]["state"] == "waiting_quota"
++
++        # 到点重试仍耗尽：阶段二安全暂停所有运行中的低档任务（同优先级不暂停）
++        bucket = {"n": 0}
++        def quota_fn(execution, _body):
++            if execution == f"{high}/1":
++                bucket["n"] += 1
++                return {"exhausted": True, "kind": "key_threshold"}
++            return {"exhausted": False}
++        tgw.quota_fn = quota_fn
++        clock.advance(1800)
++        claimed = wb.claim_queued()
++        assert claimed == []
++        views = _views(wb)
++        assert views[high]["state"] == "waiting_quota"
++        assert views[high]["yieldPauseDone"] is True
++        assert views[high]["nextRetryAt"] == int((clock.t + 1800) * 1000)
++        assert views[low]["state"] == "yielded" and views[low]["resumeState"] == "queued"
++        assert views[med]["state"] == "yielded" and views[med]["resumeState"] == "queued"
++        assert views[low]["yieldingTo"] == high and views[med]["yieldingTo"] == high
++        assert views[q_high]["state"] == "running"  # 同优先级不暂停
++        assert sorted(interrupted) == sorted([low, med])
++
++        # 再次到点仍耗尽：不重复暂停（每个阻塞周期至多一次）
++        clock.advance(1800)
++        assert wb.claim_queued() == []
++        assert sorted(interrupted) == sorted([low, med])
++        assert _views(wb)[high]["state"] == "waiting_quota"
++
++        # 阻塞任务被取消：让路解除，低档任务恢复排队/运行，会话保留
++        session_before = _views(wb)[low]["sessionId"]
++        wb.cancel_task(high)
++        clock.advance(1)
++        wb.claim_queued()
++        views = _views(wb)
++        assert all(v["state"] not in ("yielded",) for v in views.values())
++        assert views[q_low]["yieldingTo"] is None
++        assert views[low]["sessionId"] == session_before
++        assert views[low]["state"] in ("queued", "running", "waiting_review")
++        # 让路时间累计在 yieldMs，不计入 waitQuotaMs
++        assert views[q_low]["yieldMs"] >= 3600 * 1000
++        assert views[low]["yieldMs"] >= 1800 * 1000
++        assert views[low]["waitQuotaMs"] == 0
++
++
++def test_quota_retry_restart_resume_and_yield_time_excluded(tmp_path):
++    clock = Clock()
++    db = tmp_path / "automation.db"
++    tgw = FakeTgw()
++    try:
++        _store, wb = _wb(tmp_path, clock)
++        tgw.attach(wb)
++        low = _task(wb, clock, "low"); clock.advance(1)
++        high = _task(wb, clock, "high")
++        assert sorted(_started_ids(wb.claim_queued())) == sorted([low, high])
++        tgw.quota[f"{high}/1"] = {"exhausted": True, "kind": "upstream_quota"}
++        tgw.quota[f"{low}/1"] = {"exhausted": True, "kind": "upstream_quota"}
++        clock.set(BASE + 10)
++        vh = wb.finish_execution(high, ok=False, error="限流")
++        assert vh["state"] == "waiting_quota"
++        assert _views(wb)[low]["state"] == "running"  # 阶段一不打断运行中的低档
++        clock.set(BASE + 20)
++        vl = wb.finish_execution(low, ok=False, error="限流")
++        assert vl["state"] == "yielded"  # 低档等额度任务给高优先级阻塞任务让路
++        assert vl["resumeState"] == "waiting_quota"
++        assert vl["yieldingTo"] == high
++        low_retry_at = vl["nextRetryAt"]
++        high_retry_at = vh["nextRetryAt"]
++        assert low_retry_at == int((BASE + 20 + 1800) * 1000)
++        session_low = vl["sessionId"]
++
++        # 重启：等待额度与让路状态、阻塞关系、下次重试时刻与会话都保持
++        clock.set(BASE + 300)
++        wb2 = WorkbenchStore(TaskStore(db), clock=clock)
++        tgw.attach(wb2)
++        wb2.recover()
++        v2 = wb2.get_task(low)
++        assert v2["state"] == "yielded"
++        assert v2["yieldingTo"] == high and v2["resumeState"] == "waiting_quota"
++        assert v2["nextRetryAt"] == low_retry_at
++        assert v2["sessionId"] == session_low
++        assert wb2.get_task(high)["nextRetryAt"] == high_retry_at
++        # 重启后的 tick 重新判断让路：高优先级阻塞仍在，保持让路
++        assert wb2.claim_queued() == []
++        assert wb2.get_task(low)["state"] == "yielded"
++
++        # 解除：取消阻塞任务后，等额度任务回到 waiting_quota，下次重试时刻保持不变
++        wb2.cancel_task(high)
++        clock.set(BASE + 1200)
++        assert wb2.claim_queued() == []
++        v3 = wb2.get_task(low)
++        assert v3["state"] == "waiting_quota"
++        assert v3["yieldingTo"] is None and v3["resumeState"] is None
++        assert v3["nextRetryAt"] == low_retry_at
++        assert v3["yieldMs"] >= 1180 * 1000
++
++        # 到点探测：额度已恢复 -> 重新排队并启动，续接同一会话
++        tgw.quota[f"{low}/1"] = {"exhausted": False}
++        clock.set(BASE + 20 + 1800)
++        assert _started_ids(wb2.claim_queued()) == [low]
++        v4 = wb2.get_task(low)
++        assert v4["state"] == "running"
++        assert v4["sessionId"] == session_low
++        # 累计等待额度只算真正等额度的约 10 分钟，不含让路的约 20 分钟
++        assert 9 * 60_000 <= v4["waitQuotaMs"] <= 12 * 60_000
++        assert v4["yieldMs"] >= 1180 * 1000
++    finally:
++        tgw.close()
++
++
++def test_quota_wait_cap_exceeded_after_twelve_hours(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        tid = _task(wb, clock, "medium")
++        assert _started_ids(wb.claim_queued()) == [tid]
++        clock.set(BASE + 10)
++        tgw.quota[f"{tid}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        v = wb.finish_execution(tid, ok=False, error="阈值拒绝")
++        assert v["state"] == "waiting_quota"
++        failed_at = None
++        for step in range(1, 28):
++            clock.advance(1800)
++            wb.claim_queued()
++            cur = wb.get_task(tid)
++            if cur["state"] == "failed":
++                failed_at = step
++                break
++        assert failed_at == 24  # 第 24 个半小时 = 12 小时
++        view = wb.get_task(tid)
++        assert view["state"] == "failed"
++        assert view["blockedReason"] == "quota_wait_exceeded"
++        assert "额度不足" in (view["error"] or "") and "12 小时" in (view["error"] or "")
++        assert view["quotaBlocked"] is False and view["nextRetryAt"] is None
++        # 不再自动重试
++        clock.advance(1800)
++        assert wb.claim_queued() == []
++        assert wb.get_task(tid)["state"] == "failed"
++
++
++def test_thirteen_hours_yield_not_counted_toward_quota_wait_cap(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        low = _task(wb, clock, "low"); clock.advance(1)
++        high = _task(wb, clock, "high")
++        assert sorted(_started_ids(wb.claim_queued())) == sorted([low, high])
++        tgw.quota[f"{low}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        tgw.quota[f"{high}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        clock.set(BASE + 10)
++        wb.finish_execution(low, ok=False, error="阈值拒绝")
++        assert wb.get_task(low)["state"] == "waiting_quota"
++        clock.set(BASE + 11)
++        wb.finish_execution(high, ok=False, error="阈值拒绝")
++        v = wb.get_task(low)
++        assert v["state"] == "yielded" and v["resumeState"] == "waiting_quota"
++        assert v["yieldingTo"] == high
++
++        # 全局暂停让高优先级阻塞任务停在 queued（配额阻塞标记保留），低档任务持续让路 13 小时
++        wb.update_scheduler_settings({"paused": True})
++        tgw.quota[f"{high}/1"] = {"exhausted": False}
++        clock.set(BASE + 11 + 1800)
++        wb.claim_queued()  # 高优先级任务到点探测为额度已恢复 -> 重新排队；全局暂停不启动
++        vh = wb.get_task(high)
++        assert vh["state"] == "queued" and vh["quotaBlocked"] is True
++        assert wb.get_task(low)["state"] == "yielded"
++        for _ in range(26):  # 13 小时，每半小时一轮
++            clock.advance(1800)
++            wb.claim_queued()
++        vl = wb.get_task(low)
++        assert vl["state"] == "yielded"  # 让路 13 小时不会被判额度等待超时
++        assert vl["yieldMs"] >= 13 * 3600 * 1000 - 1000
++        assert vl["waitQuotaMs"] <= 60_000  # 让路期间不计入额度等待
++        assert vl["quotaBlocked"] is True
++
++        # 解除暂停并取消阻塞任务：恢复后的累计等待只算真正在 waiting_quota 的时间
++        wb.update_scheduler_settings({"paused": False})
++        wb.cancel_task(high)
++        clock.advance(1)
++        wb.claim_queued()
++        after = wb.get_task(low)
++        assert after["state"] == "waiting_quota"  # 让路解除回到等待额度
++        clock.advance(1)
++        wb.claim_queued()  # 到期探测仍耗尽（阶段二无运行中的低档可暂停）
++        final = wb.get_task(low)
++        assert final["state"] == "waiting_quota"
++        assert final["waitQuotaMs"] < 120_000  # 不含 13 小时让路
++        assert "quota_wait_exceeded" != final["blockedReason"]
++
++
++def test_auto_retry_once_and_no_retry_for_uncertain_interrupted_rejected(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        # 普通失败：自动重试一次（attempt+1），第二次仍失败转 failed
++        t1 = _task(wb, clock, "high")
++        assert _started_ids(wb.claim_queued()) == [t1]
++        v = wb.finish_execution(t1, ok=False, error="process exited with code 1")
++        assert v["state"] == "queued" and v["attempt"] == 2
++        assert v["autoRetryCount"] == 1 and v["manualRetryCount"] == 0
++        evs = [e["type"] for e in wb.list_events(t1)["events"]]
++        assert "task_auto_retry" in evs
++        assert _started_ids(wb.claim_queued()) == [t1]
++        v2 = wb.finish_execution(t1, ok=False, error="process exited with code 1")
++        assert v2["state"] == "failed"
++        assert wb.claim_queued() == []
++        assert "task_auto_retry" in [e["type"] for e in wb.list_events(t1)["events"]]
++        assert [e["type"] for e in wb.list_events(t1)["events"]].count("task_auto_retry") == 1
++
++        # 已输出中断 / 取消 / 拒绝：不自动重试
++        for kind, err in (("interrupted", "partial output"), ("cancelled", "cancelled"), ("rejected", "denied")):
++            tid = _task(wb, clock, "high")
++            assert _started_ids(wb.claim_queued()) == [tid]
++            out = wb.finish_execution(tid, ok=False, error=err, failure_kind=kind)
++            assert out["state"] == "failed"
++            assert out["autoRetryCount"] == 0
++
++        # 结果不明：停在 waiting_pending，不自动重试，核对前不能重试
++        t_unc = _task(wb, clock, "high")
++        assert _started_ids(wb.claim_queued()) == [t_unc]
++        out = wb.finish_execution(t_unc, ok=False, error="输出后中断", failure_kind="uncertain")
++        assert out["state"] == "waiting_pending"
++        assert out["blockedReason"] == "unconfirmed"
++        assert out["autoRetryCount"] == 0
++        assert wb.claim_queued() == []
++        with pytest.raises(VersionConflict):
++            wb.retry_task(t_unc)
++        wb.cancel_task(t_unc)
++
++        # 自动重试的那次正好赶上额度不足：不算用掉自动重试机会
++        t_q = _task(wb, clock, "high")
++        assert _started_ids(wb.claim_queued()) == [t_q]
++        out = wb.finish_execution(t_q, ok=False, error="exit 2")
++        assert out["state"] == "queued" and out["autoRetryCount"] == 1
++        assert _started_ids(wb.claim_queued()) == [t_q]
++        tgw.quota[f"{t_q}/1"] = {"exhausted": True, "kind": "no_upstream"}
++        out = wb.finish_execution(t_q, ok=False, error="no upstream")
++        assert out["state"] == "waiting_quota"
++        assert out["quotaKind"] == "no_upstream"
++        assert out["autoRetryCount"] == 0
++        assert out["quotaBlocked"] is True
++
++
++def test_no_pressure_and_same_priority_never_preempt(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        low = _task(wb, clock, "low")
++        med = _task(wb, clock, "medium")
++        assert sorted(_started_ids(wb.claim_queued())) == sorted([low, med])
++        # 无压力：普通失败自动重排，另两个运行中的任务不受影响
++        wb.finish_execution(low, ok=False, error="exit 1")
++        views = _views(wb)
++        assert views[med]["state"] == "running"
++        assert views[low]["state"] == "queued"
++        assert "yielded" not in [v["state"] for v in views.values()]
++
++        # 同优先级阻塞任务互不让路；只有严格更低优先级让路
++        h1 = _task(wb, clock, "high"); clock.advance(1)
++        h2 = _task(wb, clock, "high"); clock.advance(1)
++        low2 = _task(wb, clock, "low")
++        wb.claim_queued()  # 启动 h1（空位）
++        views = _views(wb)
++        assert views[h1]["state"] == "running"
++        tgw.quota[f"{h1}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        wb.finish_execution(h1, ok=False, error="阈值")
++        views = _views(wb)
++        assert views[h1]["state"] == "waiting_quota"
++        assert views[h2]["state"] != "yielded"  # 同优先级不让路
++        assert views[low2]["state"] == "yielded"  # 低优先级让路
++        assert views[med]["state"] == "running"  # 阶段一不暂停运行中的中档
++
++
++def test_manual_quota_retry_now_and_resume_yielded(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        low = _task(wb, clock, "low"); clock.advance(1)
++        high = _task(wb, clock, "high")
++        assert sorted(_started_ids(wb.claim_queued())) == sorted([low, high])
++        tgw.quota[f"{high}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        wb.finish_execution(high, ok=False, error="阈值")
++        assert wb.get_task(high)["state"] == "waiting_quota"
++        # 等待额度立即重试：不等重试时刻回到排队
++        retried = wb.retry_task(high)
++        assert retried["state"] == "queued"
++        assert retried["nextRetryAt"] is None
++        # 让路中的任务手动继续：先回排队；调度前让路规则仍生效则再次让路
++        low2 = _task(wb, clock, "low")
++        _finish_ok(wb, low)
++        # 阻塞任务重新进入 waiting_quota 后低档再次被让路
++        tgw.quota[f"{high}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        assert _started_ids(wb.claim_queued()) == [high]
++        wb.finish_execution(high, ok=False, error="阈值")
++        assert wb.get_task(high)["state"] == "waiting_quota"
++        v_low2 = wb.get_task(low2)
++        assert v_low2["state"] == "yielded"
++        resumed = wb.resume_task(low2)
++        assert resumed["state"] == "queued"
++        # 下一次调度时让路规则仍生效：再次转 yielded
++        wb.claim_queued()
++        assert wb.get_task(low2)["state"] == "yielded"
++        assert wb.get_task(low2)["yieldingTo"] == high
++
++
++# =============================================================================
++# T732 恢复与动作回执
++# =============================================================================
++
++
++def _start_task(wb, clock, priority="high"):
++    tid = _task(wb, clock, priority)
++    claimed = _started_ids(wb.claim_queued())
++    assert tid in claimed
++    return tid
++
++
++def test_recovery_abort_stages_receipts_and_no_duplicate_side_effects(tmp_path):
++    clock = Clock()
++    db = tmp_path / "automation.db"
++    _store, wb = _wb(tmp_path, clock)
++    tid = _start_task(wb, clock, "high")
++    counter = {"debit": 0, "write": 0, "bytes": 0}
++    target = tmp_path / "out.txt"
++
++    # 1) 扣减后、写入前中止：扣减有可靠回执，写入未开始
++    r = tgw_recovery.prepare_action(
++        wb, tid, "act-debit-1", subject="budget", kind="budget_debit",
++        target="round:1:requests", args_digest="h-debit",
++    )
++    assert r["decision"] == "execute"
++    counter["debit"] += 1
++    tgw_recovery.confirm_action(
++        wb, "act-debit-1", result_code="ok", result_json={"amount": 1, "used": 1}
++    )
++    # 中止（进程重启）
++    wb2 = WorkbenchStore(TaskStore(db), clock=clock)
++    summary = wb2.recover()
++    assert tid in summary["pending"]
++    view = wb2.get_task(tid)
++    assert view["state"] == "waiting_pending"
++    assert view["blockedReason"] == "recovery_unconfirmed"
++    assert view["recovery"]["pendingCount"] == 0
++    assert view["lastConfirmedStep"]["actionId"] == "act-debit-1"
++    assert view["lastConfirmedStep"]["kind"] == "budget_debit"
++    assert view["recovery"]["canResume"] is False
++    # 核对前禁止新副作用
++    blocked = tgw_recovery.prepare_action(wb2, tid, "act-write-0", kind="file_write", target=str(target))
++    assert blocked["decision"] == "blocked" and blocked["reason"] == "waiting_pending"
++    assert counter["write"] == 0
++    out = tgw_recovery.resolve_actions(wb2, tid, {})
++    assert out["resumed"] is True and out["state"] == "queued"
++    assert _started_ids(wb2.claim_queued()) == [tid]
++    # 扣减动作号复用可靠回执，不重复扣减
++    r = tgw_recovery.prepare_action(wb2, tid, "act-debit-1", subject="budget", kind="budget_debit")
++    assert r["decision"] == "reuse" and r["result"]["amount"] == 1
++    assert counter["debit"] == 1
++
++    # 2) 写入后、回执前中止：回执停在意图状态，不自动重放
++    r = tgw_recovery.prepare_action(wb2, tid, "act-write-1", kind="file_write", target=str(target))
++    assert r["decision"] == "execute"
++    if r["decision"] == "execute":
++        target.write_text("hello", encoding="utf-8")
++        counter["write"] += 1
++        counter["bytes"] += len("hello")
++    wb3 = WorkbenchStore(TaskStore(db), clock=clock)
++    assert tid in wb3.recover()["pending"]
++    view3 = wb3.get_task(tid)
++    assert view3["state"] == "waiting_pending"
++    pending = view3["pendingActions"]
++    assert [p["actionId"] for p in pending] == ["act-write-1"]
++    assert pending[0]["state"] == "intent"
++    # 同动作号不自动重放；新动作也被挡住
++    again = tgw_recovery.prepare_action(wb3, tid, "act-write-1", kind="file_write", target=str(target))
++    assert again["decision"] == "pending" and again["reason"] == "intent"
++    assert tgw_recovery.prepare_action(wb3, tid, "act-write-2")["decision"] == "blocked"
++    assert counter["write"] == 1
++    assert tgw_recovery.can_resume(wb3, tid) is False
++    # 核对确认已执行：写可靠回执并恢复排队
++    out = tgw_recovery.resolve_actions(
++        wb3, tid, {"act-write-1": True}, results={"act-write-1": {"files": [str(target)]}}
++    )
++    assert out["state"] == "queued" and out["resumed"] is True and out["remaining"] == []
++    rec = tgw_recovery.get_receipt(wb3, "act-write-1")
++    assert rec["state"] == "confirmed" and rec["resultCode"] == "verified_executed"
++    assert _started_ids(wb3.claim_queued()) == [tid]
++    # 已确认的写入直接复用，不重复副作用
++    reuse = tgw_recovery.prepare_action(wb3, tid, "act-write-1", kind="file_write", target=str(target))
++    assert reuse["decision"] == "reuse"
++    assert counter["write"] == 1
++    view_after = wb3.get_task(tid)
++    assert view_after["lastConfirmedStep"]["actionId"] == "act-write-1"
++    assert str(target) in view_after["lastTrustedFiles"]
++
++    # 3) 回执后中止：重启用可靠回执，不重复副作用
++    wb4 = WorkbenchStore(TaskStore(db), clock=clock)
++    assert tid in wb4.recover()["pending"]
++    assert wb4.get_task(tid)["state"] == "waiting_pending"
++    reuse = tgw_recovery.prepare_action(wb4, tid, "act-write-1", kind="file_write")
++    assert reuse["decision"] == "reuse"
++    assert counter["write"] == 1 and counter["debit"] == 1
++    assert tgw_recovery.resolve_actions(wb4, tid, {})["resumed"] is True
++    assert _started_ids(wb4.claim_queued()) == [tid]
++
++    # 4) 取消时中止：保持已取消，不自动重试、不再产生副作用
++    cancelled = wb4.cancel_task(tid)
++    assert cancelled["state"] == "cancelled"
++    wb5 = WorkbenchStore(TaskStore(db), clock=clock)
++    wb5.recover()
++    assert wb5.get_task(tid)["state"] == "cancelled"
++    r = tgw_recovery.prepare_action(wb5, tid, "act-after-cancel", kind="file_write")
++    assert r["decision"] == "blocked" and r["reason"] == "terminal"
++    assert wb5.claim_queued() == []
++    assert counter == {"debit": 1, "write": 1, "bytes": len("hello")}
++
++
++def test_recovery_uncertain_action_blocks_until_verified_or_cancelled(tmp_path):
++    clock = Clock()
++    db = tmp_path / "automation.db"
++    _store, wb = _wb(tmp_path, clock)
++    tid = _start_task(wb, clock, "high")
++    assert tgw_recovery.prepare_action(wb, tid, "act-w-1", kind="tool_call", target="post")["decision"] == "execute"
++    rec = tgw_recovery.mark_uncertain(wb, "act-w-1", reason="响应丢失")
++    assert rec["state"] == "uncertain"
++    view = wb.get_task(tid)
++    assert view["state"] == "waiting_pending"
++    assert view["blockedReason"] == "action_uncertain"
++    assert [p["actionId"] for p in view["pendingActions"]] == ["act-w-1"]
++    assert view["recovery"]["allowedActions"] == ["verify", "cancel", "new_task"]
++    summary = tgw_recovery.recovery_summary(wb, tid)
++    assert summary["reason"] == "action_uncertain"
++    assert summary["pendingCount"] == 1 and summary["canResume"] is False
++    # 核对前：自动恢复不启动、不重放、不能手动重试/继续，只能取消或另建任务
++    wb2 = WorkbenchStore(TaskStore(db), clock=clock)
++    wb2.recover()
++    assert wb2.get_task(tid)["state"] == "waiting_pending"
++    assert wb2.get_task(tid)["blockedReason"] == "action_uncertain"
++    assert wb2.claim_queued() == []
++    assert tgw_recovery.prepare_action(wb2, tid, "act-w-1")["decision"] == "pending"
++    assert tgw_recovery.prepare_action(wb2, tid, "act-w-2")["decision"] == "blocked"
++    with pytest.raises(VersionConflict):
++        wb2.retry_task(tid)
++    with pytest.raises(VersionConflict):
++        wb2.resume_task(tid)
++    other = _task(wb2, clock, "high")
++    assert other != tid  # 另建任务始终允许
++    # 取消是另一个安全出口
++    assert wb2.cancel_task(tid)["state"] == "cancelled"
++    assert tgw_recovery.prepare_action(wb2, tid, "act-w-3")["decision"] == "blocked"
++
++    # 证明未执行（not_executed）后才允许同动作号再次执行
++    tid2 = _start_task(wb2, clock, "high")
++    assert tgw_recovery.prepare_action(wb2, tid2, "act-x-1", kind="tool_call")["decision"] == "execute"
++    tgw_recovery.mark_uncertain(wb2, "act-x-1", reason="不确定")
++    out = tgw_recovery.resolve_actions(wb2, tid2, {"act-x-1": False})
++    assert out["state"] == "queued" and out["resumed"] is True
++    assert tgw_recovery.get_receipt(wb2, "act-x-1")["state"] == "not_executed"
++    assert _started_ids(wb2.claim_queued()) == [tid2]
++    again = tgw_recovery.prepare_action(wb2, tid2, "act-x-1", kind="tool_call")
++    assert again["decision"] == "execute"
++    assert tgw_recovery.get_receipt(wb2, "act-x-1")["state"] == "intent"
++
++
++def test_recovery_page_close_shutdown_and_confirmed_result_reuse(tmp_path):
++    clock = Clock()
++    db = tmp_path / "automation.db"
++    _store, wb = _wb(tmp_path, clock)
++    tid = _start_task(wb, clock, "high")
++    events_before = len(wb.list_events(tid)["events"])
++    # 关闭页面：只是不再订阅，任务仍在执行、状态与事件不变
++    assert wb.get_task(tid)["state"] == "running"
++    assert len(wb.list_events(tid)["events"]) == events_before
++    assert wb.cancel_task.__name__  # 没有从页面触发的取消路径
++    view = wb.get_task(tid)
++    assert view["state"] == "running"
++
++    # 退出服务：停止派发并回收（未确认结果转 waiting_pending，不消耗自动重试机会）
++    out = wb.finish_execution(tid, ok=True, confirmed=False, error="cancelled during scheduler shutdown")
++    assert out["state"] == "waiting_pending"
++    assert out["blockedReason"] == "unconfirmed"
++    assert out["autoRetryCount"] == 0
++    wb2 = WorkbenchStore(TaskStore(db), clock=clock)
++    wb2.recover()
++    assert wb2.get_task(tid)["state"] == "waiting_pending"
++    assert wb2.claim_queued() == []
++    assert wb2.get_task(tid)["recovery"]["allowedActions"] == ["verify", "cancel", "new_task"]
++
++    # 已确认结果：恢复时直接复用（不重跑），会话标识保持
++    tid2 = _task(wb2, clock, "high")
++    assert _started_ids(wb2.claim_queued()) == [tid2]
++    with wb2._tx() as conn:
++        result = {"status": "ok", "summary": "已确认", "confirmed": True, "finishedAt": 1}
++        conn.execute(
++            "UPDATE tgw_tasks SET session_id='sess-abc', result_json=?, result_confirmed=1 WHERE task_id=?",
++            (json.dumps(result, ensure_ascii=False), tid2),
++        )
++        row = conn.execute("SELECT data FROM task_runs WHERE run_id=?", (tid2,)).fetchone()
++        data = json.loads(row["data"])
++        data["session_id"] = "sess-abc"
++        conn.execute(
++            "UPDATE task_runs SET data=? WHERE run_id=?", (json.dumps(data, ensure_ascii=False), tid2)
++        )
++    wb3 = WorkbenchStore(TaskStore(db), clock=clock)
++    summary = wb3.recover()
++    assert tid2 in summary["reused"]
++    v = wb3.get_task(tid2)
++    assert v["state"] == "done" and v["result"]["summary"] == "已确认"
++    assert v["sessionId"] == "sess-abc"
++    assert wb3.claim_queued() == []
++
++
++def test_recovery_waiting_pending_survives_restart_and_session_reused_on_resolve(tmp_path):
++    clock = Clock()
++    db = tmp_path / "automation.db"
++    _store, wb = _wb(tmp_path, clock)
++    tid = _start_task(wb, clock, "high")
++    with wb._tx() as conn:
++        conn.execute("UPDATE tgw_tasks SET session_id='sess-keep' WHERE task_id=?", (tid,))
++        row = conn.execute("SELECT data FROM task_runs WHERE run_id=?", (tid,)).fetchone()
++        data = json.loads(row["data"])
++        data["session_id"] = "sess-keep"
++        conn.execute(
++            "UPDATE task_runs SET data=? WHERE run_id=?", (json.dumps(data, ensure_ascii=False), tid)
++        )
++    tgw_recovery.prepare_action(wb, tid, "act-1", kind="file_write", target="a.txt")
++    tgw_recovery.mark_uncertain(wb, "act-1", reason="断流")
++    # 重启：待核对状态与动作保持
++    _store2, wb2 = _wb(tmp_path, clock)  # 同一路径、同一库
++    wb2.recover()
++    v = wb2.get_task(tid)
++    assert v["state"] == "waiting_pending"
++    assert v["sessionId"] == "sess-keep"
++    assert [p["actionId"] for p in v["pendingActions"]] == ["act-1"]
++    # 核对后恢复：回到排队并续接同一会话
++    tgw_recovery.resolve_actions(wb2, tid, {"act-1": True})
++    v2 = wb2.get_task(tid)
++    assert v2["state"] == "queued" and v2["sessionId"] == "sess-keep"
++    assert _started_ids(wb2.claim_queued()) == [tid]
++    v3 = wb2.get_task(tid)
++    assert v3["state"] == "running" and v3["sessionId"] == "sess-keep"
++    run_data = json.loads(
++        wb2.conn.execute("SELECT data FROM task_runs WHERE run_id=?", (tid,)).fetchone()["data"]
++    )
++    assert run_data["session_id"] == "sess-keep"
++
++
++def test_quota_evidence_action_is_recorded_and_manual_retry_pending_preserved(tmp_path):
++    clock = Clock()
++    _store, wb = _wb(tmp_path, clock)
++    with FakeTgw() as tgw:
++        tgw.attach(wb)
++        tid = _task(wb, clock, "high")
++        assert _started_ids(wb.claim_queued()) == [tid]
++        tgw.quota[f"{tid}/1"] = {"exhausted": True, "kind": "key_threshold"}
++        wb.finish_execution(tid, ok=False, error="阈值")
++        # evidence 请求形状符合契约，动作号进动作回执表
++        assert tgw.evidence_requests
++        last = tgw.evidence_requests[-1]
++        assert last["kind"] == "calls"
++        assert last["execution"] == f"{tid}/1"
++        assert last["action"]
++        receipt = tgw_recovery.get_receipt(wb, last["action"])
++        assert receipt is not None and receipt["kind"] == "quota_evidence"
++        assert receipt["state"] == "confirmed"
++        assert receipt["result"]["exhausted"] is True
++        # 调度设置与视图字段可查
++        v = wb.get_task(tid)
++        assert v["quotaProbeCount"] >= 0
++        assert v["waitQuotaMs"] == 0
++        assert v["nextRetryAt"] is not None

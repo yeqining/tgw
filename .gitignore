@@ -4,9 +4,6 @@
 !.env.example
 *.pem
 *.key
-# 例外：OpenWorker 上游原文里的一个测试夹具（store-postgres 的测试用 CA 证书）。
-# 它被上游源码用 include_str! 引用，缺了编译不过；导入必须逐字节完整（third_party/openworker/manifest.json）。
-!third_party/openworker/upstream/harness/store-postgres/tests/fixtures/public-ca.pem
 
 # 运行时数据（上游凭据、对外 Key、用量记录、项目记忆与知识库），任何情况下都不进仓库
 # v0.1/v0.2 的兼容布局是 data/；v0.3 起默认布局是 tgw.exe 同级的 .tgw（数据）与 .tmp（临时文件）
@@ -54,6 +51,10 @@ tgw.exe
 !web/dist/
 web/dist/*
 !web/dist/.keep
+# 工作台界面的构建产物同样只留占位文件：scripts/workbench-build.ps1 把上游 GUI 的 Vite 产物写到这里，由 go:embed 嵌入
+!internal/workbench/ui/dist/
+internal/workbench/ui/dist/*
+!internal/workbench/ui/dist/.keep
 # 测试输出（Playwright 的截图、跟踪与报告；任意层级）
 test-results/
 playwright-report/

@@ -1,0 +1,1394 @@
+diff --git a/coworker/observability/engine_hooks.py b/coworker/observability/engine_hooks.py
+index c0cbf3595392cf6240138ea49956157e2aaf15cf..f509af85e3f488f06c311c14d73dc16686e7ebf6 100644
+--- a/coworker/observability/engine_hooks.py
++++ b/coworker/observability/engine_hooks.py
+@@ -67,6 +67,11 @@ class TurnRecording:
+     def enabled(self) -> bool:
+         return self.recorder is not None
+ 
++    def session_id(self) -> str:
++        """引擎的 audit_context 此刻给出的会话号。coworker/tgw.py 读它，给每个模型请求
++        标上所属的会话。"""
++        return str(self._session_id() or "")
++
+     # -- sending ------------------------------------------------------------------------------
+     def _base(self, typ: str, turn_id: Optional[str], session_id: str) -> dict[str, Any]:
+         at, mono = now_ms()
+@@ -545,6 +550,9 @@ class HelperRecording:
+     def in_turn(self) -> bool:
+         return True
+ 
++    def session_id(self) -> str:
++        return self.parent.session_id()  # 子 agent 的请求归属父会话
++
+     def begin_turn(self, **_kw: Any) -> Optional[str]:
+         return self.turn_id
+ 
+diff --git a/coworker/observability/provider_view.py b/coworker/observability/provider_view.py
+index 3672d0084330c02723d6cbd25707fd2a6b9fd608..ff1be97b546dc057cc20be95e1fccc90073eb994 100644
+--- a/coworker/observability/provider_view.py
++++ b/coworker/observability/provider_view.py
+@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
+ from types import SimpleNamespace
+ from typing import Any, Callable, Iterator, Optional
+ 
++from .. import tgw
+ from ..providers.base import ProviderClient
+ from . import capture
+ from .engine_hooks import CURRENT, TurnRecording
+@@ -92,6 +93,14 @@ class ProviderView(ProviderClient):
+         return getattr(self.base.inner, name)
+ 
+     # -- calls --------------------------------------------------------------------------------
++    def _with_execution(self, settings: dict[str, Any]) -> dict[str, Any]:
++        """TGW 模式（coworker/tgw.py）：这次调用的执行标识经 settings 交给提供方，由它变成发给
++        网关的请求头。标识取自本视图的记录器，所以沿用了父会话记录器的子引擎（explore、
++        spawn_agent）带着父会话的标识。"""
++        if not tgw.enabled():
++            return settings
++        return {**settings, tgw.EXECUTION_SETTING: tgw.execution_for(self.tags.sink)}
++
+     def record_call(self, fn: Callable[[], Any], *, model: str) -> Any:
+         """Record a model call made outside the provider router as a model step: a
+         decision-model reviewer's request to its own service (E23, TD-16). `fn` makes the
+@@ -110,6 +119,7 @@ class ProviderView(ProviderClient):
+         return result
+ 
+     def complete(self, *, model: str, messages: list[dict[str, Any]], tools: Any = None, **settings: Any):
++        settings = self._with_execution(settings)
+         call = _ModelCall.begin(self.tags, model=model, tools=tools, streamed=False, settings=settings)
+         if call is None:
+             return self.base.inner.complete(model=model, messages=messages, tools=tools, **settings)
+@@ -123,6 +133,7 @@ class ProviderView(ProviderClient):
+         return turn
+ 
+     def stream(self, *, model: str, messages: list[dict[str, Any]], tools: Any = None, **settings: Any) -> Iterator[Any]:
++        settings = self._with_execution(settings)
+         call = _ModelCall.begin(self.tags, model=model, tools=tools, streamed=True, settings=settings)
+         if call is None:
+             yield from self.base.inner.stream(model=model, messages=messages, tools=tools, **settings)
+diff --git a/coworker/providers/openai_provider.py b/coworker/providers/openai_provider.py
+index 99861e6b9ac025bc6403a95efb3e7c908ea836dc..c60b92e99c28c3b19ace1348e839a294bd923abe 100644
+--- a/coworker/providers/openai_provider.py
++++ b/coworker/providers/openai_provider.py
+@@ -12,8 +12,9 @@ from __future__ import annotations
+ 
+ import json
+ import re
+-from typing import Any, Optional
++from typing import Any, Callable, Optional
+ 
++from .. import tgw
+ from .effort import NO_EFFORT, EffortPlan, mentions_effort, openai_compat_effort
+ from .base import (
+     AssistantTurn,
+@@ -34,6 +35,9 @@ def resolve_api_key(secrets: Any = None) -> Optional[str]:
+     """
+     import os
+ 
++    if tgw.enabled():
++        # TGW 模式（coworker/tgw.py）：网关的专属 Key 只在环境里，不读也不写 SecretStore。
++        return tgw.gateway_key()
+     key = os.environ.get("OPENAI_API_KEY")
+     if key:
+         return key
+@@ -164,6 +168,39 @@ def _param_fix_retry(kwargs: dict[str, Any], exc: Exception) -> dict[str, Any]:
+     raise exc
+ 
+ 
++def _rejected(exc: BaseException) -> bool:
++    """端点以 4xx 拒绝了这次请求（没有生成任何输出），按 SDK 状态错误带的 `status_code`
++    判断，包装过的异常看到根因为止。408 与 429 不是对请求参数的拒绝。"""
++    seen: set[int] = set()
++    while exc is not None and id(exc) not in seen:
++        seen.add(id(exc))
++        status = getattr(exc, "status_code", None)
++        if isinstance(status, int):
++            return 400 <= status < 500 and status not in (408, 429)
++        exc = exc.__cause__ or exc.__context__  # type: ignore[assignment]
++    return False
++
++
++def _learned_fix(
++    before: dict[str, Any], after: dict[str, Any]
++) -> tuple[str, Any, Callable[[dict[str, Any]], dict[str, Any]]]:
++    """把「`_param_fix_retry(before, exc)` 得到 `after`」变成可以记住的东西：修正针对的
++    参数、被拒绝的那个值，以及在该参数仍取这个值时重放的修正。值变了（用户调低了输出
++    上限）就不再套用旧的修正，让端点重新裁决。"""
++    changed = [k for k in before if k not in after or before[k] != after.get(k)]
++    changed += [k for k in after if k not in before]
++    key = next((k for k in changed if k not in after), changed[0])
++    removed = [k for k in changed if k not in after]
++    set_to = {k: after[k] for k in changed if k in after}
++
++    def fix(kwargs: dict[str, Any]) -> dict[str, Any]:
++        out = {k: v for k, v in kwargs.items() if k not in removed}
++        out.update(set_to)
++        return out
++
++    return key, before.get(key), fix
++
++
+ def _effort_record(plan: Optional[EffortPlan], kwargs: dict[str, Any]) -> Optional[dict[str, Any]]:
+     """The effort record for a reply, read from the kwargs that were finally sent (after
+     the param-fix retries may have dropped or pinned the parameter)."""
+@@ -219,6 +256,17 @@ def _usage_from(usage: Any) -> Optional[TokenUsage]:
+     )
+ 
+ 
++def _gateway_http_client() -> Any:
++    """TGW 模式下 SDK 用的 HTTP 客户端：SDK 自己的默认客户端，只是不读代理设置。
++
++    默认客户端按环境变量与系统设置选代理，而 Windows 上 httpx 不认系统代理的回环例外：
++    开着系统代理的机器上，发往本机网关的请求会先经过代理进程，专属 Key 与对话内容
++    在那一段是明文。网关只在本机，这里直连。"""
++    from openai import DefaultHttpxClient
++
++    return DefaultHttpxClient(trust_env=False)
++
++
+ class OpenAIProvider(ProviderClient):
+     def __init__(
+         self,
+@@ -265,9 +313,42 @@ class OpenAIProvider(ProviderClient):
+                 kwargs["base_url"] = self._base_url
+             if self._http_client is not None:
+                 kwargs["http_client"] = self._http_client
++            if tgw.enabled():
++                # TGW 模式：SDK 的自动重试关闭。改投与切换由网关负责，这里重发只会重复计费。
++                kwargs["max_retries"] = 0
++                if self._http_client is None:
++                    kwargs["http_client"] = _gateway_http_client()
+             self._client = OpenAI(**kwargs)
+         return self._client
+ 
++    def _tgw_request(self, create: Callable[..., Any], kwargs: dict[str, Any], *, model: str) -> Any:
++        """TGW 模式下的一次模型请求（coworker/tgw.py）。`kwargs` 就地更新为最终发出的参数。
++
++        先套用这个模型已经教会我们的修正，已知挑剔的端点不再多花请求；端点以 4xx 拒绝的
++        参数改一次并按模型记住（同上游的三类修正：推理力度、`max_tokens` 改名或超限、
++        `stream_options`）。其余失败——传输错误、429、5xx——立刻上抛：重发只会把同一轮
++        话计费两次。"""
++        original, kwargs = kwargs, dict(kwargs)
++        fixes = self.__dict__.setdefault("_tgw_fixes", {}).setdefault(model, {})
++        for key, (refused, fix) in list(fixes.items()):  # 子 agent 在别的线程里同时学
++            if kwargs.get(key) == refused:
++                kwargs = fix(kwargs)
++        try:
++            for _ in range(3):
++                try:
++                    return create(**kwargs)
++                except Exception as exc:
++                    if not _rejected(exc):
++                        raise
++                    before = kwargs
++                    kwargs = _param_fix_retry(dict(kwargs), exc)  # 没有可改的就原样上抛
++                    key, refused, fix = _learned_fix(before, kwargs)
++                    fixes[key] = (refused, fix)
++            return create(**kwargs)
++        finally:
++            original.clear()
++            original.update(kwargs)
++
+     def complete(
+         self,
+         *,
+@@ -277,6 +358,8 @@ class OpenAIProvider(ProviderClient):
+         **settings: Any,
+     ) -> AssistantTurn:
+         plan = self._effort_plan(model, settings)
++        # TGW 模式：带标签的提供方视图经 settings 交来的执行标识，变成请求头（coworker/tgw.py）。
++        headers = tgw.headers(settings.pop(tgw.EXECUTION_SETTING, None))
+         kwargs: dict[str, Any] = {
+             "model": model,
+             "messages": _strip_foreign_sidecars(replay_reasoning(messages)),
+@@ -288,18 +371,23 @@ class OpenAIProvider(ProviderClient):
+         if plan is not None and plan.params:
+             kwargs.update(plan.params)
+         _pin_reasoning_effort(kwargs)
++        if headers:
++            kwargs["extra_headers"] = {**headers, **(kwargs.get("extra_headers") or {})}
+ 
+         client = self._ensure_client()
+-        # Up to three param-fix retries: effort, the max_tokens rename, and the
+-        # max_tokens over-limit drop can ALL need fixing on one call.
+-        for _ in range(3):
+-            try:
+-                response = client.chat.completions.create(**kwargs)
+-                break
+-            except Exception as exc:
+-                kwargs = _param_fix_retry(kwargs, exc)
++        if tgw.enabled():
++            response = self._tgw_request(client.chat.completions.create, kwargs, model=model)
+         else:
+-            response = client.chat.completions.create(**kwargs)
++            # Up to three param-fix retries: effort, the max_tokens rename, and the
++            # max_tokens over-limit drop can ALL need fixing on one call.
++            for _ in range(3):
++                try:
++                    response = client.chat.completions.create(**kwargs)
++                    break
++                except Exception as exc:
++                    kwargs = _param_fix_retry(kwargs, exc)
++            else:
++                response = client.chat.completions.create(**kwargs)
+         choice = response.choices[0]
+         message = choice.message
+         text = getattr(message, "content", None)
+@@ -360,6 +448,7 @@ class OpenAIProvider(ProviderClient):
+         **settings: Any,
+     ):
+         plan = self._effort_plan(model, settings)
++        headers = tgw.headers(settings.pop(tgw.EXECUTION_SETTING, None))
+         kwargs: dict[str, Any] = {
+             "model": model,
+             "messages": _strip_foreign_sidecars(replay_reasoning(messages)),
+@@ -375,6 +464,8 @@ class OpenAIProvider(ProviderClient):
+         if plan is not None and plan.params:
+             kwargs.update(plan.params)
+         _pin_reasoning_effort(kwargs)
++        if headers:
++            kwargs["extra_headers"] = {**headers, **(kwargs.get("extra_headers") or {})}
+         client = self._ensure_client()
+ 
+         text_parts: list[str] = []
+@@ -385,16 +476,19 @@ class OpenAIProvider(ProviderClient):
+         usage: Optional[TokenUsage] = None
+         served: Optional[str] = None
+ 
+-        # Up to three param-fix retries: effort, the max_tokens rename, and the
+-        # max_tokens over-limit drop can ALL need fixing on one call.
+-        for _ in range(3):
+-            try:
+-                chunks = client.chat.completions.create(**kwargs)
+-                break
+-            except Exception as exc:
+-                kwargs = _param_fix_retry(kwargs, exc)
++        if tgw.enabled():
++            chunks = self._tgw_request(client.chat.completions.create, kwargs, model=model)
+         else:
+-            chunks = client.chat.completions.create(**kwargs)
++            # Up to three param-fix retries: effort, the max_tokens rename, and the
++            # max_tokens over-limit drop can ALL need fixing on one call.
++            for _ in range(3):
++                try:
++                    chunks = client.chat.completions.create(**kwargs)
++                    break
++                except Exception as exc:
++                    kwargs = _param_fix_retry(kwargs, exc)
++            else:
++                chunks = client.chat.completions.create(**kwargs)
+         for chunk in chunks:
+             served = _served_by(chunk) or served
+             chunk_usage = _usage_from(getattr(chunk, "usage", None))
+diff --git a/coworker/providers/registry.py b/coworker/providers/registry.py
+index 84adc6bd961252080738b90553b15d7c13c87330..25b0c0ab3df3ad4d0811a8019155c7b986bac101 100644
+--- a/coworker/providers/registry.py
++++ b/coworker/providers/registry.py
+@@ -23,6 +23,7 @@ import os
+ from dataclasses import dataclass, field
+ from typing import Any, Callable, Optional
+ 
++from .. import tgw
+ from .anthropic_provider import AnthropicProvider
+ from .base import ProviderClient
+ from .bedrock_provider import BedrockProvider
+@@ -137,6 +138,10 @@ def _build_openai(profile: dict[str, Any], secrets: Any) -> ProviderClient:
+     # any OpenAI-compliant gateway) keeps Chat Completions, which is what compat servers
+     # implement. Azure OpenAI has its own card below (`azure`); an Azure `/openai/v1`
+     # URL pasted here keeps working for users who set it up before that card existed.
++    if tgw.enabled():
++        # TGW 模式（coworker/tgw.py）：指向本机网关的 OpenAI 兼容端点（Chat Completions），
++        # 专属 Key 只从环境读取；保存过的提供方配置在这里不起作用。
++        return OpenAIProvider(api_key=tgw.gateway_key(), base_url=tgw.gateway_base_url())
+     base_url = ((profile or {}).get("base_url") or "").strip() or None
+     if base_url:
+         return OpenAIProvider(secrets=secrets, base_url=base_url)
+@@ -1244,6 +1249,9 @@ def descriptor_configured(d: ProviderDescriptor, profile: dict[str, Any]) -> boo
+     a stored or env key. Multi-field cloud providers (no `api_key` field, e.g. Bedrock):
+     every required field present — their actual credentials may be ambient (~/.aws, ADC).
+     """
++    if tgw.enabled():
++        # TGW 模式（coworker/tgw.py）：只有网关所在的默认提供方可用，其余一律读作未配置。
++        return d.name == "openai"
+     if d.auth == "oauth":
+         # Signed in = a stored token set, or the key a sign-in issued (OpenRouter).
+         profile = profile or {}
+diff --git a/coworker/providers/router.py b/coworker/providers/router.py
+index 4997e7e25ddcce5a3aa004db3a5d5bd0f365942a..093feb5a254ee5391ad217b7279c2126801d6bb1 100644
+--- a/coworker/providers/router.py
++++ b/coworker/providers/router.py
+@@ -15,6 +15,7 @@ from __future__ import annotations
+ import threading
+ from typing import Any, Optional
+ 
++from .. import tgw
+ from .base import ProviderClient
+ from .capabilities import capabilities_for
+ from .registry import build_provider_client, get_descriptor
+@@ -73,6 +74,10 @@ class ProviderRouter(ProviderClient):
+         """The provider for a model: the `prefix` of `prefix:rest` if it's a known provider,
+         else the default. (A colon that isn't a known provider — unlikely — falls through.)
+         """
++        if tgw.enabled():
++            # TGW 模式（coworker/tgw.py）：一切经网关所在的默认提供方。前缀照旧由 `_bare`
++            # 去掉，带 `anthropic:` 这类前缀的模型也走网关，协议由网关转换。
++            return DEFAULT_PROVIDER
+         if ":" in model:
+             prefix = model.split(":", 1)[0]
+             if get_descriptor(prefix, getattr(self, "_secrets", None)) is not None:
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index cca72f8d89da1dd69b8051d8fb4329e70f67a892..9a2efddb5bf33e3807c31f1b1361b5aa2546d60c 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -26,6 +26,7 @@ from typing import Any, Iterable, Optional
+ from urllib.parse import urlsplit
+ 
+ from .. import model_config as _model_config
++from .. import tgw
+ from ..agent import build_engine
+ from ..agents import get_agent
+ from ..connections import (
+@@ -257,6 +258,16 @@ def _approval_body(request) -> str:
+     return "\n".join(p for p in (reason, preview) if p)
+ 
+ 
++def _tgw_managed() -> dict[str, Any]:
++    """TGW 模式（coworker/tgw.py）下，改写模型访问配置的接口统一返回这个结果：请求经本机
++    网关，工作台不保存提供方 Key 或端点。"""
++    return {
++        "ok": False,
++        "error": "Model access is managed by TGW: requests go through the local gateway, "
++        "so provider keys and endpoints cannot be saved here.",
++    }
++
++
+ def _stable_error(error: str) -> str:
+     """An error string with per-process noise removed, for change detection only:
+     hex object addresses and long digit runs (pids, ports, timestamps) vary between
+@@ -511,6 +522,12 @@ class SessionManager:
+         if self._prefs.get("default_model"):
+             self.model = self._prefs["default_model"]
+             self._default_is_guess = False
++        if tgw.enabled():
++            # TGW 模式（coworker/tgw.py）：默认模型由 TGW 给出——它指定的优先，其次是用户
++            # 设过、TGW 仍提供的，清单里的第一个再次之。没有可猜的缺省可退。
++            self.model = tgw.default_model(self._builtin_default, self.model)
++            self._builtin_default = self.model
++            self._default_is_guess = False
+         # Seed the PDF-fallback module global from prefs so engines see the user's
+         # choice from the first turn (set_pdf_settings keeps it in sync after).
+         from ..pdf_support import set_fallback_mode
+@@ -526,6 +543,8 @@ class SessionManager:
+         # Automation: scheduled tasks store + the tick scheduler (started in the lifespan).
+         # The scheduler also resumes self-wake'd sessions each tick (extra_tick).
+         self.task_store = TaskStore(base / "automation.db")
++        # TGW 模式下，计划运行的会话发出的模型请求带所属任务与轮次（coworker/tgw.py）。
++        tgw.bind_run_context(self._tgw_run_context)
+         self.scheduler = Scheduler(
+             self.task_store, self._run_scheduled_task, extra_tick=self._scheduler_tick
+         )
+@@ -4675,6 +4694,8 @@ class SessionManager:
+         The short slug is the stable model-route prefix (``slug:model-id``), so it is
+         deliberately immutable and restricted to a transport-safe subset.
+         """
++        if tgw.enabled():
++            return _tgw_managed()
+         name = (name or "").strip().lower()
+         title = (title or "").strip()
+         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+@@ -4841,6 +4862,8 @@ class SessionManager:
+         d = get_descriptor(name, self.secrets)
+         if d is None:
+             return {"ok": False, "error": f"unknown provider: {name}"}
++        if tgw.enabled():
++            return _tgw_managed()
+         if is_removed_custom_provider(name, self.secrets):
+             return {"ok": False, "error": "provider was removed; create it again first"}
+         fields = fields or {}
+@@ -5074,6 +5097,8 @@ class SessionManager:
+         d = get_descriptor(name, self.secrets)
+         if d is None:
+             return {"ok": False, "error": f"unknown provider: {name}"}
++        if tgw.enabled():
++            return _tgw_managed()  # 验证会把 Key 发给厂商端点，这里不提供厂商 Key
+         if d.auth == "oauth":
+             # No key form — verify from the stored token set (signed-out / expired / OK).
+             from ..providers import codex_auth
+@@ -5372,6 +5397,8 @@ class SessionManager:
+     def model_selectable(self, model: str) -> bool:
+         """Can this machine run `model` right now? Its provider has a key — or, for the
+         keyless Ollama, a local Ollama answers (cached liveness probe)."""
++        if tgw.enabled():
++            return tgw.offers(model)  # TGW 模式：能否运行由网关按专属 Key 的授权判定
+         provider = self._model_provider(model)
+         if provider == "ollama":
+             return self._ollama_alive()
+@@ -5381,6 +5408,8 @@ class SessionManager:
+ 
+     def persona_models(self, persona_id: str) -> list[str]:
+         """The coworker's ordered `models:` list; [] = any model."""
++        if tgw.enabled():
++            return []  # TGW 模式：角色自带的模型推荐不生效，模型只从 TGW 的清单里选
+         entry = self.personas.get(persona_id) if persona_id else None
+         manifest = getattr(entry, "manifest", None)
+         return list(manifest.models) if manifest is not None else []
+@@ -5539,6 +5568,9 @@ class SessionManager:
+         the Ark agent plan, which have none, the catalog rows stand. The active default is
+         always kept selectable, so a session never changes model behind the user's back.
+         """
++        if tgw.enabled():
++            # TGW 模式（coworker/tgw.py）：选择器里只有 TGW 提供的模型，当前默认排在最前。
++            return list(dict.fromkeys([self.model, *tgw.models()]))
+         from ..providers.matrix import MATRIX, split_id
+ 
+         user = self._prefs.get("models")
+@@ -5581,6 +5613,9 @@ class SessionManager:
+         model = (model or "").strip()
+         if not model:
+             return {"ok": False, "error": "empty model"}
++        if tgw.enabled() and not tgw.offers(model):
++            # TGW 模式：清单由 TGW 给出，这里不添加。
++            return {"ok": False, "error": "not a model TGW offers here", **self.get_settings()}
+         refused = self._not_on_key(model)
+         if refused is not None:
+             return {"ok": False, **refused, **self.get_settings()}
+@@ -6060,6 +6095,8 @@ class SessionManager:
+         """Every model this machine can run right now, in picker order: curated and custom
+         ids whose provider has a key, then what a live Ollama / local server serves. Hidden
+         ids stay out, the default never does (the composer must always render it)."""
++        if tgw.enabled():
++            return self._curated_models()  # TGW 模式：没有本机模型服务器这一层
+         hidden = set(self._prefs.get("hidden_models") or [])
+         selectable = [m for m in self._curated_models() if self.model_selectable(m)]
+         # Pulled Ollama models are offered live while Ollama answers — no need to add each one.
+@@ -6094,6 +6131,7 @@ class SessionManager:
+         """Model-access + UI status. Never returns the key; `source` says where it comes from."""
+         import os
+ 
++        tgw_on = tgw.enabled()
+         env_key = bool(os.environ.get("OPENAI_API_KEY"))
+         stored = bool((self.secrets.get("provider:openai") or {}).get("api_key"))
+         # Only surface models whose provider is actually configured — the composer picker
+@@ -6155,14 +6193,16 @@ class SessionManager:
+             # Models the user took from a provider's set-aside group with "Use anyway": the
+             # pickers mark them "Your pick · untested" (OPE-252).
+             "model_picked_anyway": [m for m in (self._prefs.get("picked_anyway") or []) if m in selectable],
+-            "has_key": env_key or stored,
++            # TGW 模式（coworker/tgw.py）：专属 Key 由 TGW 的网关持有，`source` 记作 `tgw`。
++            "has_key": tgw_on or env_key or stored,
+             # Provider-agnostic "can this default model actually run?" — true when the default
+             # model's provider is configured (any provider, not just OpenAI), or for an
+             # `ollama:*` default, when a local Ollama answers. Drives the GUI's
+             # "No model connected" composer chip and the onboarding Skip warning.
+             "model_ready": model_ready,
+-            "source": "env" if env_key else ("store" if stored else None),
+-            "onboarded": bool(self._prefs.get("onboarded")),
++            "source": "tgw" if tgw_on else ("env" if env_key else ("store" if stored else None)),
++            # TGW 模式没有「连接模型」这一步：首次使用的说明由 TGW 自己的启用页给出。
++            "onboarded": tgw_on or bool(self._prefs.get("onboarded")),
+             "experimental_connectors": experimental_enabled(self.secrets),
+             "surfaces": self._surfaces(),
+             "nav_layout": self._nav_layout(),
+@@ -6513,6 +6553,8 @@ class SessionManager:
+         api_key = (api_key or "").strip()
+         if not api_key:
+             return {"ok": False, "error": "empty api key"}
++        if tgw.enabled():
++            return _tgw_managed()
+         # Merge, don't replace: the profile may also hold a custom endpoint (base_url).
+         profile = dict(self.secrets.get("provider:openai") or {})
+         profile.update({"type": "api_key", "api_key": api_key})
+@@ -6525,6 +6567,8 @@ class SessionManager:
+         model = (model or "").strip()
+         if not model:
+             return {"ok": False, "error": "empty model"}
++        if tgw.enabled() and not tgw.offers(model):
++            return {"ok": False, "error": "not a model TGW offers here", **self.get_settings()}
+         self.model = model
+         self._prefs["default_model"] = model
+         self._default_is_guess = False
+@@ -9655,6 +9699,12 @@ class SessionManager:
+             f"Check-in — the timer you set has fired{at}{note}. Continue where you left off."
+         )
+ 
++    def _tgw_run_context(self, session_id: str) -> Optional[dict[str, Any]]:
++        """计划运行的会话（`__run__<run_id>`）所属的任务与轮次，供模型请求的执行标识使用
++        （coworker/tgw.py）；不是运行会话时返回 None。轮次自补丁 0001 起有值。"""
++        task = self.task_store.task_for_run_session(session_id)
++        return {"task": task.id} if task is not None else None
++
+     async def _run_scheduled_task(self, task, trigger: str) -> TaskRun:
+         run = TaskRun(
+             task_id=task.id, trigger=trigger
+diff --git a/coworker/tgw.py b/coworker/tgw.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..192e1a8aab444e75ce9b18a6ebb02dff0598e431
+--- /dev/null
++++ b/coworker/tgw.py
+@@ -0,0 +1,155 @@
++"""TGW（Token & Task Gateway）集成：由 TGW 拉起的侧车，模型请求只经本机网关。
++
++启用条件是环境变量 TGW_GATEWAY_BASE_URL 与 TGW_WORKBENCH_KEY 同时存在。只有 TGW 拉起侧车时
++才注入这一对，个人安装的 OpenWorker 不受影响。启用时：
++
++- 默认提供方是指向网关的 OpenAI 兼容端点，专属 Key 只从环境读取，不写入 SecretStore
++  （providers/registry.py、providers/openai_provider.py）；
++- 带提供方前缀的模型名也经网关，前缀由路由器去掉，Anthropic 系由网关转换协议；其余提供方
++  一律读作未配置（providers/router.py、providers/registry.py、server/manager.py）；
++- SDK 自动重试关闭。端点以 4xx 拒绝某个参数时，每类参数只改一次再发并按模型记住；其余
++  失败一律上抛。改投与切换由网关负责，这里重发只会重复计费（providers/openai_provider.py）；
++- 模型清单与默认模型取 TGW 注入的 TGW_WORKBENCH_MODELS 与 TGW_WORKBENCH_MODEL
++  （server/manager.py）；
++- 每个模型请求带执行标识头，网关把它记进调用记录：会话号总是带，计划运行的会话再带
++  所属任务号，轮次自补丁 0001 起有值。
++
++执行标识由带标签的提供方视图（observability/provider_view.py）经 settings 显式交给提供方，
++不靠上下文变量跨线程。explore、spawn_agent 的子引擎沿用父会话的记录器，所以带着同一份标识。
++"""
++
++from __future__ import annotations
++
++import os
++import re
++import threading
++from typing import Any, Callable, Mapping, Optional
++
++GATEWAY_URL_VAR = "TGW_GATEWAY_BASE_URL"
++KEY_VAR = "TGW_WORKBENCH_KEY"
++MODELS_VAR = "TGW_WORKBENCH_MODELS"
++MODEL_VAR = "TGW_WORKBENCH_MODEL"
++
++SESSION_HEADER = "X-TGW-Workbench-Session"
++TASK_HEADER = "X-TGW-Workbench-Task"
++ROUND_HEADER = "X-TGW-Workbench-Round"
++
++# 提供方视图经 settings 传给提供方的键；提供方取出后不上线路。
++EXECUTION_SETTING = "tgw_execution"
++
++_FIELDS = (("session", SESSION_HEADER), ("task", TASK_HEADER), ("round", ROUND_HEADER))
++_SAFE = re.compile(r"[^A-Za-z0-9_.:-]+")
++_MAX_HEADER = 128
++
++# 「会话号 → 所属任务与轮次」的查询，由服务端在装配时登记：一个进程只有一个管理器。
++_run_context: Optional[Callable[[str], Optional[dict[str, Any]]]] = None
++_task_cache: dict[str, dict[str, Any]] = {}
++_cache_lock = threading.Lock()
++_UNKNOWN = object()
++
++
++def enabled() -> bool:
++    """这台侧车是否由 TGW 拉起（两个变量都在才算）。"""
++    return bool(gateway_base_url()) and bool(gateway_key())
++
++
++def gateway_base_url() -> str:
++    return os.environ.get(GATEWAY_URL_VAR, "").strip().rstrip("/")
++
++
++def gateway_key() -> str:
++    return os.environ.get(KEY_VAR, "").strip()
++
++
++def models() -> list[str]:
++    """TGW 向这台侧车提供的模型（对外模型名），保持顺序、去掉重复；没有给时为空。"""
++    raw = os.environ.get(MODELS_VAR, "")
++    return list(dict.fromkeys(m.strip() for m in raw.split(",") if m.strip()))
++
++
++def offers(model: str) -> bool:
++    """TGW 是否提供这个模型。清单为空时不限制；带提供方前缀的写法按去掉前缀比对。"""
++    listed = models()
++    if not listed:
++        return True
++    return model in listed or model.split(":", 1)[-1] in listed
++
++
++def default_model(fallback: str, remembered: str = "") -> str:
++    """默认模型：TGW 指定的优先；其次是用户设过、TGW 仍提供的；再其次是清单的第一个；
++    都没有时沿用调用方的缺省。"""
++    chosen = os.environ.get(MODEL_VAR, "").strip()
++    if chosen:
++        return chosen
++    if remembered and offers(remembered):
++        return remembered
++    listed = models()
++    return listed[0] if listed else fallback
++
++
++def bind_run_context(lookup: Optional[Callable[[str], Optional[dict[str, Any]]]]) -> None:
++    """登记「运行会话 → 所属任务与轮次」的查询。`lookup(会话号)` 返回
++    `{"task": 任务号, "round": 轮次}`，不是计划运行的会话返回 None。"""
++    global _run_context
++    _run_context = lookup
++    with _cache_lock:
++        _task_cache.clear()
++
++
++def execution_for(sink: Any) -> dict[str, str]:
++    """这次模型调用的执行标识，按提供方视图的记录器得出：会话号，以及计划运行的会话
++    所属的任务号与轮次。查不到的部分不带。"""
++    session = session_of(sink)
++    out: dict[str, str] = {}
++    if not session:
++        return out
++    out["session"] = _header_value(session)
++    lookup = _run_context
++    if lookup is None:
++        return out
++    context = _task_cache.get(session, _UNKNOWN)
++    if context is _UNKNOWN:
++        try:
++            context = lookup(session)
++        except Exception:  # noqa: BLE001 - 标识是附带信息，查不到不影响请求
++            context = None
++        if context is not None:
++            # 只记住查到的：运行记录在引擎建立之前就已写入，查不到的下次再查。
++            with _cache_lock:
++                if len(_task_cache) >= 4096:
++                    _task_cache.clear()
++                _task_cache[session] = context
++    if context is not None:
++        for name in ("task", "round"):
++            value = _header_value(str((context or {}).get(name) or ""))
++            if value:
++                out[name] = value
++    return out
++
++
++def headers(execution: Optional[Mapping[str, Any]]) -> dict[str, str]:
++    """执行标识 → 请求头。值为空的项不带。"""
++    out: dict[str, str] = {}
++    if not execution:
++        return out
++    for name, header in _FIELDS:
++        value = _header_value(str(execution.get(name) or ""))
++        if value:
++            out[header] = value
++    return out
++
++
++def session_of(sink: Any) -> str:
++    """记录器所属引擎的会话号；没有记录器或查不到时为空字符串。"""
++    read = getattr(sink, "session_id", None)
++    if not callable(read):
++        return ""
++    try:
++        return str(read() or "")
++    except Exception:  # noqa: BLE001
++        return ""
++
++
++def _header_value(value: str) -> str:
++    """请求头里能放的值：只留 ASCII 字母、数字和 `_ . : -`，至多 128 个字符。"""
++    return _SAFE.sub("", value)[:_MAX_HEADER]
+diff --git a/tests/test_tgw_model.py b/tests/test_tgw_model.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e82664d244b54448a998b8f99dc3b3653ceee1d
+--- /dev/null
++++ b/tests/test_tgw_model.py
+@@ -0,0 +1,704 @@
++"""TGW 模式（补丁 0005-tgw-model，coworker/tgw.py）：由 TGW 拉起的侧车只经本机网关发模型请求。
++
++覆盖：启用条件；默认提供方指向网关、专属 Key 只在环境里；带前缀的模型也经网关；执行标识头
++与子 agent 的归属；SDK 不自动重试、被 4xx 拒绝的参数只改一次并记住；模型清单与默认模型取
++TGW；改写提供方 Key 的接口被拒。模型调用全部走假客户端或回环上的假网关，不出网。
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, HTTPServer
++from types import SimpleNamespace
++
++import pytest
++
++from coworker import tgw
++from coworker.engine import TurnEngine
++from coworker.observability import Recorder
++from coworker.observability.engine_hooks import TurnRecording
++from coworker.observability.provider_view import RecordingProvider
++from coworker.permissions import Mode, PermissionEngine
++from coworker.providers import (
++    AssistantTurn,
++    ModelCapabilities,
++    OpenAIResponsesProvider,
++    ProviderClient,
++    ToolCall,
++)
++from coworker.providers.openai_provider import (
++    DEFAULT_MAX_TOKENS,
++    OpenAIProvider,
++    _learned_fix,
++    _rejected,
++    resolve_api_key,
++)
++from coworker.providers.registry import build_provider_client, descriptor_configured, get_descriptor
++from coworker.providers.router import ProviderRouter
++from coworker.secrets import SecretStore
++from coworker.tools import ToolRegistry
++from coworker.tools.agent_tasks import agent_task_tools
++from coworker.tools.subagent import explorer_tools
++
++GATEWAY = "http://127.0.0.1:8787/v1"
++KEY = "tgw-dedicated-key"
++SESSION = tgw.SESSION_HEADER
++TASK = tgw.TASK_HEADER
++ROUND = tgw.ROUND_HEADER
++
++
++@pytest.fixture
++def tgw_mode(monkeypatch):
++    """由 TGW 拉起的侧车：网关地址与专属 Key 在环境里，清单与默认模型没有给。"""
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", GATEWAY + "/")
++    monkeypatch.setenv("TGW_WORKBENCH_KEY", " " + KEY + " ")
++    for name in ("TGW_WORKBENCH_MODELS", "TGW_WORKBENCH_MODEL", "OPENAI_API_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    tgw.bind_run_context(None)
++    yield monkeypatch
++    tgw.bind_run_context(None)
++
++
++class _Refused(Exception):
++    """端点的 4xx：像 SDK 的状态错误一样带 `status_code`。"""
++
++    def __init__(self, status: int, message: str):
++        super().__init__(message)
++        self.status_code = status
++
++
++def _chunk(content=None, finish=None):
++    return SimpleNamespace(choices=[SimpleNamespace(
++        delta=SimpleNamespace(content=content, tool_calls=None), finish_reason=finish)])
++
++
++def _reply():
++    return SimpleNamespace(choices=[SimpleNamespace(
++        message=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")])
++
++
++class _Completions:
++    """假的 `chat.completions`：按脚本回答（`"ok"` 或要抛的异常），记下每次请求的参数。"""
++
++    def __init__(self, script=()):
++        self.script = list(script)
++        self.calls: list[dict] = []
++
++    def create(self, **kwargs):
++        self.calls.append(kwargs)
++        step = self.script.pop(0) if self.script else "ok"
++        if isinstance(step, Exception):
++            raise step
++        return iter([_chunk(content="ok"), _chunk(finish="stop")]) if kwargs.get("stream") else _reply()
++
++
++def _provider(script=()) -> tuple[OpenAIProvider, _Completions]:
++    completions = _Completions(script)
++    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
++    return OpenAIProvider(client=client), completions
++
++
++def _recording(session_id: str) -> TurnRecording:
++    return TurnRecording(Recorder(), lambda: session_id)
++
++
++def _call(call_id, name, args) -> AssistantTurn:
++    return AssistantTurn(
++        tool_calls=[ToolCall(id=call_id, name=name, arguments=args)], finish_reason="tool_calls"
++    )
++
++
++# -- 启用条件与清单 ---------------------------------------------------------------------------
++
++
++def test_both_variables_are_needed_and_only_then_is_tgw_mode_on(monkeypatch):
++    for name in ("TGW_GATEWAY_BASE_URL", "TGW_WORKBENCH_KEY"):
++        monkeypatch.delenv(name, raising=False)
++    assert tgw.enabled() is False  # 个人安装的 OpenWorker：两个变量都没有
++
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", GATEWAY)
++    assert tgw.enabled() is False  # 只有地址不算
++    monkeypatch.delenv("TGW_GATEWAY_BASE_URL", raising=False)
++    monkeypatch.setenv("TGW_WORKBENCH_KEY", KEY)
++    assert tgw.enabled() is False  # 只有 Key 不算
++
++
++def test_variables_are_trimmed_and_the_list_keeps_order(tgw_mode):
++    assert tgw.enabled() is True
++    assert tgw.gateway_base_url() == GATEWAY  # 末尾的 / 去掉
++    assert tgw.gateway_key() == KEY
++    assert tgw.models() == []  # 没有给清单
++    assert tgw.offers("anything")  # 清单为空时不限制
++
++    tgw_mode.setenv("TGW_WORKBENCH_MODELS", " b-model, a-model ,,b-model, ")
++    assert tgw.models() == ["b-model", "a-model"]
++    assert tgw.offers("a-model") and tgw.offers("anthropic:b-model")
++    assert not tgw.offers("c-model")
++
++
++def test_default_model_prefers_what_tgw_named(tgw_mode):
++    assert tgw.default_model("gpt-5.6-sol", "gpt-5.6-sol") == "gpt-5.6-sol"  # 什么都没给：沿用缺省
++
++    tgw_mode.setenv("TGW_WORKBENCH_MODELS", "b-model, a-model")
++    assert tgw.default_model("gpt-5.6-sol") == "b-model"  # 清单的第一个
++    assert tgw.default_model("gpt-5.6-sol", "a-model") == "a-model"  # 用户设过、TGW 仍提供
++    assert tgw.default_model("gpt-5.6-sol", "gone-model") == "b-model"  # 设过的已不在清单里
++
++    tgw_mode.setenv("TGW_WORKBENCH_MODEL", "a-model")
++    assert tgw.default_model("gpt-5.6-sol", "b-model") == "a-model"  # TGW 指定的最优先
++
++
++# -- 默认提供方：指向网关，Key 只在环境里 -------------------------------------------------------
++
++
++def test_default_client_points_at_the_gateway_with_the_env_key(tgw_mode, tmp_path, monkeypatch):
++    secrets = SecretStore(path=tmp_path / "secrets.json")
++    secrets.put("provider:openai", {"api_key": "sk-user-stored", "base_url": "https://api.openai.com/v1"})
++    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
++    # 环境变量与 SecretStore 里的 Key 都不采用
++    assert resolve_api_key(secrets) == KEY
++
++    # 保存过的端点与 Key 不起作用：Chat Completions 客户端指向网关
++    client = build_provider_client("openai", secrets.get("provider:openai") or {}, secrets)
++    assert isinstance(client, OpenAIProvider)
++    assert client._api_key == KEY and client._base_url == GATEWAY
++
++    captured: dict = {}
++    monkeypatch.setattr("openai.OpenAI", lambda **kwargs: captured.update(kwargs))
++    client._ensure_client()
++    assert captured["api_key"] == KEY and captured["base_url"] == GATEWAY
++    assert captured["max_retries"] == 0  # SDK 自动重试关闭
++    assert captured["http_client"].trust_env is False  # 直连本机网关，不读代理设置
++
++
++def test_without_tgw_the_default_client_is_upstreams(tgw_mode, tmp_path):
++    """对照：去掉专属 Key 这个变量，上游的行为原样保留。"""
++    tgw_mode.delenv("TGW_WORKBENCH_KEY", raising=False)
++    secrets = SecretStore(path=tmp_path / "secrets.json")
++    assert resolve_api_key(secrets) is None
++    assert isinstance(build_provider_client("openai", {}, secrets), OpenAIResponsesProvider)
++    custom = build_provider_client("openai", {"base_url": "http://127.0.0.1:11434/v1"}, secrets)
++    assert isinstance(custom, OpenAIProvider) and custom._base_url == "http://127.0.0.1:11434/v1"
++    assert tgw.headers({"session": "sess-1"}) == {SESSION: "sess-1"}  # 组头的函数本身不依赖模式
++
++
++def test_other_providers_read_as_unconfigured(tgw_mode):
++    for name, configured in (("openai", True), ("anthropic", False), ("gemini", False),
++                             ("bedrock", False), ("ollama", False), ("azure", False)):
++        descriptor = get_descriptor(name)
++        assert descriptor is not None, name
++        assert descriptor_configured(descriptor, {"api_key": "sk-x"}) is configured, name
++
++
++def test_every_model_routes_to_the_one_gateway_client(tgw_mode):
++    router = ProviderRouter()
++    for model in ("anthropic:claude-sonnet-5-5", "gpt-5.6-sol", "ollama:llama3"):
++        assert router._provider_name(model) == "openai"
++        assert router._client_for(model) is router._client_for("openai:gpt-5.5")
++    [client] = router._clients.values()
++    assert isinstance(client, OpenAIProvider) and client._base_url == GATEWAY and client._api_key == KEY
++
++    completions = _Completions()
++    client._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
++    for model in ("gpt-5.6-sol", "anthropic:claude-sonnet-5-5", "ollama:llama3", "openai:gpt-5.5"):
++        router.complete(model=model, messages=[], tgw_execution={"session": "sess-1"})
++    # 前缀去掉了：网关按对外模型名路由，Anthropic 系由网关转换协议
++    assert [c["model"] for c in completions.calls] == [
++        "gpt-5.6-sol", "claude-sonnet-5-5", "llama3", "gpt-5.5"]
++    assert all(c["extra_headers"] == {SESSION: "sess-1"} for c in completions.calls)
++    assert "tgw_execution" not in completions.calls[0]  # 标识到提供方即取出，不上线路
++    assert list(router._clients) == ["openai"]  # 没有为别的提供方建客户端
++
++
++# -- 执行标识头 ---------------------------------------------------------------------------------
++
++
++def test_headers_carry_only_what_is_known_and_only_safe_characters(tgw_mode):
++    assert tgw.headers(None) == {} and tgw.headers({}) == {}
++    assert tgw.headers({"session": "sess-1", "task": "", "round": None}) == {SESSION: "sess-1"}
++    assert tgw.headers({"session": "sess-1", "task": "ow-1", "round": 3}) == {
++        SESSION: "sess-1", TASK: "ow-1", ROUND: "3"}
++    # 请求头里放不下的字符去掉，避免夹带第二个头
++    assert tgw.headers({"session": "sess-1\r\nX-Injected: yes", "task": "任务/1"}) == {
++        SESSION: "sess-1X-Injected:yes", TASK: "1"}
++    assert len(tgw.headers({"session": "s" * 500})[SESSION]) == 128
++
++
++def test_a_tagged_view_sends_the_session_header(tgw_mode):
++    provider, completions = _provider()
++    base = RecordingProvider(provider)
++    for sink in (_recording("sess-main"), TurnRecording(None, lambda: "sess-unrecorded")):
++        view = base.tagged(purpose="main", sink=sink)  # 记录开与关都带
++        view.complete(model="m", messages=[])
++        list(view.stream(model="m", messages=[]))
++    assert [c["extra_headers"] for c in completions.calls] == [{SESSION: "sess-main"}] * 2 + [
++        {SESSION: "sess-unrecorded"}] * 2
++
++    base.tagged(purpose="proxy", turn=None, sink=None).complete(model="m", messages=[])
++    assert "extra_headers" not in completions.calls[-1]  # 不属于任何会话的调用不带
++
++
++def test_a_run_session_sends_its_task_and_round(tgw_mode):
++    provider, completions = _provider()
++    base = RecordingProvider(provider)
++    looked_up: list[str] = []
++
++    def lookup(session_id):
++        looked_up.append(session_id)
++        return {"task": "ow-task-1", "round": 2} if session_id == "__run__r-1" else None
++
++    tgw.bind_run_context(lookup)
++    run, chat = base.tagged(sink=_recording("__run__r-1")), base.tagged(sink=_recording("sess-chat"))
++    run.complete(model="m", messages=[])
++    run.complete(model="m", messages=[])
++    chat.complete(model="m", messages=[])
++
++    assert completions.calls[0]["extra_headers"] == {SESSION: "__run__r-1", TASK: "ow-task-1", ROUND: "2"}
++    assert completions.calls[1]["extra_headers"] == completions.calls[0]["extra_headers"]
++    assert completions.calls[2]["extra_headers"] == {SESSION: "sess-chat"}
++    # 运行会话的归属查到一次就记住
++    assert looked_up == ["__run__r-1", "sess-chat"]
++
++
++def test_a_failing_lookup_costs_the_headers_not_the_request(tgw_mode):
++    def lookup(session_id):
++        raise OSError("automation.db is busy")
++
++    tgw.bind_run_context(lookup)
++    provider, completions = _provider()
++    RecordingProvider(provider).tagged(sink=_recording("__run__r-1")).complete(model="m", messages=[])
++    assert completions.calls[0]["extra_headers"] == {SESSION: "__run__r-1"}
++
++
++class _RecordingScript(ProviderClient):
++    """记下每次调用随 settings 交来的执行标识，以及它来自父会话还是子 agent。
++
++    后台子 agent 与父会话的调用先后不定，所以不靠顺序：`answer(is_child, had_tool)`
++    按调用者的系统提示、以及它是否已拿到工具结果来答。"""
++
++    CHILD_PROMPT = "read-only code explorer"
++
++    def __init__(self, answer):
++        self._answer = answer
++        self.seen: list[tuple[bool, object]] = []
++        self._lock = threading.Lock()
++
++    def complete(self, *, model, messages, tools=None, **settings):
++        head = messages[0] if messages else {}
++        is_child = head.get("role") == "system" and self.CHILD_PROMPT in str(head.get("content", ""))
++        had_tool = any(m.get("role") == "tool" for m in messages)
++        with self._lock:
++            self.seen.append((is_child, settings.get(tgw.EXECUTION_SETTING)))
++            return self._answer(is_child, had_tool)
++
++    def capabilities(self, model):
++        return ModelCapabilities(tools=True)
++
++
++PARENT_EXECUTION = {"session": "sess_parent", "task": "ow-7", "round": "1"}
++
++
++def test_explore_helper_requests_carry_the_parents_execution(tgw_mode, tmp_path):
++    (tmp_path / "notes.txt").write_text("Friday release", encoding="utf-8")
++
++    def answer(is_child, had_tool):
++        if is_child:  # explore 的子引擎：读一次，然后交报告
++            return (AssistantTurn(text="It says Friday release") if had_tool
++                    else _call("h1", "read_file", {"path": "notes.txt"}))
++        return (AssistantTurn(text="The notes say Friday.") if had_tool
++                else _call("c1", "explore", {"task": "what is in notes.txt?"}))
++
++    scripted = _RecordingScript(answer)
++    base = RecordingProvider(scripted)
++    registry = ToolRegistry()
++    registry.register_all(explorer_tools(workspace=tmp_path, provider=base, model="openai:model-a"))
++    engine = TurnEngine(
++        provider=base, registry=registry, model="openai:model-a",
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.BYPASS_APPROVALS),
++    )
++    engine.audit_context = {"session_id": "sess_parent"}
++    engine.recorder = Recorder()
++    tgw.bind_run_context(lambda sid: {"task": "ow-7", "round": 1} if sid == "sess_parent" else None)
++
++    async def go():
++        return [event async for event in engine.run("use explore")]
++
++    asyncio.run(go())
++    assert [is_child for is_child, _ in scripted.seen].count(True) == 2  # 父 2、子 2
++    assert len(scripted.seen) == 4
++    assert [execution for _, execution in scripted.seen] == [PARENT_EXECUTION] * 4
++
++
++def test_spawn_agent_child_requests_carry_the_parents_execution(tgw_mode, tmp_path):
++    (tmp_path / "notes.txt").write_text("Friday release", encoding="utf-8")
++
++    def answer(is_child, had_tool):
++        if is_child:  # 后台子 agent：读一次，然后交报告
++            return (AssistantTurn(text="report: notes.txt says Friday release") if had_tool
++                    else _call("h1", "read_file", {"path": "notes.txt"}))
++        if had_tool:
++            return AssistantTurn(text="spawned, moving on")
++        return _call("c1", "spawn_agent", {"task": "what is in notes.txt?", "label": "notes check"})
++
++    scripted = _RecordingScript(answer)
++    base = RecordingProvider(scripted)
++    tools, tasks = agent_task_tools(workspace=tmp_path, provider=base, model="openai:model-a")
++    registry = ToolRegistry()
++    registry.register_all(tools)
++    engine = TurnEngine(
++        provider=base, registry=registry, model="openai:model-a",
++        permissions=PermissionEngine(workspace_root=tmp_path, mode=Mode.BYPASS_APPROVALS),
++    )
++    tasks.bind(engine)
++    engine.agent_tasks = tasks
++    engine.audit_context = {"session_id": "sess_parent"}
++    engine.recorder = Recorder()
++    tgw.bind_run_context(lambda sid: {"task": "ow-7", "round": 1} if sid == "sess_parent" else None)
++
++    async def go():
++        return [event async for event in engine.run("survey the notes in the background")]
++
++    asyncio.run(go())
++    deadline = time.time() + 10
++    while time.time() < deadline and tasks.snapshot() and tasks.snapshot()[0]["status"] != "done":
++        time.sleep(0.05)
++    assert tasks.snapshot()[0]["status"] == "done"
++    from_parent = [is_child for is_child, _ in scripted.seen]
++    assert from_parent.count(True) == 2 and len(from_parent) >= 4  # 子 2；父在报告送达后还会再答
++    # 子 agent 自己的会话号不顶替父会话的：它的两个请求带着父任务的执行标识
++    assert [execution for _, execution in scripted.seen] == [PARENT_EXECUTION] * len(from_parent)
++
++
++# -- 一次请求：不自动重试，被 4xx 拒绝的参数只改一次并记住 ---------------------------------------
++
++
++@pytest.mark.parametrize("failure", [
++    _Refused(429, "rate limit exceeded"),
++    _Refused(500, "internal server error: max_tokens unavailable"),
++    _Refused(503, "overloaded"),
++    ConnectionError("connection reset"),
++    RuntimeError("Error code: 400 - max_tokens must be at most 8193 for this model"),  # 没有 status_code
++])
++def test_anything_but_a_4xx_refusal_is_raised_after_one_request(tgw_mode, failure):
++    provider, completions = _provider([failure, failure])
++    with pytest.raises(type(failure)):
++        provider.complete(model="m", messages=[])
++    with pytest.raises(type(failure)):
++        list(provider.stream(model="m", messages=[]))
++    assert len(completions.calls) == 2  # 每次调用只发一次，流式也一样
++
++
++def test_an_unrelated_400_is_not_fixed(tgw_mode):
++    provider, completions = _provider([_Refused(400, "context_length_exceeded")])
++    with pytest.raises(_Refused, match="context_length_exceeded"):
++        provider.complete(model="m", messages=[], tools=[{"type": "function", "function": {"name": "f"}}])
++    assert len(completions.calls) == 1
++
++
++def test_a_fix_that_does_not_help_is_not_repeated(tgw_mode):
++    provider, completions = _provider([_Refused(400, "max_tokens must be at most 8193")] * 2)
++    with pytest.raises(_Refused):
++        provider.complete(model="tiny-model", messages=[])
++    assert len(completions.calls) == 2  # 改了一次，再被拒就上抛
++
++
++def test_an_over_limit_max_tokens_is_dropped_once_and_remembered(tgw_mode):
++    over = _Refused(400, "max_tokens must be at most 8193 for this model")
++    provider, completions = _provider([over])
++    turn = provider.complete(model="tiny-model", messages=[], tgw_execution={"session": "sess-1"})
++
++    assert turn.text == "ok" and turn.output_limit is None  # 回执按最终发出的参数算
++    assert [c.get("max_tokens") for c in completions.calls] == [DEFAULT_MAX_TOKENS, None]
++    assert all(c["extra_headers"] == {SESSION: "sess-1"} for c in completions.calls)
++
++    provider.complete(model="tiny-model", messages=[])  # 同一个模型再来：记住的修正先套用
++    assert len(completions.calls) == 3 and "max_tokens" not in completions.calls[2]
++
++    provider.complete(model="other-model", messages=[])  # 别的模型照常带上限
++    assert completions.calls[3]["max_tokens"] == DEFAULT_MAX_TOKENS
++
++    completions.script.append(over)  # 用户换了一个上限值：让端点重新裁决
++    provider.complete(model="tiny-model", messages=[], max_tokens=512)
++    assert [c.get("max_tokens") for c in completions.calls[4:]] == [512, None]
++
++
++def test_a_renamed_max_tokens_is_remembered_by_the_refused_value(tgw_mode):
++    rename = _Refused(400, "Unsupported parameter: 'max_tokens' is not supported with this "
++                           "model. Use 'max_completion_tokens' instead.")
++    provider, completions = _provider([rename])
++    provider.complete(model="gpt-5.6-sol", messages=[], max_tokens=64)
++    provider.complete(model="gpt-5.6-sol", messages=[], max_tokens=64)
++    assert [(c.get("max_tokens"), c.get("max_completion_tokens")) for c in completions.calls] == [
++        (64, None), (None, 64), (None, 64)]
++    assert len(completions.calls) == 3
++
++
++def test_stream_rejections_are_fixed_once_and_remembered(tgw_mode):
++    provider, completions = _provider([
++        _Refused(400, "Unsupported parameter: reasoning_effort"),
++        _Refused(400, "stream_options is not supported"),
++    ])
++    out = list(provider.stream(model="m", messages=[], reasoning_effort="high"))
++    assert out[-1].turn.text == "ok"
++    assert [(c.get("reasoning_effort"), "stream_options" in c) for c in completions.calls] == [
++        ("high", True), (None, True), (None, False)]
++
++    list(provider.stream(model="m", messages=[], reasoning_effort="high"))  # 记住了
++    assert len(completions.calls) == 4
++    assert "reasoning_effort" not in completions.calls[3] and "stream_options" not in completions.calls[3]
++
++
++def test_rejected_reads_the_status_through_wrappers():
++    assert _rejected(_Refused(400, "x")) and _rejected(_Refused(422, "x"))
++    assert not _rejected(_Refused(408, "x")) and not _rejected(_Refused(429, "x"))
++    assert not _rejected(_Refused(500, "x")) and not _rejected(RuntimeError("Error code: 400"))
++    wrapped = RuntimeError("wrapped")
++    wrapped.__cause__ = _Refused(400, "x")
++    assert _rejected(wrapped)
++
++
++def test_learned_fix_names_the_refused_value_and_how_to_replay():
++    # 超限：去掉参数。记住被拒的那个值，调用方只在参数仍取这个值时重放
++    key, refused, fix = _learned_fix({"model": "m", "max_tokens": 32000}, {"model": "m"})
++    assert (key, refused) == ("max_tokens", 32000)
++    assert fix({"model": "m", "max_tokens": 32000, "tools": []}) == {"model": "m", "tools": []}
++    # 改名：`max_tokens` 换成 `max_completion_tokens`
++    key, refused, fix = _learned_fix({"model": "m", "max_tokens": 64},
++                                     {"model": "m", "max_completion_tokens": 64})
++    assert (key, refused) == ("max_tokens", 64)
++    assert fix({"model": "m", "max_tokens": 64}) == {"model": "m", "max_completion_tokens": 64}
++    # 推理力度：被拒时请求里没有这个参数，改钉成 none
++    key, refused, fix = _learned_fix({"model": "m"}, {"model": "m", "reasoning_effort": "none"})
++    assert (key, refused) == ("reasoning_effort", None)
++    assert fix({"model": "m", "reasoning_effort": "low"}) == {"model": "m", "reasoning_effort": "none"}
++
++
++# -- 线路上：真的 SDK 客户端对着回环上的假网关 ---------------------------------------------------
++
++
++class _Gateway(BaseHTTPRequestHandler):
++    """回环上的假网关：记下收到的请求，按脚本里的状态码回答（默认 200）。"""
++
++    seen: list[dict] = []
++    statuses: list[int] = []
++
++    def do_POST(self):  # noqa: N802
++        length = int(self.headers.get("content-length") or 0)
++        body = json.loads(self.rfile.read(length) or b"{}")
++        type(self).seen.append(
++            {"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body}
++        )
++        status = type(self).statuses.pop(0) if type(self).statuses else 200
++        if status == 200:
++            payload = {
++                "id": "chatcmpl-test", "object": "chat.completion", "created": 1, "model": body.get("model"),
++                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"},
++                             "finish_reason": "stop"}],
++                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
++            }
++        else:
++            payload = {"error": {"message": "max_tokens must be at most 8193 for this model",
++                                 "type": "invalid_request_error", "code": None}}
++        data = json.dumps(payload).encode()
++        self.send_response(status)
++        self.send_header("content-type", "application/json")
++        self.send_header("content-length", str(len(data)))
++        self.end_headers()
++        self.wfile.write(data)
++
++    def log_message(self, *args):
++        pass
++
++
++class _Proxy(BaseHTTPRequestHandler):
++    """冒充代理的回环服务：TGW 模式下它不该收到任何请求。"""
++
++    hits: list[int] = []
++
++    def do_POST(self):  # noqa: N802
++        type(self).hits.append(1)
++        self.rfile.read(int(self.headers.get("content-length") or 0))
++        self.send_response(200)
++        self.send_header("content-length", "0")
++        self.end_headers()
++
++    def log_message(self, *args):
++        pass
++
++
++@pytest.fixture
++def gateway(monkeypatch):
++    """回环上的假网关，外加一个冒充代理的服务：环境变量把请求都指向它，TGW 模式下它必须收不到。"""
++    _Gateway.seen, _Gateway.statuses, _Proxy.hits = [], [], []
++    server, proxy = HTTPServer(("127.0.0.1", 0), _Gateway), HTTPServer(("127.0.0.1", 0), _Proxy)
++    for handle in (server, proxy):
++        threading.Thread(target=handle.serve_forever, daemon=True).start()
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}/v1")
++    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
++        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.server_address[1]}")
++    yield _Gateway
++    for handle in (server, proxy):
++        handle.shutdown()
++        handle.server_close()
++    assert _Proxy.hits == []  # 模型请求连同专属 Key 不经过代理
++
++
++def test_the_sdk_default_client_would_go_through_a_proxy(tgw_mode, gateway):
++    """对照：SDK 的默认客户端按环境变量选代理，连回环地址也交给它。"""
++    import openai
++
++    client = openai.OpenAI(api_key="sk-x", base_url=tgw.gateway_base_url(), max_retries=0)
++    try:
++        client.chat.completions.create(model="m", messages=[])  # 代理只回了一个空正文
++    except Exception:  # noqa: BLE001 - SDK 对空正文的处理不是这里要测的
++        pass
++    assert _Proxy.hits == [1] and gateway.seen == []  # 请求交给了代理，网关没收到
++    _Proxy.hits.clear()  # 夹具收尾时的断言只管 TGW 模式的请求
++
++
++def test_on_the_wire_requests_carry_the_key_and_the_execution_headers(tgw_mode, gateway):
++    view = RecordingProvider(ProviderRouter()).tagged(sink=_recording("sess-wire"))
++    turn = view.complete(model="anthropic:claude-sonnet-5-5", messages=[{"role": "user", "content": "ping"}])
++    list(view.stream(model="m2", messages=[]))
++
++    assert turn.text == "pong"
++    assert [sent["path"] for sent in gateway.seen] == ["/v1/chat/completions"] * 2
++    assert [sent["body"]["model"] for sent in gateway.seen] == ["claude-sonnet-5-5", "m2"]
++    for sent in gateway.seen:
++        assert sent["headers"]["authorization"] == f"Bearer {KEY}"
++        assert sent["headers"]["x-tgw-workbench-session"] == "sess-wire"
++        assert sent["headers"]["x-stainless-retry-count"] == "0"
++
++
++@pytest.mark.parametrize("status", [400, 429, 500, 503])
++def test_on_the_wire_the_sdk_sends_once(tgw_mode, gateway, status):
++    gateway.statuses = [status] * 5  # 再来也还是被拒
++    view = RecordingProvider(ProviderRouter()).tagged(sink=_recording("sess-wire"))
++    with pytest.raises(Exception):
++        view.complete(model="m", messages=[])
++    # 400 是对输出上限的拒绝：改一次再发；其余状态一次都不重发（SDK 默认会重试两次）
++    assert len(gateway.seen) == (2 if status == 400 else 1)
++    if status == 400:
++        assert gateway.seen[0]["body"]["max_tokens"] == DEFAULT_MAX_TOKENS
++        assert "max_tokens" not in gateway.seen[1]["body"]
++    with pytest.raises(Exception):
++        list(view.stream(model="other", messages=[]))
++    assert len(gateway.seen) == (4 if status == 400 else 2)
++
++
++def test_on_the_wire_a_refused_port_is_not_retried(tgw_mode, gateway, monkeypatch):
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", "http://127.0.0.1:9/v1")  # discard 端口上没有网关
++    view = RecordingProvider(ProviderRouter()).tagged(sink=_recording("sess-wire"))
++    with pytest.raises(Exception):
++        view.complete(model="m", messages=[])
++    with pytest.raises(Exception):
++        list(view.stream(model="m", messages=[]))
++
++
++# -- 服务端：清单与默认模型取 TGW，不保存提供方 Key ---------------------------------------------
++
++
++def test_settings_come_from_tgw_and_no_key_lands_on_disk(tgw_mode, tmp_path):
++    from fastapi.testclient import TestClient
++
++    from coworker.server.app import create_app
++    from coworker.server.manager import SessionManager
++
++    tgw_mode.setenv("TGW_WORKBENCH_MODELS", "b-model, a-model")
++    tgw_mode.setenv("TGW_WORKBENCH_MODEL", "a-model")
++    data_dir = tmp_path / "data"
++    manager = SessionManager(data_dir=data_dir)
++    client = TestClient(create_app(manager))
++
++    settings = client.get("/v1/settings").json()
++    assert settings["model"] == "a-model" and settings["models"] == ["a-model", "b-model"]
++    assert settings["has_key"] is True and settings["source"] == "tgw"
++    assert settings["model_ready"] is True and settings["any_model_ready"] is True
++    assert settings["onboarded"] is True  # 没有「连接模型」这一步
++    assert KEY not in json.dumps(settings)
++    configured = {row["name"]: row["configured"] for row in client.get("/v1/providers").json()}
++    assert configured["openai"] is True and not any(
++        on for name, on in configured.items() if name != "openai")
++
++    # 改写模型访问配置的接口一律拒绝，Key 不落到任何地方
++    for path, body in (
++        ("/v1/settings/model-key", {"api_key": "sk-user"}),
++        ("/v1/providers", {"name": "openai", "fields": {"api_key": "sk-user",
++                                                        "base_url": "https://api.openai.com/v1"}}),
++        ("/v1/providers", {"name": "anthropic", "fields": {"api_key": "sk-user"}}),
++        ("/v1/providers/verify", {"name": "openai", "fields": {"api_key": "sk-user"}}),
++        ("/v1/providers/custom", {"name": "mine", "title": "Mine",
++                                  "fields": {"base_url": "https://example.com/v1", "api_key": "sk-user"}}),
++    ):
++        answer = client.post(path, json=body).json()
++        assert answer["ok"] is False and "TGW" in answer["error"], path
++    assert manager.secrets.get("provider:openai") is None
++
++    # 清单由 TGW 给出：清单外的模型不能设为默认或加进来，清单里的可以
++    assert client.post("/v1/settings/default-model", json={"model": "c-model"}).json()["ok"] is False
++    added = client.post("/v1/settings/models/add", json={"model": "c-model"}).json()
++    assert added["ok"] is False and "c-model" not in added["models"]
++    assert client.post("/v1/settings/default-model", json={"model": "b-model"}).json()["ok"] is True
++    assert client.get("/v1/settings").json()["models"] == ["b-model", "a-model"]
++
++    written = [p for root in (data_dir, manager.secrets.path.parent) for p in root.rglob("*") if p.is_file()]
++    assert written, "服务端确实写了状态文件"
++    assert not [p for p in written
++                if KEY.encode() in p.read_bytes() or b"sk-user" in p.read_bytes()]
++
++
++def test_the_manager_only_offers_what_tgw_lists(tgw_mode, tmp_path):
++    from coworker.server.manager import SessionManager
++
++    tgw_mode.setenv("TGW_WORKBENCH_MODELS", "a-model")
++    manager = SessionManager(data_dir=tmp_path / "data")
++    assert manager.persona_models("cowork") == []  # 角色自带的模型推荐不生效
++    assert manager.persona_models_available("cowork") == []
++    # 没有会话选定的模型时用 TGW 的默认；带前缀的写法也认
++    assert manager.resolve_persona_model("cowork") == "a-model"
++    assert manager.resolve_persona_model("cowork", "anthropic:a-model") == "anthropic:a-model"
++    assert manager.model_selectable("a-model") and manager.model_selectable("anthropic:a-model")
++    assert not manager.model_selectable("gpt-5.6-sol")
++
++
++def test_without_a_list_the_builtin_default_stays(tgw_mode, tmp_path):
++    from coworker.server.manager import SessionManager
++
++    manager = SessionManager(data_dir=tmp_path / "data")
++    assert manager.model == "gpt-5.6-sol"
++    assert manager.get_settings()["models"] == ["gpt-5.6-sol"]
++    assert manager.model_selectable("anything")
++
++
++def test_a_remembered_default_survives_only_while_tgw_offers_it(tgw_mode, tmp_path):
++    from coworker.server.manager import SessionManager
++
++    data_dir = tmp_path / "data"
++    data_dir.mkdir()
++    (data_dir / "prefs.json").write_text(json.dumps({"default_model": "gone-model"}), encoding="utf-8")
++    assert SessionManager(data_dir=data_dir).model == "gone-model"  # 清单为空时不限制
++
++    tgw_mode.setenv("TGW_WORKBENCH_MODELS", "a-model")
++    assert SessionManager(data_dir=data_dir).model == "a-model"  # 设过的已不在清单里
++
++
++def test_a_scheduled_run_sends_its_task_header(tgw_mode, tmp_path):
++    from coworker.automation import Schedule, ScheduledTask
++    from coworker.server.manager import SessionManager
++
++    (tmp_path / "ws").mkdir()
++    scripted = _RecordingScript(
++        lambda is_child, had_tool: AssistantTurn(text="Daily brief: all quiet.", finish_reason="stop"))
++    manager = SessionManager(data_dir=tmp_path / "data", provider=scripted)
++    task = ScheduledTask(title="Daily brief", instructions="brief me",
++                         schedule=Schedule(kind="cron", cron="10 19 * * *"), workspace=str(tmp_path / "ws"))
++    manager.task_store.save(task)
++
++    run = asyncio.run(manager._run_scheduled_task(task, trigger="manual"))
++
++    assert run.status == "ok" and run.session_id == f"__run__{run.run_id}"
++    assert [execution for _, execution in scripted.seen] == [
++        {"session": run.session_id, "task": task.id}]

@@ -2,7 +2,7 @@
 //
 // 筛选条件保存在地址栏里，其他页面可以带着条件链接过来，例如 /calls?keyId=3、/calls?groupId=5。
 
-import { Button, Checkbox, Descriptions, Drawer, Empty, Select, Space, Table, Tag, Typography } from 'antd';
+import { Button, Checkbox, Descriptions, Drawer, Empty, Input, Select, Space, Table, Tag, Typography } from 'antd';
 import type { DescriptionsProps } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { useState } from 'react';
@@ -49,6 +49,10 @@ interface Filters {
   from?: number;
   to?: number;
   taskRunId?: string;
+  /** 工作台归属筛选（008 T714）：任务、轮次与会话；轮次保留原始输入，提交接口时再转成正整数。 */
+  workbenchTask?: string;
+  workbenchRound?: string;
+  workbenchSession?: string;
   keyId?: number;
   groupId?: number;
   upstreamId?: number;
@@ -59,6 +63,14 @@ interface Filters {
 }
 
 const optionalId = (value: number | undefined) => (value === undefined ? undefined : String(value));
+
+/** 工作台轮次：只有正整数才作为筛选条件发给接口（输入过程中的空串或半截内容不报错）。 */
+function parseRound(value: string | undefined): number | undefined {
+  const text = value?.trim();
+  if (!text || !/^\d+$/.test(text)) return undefined;
+  const n = Number(text);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
 
 function readFilters(params: URLSearchParams): Filters {
   const id = (key: string) => {
@@ -74,6 +86,9 @@ function readFilters(params: URLSearchParams): Filters {
     from: custom?.from,
     to: custom?.to,
     taskRunId: params.get('taskRunId')?.trim() || undefined,
+    workbenchTask: params.get('workbenchTask')?.trim() || undefined,
+    workbenchRound: params.get('workbenchRound')?.trim() || undefined,
+    workbenchSession: params.get('workbenchSession')?.trim() || undefined,
     keyId: id('keyId'),
     groupId: id('groupId'),
     upstreamId: id('upstreamId'),
@@ -90,6 +105,9 @@ function toConditions(f: Filters): Record<string, string | undefined> {
     from: f.range === 'custom' && f.from !== undefined ? String(f.from) : undefined,
     to: f.range === 'custom' && f.to !== undefined ? String(f.to) : undefined,
     taskRunId: f.taskRunId,
+    workbenchTask: f.workbenchTask,
+    workbenchRound: f.workbenchRound,
+    workbenchSession: f.workbenchSession,
     keyId: optionalId(f.keyId),
     groupId: optionalId(f.groupId),
     upstreamId: optionalId(f.upstreamId),
@@ -105,6 +123,9 @@ function queryOf(f: Filters): CallListQuery {
     from: f.range === 'all' ? undefined : f.range === 'custom' ? f.from : rangeFromKind(f.range).from,
     to: f.range === 'custom' ? f.to : undefined,
     taskRunId: f.taskRunId,
+    workbenchTask: f.workbenchTask,
+    workbenchRound: parseRound(f.workbenchRound),
+    workbenchSession: f.workbenchSession,
     keyId: f.keyId,
     groupId: f.groupId,
     upstreamId: f.upstreamId,
@@ -298,6 +319,27 @@ function CallDetail({ call }: { call: Call }) {
         </span>
       ),
     });
+  if (call.workbenchTask || call.workbenchSession || call.workbenchRound != null) {
+    items.push({
+      key: 'workbench',
+      label: '工作台归属',
+      children: (
+        <Space size={8} wrap>
+          {call.workbenchTask && (
+            <span>
+              任务 <span className="mono">{call.workbenchTask}</span>
+            </span>
+          )}
+          {call.workbenchRound != null && <span>轮次 {call.workbenchRound}</span>}
+          {call.workbenchSession && (
+            <span>
+              会话 <span className="mono">{call.workbenchSession}</span>
+            </span>
+          )}
+        </Space>
+      ),
+    });
+  }
   if (call.errorCode) items.push({ key: 'code', label: '错误类别', children: call.errorCode });
   if (call.errorHint) {
     items.push({
@@ -372,6 +414,9 @@ export default function Calls() {
   const hasFilter =
     filters.range !== '24h' ||
     filters.taskRunId !== undefined ||
+    filters.workbenchTask !== undefined ||
+    filters.workbenchRound !== undefined ||
+    filters.workbenchSession !== undefined ||
     filters.keyId !== undefined ||
     filters.groupId !== undefined ||
     filters.upstreamId !== undefined ||
@@ -462,6 +507,60 @@ export default function Calls() {
           {row.converted && <Tag color="blue">转换</Tag>}
         </Space>
       ),
+    },
+    {
+      title: '工作台归属',
+      key: 'workbench',
+      width: 150,
+      render: (_, row) => {
+        if (!row.workbenchTask && !row.workbenchSession && row.workbenchRound == null) {
+          return <Typography.Text type="secondary">—</Typography.Text>;
+        }
+        const task = row.workbenchTask ?? undefined;
+        const session = row.workbenchSession ?? undefined;
+        const round = row.workbenchRound != null ? String(row.workbenchRound) : undefined;
+        return (
+          <div>
+            {task && (
+              <div>
+                <Typography.Link
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    narrow({ workbenchTask: task, workbenchRound: round });
+                  }}
+                >
+                  {task}
+                </Typography.Link>
+                {round && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {' '}
+                    · 第 {round} 轮
+                  </Typography.Text>
+                )}
+              </div>
+            )}
+            {round && !task && (
+              <div>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  第 {round} 轮
+                </Typography.Text>
+              </div>
+            )}
+            {session && (
+              <div>
+                <Typography.Link
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    narrow({ workbenchSession: session });
+                  }}
+                >
+                  {session}
+                </Typography.Link>
+              </div>
+            )}
+          </div>
+        );
+      },
     },
     {
       title: '每次尝试',
@@ -556,6 +655,42 @@ export default function Calls() {
             执行编号 {filters.taskRunId}
           </Tag>
         )}
+        {filters.workbenchTask && (
+          <Tag
+            color="blue"
+            closable
+            onClose={(event) => {
+              event.preventDefault();
+              narrow({ workbenchTask: undefined });
+            }}
+          >
+            工作台任务 {filters.workbenchTask}
+          </Tag>
+        )}
+        {filters.workbenchRound && (
+          <Tag
+            color="blue"
+            closable
+            onClose={(event) => {
+              event.preventDefault();
+              narrow({ workbenchRound: undefined });
+            }}
+          >
+            工作台轮次 {filters.workbenchRound}
+          </Tag>
+        )}
+        {filters.workbenchSession && (
+          <Tag
+            color="blue"
+            closable
+            onClose={(event) => {
+              event.preventDefault();
+              narrow({ workbenchSession: undefined });
+            }}
+          >
+            工作台会话 {filters.workbenchSession}
+          </Tag>
+        )}
         <Select
           aria-label="调用时间范围"
           value={filters.range}
@@ -620,6 +755,31 @@ export default function Calls() {
           options={PROBE_OPTIONS}
           onChange={(value?: string) => narrow({ probe: value === 'only' || value === 'exclude' ? value : undefined })}
         />
+        <Input
+          allowClear
+          aria-label="工作台任务"
+          placeholder="工作台任务（如 ow-1）"
+          style={{ width: 170 }}
+          value={filters.workbenchTask ?? ''}
+          onChange={(ev) => narrow({ workbenchTask: ev.target.value.trim() || undefined })}
+        />
+        <Input
+          allowClear
+          aria-label="工作台轮次"
+          placeholder="工作台轮次"
+          inputMode="numeric"
+          style={{ width: 110 }}
+          value={filters.workbenchRound ?? ''}
+          onChange={(ev) => narrow({ workbenchRound: ev.target.value.trim() || undefined })}
+        />
+        <Input
+          allowClear
+          aria-label="工作台会话"
+          placeholder="工作台会话"
+          style={{ width: 150 }}
+          value={filters.workbenchSession ?? ''}
+          onChange={(ev) => narrow({ workbenchSession: ev.target.value.trim() || undefined })}
+        />
         <Checkbox
           checked={filters.switched ?? false}
           onChange={(ev) => narrow({ switched: ev.target.checked ? true : undefined })}
@@ -645,7 +805,7 @@ export default function Calls() {
         columns={columns}
         dataSource={rows}
         loading={list.loading}
-        scroll={{ x: 1120 }}
+        scroll={{ x: 1270 }}
         onRow={(row) => ({ onClick: () => setSelected(row.requestId), style: { cursor: 'pointer' } })}
         pagination={{
           current: filters.page,

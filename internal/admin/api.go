@@ -10,6 +10,7 @@ import (
 	"tgw/internal/model"
 	"tgw/internal/store"
 	"tgw/internal/threshold"
+	"tgw/internal/workbench"
 	"tgw/internal/workspace"
 )
 
@@ -55,15 +56,18 @@ type API struct {
 	FetchModels func(ctx context.Context, target ModelsTarget) ([]string, error)
 	// EffectiveListen 返回当前进程实际监听的地址与端口（测试里替换它）。
 	EffectiveListen func() (string, int)
-	// ManagedDir 是受管引擎（发行清单、宿主与 runner）所在的目录。为空时用 tgw.exe 所在的目录——
-	// 引擎随包交付、位置固定，不从 PATH 或扫描目录里找（006 contracts/execution.md 第 5 节）。测试里替换它。
-	ManagedDir string
 	// ListenOverride 是启动参数对监听地址的覆盖（环境变量 TGW_LISTEN）。不为空时以它为准，
 	// 设置页里的监听地址不作用于本次运行，看板上会说明。
 	ListenOverride *model.ListenSettings
 	Version        string
 	// Scheduler 是调度器的钩子（停用 agent 前暂停它的任务）；为 nil 时调度器未运行。
 	Scheduler Scheduler
+	// LegacyTasksRetired 为真时旧任务、验收与 agent 接口整体停用（008 T703、FR-719）：v0.5 起主程序不再
+	// 装配旧调度器，不读、不写、不展示旧任务。进程内测试默认为假，仍可注入调度器走旧路径；阶段四删除这些接口。
+	LegacyTasksRetired bool
+	// Workbench 是 v0.5 任务工作台的侧车托管（internal/workbench，008 T704）。/workbench/ 的界面与代理、
+	// 连接票据都经它；为 nil 时这些入口一律回答「工作台未启用」。
+	Workbench *workbench.Manager
 	// Layout 是 v0.3 的工作区目录布局（.tgw 与 .tmp）；兼容模式或测试未设时为 nil。
 	Layout *workspace.Layout
 	// RAG 是知识库语义索引与混合检索服务（v0.3 FR-238 到 FR-248）。为 nil 时按需惰性创建；
@@ -93,6 +97,60 @@ func (a *API) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /api/session", a.session)
+	// v0.5（008 T705）：工作台连接用的短时单次票据。/workbench/ 本身由 WorkbenchHandler 单独挂载。
+	mux.HandleFunc("GET /api/workbench", a.getWorkbench)
+	mux.HandleFunc("POST /api/workbench/ws-ticket", a.wsTicket)
+	// v0.5（008 T712）：工作台启用、停用、重试与模型组列表（启用与专属 Key 归 TGW 管理）。
+	mux.HandleFunc("GET /api/workbench/models", a.getWorkbenchModels)
+	mux.HandleFunc("POST /api/workbench/enable", a.enableWorkbench)
+	mux.HandleFunc("POST /api/workbench/disable", a.disableWorkbench)
+	mux.HandleFunc("POST /api/workbench/retry", a.retryWorkbench)
+	// v0.5（008 T711）：外联开关与授权的固定外联动作（经 TGW 校验后转给侧车）。
+	mux.HandleFunc("GET /api/workbench/settings", a.getWorkbenchSettings)
+	mux.HandleFunc("PATCH /api/workbench/settings", a.patchWorkbenchSettings)
+	mux.HandleFunc("POST /api/workbench/features/{feature}/{action}", a.workbenchFeatureAction)
+	// v0.5（008 T721、T724）：计划、任务与草稿派发接口。TGW 只做路径参数与守卫接线，
+	// 校验与转发在 internal/workbench.Forward；任务只由侧车保存，不落 TGW 库。
+	mux.HandleFunc("GET /api/workbench/plans", func(w http.ResponseWriter, r *http.Request) {
+		sub := "plans"
+		if q := r.URL.RawQuery; q != "" {
+			sub += "?" + q
+		}
+		a.workbenchForward(w, r, sub)
+	})
+	mux.HandleFunc("POST /api/workbench/plans", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchPlanWrite(w, r, "plans")
+	})
+	mux.HandleFunc("PATCH /api/workbench/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchPlanWrite(w, r, "plans/"+r.PathValue("id"))
+	})
+	mux.HandleFunc("DELETE /api/workbench/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "plans/"+r.PathValue("id"))
+	})
+	mux.HandleFunc("POST /api/workbench/plans/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "plans/"+r.PathValue("id")+"/run")
+	})
+	mux.HandleFunc("GET /api/workbench/tasks", func(w http.ResponseWriter, r *http.Request) {
+		sub := "tasks"
+		if q := r.URL.RawQuery; q != "" {
+			sub += "?" + q
+		}
+		a.workbenchForward(w, r, sub)
+	})
+	mux.HandleFunc("GET /api/workbench/tasks/{taskId}", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId"))
+	})
+	for _, action := range []string{"decisions", "acceptance", "rework", "priority", "pause", "resume", "cancel", "retry"} {
+		action := action
+		mux.HandleFunc("POST /api/workbench/tasks/{taskId}/"+action, func(w http.ResponseWriter, r *http.Request) {
+			a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId")+"/"+action)
+		})
+	}
+	mux.HandleFunc("POST /api/workbench/tasks/{taskId}/budget/append", func(w http.ResponseWriter, r *http.Request) {
+		a.workbenchForward(w, r, "tasks/"+r.PathValue("taskId")+"/budget/append")
+	})
+	// v0.5（T734）：草稿批量派发在 admin 校验并冻结后交给侧车；成功才在一个事务里标记本地草稿。
+	mux.HandleFunc("POST /api/workbench/drafts/dispatch", a.workbenchDraftsDispatch)
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)
 	mux.HandleFunc("GET /api/stats/series", a.series)
@@ -137,37 +195,16 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings", a.getSettings)
 	mux.HandleFunc("PUT /api/settings", a.putSettings)
 
-	// 任务（contracts/dashboard-api.md 第 1 节、第 4 节）。cwds 是字面量段，比 {id} 更具体，
-	// 所以 GET /api/tasks/cwds 不会被 GET /api/tasks/{id} 接走。
+	// 项目验收配置（v0.3，仍由项目页使用）。
 	mux.HandleFunc("GET /api/projects/{id}/acceptance", a.acceptanceConfig)
 	mux.HandleFunc("PUT /api/projects/{id}/acceptance", a.acceptanceConfig)
-	mux.HandleFunc("POST /api/tasks/{id}/acceptance/{action}", a.decideAcceptance)
-	mux.HandleFunc("GET /api/tasks", a.listTasks)
-	mux.HandleFunc("POST /api/tasks", a.createTask)
-	mux.HandleFunc("POST /api/tasks/preview", a.previewTask)
-	mux.HandleFunc("POST /api/tasks/{id}/execution/interactions/{interactionId}", a.executionDecision)
-	mux.HandleFunc("POST /api/tasks/{id}/execution/restrict", a.executionDecision)
-	mux.HandleFunc("GET /api/tasks/{id}/execution/events", a.executionEvents)
-	mux.HandleFunc("DELETE /api/tasks/{id}/execution/session", a.executionSessionClear)
-	mux.HandleFunc("GET /api/tasks/cwds", a.listTaskCwds)
-	mux.HandleFunc("POST /api/tasks/spec/draft", a.draftTaskSpec)
-	mux.HandleFunc("POST /api/tasks/spec/save", a.saveTaskSpec)
-	mux.HandleFunc("GET /api/tasks/{id}", a.getTask)
-	mux.HandleFunc("GET /api/tasks/{id}/prompt", a.getTaskPrompt)
-	mux.HandleFunc("PATCH /api/tasks/{id}", a.patchTask)
-	mux.HandleFunc("POST /api/tasks/{id}/{action}", a.taskAction)
-
-	mux.HandleFunc("POST /api/agents/scan", a.scanAgents)
-	mux.HandleFunc("GET /api/agents", a.listAgents)
-	mux.HandleFunc("POST /api/agents", a.createAgent)
-	mux.HandleFunc("GET /api/agents/{id}", a.getAgent)
-	mux.HandleFunc("PATCH /api/agents/{id}", a.patchAgent)
-	mux.HandleFunc("POST /api/agents/{id}/enable", a.enableAgent)
-	mux.HandleFunc("POST /api/agents/{id}/disable", a.disableAgent)
-	mux.HandleFunc("PUT /api/agents/{id}/subagent", a.putSubagent)
-	mux.HandleFunc("DELETE /api/agents/{id}/subagent", a.deleteSubagent)
-	mux.HandleFunc("PUT /api/agents/{id}/main-group", a.putMainGroup)
-	mux.HandleFunc("DELETE /api/agents/{id}", a.deleteAgent)
+	// v0.5（008 T703、FR-719、T739）：旧任务、验收与 agent 接口已随旧调度器一并退役，实现已删除；
+	// 这些地址整体返回 503 scheduler_unavailable，不读、不写、不展示旧任务，旧记录原样留在库里。
+	retired := a.legacyTasks(http.NotFoundHandler())
+	mux.Handle("/api/tasks", retired)
+	mux.Handle("/api/tasks/", retired)
+	mux.Handle("/api/agents", retired)
+	mux.Handle("/api/agents/", retired)
 
 	// v0.3 项目工作区、Spec Kit 闭环与草稿队列（contracts/dashboard-api.md 第 1–3 节）
 	mux.HandleFunc("POST /api/projects/inspect", a.inspectProject)
@@ -217,6 +254,15 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/system/storage", a.putSystemStorage)
 	mux.HandleFunc("POST /api/system/cache/clean", a.cleanSystemCache)
 	return a.guard.wrap(mux)
+}
+
+// legacyTasks 是已退役的旧任务与 agent 接口入口（008 T703、FR-719、T739）。旧调度器与这些接口的实现
+// 都已删除：请求一律返回 503 scheduler_unavailable，旧记录原样留在库里，不因升级被清空或读取。
+func (a *API) legacyTasks(_ http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable",
+			"旧任务系统已停用：v0.5 起任务由 OpenWorker 任务工作台受理")
+	})
 }
 
 // Start 启动推送中心的后台协程，并校验知识库向量索引（文件损坏时自动重建）。

@@ -15,16 +15,7 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import {
-  ArrowRightOutlined,
-  CheckCircleFilled,
-  CheckSquareOutlined,
-  CloseCircleOutlined,
-  ExclamationCircleOutlined,
-  FileSearchOutlined,
-  HourglassOutlined,
-  QuestionCircleOutlined,
-} from '@ant-design/icons';
+import { ArrowRightOutlined, CheckCircleFilled, CheckSquareOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import type { Dayjs } from 'dayjs';
@@ -119,14 +110,10 @@ function logsLink(kind: RangeKind, custom: TimeRange | null, extra: Record<strin
 
 function ConnectGuide() {
   const [expanded, setExpanded] = useState(false);
+  // v0.5（008 T738）：旧 agent 登记已退役，接入引导只核对网关侧的上游、Token组与对外 Key。
   const setup = useResource(
     async () => {
-      const [upstreams, groups, keys, agents] = await Promise.all([
-        api.listUpstreams(),
-        api.listGroups(),
-        api.listKeys(),
-        api.list(),
-      ]);
+      const [upstreams, groups, keys] = await Promise.all([api.listUpstreams(), api.listGroups(), api.listKeys()]);
       const groupsInUse = new Set(groups.filter((g) => g.members.length > 0).map((g) => g.id));
       const keyReady = keys.some(
         (k) =>
@@ -134,14 +121,10 @@ function ConnectGuide() {
           (k.expiresAt === null || k.expiresAt > Date.now()) &&
           k.groups.some((g) => groupsInUse.has(g.id)),
       );
-      const agentReady = agents.some(
-        (a) => a.enabled && a.main && groupsInUse.has(a.main.groupId) && a.key?.status === 'active',
-      );
       return {
         upstream: upstreams.length > 0,
         group: groupsInUse.size > 0,
-        ready: keyReady || agentReady,
-        agentReady,
+        ready: keyReady,
         keyReady,
       };
     },
@@ -175,24 +158,26 @@ function ConnectGuide() {
     { to: '/upstreams', title: '新增上游', ready: status.upstream, description: '登记接口、凭据和模型' },
     { to: '/groups', title: '创建 Token组并加入成员', ready: status.group, description: '为一组模型指定统一名称' },
     {
-      to: '/agents',
-      title: '扫描并启用本机 agent',
-      ready: status.agentReady,
-      description: '由 TGW 调度任务并管理接入凭据',
+      to: '/keys',
+      title: '创建对外 Key 并把客户端指向网关',
+      ready: status.keyReady,
+      description: '命令行与外部客户端使用这个 Key 访问网关',
     },
   ];
   return (
     <Card
       className="setup-guide"
       size="small"
-      title="开始使用：接入 agent 之前要完成的步骤"
+      title="开始使用：客户端接入网关之前要完成的步骤"
       extra={
         status.ready ? (
           <Button type="link" size="small" onClick={() => setExpanded(false)}>
             收起指引
           </Button>
         ) : (
-          <span className="guide-progress">已配置 {Number(status.upstream) + Number(status.group)} / 3</span>
+          <span className="guide-progress">
+            已配置 {Number(status.upstream) + Number(status.group) + Number(status.keyReady)} / 3
+          </span>
         )
       }
     >
@@ -203,65 +188,13 @@ function ConnectGuide() {
               {s.ready ? <CheckCircleFilled aria-label="已配置" /> : i + 1}
             </span>
             <div>
-              {i < 2 ? (
-                <>
-                  <Link to={s.to}>{s.title}</Link>
-                  <p>{s.description}</p>
-                </>
-              ) : (
-                <>
-                  <Link to={s.to}>{s.title}</Link>
-                  <p>{s.description}</p>
-                  <p className="external-option">
-                    {status.keyReady ? (
-                      '已有可用 Key，按示例'
-                    ) : (
-                      <>
-                        外部客户端可<Link to="/keys">创建对外 Key</Link>，再按示例
-                      </>
-                    )}
-                    <Link to="/keys">把 agent 指向网关</Link>。
-                  </p>
-                </>
-              )}
+              <Link to={s.to}>{s.title}</Link>
+              <p>{s.description}</p>
             </div>
           </li>
         ))}
       </ol>
     </Card>
-  );
-}
-
-const queues = [
-  { label: '待我确认', filter: { acceptance: 'reviewing' }, icon: <FileSearchOutlined /> },
-  { label: '未通过与异常', filter: { acceptance: 'issues' }, icon: <ExclamationCircleOutlined /> },
-  { label: '等待前置', filter: { acceptance: 'blocked' }, icon: <HourglassOutlined /> },
-  { label: '执行失败', filter: { state: 'failed' }, icon: <CloseCircleOutlined /> },
-] as const;
-
-function QueueLinks() {
-  const tasks = useResource(
-    () =>
-      Promise.all(queues.map(({ filter }) => api.listTasks({ ...filter, pageSize: 1 }).then((result) => result.total))),
-    [],
-    ['tasks.changed', 'reconnected'],
-  );
-  return (
-    <div className="queue-links">
-      {queues.map(({ label, filter, icon }, i) => (
-        <Link to={'/tasks?' + new URLSearchParams(filter)} key={label}>
-          <span aria-hidden>{icon}</span>
-          {label}
-          <strong>{tasks.data?.[i] ?? '—'}</strong>
-          <ArrowRightOutlined aria-hidden />
-        </Link>
-      ))}
-      {tasks.error && (
-        <Button size="small" onClick={tasks.refresh}>
-          重新读取任务数
-        </Button>
-      )}
-    </div>
   );
 }
 
@@ -501,12 +434,14 @@ export default function Overview() {
               className="queue-panel"
               title={
                 <>
-                  <CheckSquareOutlined aria-hidden /> 任务待办
+                  <CheckSquareOutlined aria-hidden /> 任务与待办
                 </>
               }
-              extra={<Link to="/tasks">任务看板</Link>}
+              extra={<Link to="/workbench">任务工作台</Link>}
             >
-              <QueueLinks />
+              <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
+                对话、任务受理、审批与待办已移至 OpenWorker 任务工作台。旧任务看板与 agent 登记已退役。
+              </Typography.Paragraph>
             </Card>
           </div>
         </Col>

@@ -1,0 +1,249 @@
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index e0d06e4be2a03b4b0917e61db9bb26716489719b..80949881b1ce9a233823531c652156b77d8522b8 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -9970,7 +9970,7 @@ class SessionManager:
+             except Exception:
+                 logger.exception("could not persist run of tgw task %s", task_id)
+         try:
+-            workbench.finish_execution(
++            completed = workbench.finish_execution(
+                 task_id,
+                 ok=ok,
+                 result_text=run.result_text,
+@@ -9981,6 +9981,15 @@ class SessionManager:
+             )
+         except Exception:
+             logger.exception("could not record result of tgw task %s", task_id)
++        else:
++            if completed["state"] == "waiting_review" and completed["acceptanceMode"] in ("auto", "both"):
++                try:
++                    await asyncio.to_thread(workbench.acceptance_action, task_id, {
++                        "action": "rerun", "round": completed["round"],
++                        "requestId": f"auto-{task_id}-{completed['round']}",
++                    })
++                except Exception:
++                    logger.exception("任务 %s 的自动检查未完成，保留待核对状态", task_id)
+         try:
+             await self.broadcast_session(run.session_id, {"type": "turn_done", "data": {}})
+         except Exception:
+diff --git a/coworker/server/tgw_workbench_routes.py b/coworker/server/tgw_workbench_routes.py
+index 404b85cd14a47ce211b14091ea44396f0cf7220e..887fd21a2ece113fe1c54e61a6882660a845a594 100644
+--- a/coworker/server/tgw_workbench_routes.py
++++ b/coworker/server/tgw_workbench_routes.py
+@@ -11,6 +11,7 @@ TGW 的 `/api/workbench/*` 路由校验后调用这里的 `/internal/tgw/*`：
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import re
+ from typing import Any, Optional
+ 
+@@ -303,7 +304,7 @@ def register_tgw_workbench_routes(app: FastAPI) -> None:
+         body = await _json_body(request)
+         if not isinstance(body, dict):
+             return _error(400, "invalid_request", "请求正文必须是 JSON 对象")
+-        result = _workbench(request).acceptance_action(task_id, body)
++        result = await asyncio.to_thread(_workbench(request).acceptance_action, task_id, body)
+         _wake(request)
+         return result
+ 
+diff --git a/coworker/tgw_workbench.py b/coworker/tgw_workbench.py
+index 8492aeb3472991f89a2d8d0ab447462d50ba68bb..65050da1f20e528c9c65751c1a7fe0e7a79b8a32 100644
+--- a/coworker/tgw_workbench.py
++++ b/coworker/tgw_workbench.py
+@@ -203,14 +203,51 @@ def normalize_acceptance(value: Any) -> dict[str, Any]:
+         if not isinstance(files, list) or not all(isinstance(x, str) and x.strip() for x in files):
+             raise InvalidRequest("acceptance.requiredFiles 必须是文件路径字符串数组")
+         out["requiredFiles"] = [x.strip() for x in files]
+-    checks = value.get("checks")
++    checks = value.get("checkIds", value.get("checks"))
++    if "checks" in value and value["checks"] != checks:
++        raise InvalidRequest("不能指定两套检查预设")
+     if checks is not None:
+-        if not isinstance(checks, list):
+-            raise InvalidRequest("acceptance.checks 必须是数组")
+-        out["checks"] = checks
++        if not isinstance(checks, list) or not all(isinstance(x, str) and x.strip() for x in checks):
++            raise InvalidRequest("acceptance.checkIds 必须是检查编号数组")
++        ids = [x.strip() for x in checks]
++        if len(set(ids)) != len(ids):
++            raise InvalidRequest("检查预设不能重复")
++        out["checkIds"] = ids
+     return out
+ 
+ 
++def _preset_checks(row: Any, ids: list[str], *, rerun: bool) -> list[dict[str, Any]]:
++    """从 TGW 获取工作台项目检查结果。只保留用于复核的稳定字段，不记录过程输出。"""
++    from .tgw_scheduler import InternalClient, InternalError
++
++    error = [{"name": "project_checks", "status": "error", "detail": "无法核实项目检查证据"}]
++    try:
++        project = int(row["project_id"])
++        data = InternalClient.from_env(timeout=300).evidence({
++            "kind": "check", "execution": f"{row['task_id']}/{row['round']}",
++            "projectId": project, "presetIds": ids, "action": "acceptance", "rerun": rerun,
++        })
++        if (not isinstance(data, dict) or data.get("kind") != "check"
++                or data.get("taskId") != row["task_id"] or data.get("projectId") != project
++                or not data.get("digest") or data.get("modelCalls") != 0
++                or not isinstance(data.get("checks"), list) or len(data["checks"]) != len(ids)):
++            return error
++        out = []
++        for preset, item in zip(ids, data["checks"]):
++            if (not isinstance(item, dict) or item.get("presetId") != preset
++                    or not item.get("definitionDigest") or item.get("status") not in ("passed", "failed", "error")
++                    or (item["status"] == "passed" and not (item.get("lock") or {}).get("programDigest"))):
++                return error
++            out.append({
++                "name": preset, "status": "ok" if item["status"] == "passed" else item["status"],
++                "definitionDigest": item["definitionDigest"], "digest": data["digest"],
++                "lockDigest": _digest(item.get("lock")),
++            })
++        return out
++    except (InternalError, ValueError, TypeError, AttributeError):
++        return error
++
++
+ def resolve_tz(name: Optional[str]) -> ZoneInfo:
+     """解析计划时区；无效名称拒绝（不静默回退本机时区）。"""
+     if name is None or (isinstance(name, str) and not name.strip()):
+@@ -2656,6 +2693,7 @@ class WorkbenchStore:
+         *,
+         tgw_evidence: Optional[dict[str, Any]] = None,
+         now: Optional[float] = None,
++        preset_checks: Optional[list[dict[str, Any]]] = None,
+     ) -> tuple[dict[str, Any], str, str, list[dict[str, Any]]]:
+         """按当前持久化记录核对一次交付，返回（快照、摘要、验收状态、逐项检查）。
+ 
+@@ -2723,8 +2761,10 @@ class WorkbenchStore:
+             "missingFiles": missing,
+             "tgwEvidence": evidence,
+         }
++        if preset_checks:
++            snapshot["projectChecks"] = preset_checks
+         digest = _digest(snapshot)
+-        checks: list[dict[str, Any]] = []
++        checks: list[dict[str, Any]] = list(preset_checks or [])
+         if row["state"] == "waiting_pending" and row["blocked_reason"] == "recovery_unconfirmed":
+             checks.append(
+                 {
+@@ -2875,6 +2915,7 @@ class WorkbenchStore:
+             )
+             if replay is not None:
+                 return replay[1]
++            prior = self._latest_acceptance(self.conn, task_id)
+         round_no = row["round"]
+         if payload.get("round") is not None and payload.get("round") != round_no:
+             raise VersionConflict("轮次已变化", current=round_no)
+@@ -2886,9 +2927,19 @@ class WorkbenchStore:
+         if action in ("confirm", "reject"):
+             if not isinstance(requested_version, int) or isinstance(requested_version, bool):
+                 raise MalformedRequest("需要当前验收版本 version（整数）")
+-        # 交付核对涉及网络与文件：不持有数据库事务。
++            if not prior or prior["version"] != requested_version:
++                raise VersionConflict("验收版本已变化，请重新读取")
++        if row["state"] != "waiting_review":
++            raise VersionConflict("任务不在待验收状态")
++        # TGW 还会回查任务的项目归属。等待网络时不能持有锁或阻塞事件循环。
+         evidence = _fetch_tgw_evidence(f"{task_id}/{round_no}", "acceptance")
+-        _snapshot, digest, state, checks = self._snapshot_task(row, tgw_evidence=evidence, now=now)
++        plan = _loads(row["acceptance_json"], {}) or {}
++        ids = plan.get("checkIds") or plan.get("checks") or []
++        presets = _preset_checks(row, ids, rerun=action == "rerun") if ids and action != "reject" else []
++        with self.lock:
++            _snapshot, digest, state, checks = self._snapshot_task(
++                row, tgw_evidence=evidence, now=now, preset_checks=presets
++            )
+         with self._tx() as conn:
+             replay = self._idem_replay(conn, f"tasks.acceptance:{task_id}", request_id, payload)
+             if replay is not None:
+@@ -2911,7 +2962,7 @@ class WorkbenchStore:
+                     latest["state"] != "passed" or latest["round"] != round_no or not latest["digest"]
+                 ):
+                     raise VersionConflict("双重验收须先通过当前轮次的检查")
+-                if latest["digest"] and latest["digest"] != digest:
++                if action == "confirm" and latest["digest"] and latest["digest"] != digest:
+                     raise DigestMismatch("交付内容与验收记录不一致（漂移），请先重新检查")
+                 if action == "confirm" and state != "passed":
+                     detail = "；".join(
+diff --git a/tests/test_tgw_closeout.py b/tests/test_tgw_closeout.py
+index 3084a7e75b26bfbcf938fbaf95dc92e043e96278..4f66e26ee79bca7fadc0662ed94c864a86c641b6 100644
+--- a/tests/test_tgw_closeout.py
++++ b/tests/test_tgw_closeout.py
+@@ -114,3 +114,61 @@ def test_environment_does_not_read_parent_repo(tmp_path, monkeypatch):
+ 
+     monkeypatch.setattr(environment.subprocess, "run", run)
+     assert environment._git(tmp_path / "任务", "log") == "中文提交"
++
++
++def test_project_presets_check_ownership_errors_and_drift(tmp_path, monkeypatch):
++    from coworker.tgw_scheduler import InternalClient, InternalError
++    from coworker.tgw_workbench import DigestMismatch, VersionConflict
++
++    wb = WorkbenchStore(TaskStore(tmp_path / "automation.db"))
++    _, plan = wb.create_plan(dict(
++        kind="instant", instruction="交付", confirm=True, projectId=7,
++        acceptance={"mode": "both", "checkIds": ["lint"]},
++    ))
++    task = plan["taskId"]
++    wb.finish_execution(task, ok=True, result_text="报告")
++    calls = []
++    check = dict(status="passed", presetId="lint", definitionDigest="def", lock={"programDigest": "exe"})
++    reply = dict(kind="check", taskId=task, projectId=7, digest="tree", modelCalls=0, checks=[check])
++
++    def fetch(self, request):
++        assert request["execution"] == task + "/1"
++        assert request["projectId"] == 7 and request["presetIds"] == ["lint"]
++        calls.append(request)
++        if len(calls) == 1:
++            raise InternalError("检查服务未就绪")
++        check["durationMs"] = len(calls)
++        return reply
++
++    monkeypatch.setattr(InternalClient, "evidence", fetch)
++    def rerun():
++        return wb.acceptance_action(task, dict(action="rerun"))["acceptance"]
++
++    assert rerun()["state"] == "error"
++    reply["projectId"] = 8
++    assert rerun()["state"] == "error"
++    reply.update(projectId=7, checks=[])
++    assert rerun()["state"] == "error"
++    reply.update(checks=[check])
++    check.update(status="failed")
++    assert rerun()["state"] == "failed"
++    check.update(status="passed")
++    version = rerun()["version"]
++    n = len(calls)
++    with pytest.raises(VersionConflict):
++        wb.acceptance_action(task, dict(action="confirm", version=1))
++    assert len(calls) == n
++    check["definitionDigest"] = "changed"
++    with pytest.raises(DigestMismatch):
++        wb.acceptance_action(task, dict(action="confirm", version=version))
++    version = rerun()["version"]
++    assert wb.acceptance_action(task, dict(action="confirm", version=version))["task"]["state"] == "done"
++    assert not calls[-1]["rerun"]
++
++
++def test_project_check_list_must_be_unambiguous():
++    from coworker.tgw_workbench import normalize_acceptance
++    for bad in [["test", "test"], [""], [1], [{"command": "no"}]]:
++        with pytest.raises(InvalidRequest):
++            normalize_acceptance({"checkIds": bad})
++    assert normalize_acceptance({"checks": ["test"]})["checkIds"] == ["test"]
+diff --git a/tests/test_tgw_result_truth.py b/tests/test_tgw_result_truth.py
+index df91336a5303932d6f4693b2db38ab0780b01d78..0aadab89268328e8f9943aac3179c90194167ae9 100644
+--- a/tests/test_tgw_result_truth.py
++++ b/tests/test_tgw_result_truth.py
+@@ -288,6 +288,9 @@ async def test_acceptance_rerun_confirm_drift_and_auto(tmp_path, monkeypatch):
+         manager, mode="auto", requiredFiles=["auto.txt"]
+     )
+     await _run_claimed(manager)
++    # 执行完成时已经主动核对过一次，不能将缺交付物当作成功。
++    first = manager.workbench.get_task(task_auto)
++    assert first["state"] == "waiting_review" and first["acceptance"]["state"] == "failed"
+     (tmp_path / "state" / "task-workspaces" / task_auto / "auto.txt").write_text("自动", encoding="utf-8")
+     auto = manager.workbench.acceptance_action(task_auto, {"round": 1, "action": "rerun"})
+     assert auto["acceptance"]["state"] == "passed"

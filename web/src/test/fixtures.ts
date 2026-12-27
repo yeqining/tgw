@@ -33,6 +33,7 @@ import type {
   Threshold,
   TokenGroup,
   Upstream,
+  WorkbenchTask,
 } from '../api/types';
 
 /** 2026-12-05 10:00:00 UTC。 */
@@ -594,6 +595,34 @@ export function projectSpecDetail(overrides: Partial<ProjectSpecDetail> = {}): P
       },
     ],
     genTask: null,
+    ...overrides,
+  };
+}
+
+export function workbenchTask(overrides: Partial<WorkbenchTask> = {}): WorkbenchTask {
+  return {
+    taskId: 'ow-task-1',
+    planId: null,
+    kind: 'manual',
+    trigger: 'manual',
+    state: 'queued',
+    blockedReason: null,
+    priority: 'medium',
+    projectId: '1',
+    workdir: '',
+    instruction: '执行任务',
+    title: '任务',
+    queuedAt: T0,
+    since: T0,
+    startedAt: null,
+    finishedAt: null,
+    round: 1,
+    attempt: 1,
+    sessionId: '__run__ow-task-1',
+    needsAction: false,
+    result: null,
+    error: null,
+    version: 1,
     ...overrides,
   };
 }

@@ -92,6 +92,30 @@ func TestMigration005KeepsV02Tasks(t *testing.T) {
 }
 
 // TestProjectCRUD 覆盖项目的创建、读取、更新、列表与唯一性约束（FR-201 到 FR-204）。
+func TestWorkbenchEvidenceProjectSpace(t *testing.T) {
+	s, _, _ := newTestStore(t)
+	ctx := t.Context()
+	for _, space := range []string{ProjectSpaceLegacy, ProjectSpaceWorkbench} {
+		p, err := s.CreateProject(ctx, ProjectInput{Name: space, Cwd: t.TempDir(), Space: space})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(got *model.Project, err error) {
+			t.Helper()
+			if space == ProjectSpaceLegacy {
+				if !errors.Is(err, ErrNotFound) || got != nil {
+					t.Fatalf("不应读取旧项目：%v %v", got, err)
+				}
+			} else if err != nil || got == nil || got.ID != p.ID {
+				t.Fatalf("查找工作台项目：%v %v", got, err)
+			}
+		}
+		check(s.WorkbenchProject(ctx, p.ID))
+		check(s.WorkbenchProjectByUUID(ctx, p.UUID))
+		check(s.WorkbenchProjectByCwd(ctx, p.Cwd))
+	}
+}
+
 func TestProjectCRUD(t *testing.T) {
 	s, clock, _ := newTestStore(t)
 	ctx := context.Background()
