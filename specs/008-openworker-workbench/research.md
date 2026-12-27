@@ -95,3 +95,7 @@
 | 扩展接缝 | 全部走对上游源码的补丁（`contracts/patches.md` 列挂点），配合同机回环内部接口；不 fork 上游 | 沿用 006 的补丁 + 清单规则，可重放、可升级 | fork 后直接改（无法复核、升级断档） |
 | 打包 | PyInstaller onedir 冻结侧车（Python 3.12），界面静态嵌入 `tgw.exe`，侧车放 `resources/gateway/workbench/` 或 `tgw.exe` 旁；构建期需要 Node 与 Python，运行期离线 | 上游 `openworker-server.spec` 已验证收集清单；Electron 便携版已有随包资源模式 | 要求用户自装 Python（违反便携要求）；单文件 onefile（每次启动解压慢） |
 | 退役 | 阶段四删除旧任务系统的包、页面、测试与发行文件；`tgw task` 改写为工作台客户端 | 规格 FR-721、SC-714 的单一任务主体要求 | 保留旧调度并行（两套状态机） |
+
+### 2026-12-27 独立目录发行核对（T716、T745）
+
+仓库的 scripts/package.ps1 原来只提示旧引擎已退役。沿用 desktop-starters/scripts/workbench-package.mjs 的逐文件核对和 scripts/workbench-manifest.py 的补丁重放。ZIP 使用构建环境已有的 [CPython 3.12.10 zipfile](https://github.com/python/cpython/blob/v3.12.10/Lib/zipfile/__init__.py) 和 [标准库测试](https://github.com/python/cpython/blob/v3.12.10/Lib/test/test_zipfile/test_core.py) 所覆盖的逐项归档与 testzip。选择标准库可直接限定文件集合、复查 CRC 与路径，无需引入外部打包器或联网。打包脚本只在构建端调用，下发的侧车运行时仍按其 [Python 许可清单](../../third_party/openworker/app/licenses/python.md) 分发。桌面便携版继续使用已锁定的 Electron Builder。
