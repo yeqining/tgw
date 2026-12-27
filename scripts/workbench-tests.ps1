@@ -54,7 +54,8 @@ if (-not $SkipSidecar) {
       Push-Location $src
       try {
         Run-Step ('工作台侧车 pytest（' + $files.Count + ' 个文件）') {
-          & $Python -m pytest -q @files
+          . (Join-Path $PSScriptRoot 'workbench-test-env.ps1')
+          Invoke-WorkbenchPytest $Python $files
         }
       } finally { Pop-Location }
     }

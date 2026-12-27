@@ -102,7 +102,8 @@ if (-not $SkipSynthetic) {
     if ($ExtraPath) { $env:PYTHONPATH = if ($oldPyPath) { "$ExtraPath;$oldPyPath" } else { $ExtraPath } }
     Push-Location $src
     try {
-      $out = & $py -m pytest -q @files --basetemp $basetemp 2>&1
+      . (Join-Path $PSScriptRoot 'workbench-test-env.ps1')
+      $out = Invoke-WorkbenchPytest $py ($files + @('--basetemp', $basetemp)) 2>&1
       $code = $LASTEXITCODE
     } finally {
       Pop-Location
