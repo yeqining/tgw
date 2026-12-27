@@ -53,6 +53,68 @@ func (a *API) wsTicket(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"ticket": id, "expiresInSeconds": 30})
 }
 
+// workbenchSettingsBodyLimit 是修改外联设置与固定动作的正文上限：它们只带几个字段。
+const workbenchSettingsBodyLimit = 64 << 10
+
+// getWorkbenchSettings 处理 GET /api/workbench/settings：侧车的外联开关、每项的外发范围与当前版本
+// （contracts/workbench-api.md 第 1 节「设置」）。响应不缓存。
+func (a *API) getWorkbenchSettings(w http.ResponseWriter, r *http.Request) {
+	body, err := a.workbench().OutboundSettings(r.Context())
+	if err != nil {
+		writeWorkbenchError(w, err)
+		return
+	}
+	writeRawJSON(w, http.StatusOK, body)
+}
+
+// patchWorkbenchSettings 处理 PATCH /api/workbench/settings：按版本修改外联开关，开启须带 confirm，
+// 由 TGW 管理的项不能改。侧车的拒绝（400、409、422）原样带回。
+func (a *API) patchWorkbenchSettings(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readWorkbenchBody(w, r)
+	if !ok {
+		return
+	}
+	status, body, err := a.workbench().UpdateOutboundSettings(r.Context(), raw)
+	if err != nil {
+		writeWorkbenchError(w, err)
+		return
+	}
+	writeRawJSON(w, status, body)
+}
+
+// workbenchFeatureAction 处理 POST /api/workbench/features/{feature}/{action}：只分发固定表里的动作，
+// 逐项校验能力、动作、开关与白名单正文，禁止自由转发地址。
+func (a *API) workbenchFeatureAction(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readWorkbenchBody(w, r)
+	if !ok {
+		return
+	}
+	status, body, err := a.workbench().FeatureAction(r.Context(), r.PathValue("feature"), r.PathValue("action"), raw)
+	if err != nil {
+		writeWorkbenchError(w, err)
+		return
+	}
+	writeRawJSON(w, status, body)
+}
+
+// readWorkbenchBody 读入一个受保护写操作的正文（不超过上限）；失败时已经回答 400。
+func readWorkbenchBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, workbenchSettingsBodyLimit+1))
+	if err != nil || len(raw) > workbenchSettingsBodyLimit {
+		writeError(w, http.StatusBadRequest, "invalid_request", "读取正文失败或正文过大")
+		return nil, false
+	}
+	return raw, true
+}
+
+// writeRawJSON 原样写回侧车的 JSON 应答（设置与固定动作转发用），不缓存。
+func writeRawJSON(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 // workbench 返回装配的侧车托管；没有装配时用「未启用」的替身。
 func (a *API) workbench() *workbench.Manager {
 	if a.Workbench != nil {
@@ -67,8 +129,14 @@ func writeWorkbenchError(w http.ResponseWriter, err error) {
 	var e *workbench.Error
 	if errors.As(err, &e) {
 		switch e.Code {
-		case workbench.CodeBypassForbidden:
+		case workbench.CodeBypassForbidden, workbench.CodeFeatureDisabled:
 			writeError(w, http.StatusForbidden, e.Code, e.Message)
+		case workbench.CodeInvalidRequest:
+			writeError(w, http.StatusBadRequest, e.Code, e.Message)
+		case workbench.CodeNotFound:
+			writeError(w, http.StatusNotFound, e.Code, e.Message)
+		case workbench.CodeNotWired:
+			writeError(w, http.StatusNotImplemented, e.Code, e.Message)
 		case workbench.CodeDisabled, workbench.CodeComponentMissing, workbench.CodeVersionMismatch,
 			workbench.CodeDigestMismatch, workbench.CodeNotReady, workbench.CodeStartFailed,
 			workbench.CodeAlreadyRunning, workbench.CodeSidecarExited, workbench.CodeUpstream:

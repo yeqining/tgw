@@ -15,10 +15,12 @@ import (
 )
 
 // PackageManifest 是 scripts/workbench-build.ps1 写在侧车包目录里的 manifest.json：
-// 版本、上游提交、补丁清单，以及界面与侧车两个目录树的摘要与逐文件 SHA-256。
+// 版本、上游提交、侧车构建版本（侧车 /internal/ready 报告的 coworker.__version__）、补丁清单，
+// 以及界面与侧车两个目录树的摘要与逐文件 SHA-256。
 type PackageManifest struct {
 	Version        string         `json:"version"`
 	UpstreamCommit string         `json:"upstreamCommit"`
+	SidecarVersion string         `json:"sidecarVersion"`
 	Patches        []PackagePatch `json:"patches"`
 	UI             *Tree          `json:"ui"`
 	Sidecar        *Tree          `json:"sidecar"`
@@ -65,6 +67,10 @@ func checkPackage(dir, version string) (Components, *PackageManifest) {
 	var mf PackageManifest
 	if json.Unmarshal(raw, &mf) != nil || mf.Sidecar == nil || len(mf.Sidecar.Files) == 0 {
 		c.Code, c.Message = CodeComponentMissing, "工作台组件清单 "+ManifestFile+" 不是有效的清单"
+		return c, nil
+	}
+	if mf.SidecarVersion == "" { // 就绪握手要拿它与侧车的 /internal/ready 核对（补丁 0008）
+		c.Code, c.Message = CodeComponentMissing, "工作台组件清单 "+ManifestFile+" 缺 sidecarVersion：请重新安装或重新构建工作台组件"
 		return c, nil
 	}
 	c.Version, c.UpstreamCommit, c.Files = mf.Version, mf.UpstreamCommit, len(mf.Sidecar.Files)

@@ -133,3 +133,44 @@ func TestWorkbenchEntryBehindGuard(t *testing.T) {
 		t.Errorf("GET /api/health 实际 %d：%s", rw.Code, rw.Body.String())
 	}
 }
+
+// T711（008）：外联设置与固定外联动作的接口。没有装配侧车托管（未启用）时一律 503 workbench_disabled；
+// 写操作套看板守卫：要会话凭证、拒绝跨站；正文超过上限 400。转发与逐项校验的细节在 internal/workbench
+// 用假侧车核对（TestOutboundSettingsReadAndUpdate、TestFeatureActionFixedRange）。
+func TestWorkbenchSettingsAndFeaturesBehindGuard(t *testing.T) {
+	a := &API{guard: newGuard()}
+	session := map[string]string{"X-TGW-Session": a.guard.token}
+	api := a.Handler()
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodGet, "/api/workbench/settings", ""},
+		{http.MethodPatch, "/api/workbench/settings", `{"version":0,"outbound":{"web_search":{"enabled":true,"confirm":true}}}`},
+		{http.MethodPost, "/api/workbench/features/web_search/search", `{"query":"x"}`},
+		{http.MethodPost, "/api/workbench/features/cloud_account/sign_in", ``},
+	} {
+		rw := workbenchDo(api, c.method, "http://127.0.0.1:8787"+c.path, c.body, session)
+		if rw.Code != http.StatusServiceUnavailable || workbenchCode(t, rw) != "workbench_disabled" {
+			t.Errorf("未启用时 %s %s 应 503 workbench_disabled，实际 %d：%s", c.method, c.path, rw.Code, rw.Body.String())
+		}
+	}
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodPatch, "/api/workbench/settings", `{}`},
+		{http.MethodPost, "/api/workbench/features/web_search/search", `{"query":"x"}`},
+	} {
+		if rw := workbenchDo(api, c.method, "http://127.0.0.1:8787"+c.path, c.body, nil); rw.Code != http.StatusUnauthorized || workbenchCode(t, rw) != "missing_session" {
+			t.Errorf("%s %s 没有会话凭证应 401 missing_session，实际 %d：%s", c.method, c.path, rw.Code, rw.Body.String())
+		}
+		cross := map[string]string{"X-TGW-Session": a.guard.token, "Sec-Fetch-Site": "cross-site"}
+		if rw := workbenchDo(api, c.method, "http://127.0.0.1:8787"+c.path, c.body, cross); rw.Code != http.StatusForbidden || workbenchCode(t, rw) != "cross_site" {
+			t.Errorf("%s %s 跨站应 403 cross_site，实际 %d：%s", c.method, c.path, rw.Code, rw.Body.String())
+		}
+	}
+	// 读设置是读操作：没有会话凭证也到达处理函数（未启用回答 503）。
+	if rw := workbenchDo(api, http.MethodGet, "http://127.0.0.1:8787/api/workbench/settings", "", nil); rw.Code != http.StatusServiceUnavailable || workbenchCode(t, rw) != "workbench_disabled" {
+		t.Errorf("GET /api/workbench/settings 未启用应 503 workbench_disabled，实际 %d：%s", rw.Code, rw.Body.String())
+	}
+	// 正文上限（64 KiB）：超出的受保护写操作在转给工作台之前就回答 400。
+	big := strings.Repeat("x", workbenchSettingsBodyLimit+1)
+	if rw := workbenchDo(api, http.MethodPatch, "http://127.0.0.1:8787/api/workbench/settings", big, session); rw.Code != http.StatusBadRequest || workbenchCode(t, rw) != "invalid_request" {
+		t.Errorf("正文过大应 400 invalid_request，实际 %d：%s", rw.Code, rw.Body.String())
+	}
+}

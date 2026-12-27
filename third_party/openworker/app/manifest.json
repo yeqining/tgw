@@ -26,6 +26,11 @@
    "file": "patches/0007-gui-tgw-shell.patch",
    "sha256": "06cf8cacea2418548658efad6bccff30fa5d6cdfa8f29e8f08892567afa4c367",
    "purpose": "TGW 工作台外壳：同源基址与会话、连接票据、品牌与中文、隐藏入口、术语与模型组选择器（GUI）"
+  },
+  {
+   "file": "patches/0008-outbound-off.patch",
+   "sha256": "de2b153e484d3e113be3ae8263c7bd7d6cbb30ac6e738556756108a88bfe7fbb",
+   "purpose": "九项外联默认关闭与逐项开关、受保护就绪握手 /internal/ready、固定外联动作、子进程环境过滤、普通对话默认禁用项目写入"
   }
  ],
  "files": {
@@ -1379,13 +1384,36 @@
   "tests/test_ws_guard.py": "0e93409bcbe3ac4320eea92377af95003c167ad2e60275c19c340d038c0d0c0c"
  },
  "afterPatch": {
+  "coworker/agent.py": "a6ab4d6a9ad0bce20b7c37d763010fe859e8fd078f284e97b5f2e0ea02dd8cce",
+  "coworker/catalog.py": "c06b08b1e350ea7fb68424adab6b3aa2d6553d915da8ca1c4bf669e9aae0ec4d",
+  "coworker/cloud.py": "9b747d8cbb07c67ce448de6ee4c85fe77064c238b84ef37c109d7b5f0a7e3ee1",
+  "coworker/connectors/email_tools.py": "badb823e23506a87df8553eadbe11a84be82f1ebca5a7320791be1e743f02c93",
+  "coworker/connectors/github_relay.py": "0cdca1c30cc7443b2f22212b123b63584a3f37a2ab6feec4b3ec83d19d29fc8d",
+  "coworker/connectors/github_send.py": "f386807b6dc5abede1d809ebe177cb0fbeb404554ef17e679fd1d28a8975358a",
+  "coworker/connectors/integration_tools.py": "a364ed31d993ec34b4d834db49e3c3489609590ceea0c16e2dfdeffeb55aa791",
+  "coworker/connectors/machine_poll.py": "f9e14710c6ff60d25f05048b5c135918983ec08c88adf333881cb35acfa52b94",
+  "coworker/connectors/relay_client.py": "c1b4883f488157a94859f3dd29a996a6957f9f23f34b921e724d30ac1e0695c7",
+  "coworker/connectors/senders.py": "1f9b12f7f7bbe3014d6899520f198d750fe644667d8da3d960171feae49de689",
+  "coworker/connectors/slack_directory.py": "495008a9c60f2d67902fb19b7e13438461e432005c8c97ca3c8782325ff60d33",
   "coworker/observability/engine_hooks.py": "5f5bcc229bf2547e75516f6a02085c6d97e8de4c3c5b831bb244c62659249cdb",
   "coworker/observability/provider_view.py": "c2c0c3d6a34d8e78bf3934e8fe277c4a6f64388dbb69bfd58ebf4d18aa2db9e9",
+  "coworker/providers/llamacpp_setup.py": "74f5ddb915cc727273f41fa082dd9dff1e2aa462c350a1b6376340b018829f53",
   "coworker/providers/openai_provider.py": "3218ad2eb39a327675389fec80861c587275418f5e86840febd963bcb00a2ee9",
   "coworker/providers/registry.py": "d0dbaf4e709f203577ffc73d29ff6875ba4459cd000f9b26ba0f059d42cf6e08",
   "coworker/providers/router.py": "8c24f178afd9e542417bf5f68a5bdb3bcaeecb074fac1f0cd7f0fb1c906c9b65",
-  "coworker/server/manager.py": "5c92113499715faea1d961f1c7e226d7f83a25f787b02ef3df754f0e410d3210",
+  "coworker/remote/cloudproxy.py": "5f2a4b99ff9284863e90c544beb5678ebbd6968fdf819624cf4baf74840f7b23",
+  "coworker/remote/joiner.py": "5d0796aa634cf13eb2db251eee807c5194d5a96a2a04de8289f87b9f2e65f343",
+  "coworker/sandbox/providers/runner_local.py": "8b8bc910ef342f52ffddb1abb880c85553698e1c167a8b12f7fdf93a55f4468a",
+  "coworker/sandbox/setup_cmd.py": "6c52fa641beabbe010e8ced25bdc785d53b241c83ec0549934a2de5bf8f5bfce",
+  "coworker/server/app.py": "7ef541d7936f30d48218265542064319934f370b0ceb7131b6bc75eb6258d275",
+  "coworker/server/manager.py": "10a9ec4048ebe494f40df8002fed0f18fdc75cb1f3fa6ebd4f5155f330156080",
+  "coworker/server/tgw_routes.py": "f3e368bb37932b6f0b218a5d112ad6703b7f67f9ce6432ba16288bdcc3e38328",
   "coworker/tgw.py": "30aa27b6c96b0bded04a4b58616431d2074e8616fbb7b0125b64cd759f18babd",
+  "coworker/tgw_outbound.py": "ba0fb6fe0dd5739317c6930d12d9a306e7bf6b75f9c7a7ca68cb702623122ea6",
+  "coworker/toolchain.py": "6b441ea2c92cc5a6d29b987b0a538c3ee179b23be10e58aad0fd62e24f197ffd",
+  "coworker/tools/shell.py": "abba6e5b7eba2517e45d94236b9b320057eeeac61e5dc5a2eaf26b874d745de5",
+  "coworker/web/fetch.py": "8c17d866d8f6f90bed5e42f6403ffa3f8f923b07e3e1d6121250341d2ea45484",
+  "coworker/web/tool.py": "a48c5e28ab8f55b60be5a3e1735f9f8c06266d5c956a17e2b3ee3326b862131e",
   "surfaces/gui/e2e/boot.spec.ts": "10385efcd32a0157d1a72fcefd1e95853e56fe695bb0bffdd7c133c42362672b",
   "surfaces/gui/e2e/skills-settings.spec.ts": "b791d625723d3bd6ca02072df61d76dce9886dc8e3cd0f64101dd72f7d1ecbef",
   "surfaces/gui/e2e/tgw-shell.spec.ts": "9ac544c2107a7d88d67212fbf4fe8f356cafab0bb71c977fc9d45ec406862d8c",
@@ -1401,6 +1429,7 @@
   "surfaces/gui/src/locales/zh.json": "ae77364333eb941d93d818386f689b3d77481aabf07d525f2eb7a9d5e6c6c34f",
   "surfaces/gui/src/tgw.ts": "01bab4d255adff5578c5a4d9875d3506425621a05bd42ab9949836d1928bc0e7",
   "surfaces/gui/src/tgwShell.test.tsx": "67a558feacaf663768be07fd557f4540fa61bd9589774d489f7086a8abfdf3ee",
-  "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f"
+  "tests/test_tgw_model.py": "a888870e6db899871abd1dcc98b9fe8beb28471a9d9a1ba599d67f5093ade63f",
+  "tests/test_tgw_outbound.py": "165cc6a25830166dc65d86a037f9edcee0f7f9b73ee28ed82d4e41eaa5314d08"
  }
 }

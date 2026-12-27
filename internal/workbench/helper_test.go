@@ -32,7 +32,12 @@ import (
 // 其余 /v1/ 路径与两个连接端点是给代理用例用的（见 echoRequest、fakeSessionSocket）：把收到的请求与消息记进 hits
 // （经 /__hits 读取），并原样回显，代理用例据此判断哪些真的到了侧车、带着什么。
 // TGW_TEST_SIDECAR_MODE：unauth（一律 401）、hang（不提供 /v1/health）、spawn（再拉起一个假侧车后自己退出，
-// 用来造「启动它的进程已经不在」的遗留侧车）。
+// 用来造「启动它的进程已经不在」的遗留侧车）、badversion / badprotocol / badpid / noready / ready-unauth
+// （/internal/ready 报告的构建版本、协议版本、进程号不对，或者这个接口不认令牌、不存在：造不配套的侧车）。
+// 另外按补丁 0008 的样子提供 /internal/ready、/internal/tgw/settings 与 /internal/tgw/features/* 的最小实现，
+// 让 TGW 的外联开关与固定动作用例有地方可转发。
+const fakeSidecarVersion = "0.4.0-test"
+
 func TestHelperSidecar(t *testing.T) {
 	if os.Getenv("TGW_TEST_SIDECAR") != "1" {
 		t.Skip("只在作为假侧车的子进程里运行")
@@ -116,6 +121,27 @@ func helperSidecar() int {
 		})
 	})
 	mux.HandleFunc("/v1/__exit", func(http.ResponseWriter, *http.Request) { os.Exit(7) })
+	mux.HandleFunc("/internal/ready", func(w http.ResponseWriter, r *http.Request) {
+		if mode == "ready-unauth" || r.Header.Get("X-OpenWorker-Token") != token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if mode == "noready" {
+			http.NotFound(w, r)
+			return
+		}
+		version, protocol, pid := fakeSidecarVersion, sidecarReadyProtocol, os.Getpid()
+		switch mode {
+		case "badversion":
+			version = "0.0.0-old"
+		case "badprotocol":
+			protocol = sidecarReadyProtocol + 1
+		case "badpid":
+			pid++
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"version": version, "protocol": protocol, "pid": pid})
+	})
+	mux.HandleFunc("/internal/tgw/", fakeTGWInternal(token))
 	if mode != "hang" { // hang 模式连 /v1/health 也不该有应答
 		mux.HandleFunc("/v1/", echoRequest(token)) // 其余 /v1/ 路径：记下并回显
 	}
@@ -211,6 +237,135 @@ func echoRequest(token string) http.HandlerFunc {
 		enc := json.NewEncoder(w)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(map[string]any{"method": r.Method, "uri": r.URL.RequestURI(), "body": string(body), "seen": seen})
+	}
+}
+
+// fakeOutboundFeatures 与侧车 tgw_outbound.FEATURES 相同的键、标题与「由 TGW 管理」标记。
+var fakeOutboundFeatures = []struct {
+	key, title string
+	managed    bool
+}{
+	{"auto_update", "自动更新", true},
+	{"telemetry", "遥测", false},
+	{"cloud_account", "云账户与 OAuth broker", false},
+	{"connectors", "托管连接器", false},
+	{"remote_machines", "远程机器", false},
+	{"cloud_machines", "云端机器", false},
+	{"downloads", "模型与工具下载", false},
+	{"web_search", "联网搜索与网页读取", false},
+	{"voice", "语音输入", false},
+}
+
+// fakeTGWInternal 是 /internal/tgw/* 的假实现：外联开关的读写（版本、确认、管理项、未知项）与固定动作的
+// 开关检查；动作通过时把 TGW 转来的正文原样放进 echo，供用例核对白名单字段。
+func fakeTGWInternal(token string) http.HandlerFunc {
+	var (
+		mu      sync.Mutex
+		version int
+		enabled = map[string]bool{}
+	)
+	snapshot := func() map[string]any {
+		features := make([]map[string]any, 0, len(fakeOutboundFeatures))
+		for _, f := range fakeOutboundFeatures {
+			features = append(features, map[string]any{
+				"key": f.key, "title": f.title, "enabled": enabled[f.key], "managed": f.managed,
+				"scope": map[string]string{"data": "假数据", "recipient": "假接收方", "effect": "假后果"},
+			})
+		}
+		return map[string]any{"version": version, "features": features}
+	}
+	fail := func(w http.ResponseWriter, status int, code, message string) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message}})
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-OpenWorker-Token") != token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.URL.Path == "/internal/tgw/settings" && r.Method == http.MethodGet:
+			mu.Lock()
+			out := snapshot()
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		case r.URL.Path == "/internal/tgw/settings" && r.Method == http.MethodPatch:
+			recordHit("PATCH /internal/tgw/settings %s", body)
+			var req struct {
+				Version  *int                      `json:"version"`
+				Outbound map[string]map[string]any `json:"outbound"`
+			}
+			if json.Unmarshal(body, &req) != nil || req.Version == nil || req.Outbound == nil {
+				fail(w, http.StatusBadRequest, "invalid_request", "需要 {version, outbound}")
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if *req.Version != version {
+				fail(w, http.StatusConflict, "version_conflict", "版本已变化")
+				return
+			}
+			next := map[string]bool{}
+			for k, v := range enabled {
+				next[k] = v
+			}
+			for key, spec := range req.Outbound {
+				index := -1
+				for i, f := range fakeOutboundFeatures {
+					if f.key == key {
+						index = i
+					}
+				}
+				if index < 0 {
+					fail(w, http.StatusBadRequest, "unknown_feature", "没有这个外联项："+key)
+					return
+				}
+				if fakeOutboundFeatures[index].managed {
+					fail(w, http.StatusUnprocessableEntity, "managed_by_tgw", "由 TGW 管理，工作台设置不能修改")
+					return
+				}
+				on, ok := spec["enabled"].(bool)
+				if !ok {
+					fail(w, http.StatusBadRequest, "outbound_error", "开关必须是 true 或 false")
+					return
+				}
+				if on && spec["confirm"] != true {
+					fail(w, http.StatusBadRequest, "confirm_required", "开启前须确认外发范围")
+					return
+				}
+				if on {
+					next[key] = true
+				} else {
+					delete(next, key)
+				}
+			}
+			enabled, version = next, version+1
+			_ = json.NewEncoder(w).Encode(snapshot())
+		case strings.HasPrefix(r.URL.Path, "/internal/tgw/features/") && r.Method == http.MethodPost:
+			rest := strings.TrimPrefix(r.URL.Path, "/internal/tgw/features/")
+			feature, action, ok := strings.Cut(rest, "/")
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			recordHit("feature %s/%s %s", feature, action, body)
+			mu.Lock()
+			on := enabled[feature]
+			mu.Unlock()
+			if !on {
+				fail(w, http.StatusForbidden, "outbound_disabled", feature+" 已关闭")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			if len(body) == 0 {
+				body = []byte("null")
+			}
+			_, _ = fmt.Fprintf(w, `{"echo":%s}`, body)
+		default:
+			http.NotFound(w, r)
+		}
 	}
 }
 
@@ -476,7 +631,7 @@ func newFakePackage(t *testing.T, version string) (pkgDir, stateDir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeManifest(t, pkgDir, PackageManifest{Version: version, UpstreamCommit: "test-commit",
+	writeManifest(t, pkgDir, PackageManifest{Version: version, UpstreamCommit: "test-commit", SidecarVersion: fakeSidecarVersion,
 		Sidecar: &Tree{Digest: "test", Files: map[string]string{sidecarExeName(): sum}}})
 	return pkgDir, stateDir
 }

@@ -149,14 +149,12 @@ fixed = "sha256=" + base64.urlsafe_b64encode(
 site = os.path.join(sys.argv[1], "Lib", "site-packages")
 for rec in glob.glob(os.path.join(site, "openworker-*.dist-info", "RECORD")):
     with open(rec, encoding="utf-8", newline="") as fh:
-        lines = fh.read().split("
-")
+        lines = fh.read().split("\n")
     out = ["../../Scripts/openworker.exe," + fixed + "," + l.split(",", 2)[2]
            if l.startswith("../../Scripts/openworker.exe,") else l for l in lines]
     if out != lines:
         with open(rec, "w", encoding="utf-8", newline="") as fh:
-            fh.write("
-".join(out))
+            fh.write("\n".join(out))
         print("RECORD normalized:", rec)
 '@
   & $py -I $norm $venv
@@ -170,7 +168,12 @@ for rec in glob.glob(os.path.join(site, "openworker-*.dist-info", "RECORD")):
 Write-Host '== 写产物清单'
 $mainGo = Get-Content -LiteralPath (Join-Path $repo 'cmd\tgw\main.go') -Raw
 if ($mainGo -notmatch '(?m)^const Version = "([^"]+)"') { throw '无法从 cmd/tgw/main.go 读取 TGW 版本' }
+$tgwVersion = $Matches[1]
 $mf = Get-Content -LiteralPath (Join-Path $app 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+# 侧车构建版本：/internal/ready 报告的 coworker.__version__，就绪握手时与清单核对（补丁 0008，T711）。
+$initPy = Get-Content -LiteralPath (Join-Path $src 'coworker\__init__.py') -Raw -Encoding UTF8
+if ($initPy -notmatch '(?m)^__version__ = "([^"]+)"') { throw '无法从合成副本的 coworker/__init__.py 读取侧车构建版本' }
+$sidecarVersion = $Matches[1]
 $outFull = [IO.Path]::GetFullPath($Output)
 if ($outFull -eq $repo -or $outFull -eq [IO.Path]::GetPathRoot($outFull) -or (Test-Path -LiteralPath (Join-Path $outFull '.git'))) {
   throw "Output 目录不对，拒绝写入：$Output"
@@ -185,8 +188,9 @@ if ($sidecar) {
 $uiTree = $null
 if (Test-Path -LiteralPath $uiDist) { $uiTree = Get-TreeDigest $uiDist '.keep' }
 $manifest = [ordered]@{
-  version = $Matches[1]
+  version = $tgwVersion
   upstreamCommit = $mf.commit
+  sidecarVersion = $sidecarVersion
   patches = @($mf.patches | ForEach-Object { [ordered]@{ file = $_.file; sha256 = $_.sha256 } })
   ui = $(if ($uiTree) { [ordered]@{ digest = $uiTree.digest; files = $uiTree.files } } else { $null })
   sidecar = $(if ($sidecarTree) { [ordered]@{ digest = $sidecarTree.digest; files = $sidecarTree.files } } else { $null })

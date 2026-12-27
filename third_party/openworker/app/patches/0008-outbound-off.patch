@@ -1,0 +1,1731 @@
+diff --git a/coworker/agent.py b/coworker/agent.py
+index 9416a5eb6262aecda0a7eb271669f7cb9d2d516b..663665bee6900542c66cdd264a64cad7c530ca68 100644
+--- a/coworker/agent.py
++++ b/coworker/agent.py
+@@ -156,6 +156,10 @@ def _chat_platforms(
+ 
+ 
+ def _enabled_connector_tools(secrets: SecretStore) -> tuple[set[str], set[str]]:
++    from . import tgw_outbound
++
++    if not tgw_outbound.is_enabled("connectors"):
++        return set(), set()  # TGW 工作台：托管连接器关闭时不提供任何连接器工具
+     connectors = {c["name"]: c for c in connector_list(secrets)}
+     enabled_connectors = {
+         name
+diff --git a/coworker/catalog.py b/coworker/catalog.py
+index d109b41c07e20fdb02a340f68c945d22eb730b0b..237ea1b074d8ac690059bf39c168826552e8c631 100644
+--- a/coworker/catalog.py
++++ b/coworker/catalog.py
+@@ -98,6 +98,21 @@ def _describe_edit_tools(tools: list) -> list:
+     return tools
+ 
+ 
++def _file_kwargs(context: AgentContext, ws: str) -> dict:
++    """The file toolkit's roots. TGW workbench (patch 0008): project writes are off by
++    default in ordinary conversations — read-only roots and no allow_write — because a
++    plain conversation has no project access (FR-703). Without the TGW variables the
++    upstream rule stands: the workspace is writable."""
++    from . import tgw
++
++    writes = not tgw.enabled()
++    if context.roots:
++        if writes:
++            return {"roots": context.roots}
++        return {"roots": [{"path": r.path, "writable": False} for r in context.roots]}
++    return {"root": ws, "allow_write": writes}
++
++
+ def _placed(context: AgentContext, tools: list) -> list:
+     """Where the workspace tools run. In `direct` mode (and whenever the session has no tool
+     runner) they are returned untouched. With a runner, each is replaced by a proxy that has
+@@ -117,9 +132,7 @@ def _code_files(context: AgentContext) -> list:
+     """
+     ws = str(context.workspace)
+     replaced = {"search_files", "read_file", "read_file_lines", "list_files"}
+-    file_kwargs = (
+-        {"roots": context.roots} if context.roots else {"root": ws, "allow_write": True}
+-    )
++    file_kwargs = _file_kwargs(context, ws)
+     files = _describe_edit_tools(
+         [
+             t
+@@ -138,9 +151,7 @@ def _files(context: AgentContext) -> list:
+     toolkit's files-only one (OPE-203) — same set Code uses.
+     """
+     ws = str(context.workspace)
+-    file_kwargs = (
+-        {"roots": context.roots} if context.roots else {"root": ws, "allow_write": True}
+-    )
++    file_kwargs = _file_kwargs(context, ws)
+     replaced = {"search_files", "read_file", "read_file_lines", "list_files"}
+     files = _describe_edit_tools(
+         [
+diff --git a/coworker/cloud.py b/coworker/cloud.py
+index ee2b96225586345a386e5e720556e853a72ef924..7c8e2522ce9185935ef80ff34ad2da432a120978 100644
+--- a/coworker/cloud.py
++++ b/coworker/cloud.py
+@@ -33,6 +33,7 @@ import httpx
+ 
+ from .config import Config
+ from .secrets import SecretStore
++from . import tgw_outbound
+ 
+ CLOUD_AUTH_PROFILE = "cloud:auth"
+ LOGIN_SCOPES = "openid profile email offline_access"
+@@ -84,6 +85,7 @@ def begin_login(config: Config) -> dict[str, Any]:
+     desktop shell binds the sidecar to a RANDOM free port. This shipped once
+     as "Firefox can't connect to 127.0.0.1:8765" right after Auth0 finished.
+     """
++    tgw_outbound.guard("cloud_account")
+     verifier = _b64url(_secrets.token_bytes(48))
+     challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
+     port = os.environ.get("COWORKER_PORT") or config.port
+@@ -116,6 +118,7 @@ def begin_login(config: Config) -> dict[str, Any]:
+ def complete_login(
+     secrets: SecretStore, config: Config, code: str, state: str
+ ) -> dict[str, Any]:
++    tgw_outbound.guard("cloud_account")
+     pending = _pending_logins.pop(state, None)
+     if pending is None or float(pending["created"]) < _now() - _PENDING_TTL:
+         return {"ok": False, "error": "unknown or expired sign-in attempt"}
+@@ -162,6 +165,7 @@ def sync_connections(secrets: SecretStore, config: Config) -> dict[str, Any]:
+     (installation ids + logins) and installation tokens mint on demand — nothing
+     secret ever needs to live here. Every other connector's tokens are local-only
+     by design, so those need a one-click re-consent instead."""
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return {"ok": False, "error": "not signed in"}
+@@ -271,6 +275,8 @@ def fresh_access_token(secrets: SecretStore, config: Config) -> Optional[str]:
+             return None
+         if _renewal_refused_recently(refresh_token):
+             return None  # another process was refused while we waited for the lock
++        if not tgw_outbound.is_enabled("cloud_account"):
++            return None  # TGW 工作台：续期要访问 Auth0，云账户关闭时不发请求
+         try:
+             resp = httpx.post(
+                 f"https://{config.cloud_auth_domain}/oauth/token",
+@@ -295,6 +301,7 @@ def fresh_access_token(secrets: SecretStore, config: Config) -> Optional[str]:
+ 
+ 
+ def fetch_me(secrets: SecretStore, config: Config) -> Optional[dict]:
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return None
+@@ -327,6 +334,8 @@ def install_id(secrets: SecretStore) -> str:
+ 
+ 
+ def telemetry_enabled(secrets: SecretStore) -> bool:
++    if not tgw_outbound.is_enabled("telemetry"):
++        return False  # TGW 工作台：遥测默认关闭，开启后才按下面的规则判断
+     profile = secrets.get(TELEMETRY_PROFILE) or {}
+     return bool(profile.get("enabled", True))  # default-on (only matters signed in)
+ 
+@@ -402,6 +411,7 @@ def begin_managed_connect(
+     `access` names a broker-defined consent tier (hubspot read | write); the
+     desktop never sends scopes. `flow` is GitHub-only: "" = the App install
+     page; "authorize" links a teammate to an existing installation."""
++    tgw_outbound.guard("cloud_account")
+     provider = PROVIDER_FOR_CONNECTOR.get(connector)
+     if provider is None:
+         return {"ok": False, "error": f"{connector} has no managed OAuth path"}
+@@ -506,6 +516,7 @@ def delegate_connection(
+     machine as the hosted control plane knows it, so the broker can wake a
+     sleeping sandbox after queueing an event; only hosted (`cloud:`) rows
+     have one. None = not delegated."""
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return None
+@@ -547,6 +558,7 @@ def refresh_managed_token(
+     profile, or None if this profile can't be (or doesn't need to be) renewed
+     that way. Manual profiles are never touched. `profile_key` targets an
+     account-keyed profile (`gmail:account:<email>`); default = `<name>:default`."""
++    tgw_outbound.guard("cloud_account")
+     key = profile_key or f"{connector}:default"
+     seen = secrets.get(key) or {}
+     if not (seen.get("managed") and seen.get("refresh_token")):
+@@ -569,6 +581,7 @@ def refresh_managed_token(
+ def _renew_managed_token(
+     secrets: SecretStore, config: Config, connector: str, key: str, profile: dict[str, Any]
+ ) -> Optional[dict[str, Any]]:
++    tgw_outbound.guard("cloud_account")
+     provider = profile.get("provider") or PROVIDER_FOR_CONNECTOR.get(connector)
+     if not provider:
+         return None
+@@ -647,6 +660,7 @@ def revoke_connector_connections(
+     connection's events black-holed. The DESKTOP holds the session, so it
+     performs the revocation — without needing any local profile (the desktop
+     forgot the grant at handoff). Returns how many connections were revoked."""
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return 0
+@@ -687,6 +701,7 @@ def cloud_disconnect(
+ ) -> None:
+     """Best-effort: tell the cloud a managed connection is gone so its metadata
+     flips to disconnected. Local deletion always proceeds regardless."""
++    tgw_outbound.guard("cloud_account")
+     profile = secrets.get(profile_key or f"{connector}:default") or {}
+     connection_id = profile.get("connection_id")
+     if not (profile.get("managed") and connection_id):
+@@ -719,6 +734,7 @@ def github_installation_token(
+     authenticated broker route and cached in memory (~50 min). `force` skips
+     the cache — the 401 retry path. Empty string when unavailable (signed
+     out / revoked installation / cloud unreachable)."""
++    tgw_outbound.guard("cloud_account")
+     installation_id = str(installation_id or "").strip()
+     if not installation_id:
+         return ""
+@@ -784,6 +800,7 @@ def github_disconnect_installation(
+     """Best-effort: delete this user's relay routing rows for one installation
+     so the cloud stops pushing its events. Local profile deletion always
+     proceeds regardless (the row only routes)."""
++    tgw_outbound.guard("cloud_account")
+     clear_github_token(installation_id)
+     token = fresh_access_token(secrets, config)
+     if not token:
+@@ -805,6 +822,7 @@ def slack_disconnect_workspace(
+     """Best-effort: delete this user's relay routing row for one workspace so the
+     cloud stops pushing its events. Local token deletion always proceeds regardless
+     (the row only routes; without the desktop token nothing can be sent anyway)."""
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return
+@@ -823,6 +841,7 @@ def slack_disconnect_workspace(
+ 
+ 
+ def _gallery_get(secrets: SecretStore, config: Config, path: str) -> Optional[dict]:
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return None
+@@ -906,6 +925,7 @@ def broker_request(
+     """One user-authed call to the broker for the desktop GUI's cloud views
+     (UX-049 4c). Returns (status, json); (401, …) when signed out; (0, …)
+     when unreachable. The token stays in this process."""
++    tgw_outbound.guard("cloud_account")
+     token = fresh_access_token(secrets, config)
+     if not token:
+         return 401, {"error": "not signed in"}
+diff --git a/coworker/connectors/email_tools.py b/coworker/connectors/email_tools.py
+index 7be4e1f9e78e8fd9d1ef81b58bbc86a916c48e76..bd8d57a0b3f89f75b498aaecaf8a6ab437eaa595 100644
+--- a/coworker/connectors/email_tools.py
++++ b/coworker/connectors/email_tools.py
+@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional
+ 
+ import aisuite as ai
+ 
++from .. import tgw_outbound
+ from ..roots import RootDir
+ from ..secrets import SecretStore
+ 
+@@ -104,10 +105,12 @@ def _auth_hint(servers: EmailServers) -> str:
+ 
+ # -- connections ----------------------------------------------------------------
+ def _default_imap_factory(host: str, port: int) -> imaplib.IMAP4_SSL:
++    tgw_outbound.guard("connectors")
+     return imaplib.IMAP4_SSL(host, port, timeout=_TIMEOUT)
+ 
+ 
+ def _default_smtp_factory(host: str, port: int) -> smtplib.SMTP:
++    tgw_outbound.guard("connectors")
+     if port == 465:
+         return smtplib.SMTP_SSL(
+             host, port, timeout=_TIMEOUT, context=ssl.create_default_context()
+diff --git a/coworker/connectors/github_relay.py b/coworker/connectors/github_relay.py
+index 8f9d4ae1abd9ac2fc98b907bd006d0fbe8b295aa..0d8a7feb226be6e04450dd5ce1e5e983bc74d600 100644
+--- a/coworker/connectors/github_relay.py
++++ b/coworker/connectors/github_relay.py
+@@ -22,6 +22,7 @@ import os
+ import time
+ from typing import Any, Awaitable, Callable, Optional
+ 
++from .. import tgw_outbound
+ from .base import BasePlatformAdapter, MessageEvent, SendResult, SessionSource
+ from .relay_client import RelayHub
+ 
+@@ -178,6 +179,7 @@ class GitHubRelayAdapter(BasePlatformAdapter):
+         self, chat_id: str, text: str, *, thread_id: Optional[str] = None
+     ) -> SendResult:
+         """Comment on the issue/PR the event came from, as `ocw[bot]`."""
++        tgw_outbound.guard("connectors")
+         owner_repo, number = split_thread(chat_id)
+         if number is None:
+             return SendResult(False, error=f"no issue/PR number in {chat_id!r}")
+diff --git a/coworker/connectors/github_send.py b/coworker/connectors/github_send.py
+index 3f4f3a0e103d4288521b7c805fdf5f45f4901c60..8ecaa7a146ac1cbaab6c6b8519976b3f4e4bb3ee 100644
+--- a/coworker/connectors/github_send.py
++++ b/coworker/connectors/github_send.py
+@@ -14,11 +14,13 @@ from __future__ import annotations
+ import os
+ from typing import Any
+ 
++from .. import tgw_outbound
+ from ..secrets import SecretStore
+ 
+ 
+ def send_github_comment(secrets: SecretStore, chat_id: str, text: str) -> dict[str, Any]:
+     """POST a comment on `owner/repo#N`. Returns the send_message result shape."""
++    tgw_outbound.guard("connectors")
+     import httpx
+ 
+     from .github_relay import split_thread
+diff --git a/coworker/connectors/integration_tools.py b/coworker/connectors/integration_tools.py
+index 49fd0dea047cadf121fd2e12ceebfe3cb04166fa..b2ed3044eb87caaf9214ef8a3a261a2924d6f071 100644
+--- a/coworker/connectors/integration_tools.py
++++ b/coworker/connectors/integration_tools.py
+@@ -18,6 +18,7 @@ from urllib.parse import quote, urlsplit
+ 
+ import aisuite as ai
+ 
++from .. import tgw_outbound
+ from ..secrets import SecretStore
+ from ..web.guard import get_checked
+ from .browser_automation import make_browser_automation_tools
+@@ -367,6 +368,8 @@ def _request(
+     URL cannot 302 into loopback or the metadata endpoint. The vendor endpoints everything
+     else in this module calls are hardcoded, so they skip the guard and its DNS lookup.
+     """
++    if not tgw_outbound.is_enabled("connectors"):
++        return {"error": tgw_outbound.disabled_message("connectors")}
+     try:
+         import httpx
+ 
+diff --git a/coworker/connectors/machine_poll.py b/coworker/connectors/machine_poll.py
+index b5b35cc86aa949516a38b09fcfd496d75e89bdbb..48d1d618659a350459b8ec9714c9ef552ae19f45 100644
+--- a/coworker/connectors/machine_poll.py
++++ b/coworker/connectors/machine_poll.py
+@@ -21,6 +21,8 @@ import logging
+ from collections import deque
+ from typing import Any, Callable, Optional
+ 
++from .. import tgw_outbound
++
+ logger = logging.getLogger("coworker.connectors")
+ 
+ _UNAUTHORIZED_BACKOFF = 60.0  # revoked/rotated credential: stay quiet
+@@ -65,6 +67,7 @@ class MachinePollTransport:
+     async def open(self) -> None:
+         import httpx
+ 
++        tgw_outbound.guard("connectors")
+         self._client = httpx.AsyncClient(timeout=10)
+ 
+     async def _sleep(self, seconds: float) -> None:
+diff --git a/coworker/connectors/relay_client.py b/coworker/connectors/relay_client.py
+index 485d618f10912d45d7e4d41b29cd4f9dc8bc6342..238788402d202bab9803e34158a6fdbb04129ca7 100644
+--- a/coworker/connectors/relay_client.py
++++ b/coworker/connectors/relay_client.py
+@@ -29,6 +29,7 @@ import re
+ import time
+ from typing import Any, Awaitable, Callable, Optional, Protocol
+ 
++from .. import tgw_outbound
+ from .adapters import _SLACK_MENTION_RE, slack_event_to_event
+ from .base import BasePlatformAdapter, InteractionEvent, SendResult, SessionSource
+ from .senders import _send_slack, _send_slack_interactive
+@@ -110,6 +111,8 @@ class RelayHub:
+     async def start(self) -> bool:
+         """Open the socket (idempotent — the second adapter joins the running
+         loop). True when the socket is up or already running."""
++        if not tgw_outbound.is_enabled("connectors"):
++            return False  # TGW 工作台：托管连接器关闭时不连中继
+         if self._task is not None and not self._task.done():
+             return True
+         self._closing = False
+@@ -528,6 +531,7 @@ class _WebSocketsTransport:
+     async def open(self) -> None:
+         import websockets  # lazy: optional extra
+ 
++        tgw_outbound.guard("connectors")
+         token = self._token_provider()
+         self._ws = await websockets.connect(
+             self._url, additional_headers={"Authorization": f"Bearer {token}"}
+diff --git a/coworker/connectors/senders.py b/coworker/connectors/senders.py
+index 9ca9ff8e8989b82db3da189ef413bd59d3483dea..22f5c04d5739e68969d9aa1cbf03c63419a5228f 100644
+--- a/coworker/connectors/senders.py
++++ b/coworker/connectors/senders.py
+@@ -14,6 +14,7 @@ from __future__ import annotations
+ import os
+ from typing import Callable, Optional
+ 
++from .. import tgw_outbound
+ from .base import SendResult
+ 
+ Sender = Callable[[str, str, str, Optional[str]], SendResult]
+@@ -30,6 +31,7 @@ def _slack_api_base() -> str:
+ def _send_telegram(
+     token: str, chat_id: str, text: str, thread_id: Optional[str] = None
+ ) -> SendResult:
++    tgw_outbound.guard("connectors")
+     import httpx
+ 
+     payload: dict = {"chat_id": chat_id, "text": text}
+@@ -58,6 +60,7 @@ def _send_telegram(
+ def _send_slack(
+     token: str, chat_id: str, text: str, thread_id: Optional[str] = None
+ ) -> SendResult:
++    tgw_outbound.guard("connectors")
+     import httpx
+ 
+     from .slack_addr import split
+@@ -111,6 +114,7 @@ def _slack_blocks(text: str, buttons) -> list[dict]:
+ def _send_slack_interactive(
+     token: str, chat_id: str, text: str, buttons, thread_id: Optional[str] = None
+ ) -> SendResult:
++    tgw_outbound.guard("connectors")
+     import httpx
+ 
+     from .slack_addr import split
+@@ -164,6 +168,7 @@ def _send_slack_file(
+     bytes, then complete into the channel/thread. Slack renders its own previews for
+     pdf/csv/images — that's the whole point of sending the file instead of a thumbnail.
+     """
++    tgw_outbound.guard("connectors")
+     import httpx
+ 
+     from .slack_addr import split
+diff --git a/coworker/connectors/slack_directory.py b/coworker/connectors/slack_directory.py
+index 9f3b21a5ee2c6ece3f235fa82e7b8e500536e81d..e86cc40438ce5bde11ce64e5fd47d4ac3db6a668 100644
+--- a/coworker/connectors/slack_directory.py
++++ b/coworker/connectors/slack_directory.py
+@@ -19,6 +19,7 @@ import os
+ import time
+ from typing import Any, Optional
+ 
++from .. import tgw_outbound
+ from ..secrets import SecretStore
+ 
+ _TTL = 900.0  # 15 min — rosters drift slowly; a Refresh affordance can force it
+@@ -55,6 +56,7 @@ def _get_pages(
+     page_limit: int = _PAGE_LIMIT,
+ ) -> list[dict]:
+     """Cursor-paginated GET; raises RuntimeError with Slack's error string."""
++    tgw_outbound.guard("connectors")
+     import httpx
+ 
+     rows: list[dict] = []
+diff --git a/coworker/providers/llamacpp_setup.py b/coworker/providers/llamacpp_setup.py
+index 517aab117ac8bbf52af3a2b1311e25f970c25d46..e90c03ae88996fd3b347d9447e9d22287f051477 100644
+--- a/coworker/providers/llamacpp_setup.py
++++ b/coworker/providers/llamacpp_setup.py
+@@ -43,6 +43,7 @@ from typing import Any, Callable, Optional
+ import httpx
+ 
+ from . import local_machine
++from .. import tgw_outbound
+ from .recommended import recommendation_for
+ 
+ _CATALOG = Path(__file__).with_name("llamacpp_models.json")
+@@ -494,6 +495,7 @@ class LlamaCppRunner:
+     # -- install ------------------------------------------------------------------------
+ 
+     def install(self) -> dict[str, Any]:
++        tgw_outbound.guard("downloads")
+         brew = find_brew()
+         if not brew:
+             return {"ok": False, "error": "Homebrew is not installed"}
+@@ -627,6 +629,7 @@ class LlamaCppRunner:
+         threading.Thread(target=self._watch_exit, args=(proc, log), daemon=True).start()
+ 
+     def _download(self, entry: dict[str, Any]) -> dict[str, Any]:
++        tgw_outbound.guard("downloads")
+         wanted = [entry["file"], *([entry["draft"]] if entry.get("draft") else [])]
+         have = {f: _cached_file(entry["repo"], f) for f in wanted}
+         if all(have.values()):
+diff --git a/coworker/remote/cloudproxy.py b/coworker/remote/cloudproxy.py
+index c8f72fd3e2dee04a76ddeeac63185af8383055ad..5667f7c312bc40680c50dba765de8058d4f91105 100644
+--- a/coworker/remote/cloudproxy.py
++++ b/coworker/remote/cloudproxy.py
+@@ -23,6 +23,7 @@ import httpx
+ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+ from fastapi.responses import JSONResponse, Response
+ 
++from .. import tgw_outbound
+ from .identity import seal_b64
+ 
+ # "signed_out" = no cloud profile at all; "expired" = a profile exists but the
+@@ -62,6 +63,7 @@ def mount_cloud_proxy(
+         content_type: Optional[str] = None,
+         query: str = "",
+     ) -> Response:
++        tgw_outbound.guard("cloud_machines")
+         headers = {"Authorization": f"Bearer {token}"}
+         if content_type:
+             headers["Content-Type"] = content_type
+@@ -91,6 +93,7 @@ def mount_cloud_proxy(
+         )
+ 
+     async def _org(token: str) -> Optional[dict[str, str]]:
++        tgw_outbound.guard("cloud_machines")
+         if time.monotonic() - me_cache["at"] < _ME_TTL_SECONDS and me_cache["org"]:
+             return me_cache["org"]
+         try:
+@@ -115,6 +118,7 @@ def mount_cloud_proxy(
+ 
+     @app.get("/v1/cloud/machines")
+     async def cloud_machines() -> Any:
++        tgw_outbound.guard("cloud_machines")
+         state, token = await token_provider()
+         if state != "ok":
+             return {"session": state, "machines": []}
+@@ -160,6 +164,7 @@ def mount_cloud_proxy(
+         wallet and are sealed HERE to the machine's pinned key. The cloud
+         endpoint receives only the sealed blob — the same blind-relay path
+         the browser uses, with wallet-hash provenance in the ledger."""
++        tgw_outbound.guard("cloud_machines")
+         state, token = await token_provider()
+         if state != "ok":
+             return JSONResponse({"error": "cloud_session", "session": state}, status_code=401)
+@@ -236,6 +241,9 @@ def mount_cloud_proxy(
+         if origin_allowed is not None and not origin_allowed(ws.headers.get("origin")):
+             await ws.close(code=1008)
+             return
++        if not tgw_outbound.is_enabled("cloud_machines"):
++            await ws.close(code=1008)
++            return
+         state, token = await token_provider()
+         if state != "ok":
+             await ws.close(code=1008)
+diff --git a/coworker/remote/joiner.py b/coworker/remote/joiner.py
+index 7c0d70c008f97fbc4e5de8196012287869c4b63e..c8f5d0f4e38317ff835e88ab76c75d860597e443 100644
+--- a/coworker/remote/joiner.py
++++ b/coworker/remote/joiner.py
+@@ -475,8 +475,11 @@ async def run_joined(
+     """
+     import websockets
+ 
++    from .. import tgw_outbound
+     from ..observability import gaps
+ 
++    tgw_outbound.guard("remote_machines")
++
+     identity = load_or_create(state)
+     if app is None:
+         app = _build_local_app(state)
+@@ -745,6 +748,9 @@ def _cmd_auth_join(
+     (tests only)."""
+     import httpx
+ 
++    from .. import tgw_outbound
++
++    tgw_outbound.guard("remote_machines")
+     base = url.rstrip("/")
+     if not base.startswith(("http://", "https://")):
+         print("error: controller URL must be http(s)", file=sys.stderr)
+diff --git a/coworker/sandbox/providers/runner_local.py b/coworker/sandbox/providers/runner_local.py
+index 79e47dd8fb9921e025de0258fb7e7d4c9335e95c..632616af81485322807b570c794287a62b473cde 100644
+--- a/coworker/sandbox/providers/runner_local.py
++++ b/coworker/sandbox/providers/runner_local.py
+@@ -18,6 +18,14 @@ from ..launch import runner_command, runner_dir, serve_arguments, spawn_kwargs,
+ from ..runner import winpipe
+ from ..transport import PipeTransport, Transport
+ 
++# TGW workbench (patch 0008): the runner-local daemon and its attach relay are downstream
++# processes; they must not inherit the sidecar token, TGW's internal token or the dedicated Key.
++_PRIVATE_ENV = ("COWORKER_API_TOKEN", "TGW_WORKBENCH_INTERNAL_TOKEN", "TGW_WORKBENCH_KEY")
++
++
++def _child_env() -> dict[str, str]:
++    return {k: v for k, v in os.environ.items() if k not in _PRIVATE_ENV and not k.startswith("TGW_")}
++
+ 
+ class RunnerLocalProvider:
+     name = "runner-local"
+@@ -38,6 +46,7 @@ class RunnerLocalProvider:
+             stdin=subprocess.DEVNULL,
+             stdout=subprocess.DEVNULL,
+             stderr=subprocess.DEVNULL,
++            env=_child_env(),
+             **spawn_kwargs(),
+         )
+         wait_for_runner(self.socket_path, self._daemon)
+@@ -47,7 +56,7 @@ class RunnerLocalProvider:
+         if self._relay_silence is not None:
+             argv += ["--silence-seconds", str(self._relay_silence)]
+         return PipeTransport(
+-            subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, **spawn_kwargs())
++            subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=_child_env(), **spawn_kwargs())
+         )
+ 
+     def restart_daemon(self) -> None:
+diff --git a/coworker/sandbox/setup_cmd.py b/coworker/sandbox/setup_cmd.py
+index e3f74a6eaec85401e84849a767c6d6eec9345c09..fdc9956847d58439c1780b0eaa3a9b3f70c9f758 100644
+--- a/coworker/sandbox/setup_cmd.py
++++ b/coworker/sandbox/setup_cmd.py
+@@ -36,6 +36,7 @@ from pathlib import Path
+ from typing import Any, Callable, Optional
+ 
+ from .. import config as app_config
++from .. import tgw_outbound
+ from .providers import openshell, openshell_policy
+ from .providers.openshell import PINNED_VERSION
+ 
+@@ -428,6 +429,7 @@ def pull_image(on_progress: Optional[Callable[[PullProgress], None]] = None, can
+     """`docker pull` (or podman), streaming its per-layer lines into a PullProgress.
+     No time limit: on a slow link this is the 20-minute step. Returns an error text on
+     failure or cancellation, None when the image is there."""
++    tgw_outbound.guard("downloads")
+     tool, image = openshell.image_tool() or "docker", openshell.sandbox_image()
+     progress = PullProgress()
+     try:
+@@ -489,6 +491,7 @@ def windows_rows(print_fn: Callable[[str], None]) -> None:
+ 
+ 
+ def windows_setup_command(*, confirm: Callable[[str], bool], print_fn: Callable[[str], None]) -> int:
++    tgw_outbound.guard("downloads")
+     from .providers import windows_setup
+ 
+     from . import netproxy
+@@ -565,6 +568,7 @@ def status(print_fn: Callable[[str], None] = print) -> int:
+ def _offer_image_download(rows: dict[str, bool], confirm: Callable[[str], bool], print_fn: Callable[[str], None]) -> Optional[int]:
+     """When the base image is missing: show the command, ask, and run the pull with Docker's
+     own progress and no time limit. Returns an exit code to stop with, or None to go on."""
++    tgw_outbound.guard("downloads")
+     if rows.get(IMAGE_ROW, True):
+         return None
+     image, tool = openshell.sandbox_image(), openshell.image_tool() or "docker"
+@@ -578,6 +582,7 @@ def _offer_image_download(rows: dict[str, bool], confirm: Callable[[str], bool],
+ 
+ 
+ def setup(*, yes: bool = False, ask: Optional[Callable[[str], bool]] = None, print_fn: Callable[[str], None] = print) -> int:
++    tgw_outbound.guard("downloads")
+     confirm = ask or (lambda question: yes or input(f"{question} [y/N] ").strip().lower() in ("y", "yes"))
+     if sys.platform == "win32":
+         return windows_setup_command(confirm=confirm, print_fn=print_fn)
+diff --git a/coworker/server/app.py b/coworker/server/app.py
+index 2faab087e22f2d296b59814643585af400cf0e65..f2cc2914deff4750892a805a435752d7fbd165b1 100644
+--- a/coworker/server/app.py
++++ b/coworker/server/app.py
+@@ -306,6 +306,11 @@ def create_app(manager: SessionManager) -> FastAPI:
+ 
+     app.add_middleware(WebsocketGuard)
+     app.state.manager = manager
++    # TGW 侧车专用接口（补丁 0008-outbound-off）：/internal/ready 版本握手、外联开关与固定外联动作。
++    # 都在 /internal/ 下，代理只转 /v1/，浏览器碰不到；同样要带本次启动的侧车令牌。
++    from .tgw_routes import register_tgw_routes
++
++    register_tgw_routes(app)
+ 
+     @app.get("/v1/capabilities")
+     def capabilities() -> dict[str, Any]:
+@@ -2152,6 +2157,9 @@ def create_app(manager: SessionManager) -> FastAPI:
+         from ..config import load_config
+ 
+         if machine_id.startswith("cloud:"):
++            from .. import tgw_outbound
++
++            tgw_outbound.guard("cloud_machines")
+             token = await asyncio.to_thread(
+                 cloud.fresh_access_token, manager.secrets, load_config()
+             )
+diff --git a/coworker/server/manager.py b/coworker/server/manager.py
+index 9a2efddb5bf33e3807c31f1b1361b5aa2546d60c..1e1812a22159c303aaed2ea641f24c03c557e9de 100644
+--- a/coworker/server/manager.py
++++ b/coworker/server/manager.py
+@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
+ 
+ from .. import model_config as _model_config
+ from .. import tgw
++from .. import tgw_outbound
+ from ..agent import build_engine
+ from ..agents import get_agent
+ from ..connections import (
+@@ -7393,6 +7394,8 @@ class SessionManager:
+             except Exception:  # noqa: BLE001
+                 logger.info("subscription mirror refresh skipped")
+         settings = load_settings(self.secrets)
++        if not tgw_outbound.is_enabled("connectors"):
++            settings = {}  # TGW 工作台：托管连接器关闭时不建任何消息通道适配器
+         self.gateway = Gateway(
+             secrets=self.secrets,
+             settings=settings,
+diff --git a/coworker/server/tgw_routes.py b/coworker/server/tgw_routes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0bb7d0bef0f29a21dfae9bb71c2ff959ef9ffb8
+--- /dev/null
++++ b/coworker/server/tgw_routes.py
+@@ -0,0 +1,135 @@
++"""TGW 侧车专用接口（补丁 0008-outbound-off）：版本握手、外联开关与授权的固定外联动作。
++
++这些路径都在 /internal/ 下，不在 /v1/ 里：TGW 的同源代理只把 /workbench/api/* 转到 /v1/*，
++浏览器经代理碰不到它们；和其余接口一样要带本次启动的侧车令牌（X-OpenWorker-Token），
++没有令牌由中间件回答 401。
++
++- GET  /internal/ready                      受保护的版本握手：构建版本、协议版本、本次进程号
++- GET  /internal/tgw/settings               外联开关与每项的外发范围、当前版本
++- PATCH /internal/tgw/settings              按版本修改；开启须带 confirm；由 TGW 管理的项拒绝
++- POST /internal/tgw/features/web_search/search        固定搜索服务（当前配置的搜索提供方）
++- POST /internal/tgw/features/downloads/install_tool   固定版本的工具（toolchain.MANAGED）
++- POST /internal/tgw/features/cloud_account/sign_in    云账户登录的授权页地址（Auth0）
++
++每个动作都先核对对应外联项已开启，关闭时 403 outbound_disabled；不接受任意地址或路径。
++"""
++
++from __future__ import annotations
++
++import os
++from typing import Any
++
++from fastapi import FastAPI, Request
++from fastapi.responses import JSONResponse
++
++from .. import __version__ as APP_VERSION
++from .. import tgw_outbound
++
++# 侧车与 TGW 之间的协议版本。改了上述接口的字段或含义就加一，由 TGW 握手时核对。
++READY_PROTOCOL = 1
++
++
++def _error(status: int, code: str, message: str) -> JSONResponse:
++    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
++
++
++def _outbound_error(exc: tgw_outbound.OutboundError) -> JSONResponse:
++    status = {
++        "version_conflict": 409,
++        "managed_by_tgw": 422,
++        "confirm_required": 400,
++        "unknown_feature": 400,
++        "outbound_disabled": 403,
++    }.get(exc.code, 400)
++    return _error(status, exc.code, str(exc))
++
++
++async def _json_body(request: Request) -> Any:
++    try:
++        return await request.json()
++    except Exception:  # noqa: BLE001 - 任何解析失败都按空处理
++        return None
++
++
++def register_tgw_routes(app: FastAPI) -> None:
++    def _disabled(_request: Request, exc: tgw_outbound.OutboundDisabled) -> JSONResponse:
++        return _outbound_error(exc)
++
++    # 外联关闭时，任何直接调用被拦下的上游路由（绕过代理直连侧车端口）都得到 403 outbound_disabled，
++    # 不是未处理的 500。
++    app.add_exception_handler(tgw_outbound.OutboundDisabled, _disabled)
++
++    @app.get("/internal/ready")
++    def internal_ready() -> dict[str, Any]:
++        return {"version": APP_VERSION, "protocol": READY_PROTOCOL, "pid": os.getpid()}
++
++    @app.get("/internal/tgw/settings")
++    def tgw_settings_get() -> dict[str, Any]:
++        return tgw_outbound.snapshot()
++
++    @app.patch("/internal/tgw/settings")
++    async def tgw_settings_patch(request: Request) -> Any:
++        body = await _json_body(request)
++        version = body.get("version") if isinstance(body, dict) else None
++        changes = body.get("outbound") if isinstance(body, dict) else None
++        if not isinstance(version, int) or isinstance(version, bool) or not isinstance(changes, dict):
++            return _error(400, "invalid_request", "需要 {version: 整数, outbound: {外联项: {enabled, confirm?}}}")
++        try:
++            return tgw_outbound.update(version, changes)
++        except tgw_outbound.OutboundError as exc:
++            return _outbound_error(exc)
++
++    @app.post("/internal/tgw/features/web_search/search")
++    async def feature_web_search(request: Request) -> Any:
++        body = await _json_body(request)
++        query = body.get("query") if isinstance(body, dict) else None
++        if not isinstance(query, str) or not query.strip() or len(query) > 400:
++            return _error(400, "invalid_request", "需要 1 到 400 字的搜索词 query")
++        n = body.get("maxResults", 5)
++        if not isinstance(n, int) or isinstance(n, bool):
++            n = 5
++        n = max(1, min(n, 10))
++        try:
++            tgw_outbound.guard("web_search")
++        except tgw_outbound.OutboundError as exc:
++            return _outbound_error(exc)
++        try:
++            from ..web import resolve_provider
++
++            provider = resolve_provider()
++            results = provider.search(query.strip(), max_results=n)
++            return {"provider": provider.name, "results": [r.to_dict() for r in results]}
++        except Exception as exc:  # noqa: BLE001 - 网络、配额或提供方配置问题
++            return _error(502, "upstream_unavailable", f"搜索失败：{exc}")
++
++    @app.post("/internal/tgw/features/downloads/install_tool")
++    async def feature_install_tool(request: Request) -> Any:
++        from .. import toolchain
++
++        body = await _json_body(request)
++        name = body.get("name") if isinstance(body, dict) else None
++        if not isinstance(name, str) or not name:
++            return _error(400, "invalid_request", "需要工具名 name")
++        if name not in toolchain.MANAGED:
++            return _error(404, "not_found", "没有这个固定的工具")
++        try:
++            tgw_outbound.guard("downloads")
++        except tgw_outbound.OutboundError as exc:
++            return _outbound_error(exc)
++        try:
++            path = toolchain.install(name)
++        except Exception as exc:  # noqa: BLE001 - 下载、校验或写入失败
++            return _error(502, "upstream_unavailable", f"下载失败：{exc}")
++        return {"name": name, "path": path}
++
++    @app.post("/internal/tgw/features/cloud_account/sign_in")
++    def feature_cloud_sign_in() -> Any:
++        from .. import cloud
++        from ..config import load_config
++
++        try:
++            tgw_outbound.guard("cloud_account")
++        except tgw_outbound.OutboundError as exc:
++            return _outbound_error(exc)
++        out = cloud.begin_login(load_config())
++        return {"authorizeUrl": out["authorize_url"]}
+diff --git a/coworker/tgw_outbound.py b/coworker/tgw_outbound.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ed39374cf710bbe81932c64ea3db48dd441bcb8
+--- /dev/null
++++ b/coworker/tgw_outbound.py
+@@ -0,0 +1,250 @@
++"""TGW 工作台的外联开关（补丁 0008-outbound-off；contracts/sidecar.md 第 4 节、workbench-api.md 第 1 节「设置」）。
++
++由 TGW 拉起的侧车（coworker.tgw.enabled()）默认不发起任何外部网络访问：除经本机 TGW 网关的模型请求外，
++自动更新、遥测、云账户与 OAuth broker、托管连接器、远程机器、云端机器、模型与工具下载、联网搜索、语音
++九项全部关闭，逐项在工作台设置里显式开启（开启前须确认外发范围，范围写在各特性的 scope 里）。
++没有 TGW 环境变量时（上游测试与个人安装）开关不生效，行为与上游一致。
++
++状态存于 <COWORKER_STATE_DIR>/tgw_outbound.json：{"version": n, "enabled": {<feature>: bool}}。
++版本每次修改加一；修改时核对版本，冲突拒绝。文件损坏或缺失时按全部关闭处理（失败即关闭）。
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import threading
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from . import tgw
++from .secrets import state_dir
++
++FILE_NAME = "tgw_outbound.json"
++
++
++@dataclass(frozen=True)
++class Feature:
++    key: str
++    title: str
++    # 外发范围：什么数据会离开本机、发给谁、开启后的后果与触发时机。
++    data: str
++    recipient: str
++    effect: str
++    # 由 TGW 自己管理，工作台设置不能开启（自动更新由 TGW 的安装与升级流程负责）。
++    managed: bool = False
++
++
++# 显示与校验的顺序同 FR-723 的列举。
++FEATURES: tuple[Feature, ...] = (
++    Feature(
++        "auto_update",
++        "自动更新",
++        "检查并下载 OpenWorker 桌面壳的更新包",
++        "上游更新服务",
++        "由 TGW 的安装与升级流程负责，工作台设置不能开启",
++        managed=True,
++    ),
++    Feature(
++        "telemetry",
++        "遥测",
++        "会话创建事件的匿名统计：事件名、安装号、应用版本、平台、会话号哈希、角色与工作区类型（不含标题、对话、输出、工具参数与文件路径）",
++        "OpenWorker 云（/v1/telemetry/events）",
++        "开启并登录云账户后，每个新会话向 OpenWorker 云发送一条事件；未登录不发送",
++    ),
++    Feature(
++        "cloud_account",
++        "云账户与 OAuth broker",
++        "登录时在浏览器打开 Auth0 授权页并与 OpenWorker 云交换令牌；之后读取账户与托管连接器状态",
++        "OpenWorker 云与 Auth0",
++        "开启后才能在系统浏览器完成云账户登录；登录令牌保存在本机 secrets.json",
++    ),
++    Feature(
++        "connectors",
++        "托管连接器",
++        "连接器的令牌、消息、频道与工具调用内容（Slack、Gmail、GitHub、HubSpot 等）",
++        "各连接器服务与 OpenWorker 云的托管中继",
++        "开启后连接器才连接外部服务并收发消息；TGW 工作台默认不配置任何连接器",
++    ),
++    Feature(
++        "remote_machines",
++        "远程机器",
++        "本机作为执行机加入远程控制器时的会话、事件、命令输出与审计记录",
++        "远程控制器（加入时填写的地址）",
++        "开启后本机才会连接控制器并接受远程下发",
++    ),
++    Feature(
++        "cloud_machines",
++        "云端机器",
++        "云端机器列表与代理请求（附云账户会话令牌）",
++        "OpenWorker 云端机器服务",
++        "开启后才能在界面列出并使用云端机器；需要同时登录云账户",
++    ),
++    Feature(
++        "downloads",
++        "模型与工具下载",
++        "下载请求：工具名与固定版本、模型名与文件清单，或沙盒镜像名",
++        "GitHub Releases、Hugging Face、Homebrew 与沙盒镜像仓库",
++        "开启后才会下载固定版本的检查工具、llama.cpp 模型文件与沙盒镜像",
++    ),
++    Feature(
++        "web_search",
++        "联网搜索与网页读取",
++        "搜索词与目标网址，以及服务方返回的网页内容",
++        "当前搜索服务（默认 DuckDuckGo）与要读取的网站",
++        "开启后 web_search 与 web_fetch 工具才访问外网；模型可能把对话里的信息放进搜索词或网址",
++    ),
++    Feature(
++        "voice",
++        "语音输入",
++        "录音在本机转写；听写模型文件经「模型与工具下载」获取",
++        "本机（模型文件除外）",
++        "TGW 工作台不带桌面壳，语音输入不可用；此项保留为开关，开启不发起请求",
++    ),
++)
++
++BY_KEY: dict[str, Feature] = {f.key: f for f in FEATURES}
++
++_lock = threading.Lock()
++
++
++class OutboundError(Exception):
++    """外联开关相关的拒绝；code 与 workbench-api.md 第 4 节的错误码一致。"""
++
++    code = "outbound_error"
++
++    def __init__(self, message: str = "") -> None:
++        super().__init__(message or self.code)
++
++
++class OutboundDisabled(OutboundError):
++    code = "outbound_disabled"
++
++    def __init__(self, feature: str) -> None:
++        self.feature = feature
++        self.title = BY_KEY[feature].title if feature in BY_KEY else feature
++        super().__init__(disabled_message(feature))
++
++
++class VersionConflict(OutboundError):
++    code = "version_conflict"
++
++    def __init__(self, current: int) -> None:
++        self.current = current
++        super().__init__(f"设置版本已变化（当前 {current}），请重新读取后再改")
++
++
++class UnknownFeature(OutboundError):
++    code = "unknown_feature"
++
++
++class ManagedByTGW(OutboundError):
++    code = "managed_by_tgw"
++
++
++class ConfirmRequired(OutboundError):
++    code = "confirm_required"
++
++
++def disabled_message(feature: str) -> str:
++    """功能关闭时给模型或界面看的话。"""
++    title = BY_KEY[feature].title if feature in BY_KEY else feature
++    return f"{title}已关闭：TGW 工作台默认不访问外网，需要时在工作台设置里逐项开启（开启前会显示外发范围）。"
++
++
++def active() -> bool:
++    """这台侧车是否由 TGW 拉起；没有 TGW 环境变量时开关不生效（上游行为不变）。"""
++    return tgw.enabled()
++
++
++def _path() -> Path:
++    return state_dir() / FILE_NAME
++
++
++def _read() -> dict[str, Any]:
++    """读出存储；缺失、损坏或类型不对都按「全部关闭、版本 0」处理。"""
++    try:
++        raw = json.loads(_path().read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {"version": 0, "enabled": {}}
++    if not isinstance(raw, dict):
++        return {"version": 0, "enabled": {}}
++    version = raw.get("version")
++    enabled = raw.get("enabled")
++    return {
++        "version": version if isinstance(version, int) and version >= 0 else 0,
++        "enabled": {k: True for k, v in (enabled or {}).items() if v is True and k in BY_KEY} if isinstance(enabled, dict) else {},
++    }
++
++
++def _write(doc: dict[str, Any]) -> None:
++    path = _path()
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_name(path.name + ".tmp")
++    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
++    os.replace(tmp, path)
++
++
++def snapshot() -> dict[str, Any]:
++    """设置页看到的完整外联偏好：版本与每一项的名称、外发范围、当前开关。"""
++    doc = _read()
++    return {
++        "version": doc["version"],
++        "features": [
++            {
++                "key": f.key,
++                "title": f.title,
++                "scope": {"data": f.data, "recipient": f.recipient, "effect": f.effect},
++                "enabled": bool(doc["enabled"].get(f.key, False)),
++                "managed": f.managed,
++            }
++            for f in FEATURES
++        ],
++    }
++
++
++def is_enabled(feature: str) -> bool:
++    """该外联是否允许。非 TGW 模式一律允许（上游行为）；TGW 模式下只有显式开启的才允许。"""
++    if not active():
++        return True
++    return bool(_read()["enabled"].get(feature, False))
++
++
++def guard(feature: str) -> None:
++    """外联前的检查：关闭时抛 OutboundDisabled。"""
++    if not is_enabled(feature):
++        raise OutboundDisabled(feature)
++
++
++def update(expected_version: int, changes: dict[str, Any]) -> dict[str, Any]:
++    """按版本修改开关：changes 形如 {"<feature>": {"enabled": bool, "confirm": bool}}。
++
++    开启必须带 confirm（用户已确认外发范围）；由 TGW 管理的项不能改；未知项拒绝；
++    版本不符抛 VersionConflict。成功返回修改后的 snapshot()。
++    """
++    if not isinstance(changes, dict) or not changes:
++        raise OutboundError("没有要修改的外联项")
++    with _lock:
++        doc = _read()
++        if doc["version"] != expected_version:
++            raise VersionConflict(doc["version"])
++        enabled = dict(doc["enabled"])
++        for key, spec in changes.items():
++            feature = BY_KEY.get(key)
++            if feature is None:
++                raise UnknownFeature(f"没有这个外联项：{key}")
++            if feature.managed:
++                raise ManagedByTGW(f"「{feature.title}」由 TGW 管理，工作台设置不能修改")
++            if not isinstance(spec, dict) or not isinstance(spec.get("enabled"), bool):
++                raise OutboundError(f"「{feature.title}」的开关必须是 true 或 false")
++            on = spec["enabled"]
++            if on and spec.get("confirm") is not True:
++                raise ConfirmRequired(f"开启「{feature.title}」前须确认外发范围")
++            if on:
++                enabled[key] = True
++            else:
++                enabled.pop(key, None)
++        doc = {"version": doc["version"] + 1, "enabled": enabled}
++        _write(doc)
++    return snapshot()
+diff --git a/coworker/toolchain.py b/coworker/toolchain.py
+index 1c6b61671763b84a68b96cd8b883e57481ad87d9..480b91f7035c3c6534791a1435ccded4270b1fdd 100644
+--- a/coworker/toolchain.py
++++ b/coworker/toolchain.py
+@@ -35,6 +35,7 @@ from pathlib import Path
+ from typing import Iterable, Optional
+ from urllib.parse import urlparse
+ 
++from . import tgw_outbound
+ from .secrets import state_dir
+ 
+ # Dirs that hold user-installed CLIs but never appear in launchd's PATH. Mirrors
+@@ -253,6 +254,7 @@ def install(name: str, *, timeout: int = 120) -> str:
+     against the pinned digest BEFORE anything is written to its final location, so a
+     tampered or truncated artifact never becomes an executable on disk.
+     """
++    tgw_outbound.guard("downloads")
+     tool = MANAGED.get(name)
+     if not tool:
+         raise KeyError(f"{name} is not a managed tool")
+diff --git a/coworker/tools/shell.py b/coworker/tools/shell.py
+index 0aef5b21511b8bf2e13d99e125ac8cb774bc3ff1..6518a9405d7141fc23b872593233822f06093d97 100644
+--- a/coworker/tools/shell.py
++++ b/coworker/tools/shell.py
+@@ -35,12 +35,19 @@ from ..sandbox.runner.executor import (
+ from ..sandbox.runner.executor import Executor as Executor
+ from ..sandbox.runner.executor import LocalExecutor as _StdlibLocalExecutor
+ 
+-_SIDECAR_ENV_VARS = ("COWORKER_API_TOKEN",)
++# Names never handed to a session's commands (patch 0008): the sidecar's API token and TGW's
++# workbench secrets (internal service token, dedicated gateway key); all TGW_* variables go too.
++_SIDECAR_ENV_VARS = ("COWORKER_API_TOKEN", "TGW_WORKBENCH_INTERNAL_TOKEN", "TGW_WORKBENCH_KEY")
++_SIDECAR_ENV_PREFIXES = ("TGW_",)
+ 
+ 
+ def _shell_base_env() -> dict[str, str]:
+-    """The parent environment without OpenWorker's own API credential."""
+-    return {k: v for k, v in os.environ.items() if k not in _SIDECAR_ENV_VARS}
++    """The parent environment without OpenWorker's and TGW's own credentials."""
++    return {
++        k: v
++        for k, v in os.environ.items()
++        if k not in _SIDECAR_ENV_VARS and not k.startswith(_SIDECAR_ENV_PREFIXES)
++    }
+ 
+ 
+ class LocalExecutor(_StdlibLocalExecutor):
+diff --git a/coworker/web/fetch.py b/coworker/web/fetch.py
+index 67d3dde5bb55f054f693f4281f00fa7f46a721f1..e63fe46abc69c2c8a7e79b7b18a5e950579059f6 100644
+--- a/coworker/web/fetch.py
++++ b/coworker/web/fetch.py
+@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
+ 
+ import aisuite as ai
+ 
++from .. import tgw_outbound
+ from ..secrets import SecretStore
+ from .guard import check_url, get_checked
+ from .tool import fetch_provider
+@@ -89,6 +90,8 @@ def make_web_fetch_tool(secrets: Optional[SecretStore] = None) -> Callable[...,
+             ("http://", "https://")
+         ):
+             return {"error": "url must start with http:// or https://"}
++        if not tgw_outbound.is_enabled("web_search"):
++            return {"error": tgw_outbound.disabled_message("web_search")}
+         cap = max_chars if isinstance(max_chars, int) and max_chars > 0 else _MAX
+         cap = min(cap, 100000)
+         notice = ""
+diff --git a/coworker/web/tool.py b/coworker/web/tool.py
+index dec2ac727348bc6dc7c642b0d7ad51b8ef36d250..997bb928b7e731abc40a2df993210a5e29942b33 100644
+--- a/coworker/web/tool.py
++++ b/coworker/web/tool.py
+@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional
+ 
+ import aisuite as ai
+ 
++from .. import tgw_outbound
+ from ..secrets import SecretStore
+ from .providers import WebSearchProvider, build_provider, provider_class
+ 
+@@ -170,6 +171,8 @@ def make_web_search_tool(
+     """Build the `web_search` tool. `provider` overrides resolution (used by tests)."""
+ 
+     def web_search(query: str, max_results: int = 5) -> dict[str, Any]:
++        if not tgw_outbound.is_enabled("web_search"):
++            return {"error": tgw_outbound.disabled_message("web_search")}
+         try:
+             p = provider or resolve_provider(secrets)
+         except ValueError as exc:
+diff --git a/tests/test_tgw_outbound.py b/tests/test_tgw_outbound.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbb7cadf405adc8b367eb5df82ab664af3146859
+--- /dev/null
++++ b/tests/test_tgw_outbound.py
+@@ -0,0 +1,593 @@
++"""TGW 工作台的外联开关（补丁 0008-outbound-off，coworker/tgw_outbound.py 与 server/tgw_routes.py）。
++
++覆盖：由 TGW 拉起的侧车默认关闭全部九项外联并逐项核对外发范围后才能开启；每一项的入口在关闭时
++被拦下、只开启该项时只有该项放行；版本、确认与由 TGW 管理的项；/internal/ready 受保护握手；
++外联开关接口与固定动作；子进程环境不带侧车令牌、内部令牌与专属 Key；普通对话默认禁用项目写入。
++所有网络路径要么被拦下、要么走打桩，不出网。
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++from fastapi.testclient import TestClient
++
++from coworker import tgw_outbound
++from coworker import __version__ as APP_VERSION
++from coworker.secrets import SecretStore
++
++GATEWAY = "http://127.0.0.1:8787/v1"
++KEY = "tgw-dedicated-key"
++SIDECAR_TOKEN = "sidecar-launch-token"
++INTERNAL_TOKEN = "tgw-internal-token"
++
++ALL = [f.key for f in tgw_outbound.FEATURES]
++
++
++@pytest.fixture
++def tgw_mode(monkeypatch):
++    """由 TGW 拉起的侧车：网关地址、专属 Key、侧车令牌与内部令牌都在环境里。"""
++    monkeypatch.setenv("TGW_GATEWAY_BASE_URL", GATEWAY)
++    monkeypatch.setenv("TGW_WORKBENCH_KEY", KEY)
++    monkeypatch.setenv("COWORKER_API_TOKEN", SIDECAR_TOKEN)
++    monkeypatch.setenv("TGW_WORKBENCH_INTERNAL_TOKEN", INTERNAL_TOKEN)
++    for name in ("TGW_WORKBENCH_MODELS", "TGW_WORKBENCH_MODEL", "OPENAI_API_KEY"):
++        monkeypatch.delenv(name, raising=False)
++
++
++def enable(*keys: str) -> dict:
++    """按当前版本把给定外联项打开（带 confirm）。"""
++    cur = tgw_outbound.snapshot()["version"]
++    return tgw_outbound.update(cur, {k: {"enabled": True, "confirm": True} for k in keys})
++
++
++# -- the feature list and storage ------------------------------------------------
++
++
++def test_without_tgw_everything_is_allowed(monkeypatch):
++    monkeypatch.delenv("TGW_GATEWAY_BASE_URL", raising=False)
++    monkeypatch.delenv("TGW_WORKBENCH_KEY", raising=False)
++    for key in ALL:
++        assert tgw_outbound.is_enabled(key) is True
++        tgw_outbound.guard(key)
++
++
++def test_with_tgw_every_outbound_feature_starts_off(tgw_mode):
++    snap = tgw_outbound.snapshot()
++    assert snap["version"] == 0
++    assert [f["key"] for f in snap["features"]] == [
++        "auto_update",
++        "telemetry",
++        "cloud_account",
++        "connectors",
++        "remote_machines",
++        "cloud_machines",
++        "downloads",
++        "web_search",
++        "voice",
++    ]
++    for f in snap["features"]:
++        assert f["enabled"] is False
++        assert f["scope"]["data"] and f["scope"]["recipient"] and f["scope"]["effect"]
++        assert f["managed"] is (f["key"] == "auto_update")
++    for key in ALL:
++        assert tgw_outbound.is_enabled(key) is False
++        with pytest.raises(tgw_outbound.OutboundDisabled):
++            tgw_outbound.guard(key)
++
++
++def test_a_missing_or_corrupt_file_fails_closed(tgw_mode):
++    path = Path(os.environ["COWORKER_STATE_DIR"]) / tgw_outbound.FILE_NAME
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text("{not json", encoding="utf-8")
++    assert tgw_outbound.snapshot()["version"] == 0
++    assert tgw_outbound.is_enabled("web_search") is False
++    path.write_text(json.dumps({"version": 7, "enabled": {"web_search": "yes", "nope": True}}), encoding="utf-8")
++    snap = tgw_outbound.snapshot()
++    assert snap["version"] == 7
++    assert tgw_outbound.is_enabled("web_search") is False
++    assert tgw_outbound.is_enabled("nope") is False
++
++
++def test_enabling_needs_version_confirmation_and_touches_only_that_feature(tgw_mode):
++    with pytest.raises(tgw_outbound.ConfirmRequired):
++        tgw_outbound.update(0, {"web_search": {"enabled": True}})
++    with pytest.raises(tgw_outbound.VersionConflict) as stale:
++        tgw_outbound.update(5, {"web_search": {"enabled": True, "confirm": True}})
++    assert stale.value.current == 0
++    with pytest.raises(tgw_outbound.UnknownFeature):
++        tgw_outbound.update(0, {"telepathy": {"enabled": True, "confirm": True}})
++    with pytest.raises(tgw_outbound.ManagedByTGW):
++        tgw_outbound.update(0, {"auto_update": {"enabled": True, "confirm": True}})
++    with pytest.raises(tgw_outbound.OutboundError):
++        tgw_outbound.update(0, {"web_search": {"enabled": "yes", "confirm": True}})
++
++    after = tgw_outbound.update(0, {"web_search": {"enabled": True, "confirm": True}})
++    assert after["version"] == 1
++    assert {f["key"] for f in after["features"] if f["enabled"]} == {"web_search"}
++    with pytest.raises(tgw_outbound.VersionConflict) as again:
++        tgw_outbound.update(0, {"web_search": {"enabled": False}})
++    assert again.value.current == 1
++    # 关闭不需要 confirm，也只动这一项。
++    off = tgw_outbound.update(1, {"web_search": {"enabled": False}})
++    assert off["version"] == 2
++    assert not any(f["enabled"] for f in off["features"])
++    # 落盘了：重新读快照是同一个状态。
++    assert tgw_outbound.snapshot()["version"] == 2
++
++
++def test_only_the_enabled_feature_is_allowed(tgw_mode):
++    enable("telemetry")
++    assert tgw_outbound.is_enabled("telemetry") is True
++    tgw_outbound.guard("telemetry")
++    for key in ALL:
++        if key != "telemetry":
++            assert tgw_outbound.is_enabled(key) is False
++            with pytest.raises(tgw_outbound.OutboundDisabled):
++                tgw_outbound.guard(key)
++
++
++# -- web_search: the two tools and the fixed action -----------------------------
++
++
++class _FakeSearch:
++    name = "fake"
++
++    def __init__(self):
++        self.calls: list[tuple[str, int]] = []
++
++    def search(self, query, max_results=5):
++        from coworker.web.providers import SearchResult
++
++        self.calls.append((query, max_results))
++        return [SearchResult(title="t", url="https://example.com", snippet="s")]
++
++
++def test_web_search_tool_is_refused_until_web_search_is_enabled(tgw_mode):
++    from coworker.web import make_web_search_tool
++
++    provider = _FakeSearch()
++    tool = make_web_search_tool(provider=provider)
++    out = tool("tgw")
++    assert "已关闭" in out["error"]
++    assert provider.calls == []
++
++    enable("web_search")
++    ok = tool("tgw")
++    assert ok["provider"] == "fake" and ok["results"][0]["url"] == "https://example.com"
++    assert provider.calls == [("tgw", 5)]
++
++
++def test_web_fetch_tool_is_refused_until_web_search_is_enabled(tgw_mode, monkeypatch):
++    from coworker.web import make_web_fetch_tool
++
++    fetched: list[str] = []
++
++    class _Resp:
++        headers = {"content-type": "text/plain"}
++        text = "hello"
++        extensions: dict = {}
++
++        def raise_for_status(self):
++            return None
++
++    class _Client:
++        def __init__(self, **kw):
++            pass
++
++        def __enter__(self):
++            return self
++
++        def __exit__(self, *a):
++            return False
++
++    def fake_get_checked(client, url):
++        fetched.append(url)
++        return _Resp()
++
++    monkeypatch.setattr("coworker.web.fetch.get_checked", fake_get_checked)
++    monkeypatch.setattr("httpx.Client", _Client)
++    tool = make_web_fetch_tool()
++    out = tool("https://example.com/a")
++    assert "已关闭" in out["error"] and fetched == []
++
++    enable("web_search")
++    ok = tool("https://example.com/a")
++    assert ok["text"] == "hello" and fetched == ["https://example.com/a"]
++
++
++# -- telemetry and the cloud account ---------------------------------------------
++
++
++def _signed_in(secrets: SecretStore, *, expires_in: float = 3600.0) -> None:
++    import time
++
++    secrets.put(
++        "cloud:auth",
++        {"type": "oauth", "access_token": "cloud-access", "refresh_token": "cloud-refresh", "expires": time.time() + expires_in},
++    )
++
++
++def test_telemetry_needs_its_switch_and_sends_only_then(tgw_mode, monkeypatch):
++    from coworker import cloud
++    from coworker.config import Config
++
++    secrets = SecretStore()
++    _signed_in(secrets)
++    secrets.put(cloud.TELEMETRY_PROFILE, {"enabled": True, "install_id": "ins_test"})
++    posts: list[str] = []
++
++    class _Resp:
++        status_code = 200
++
++    def fake_post(url, **kw):
++        posts.append(url)
++        return _Resp()
++
++    monkeypatch.setattr(cloud.httpx, "post", fake_post)
++    kwargs = dict(session_id="s1", persona_id="cowork", persona_family="knowledge", workspace_kind="scratch")
++
++    assert cloud.telemetry_enabled(secrets) is False
++    assert cloud.emit_session_created(secrets, Config(), **kwargs) is False
++    assert posts == []
++
++    enable("telemetry")
++    assert cloud.telemetry_enabled(secrets) is True
++    assert cloud.emit_session_created(secrets, Config(), **kwargs) is True
++    assert posts == ["https://api.openworker.com/v1/telemetry/events"]
++
++
++def test_cloud_account_functions_refuse_when_off_and_pass_when_on(tgw_mode, monkeypatch):
++    from coworker import cloud
++    from coworker.config import Config
++
++    secrets = SecretStore()
++    cfg = Config()
++    calls: list[str] = []
++
++    def no_network(*args, **kw):
++        calls.append(next((a for a in args if isinstance(a, str) and a.startswith("http")), kw.get("url", "")))
++        raise AssertionError("network must not be touched")
++
++    monkeypatch.setattr(cloud.httpx, "post", no_network)
++    monkeypatch.setattr(cloud.httpx, "get", no_network)
++    monkeypatch.setattr(cloud.httpx, "request", no_network)
++
++    gated = {
++        "begin_login": lambda: cloud.begin_login(cfg),
++        "complete_login": lambda: cloud.complete_login(secrets, cfg, "code", "state"),
++        "sync_connections": lambda: cloud.sync_connections(secrets, cfg),
++        "fetch_me": lambda: cloud.fetch_me(secrets, cfg),
++        "begin_managed_connect": lambda: cloud.begin_managed_connect(secrets, cfg, "slack"),
++        "delegate_connection": lambda: cloud.delegate_connection(secrets, cfg, "c1"),
++        "refresh_managed_token": lambda: cloud.refresh_managed_token(secrets, cfg, "slack"),
++        "revoke_connector_connections": lambda: cloud.revoke_connector_connections(secrets, cfg, "slack"),
++        "cloud_disconnect": lambda: cloud.cloud_disconnect(secrets, cfg, "slack"),
++        "github_installation_token": lambda: cloud.github_installation_token(secrets, cfg, "123"),
++        "github_disconnect_installation": lambda: cloud.github_disconnect_installation(secrets, cfg, "123"),
++        "slack_disconnect_workspace": lambda: cloud.slack_disconnect_workspace(secrets, cfg, "T1"),
++        "gallery_list": lambda: cloud.gallery_list(secrets, cfg),
++        "broker_request": lambda: cloud.broker_request(secrets, cfg, "GET", "/v1/me"),
++    }
++    for name, call in gated.items():
++        with pytest.raises(tgw_outbound.OutboundDisabled):
++            call()
++    assert calls == []
++
++    # 续期要访问 Auth0：云账户关闭时直接当没登录，不发请求；开启后才会去续期。
++    expired = SecretStore()
++    _signed_in(expired, expires_in=-10)
++    assert cloud.fresh_access_token(expired, cfg) is None and calls == []
++    enable("cloud_account")
++    with pytest.raises(AssertionError):
++        cloud.fresh_access_token(expired, cfg)
++    assert calls and calls[-1].startswith("https://")
++    # 开启后 begin_login 只是生成授权页地址（浏览器跳转由调用方发起）。
++    url = cloud.begin_login(cfg)["authorize_url"]
++    assert url.startswith("https://") and "state=" in url
++    # 未登录时其余入口照常回答「没登录」，不再被开关拦下。
++    secrets.delete(cloud.CLOUD_AUTH_PROFILE)
++    assert cloud.sync_connections(secrets, cfg) == {"ok": False, "error": "not signed in"}
++
++
++# -- downloads -------------------------------------------------------------------
++
++
++def test_downloads_are_refused_until_enabled(tgw_mode, monkeypatch):
++    from coworker import toolchain
++    from coworker.providers import llamacpp_setup
++    from coworker.sandbox import setup_cmd
++
++    touched: list[str] = []
++
++    def no_urlopen(*a, **kw):
++        touched.append("urlopen")
++        raise AssertionError("download must not start")
++
++    monkeypatch.setattr(toolchain.urllib.request, "urlopen", no_urlopen)
++
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        toolchain.install("gitleaks")
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        llamacpp_setup.LlamaCppRunner().install()
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        llamacpp_setup.LlamaCppRunner()._download({"repo": "r", "file": "f"})
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        setup_cmd.pull_image()
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        setup_cmd.setup(yes=True, print_fn=lambda *_: None)
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        setup_cmd.windows_setup_command(confirm=lambda *_: False, print_fn=lambda *_: None)
++    assert touched == []
++
++    enable("downloads")
++    # 过了开关：Windows 上 gitleaks 没有固定构建 → KeyError；有构建的平台继续走到下载（这里打桩报错）。
++    if toolchain._platform_key() not in toolchain.MANAGED["gitleaks"].downloads:
++        with pytest.raises(KeyError, match="pinned build"):
++            toolchain.install("gitleaks")
++        monkeypatch.setattr(toolchain, "_platform_key", lambda: "linux_amd64")
++    with pytest.raises(AssertionError):
++        toolchain.install("gitleaks")
++    assert touched == ["urlopen"]
++
++
++# -- connectors ------------------------------------------------------------------
++
++
++def test_connector_tools_are_not_offered_until_connectors_are_enabled(tgw_mode, monkeypatch):
++    from coworker import agent
++
++    fake = [{"name": "slack", "connected": True, "enabled": True, "tools": [{"name": "send_message", "enabled": True}]}]
++    monkeypatch.setattr(agent, "connector_list", lambda secrets: fake)
++    assert agent._enabled_connector_tools(SecretStore()) == (set(), set())
++    enable("connectors")
++    names, tools = agent._enabled_connector_tools(SecretStore())
++    assert names == {"slack"} and tools == {"send_message"}
++
++
++def test_connector_outbound_entry_points_refuse_until_enabled(tgw_mode, monkeypatch):
++    from coworker.connectors import email_tools, github_send, integration_tools, senders, slack_directory
++    from coworker.connectors.relay_client import RelayHub, _WebSocketsTransport
++    from coworker.connectors.machine_poll import MachinePollTransport
++
++    secrets = SecretStore()
++    for call in (
++        lambda: senders._send_slack("xoxb", "C1", "hi"),
++        lambda: senders._send_telegram("1:x", "1", "hi"),
++        lambda: senders._send_slack_interactive("xoxb", "C1", "hi", []),
++        lambda: senders._send_slack_file("xoxb", "C1", None, "a.txt", b"x"),
++        lambda: github_send.send_github_comment(secrets, "o/r#1", "hi"),
++        lambda: slack_directory._get_pages("xoxb", "users.list", {}, "members"),
++        lambda: email_tools._default_imap_factory("imap.example.com", 993),
++        lambda: email_tools._default_smtp_factory("smtp.example.com", 465),
++        lambda: asyncio.run(_WebSocketsTransport("wss://relay.invalid", lambda: "tok").open()),
++        lambda: asyncio.run(MachinePollTransport("http://127.0.0.1:1", connection_id="c", user_id="u", credential="k", unseal=lambda s: b"").open()),
++    ):
++        with pytest.raises(tgw_outbound.OutboundDisabled):
++            call()
++    # 连接器工具的 HTTP 助手回答模型可读的错误，不发请求。
++    out = integration_tools._request("GET", "https://api.example.com/x")
++    assert "已关闭" in out["error"]
++
++
++def test_relay_hub_does_not_connect_until_connectors_are_enabled(tgw_mode):
++    from coworker.connectors.relay_client import RelayHub
++
++    opened: list[int] = []
++
++    class _Transport:
++        async def open(self):
++            opened.append(1)
++
++        async def recv(self):
++            return None
++
++        async def close(self):
++            return None
++
++    async def run_once():
++        hub = RelayHub("wss://relay.invalid", lambda: "tok", transport_factory=_Transport)
++        ok = await hub.start()
++        await hub.stop()
++        return ok
++
++    assert asyncio.run(run_once()) is False and opened == []
++    enable("connectors")
++    assert asyncio.run(run_once()) is True and opened == [1]
++
++
++# -- remote and cloud machines ---------------------------------------------------
++
++
++def test_remote_machines_are_refused_until_enabled(tgw_mode, tmp_path):
++    from coworker.remote import joiner
++
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        asyncio.run(joiner.run_joined(state=tmp_path, controller="ws://127.0.0.1:1", name="box"))
++    with pytest.raises(tgw_outbound.OutboundDisabled):
++        joiner._cmd_auth_join(tmp_path, "http://127.0.0.1:1", None)
++
++
++def test_cloud_machines_proxy_refuses_until_enabled(tgw_mode, monkeypatch):
++    import httpx
++    from fastapi import FastAPI
++    from coworker.remote.cloudproxy import mount_cloud_proxy
++    from coworker.server.tgw_routes import register_tgw_routes
++
++    hits: list[str] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        hits.append(str(request.url))
++        return httpx.Response(200, json={"machines": []})
++
++    async def token():
++        return "signed_out", None
++
++    app = FastAPI()
++    register_tgw_routes(app)
++    mount_cloud_proxy(
++        app,
++        token_provider=token,
++        base_url="http://cloud.invalid",
++        client=httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://cloud.invalid"),
++    )
++    client = TestClient(app)
++    off = client.get("/v1/cloud/machines")
++    assert off.status_code == 403
++    assert off.json()["error"]["code"] == "outbound_disabled"
++    assert hits == []
++
++    enable("cloud_machines")
++    on = client.get("/v1/cloud/machines")
++    assert on.status_code == 200 and on.json() == {"session": "signed_out", "machines": []}
++    assert hits == []
++
++
++# -- child processes and project writes -----------------------------------------
++
++
++def test_child_process_environment_drops_sidecar_and_tgw_secrets(tgw_mode, monkeypatch, tmp_path):
++    from coworker.sandbox.providers.runner_local import _child_env
++    from coworker.tools.shell import LocalExecutor, _shell_base_env
++
++    monkeypatch.setenv("TGW_WORKBENCH_INTERNAL_URL", "http://127.0.0.1:8787")
++    monkeypatch.setenv("TGW_WORKBENCH_MODELS", "gw-a")
++    monkeypatch.setenv("TGW_WORKBENCH_MODEL", "gw-a")
++    secret_names = (
++        "COWORKER_API_TOKEN",
++        "TGW_WORKBENCH_INTERNAL_TOKEN",
++        "TGW_WORKBENCH_KEY",
++        "TGW_WORKBENCH_INTERNAL_URL",
++        "TGW_WORKBENCH_MODELS",
++        "TGW_WORKBENCH_MODEL",
++    )
++    for env in (_shell_base_env(), _child_env()):
++        for name in secret_names:
++            assert name not in env
++        assert env.get("PATH") == os.environ.get("PATH")
++
++    ex = LocalExecutor(cwd=tmp_path)
++    try:
++        cmd = 'Write-Output ("KEY=[" + $env:TGW_WORKBENCH_KEY + "] TOK=[" + $env:COWORKER_API_TOKEN + "]")' if sys.platform == "win32" else 'echo "KEY=[$TGW_WORKBENCH_KEY] TOK=[$COWORKER_API_TOKEN]"'
++        out = ex.run(cmd)
++        assert out["exit_code"] == 0
++        assert "KEY=[] TOK=[]" in out["output"]
++        assert KEY not in out["output"]
++    finally:
++        ex.close()
++
++
++def test_project_writes_are_off_by_default_in_tgw_mode(tgw_mode, monkeypatch):
++    from coworker import catalog
++    from coworker.roots import RootDir
++
++    writes = {"write_file", "replace_in_file", "apply_patch", "apply_unified_diff"}
++    ctx = SimpleNamespace(workspace=str(Path(os.environ["COWORKER_STATE_DIR"])), roots=[], sandbox=None)
++    names = {getattr(t, "__name__", "") for t in catalog._code_files(ctx) + catalog._files(ctx)}
++    assert names & writes == set()
++    assert "read_file" in names and "list_files" in names
++
++    ctx_roots = SimpleNamespace(
++        workspace=str(Path(os.environ["COWORKER_STATE_DIR"])),
++        roots=[RootDir(path=Path(os.environ["COWORKER_STATE_DIR"]), writable=True)],
++        sandbox=None,
++    )
++    names = {getattr(t, "__name__", "") for t in catalog._code_files(ctx_roots) + catalog._files(ctx_roots)}
++    assert names & writes == set()
++
++    # 没有 TGW 环境变量时与上游一致：工作区与可写目录照常有写入工具。
++    monkeypatch.delenv("TGW_GATEWAY_BASE_URL")
++    monkeypatch.delenv("TGW_WORKBENCH_KEY")
++    names = {getattr(t, "__name__", "") for t in catalog._code_files(ctx)}
++    assert names & writes
++    names = {getattr(t, "__name__", "") for t in catalog._code_files(ctx_roots)}
++    assert names & writes
++
++
++# -- the sidecar HTTP surface ----------------------------------------------------
++
++
++def _client(tmp_path):
++    from coworker.providers import ModelCapabilities, ProviderClient
++    from coworker.server import SessionManager, create_app
++
++    class _Provider(ProviderClient):
++        def complete(self, *, model, messages, tools=None, **settings):
++            raise AssertionError("no model call in these tests")
++
++        def capabilities(self, model):
++            return ModelCapabilities()
++
++    return TestClient(create_app(SessionManager(workspace=tmp_path, provider=_Provider())))
++
++
++def test_internal_ready_needs_the_launch_token_and_reports_version_protocol_pid(tgw_mode, tmp_path):
++    from coworker.server.tgw_routes import READY_PROTOCOL
++
++    client = _client(tmp_path)
++    assert client.get("/internal/ready").status_code == 401
++    assert client.get("/internal/ready", headers={"X-OpenWorker-Token": "wrong"}).status_code == 401
++    resp = client.get("/internal/ready", headers={"X-OpenWorker-Token": SIDECAR_TOKEN})
++    assert resp.status_code == 200
++    assert resp.json() == {"version": APP_VERSION, "protocol": READY_PROTOCOL, "pid": os.getpid()}
++
++
++def test_internal_settings_and_fixed_actions(tgw_mode, tmp_path, monkeypatch):
++    from coworker import toolchain
++
++    client = _client(tmp_path)
++    h = {"X-OpenWorker-Token": SIDECAR_TOKEN}
++    assert client.get("/internal/tgw/settings").status_code == 401
++
++    snap = client.get("/internal/tgw/settings", headers=h).json()
++    assert snap["version"] == 0 and len(snap["features"]) == 9
++    assert all(f["enabled"] is False for f in snap["features"])
++
++    bad = client.patch("/internal/tgw/settings", headers=h, json={"version": 0, "outbound": {"web_search": {"enabled": True}}})
++    assert bad.status_code == 400 and bad.json()["error"]["code"] == "confirm_required"
++    managed = client.patch(
++        "/internal/tgw/settings", headers=h, json={"version": 0, "outbound": {"auto_update": {"enabled": True, "confirm": True}}}
++    )
++    assert managed.status_code == 422 and managed.json()["error"]["code"] == "managed_by_tgw"
++    stale = client.patch(
++        "/internal/tgw/settings", headers=h, json={"version": 9, "outbound": {"web_search": {"enabled": True, "confirm": True}}}
++    )
++    assert stale.status_code == 409 and stale.json()["error"]["code"] == "version_conflict"
++    assert client.patch("/internal/tgw/settings", headers=h, json={"version": "x"}).status_code == 400
++
++    # 关闭时：固定动作一律 403 outbound_disabled；不存在的工具先回答 404。
++    off = client.post("/internal/tgw/features/web_search/search", headers=h, json={"query": "tgw"})
++    assert off.status_code == 403 and off.json()["error"]["code"] == "outbound_disabled"
++    off_tool = client.post("/internal/tgw/features/downloads/install_tool", headers=h, json={"name": "gitleaks"})
++    assert off_tool.status_code == 403 and off_tool.json()["error"]["code"] == "outbound_disabled"
++    assert client.post("/internal/tgw/features/downloads/install_tool", headers=h, json={"name": "rm-rf"}).status_code == 404
++    off_cloud = client.post("/internal/tgw/features/cloud_account/sign_in", headers=h)
++    assert off_cloud.status_code == 403
++    assert client.post("/internal/tgw/features/web_search/search", headers=h, json={"query": ""}).status_code == 400
++
++    on = client.patch(
++        "/internal/tgw/settings",
++        headers=h,
++        json={"version": 0, "outbound": {k: {"enabled": True, "confirm": True} for k in ("web_search", "downloads", "cloud_account")}},
++    )
++    assert on.status_code == 200 and on.json()["version"] == 1
++    assert {f["key"] for f in on.json()["features"] if f["enabled"]} == {"web_search", "downloads", "cloud_account"}
++
++    fake = _FakeSearch()
++    monkeypatch.setattr("coworker.web.resolve_provider", lambda: fake)
++    found = client.post("/internal/tgw/features/web_search/search", headers=h, json={"query": "tgw", "maxResults": 99})
++    assert found.status_code == 200 and found.json()["provider"] == "fake" and fake.calls == [("tgw", 10)]
++
++    monkeypatch.setattr(toolchain, "install", lambda name: "/tools/" + name)
++    tool = client.post("/internal/tgw/features/downloads/install_tool", headers=h, json={"name": "gitleaks"})
++    assert tool.status_code == 200 and tool.json() == {"name": "gitleaks", "path": "/tools/gitleaks"}
++
++    sign_in = client.post("/internal/tgw/features/cloud_account/sign_in", headers=h)
++    assert sign_in.status_code == 200 and sign_in.json()["authorizeUrl"].startswith("https://")
++    assert "state=" in sign_in.json()["authorizeUrl"]

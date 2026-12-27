@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -203,6 +204,71 @@ func TestLifecycleHandshakeFailures(t *testing.T) {
 	pid, _ := holderPID(filepath.Join(state2, LockFile))
 	if pidAlive(pid) {
 		t.Errorf("握手超时后进程（pid %d）还在", pid)
+	}
+}
+
+// T711：受保护的就绪握手（补丁 0008）。/internal/ready 只认本次启动的令牌，报告构建版本、内部协议版本
+// 与本进程号；与组件清单或拉起的子进程任何一项不符，都以 not_ready 失败并结束进程；不带这个接口的侧车
+// （没打补丁 0008）同样拒绝。
+func TestLifecycleProtectedReadyHandshake(t *testing.T) {
+	ctx := context.Background()
+	pkg, state := newFakePackage(t, "0.4.0")
+	m := newTestManager(pkg, state, "")
+	t.Cleanup(m.Stop)
+	if err := m.Start(ctx); err != nil {
+		t.Fatalf("启动失败：%v", err)
+	}
+	base, token, reason := m.endpoint()
+	if reason != nil {
+		t.Fatal(reason)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	if code, _, _ := get(client, base+"/internal/ready", ""); code != http.StatusUnauthorized {
+		t.Errorf("不带令牌访问 /internal/ready 应 401，实际 %d", code)
+	}
+	code, body, err := get(client, base+"/internal/ready", token)
+	if err != nil || code != http.StatusOK {
+		t.Fatalf("带令牌访问 /internal/ready 失败：status=%d err=%v body=%s", code, err, body)
+	}
+	var ready struct {
+		Version  string `json:"version"`
+		Protocol int    `json:"protocol"`
+		PID      int    `json:"pid"`
+	}
+	if err := json.Unmarshal(body, &ready); err != nil {
+		t.Fatal(err)
+	}
+	if ready.Version != fakeSidecarVersion || ready.Protocol != sidecarReadyProtocol || ready.PID != m.Status().PID {
+		t.Errorf("就绪应答不对：%+v（进程 %d）", ready, m.Status().PID)
+	}
+
+	cases := []struct{ mode, want string }{
+		{"badversion", "构建版本"},
+		{"badprotocol", "内部协议版本"},
+		{"badpid", "进程标识不符"},
+		{"noready", "没有内部就绪接口"},
+		{"ready-unauth", "不接受本次启动的令牌"},
+	}
+	for _, c := range cases {
+		t.Run(c.mode, func(t *testing.T) {
+			pkg, state := newFakePackage(t, "0.4.0")
+			fail := newTestManager(pkg, state, c.mode)
+			t.Cleanup(fail.Stop)
+			err := fail.Start(ctx)
+			var e *Error
+			if !errors.As(err, &e) || e.Code != CodeNotReady || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("应返回 not_ready 并说明「%s」，实际 %v", c.want, err)
+			}
+			if fail.proc != nil {
+				t.Error("握手失败后进程应被结束")
+			}
+			if st := fail.Status(); st.State != StateError || st.Code != CodeNotReady || st.PID != 0 {
+				t.Errorf("状态不对：%+v", st)
+			}
+			if pid, _ := holderPID(filepath.Join(state, LockFile)); pidAlive(pid) {
+				t.Errorf("握手失败后进程（pid %d）还在", pid)
+			}
+		})
 	}
 }
 

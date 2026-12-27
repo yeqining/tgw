@@ -21,7 +21,7 @@
 
 **会话授权**　导航先读同源 `GET /api/session`。业务请求带 `X-TGW-Session`。浏览器以受保护的 `POST /api/workbench/ws-ticket {target}` 取得票据（`201 {ticket, expiresInSeconds:30}`）：绑定一个连接地址，30 秒内用一次；经 WS 子协议（`openworker, <票据>`）交给 TGW，代理消费后换成 `openworker, <侧车令牌>`。重连重新取票。可代理的连接只有 `/workbench/ws/session/<会话号>` 与 `/workbench/ws/events`（上游的机器通道不开放），连接地址连同查询串不超过 4096 字节（工作目录编在查询串里）；升级前核对来源（Origin 与 Host 同源，或没有；`Sec-Fetch-Site` 不是 cross-site）。帧权限在代理上执行：浏览器发给侧车的每条消息先检查，普通对话只放行发消息、停止、回答提问、切换模型与拒绝（模型由网关的组授权，切换不会绕过网关）；批准、各类应答、目录授予、模式切换、「仍然允许」与重新触发一律不转发——丢弃并回一条 `input_rejected` 提示（上游界面显示为一条警告），连接保持。事件流只读。单条消息的上限沿用侧车的 16 MiB（超出以 1009 关闭），不符合协议的帧以 1002 关闭。受管任务只订阅，不通过帧批准、重试、改模式或切模型：计划写入打开之前（T721）在连接入口补上按会话的判定。
 
-**设置**　`GET/PATCH /api/workbench/settings` 读写侧车的调度、预算和逐项外联偏好，修改须带版本，开启前须确认具体能力和外发范围。原生直通路径始终关闭。授权后仅经 `POST /api/workbench/features/{feature}/{action}` 分发，逐项校验开关、动作与固定服务范围，禁止自由转发地址，关闭即阻止后续调用。自动更新项仅由 TGW 管理，模型选择不能绕过网关。
+**设置与外联开关**　`GET /api/workbench/settings` 返回侧车当前的开关快照 `{version, features:[{key, title, scope:{data, recipient, effect}, enabled, managed}]}`（T711 起是九项外联，按自动更新、遥测、云账户与 OAuth broker、托管连接器、远程机器、云端机器、模型与工具下载、联网搜索与网页读取、语音的顺序，默认全关；调度与预算偏好后续阶段并入同一对象）。`PATCH /api/workbench/settings` 请求 `{version, outbound:{<key>:{enabled, confirm?}}}`：带读取到的版本，版本不符 409 `version_conflict`；开启须 `confirm: true` 并先展示 `scope`，否则 400 `confirm_required`；自动更新由 TGW 管理，修改返回 422 `managed_by_tgw`；未知项 400 `unknown_feature`；开关不是布尔值 400 `outbound_error`；成功返回 200 与新快照（版本加一）。两个应答都不缓存，正文上限 64 KiB。原生直通路径始终关闭；授权后仅经 `POST /api/workbench/features/{feature}/{action}` 分发：能力必须是快照里的九项之一（否则 404 `not_found`），动作必须在固定表里（否则 501 `not_wired`），对应外联项必须已开启（否则 403 `feature_disabled`），正文只认该动作的白名单字段（多余字段、类型不符或越界 400 `invalid_request`），TGW 重新编码后只转发到侧车里的固定路径，禁止自由转发地址。固定动作表：`web_search/search`（`{query, maxResults?}`：`query` 去首尾空白后 1 到 400 字，`maxResults` 1 到 10，省略按 5）→ 当前搜索服务；`downloads/install_tool`（`{name}`：固定版本工具）→ 固定工具下载；`cloud_account/sign_in`（空正文或 `{}`）→ 登录授权页地址。其余动作未接通。关闭即阻止后续调用，侧车对直接调用也核对开关（403 `outbound_disabled`）。模型选择不能绕过网关。
 
 ## 2. 管理接口（TGW `internal/admin`，JSON）
 
@@ -31,6 +31,9 @@
 | --- | --- | --- |
 | `GET /api/workbench` | — | `{state, code?, message?, components:{ok, version, missing[]}, enabled, key:{id, mask}, group:{id, name}}`。`state` 是 `stopped`、`starting`、`ready`、`error`；没有就绪时 `code` 与 `message` 说明原因（与代理的回答相同）。`enabled`、`key`、`group` 随启用接口（T712）补上 |
 | `GET /api/workbench/models` | — | `{groups:[{id, name, models:[…]}]}`：工作台专属 Key 所在授权组及其对外模型名。侧车的模型选择器以它为准，显示「对外模型名 · 组名」，组或模型变化后下次读取即反映；未启用时 `groups` 为空（T712 实现） |
+| `GET /api/workbench/settings` | — | 侧车的外联开关快照 `{version, features:[{key, title, scope:{data, recipient, effect}, enabled, managed}]}`（T711） |
+| `PATCH /api/workbench/settings` | `{version, outbound:{<key>:{enabled, confirm?}}}` | 返回新快照；版本冲突 409 `version_conflict`，缺确认 400 `confirm_required`，由 TGW 管理 422 `managed_by_tgw`，未知项 400 `unknown_feature`，类型不符 400 `outbound_error`（T711） |
+| `POST /api/workbench/features/{feature}/{action}` | 各动作的白名单字段（见第 1 节固定动作表） | 固定动作转发到侧车；未开启 403 `feature_disabled`，未知能力 404 `not_found`，动作未接通 501 `not_wired`，正文不符 400 `invalid_request`（T711） |
 | `POST /api/workbench/enable` | `{groupId, confirm:true}` | `201 {enabled:true}`；已启用幂等 200；缺组件 409 `component_missing`；未确认 400；组不存在或空 404/422 |
 | `POST /api/workbench/disable` | — | `202 {enabled:false}`：停止新受理、在途安全暂停、回收侧车 |
 | `POST /api/workbench/retry` | — | 重新核对组件并拉起侧车；失败返回原因 |
@@ -100,5 +103,5 @@
 ## 4. 幂等与错误码
 
 - 侧车按操作与 `requestId` 返回原结果，异内容 409。发生超时必须沿用同一请求号核对，不允许在 TGW 另行受理。旧任务路由与数字编号返回 404 `not_found`，CLI 退出 4，不触碰业务库。旧页面链接仅显示退役说明。
-- 统一错误码：`workbench_disabled`、`component_missing`、`version_conflict`、`decision_superseded`、`digest_mismatch`、`budget_exhausted`、`dependency_blocked`、`bypass_forbidden`、`not_found`、`upstream_unavailable`、`not_ready`、`invalid_request`；内部服务另有 `unauthorized`、`forbidden`、`not_wired`。
+- 统一错误码：`workbench_disabled`、`component_missing`、`version_conflict`、`decision_superseded`、`digest_mismatch`、`budget_exhausted`、`dependency_blocked`、`bypass_forbidden`、`not_found`、`upstream_unavailable`、`not_ready`、`invalid_request`、`not_wired`、`feature_disabled`、`confirm_required`、`managed_by_tgw`、`unknown_feature`、`outbound_disabled`、`outbound_error`；内部服务另有 `unauthorized`、`forbidden`。
 - 停用或组件不可用时任务查询与写操作均返回 503，不伪装成空列表。组件状态、启用、修复及网关功能仍可用。恢复后由侧车处理 v0.5 本地未决动作。

@@ -103,6 +103,10 @@ func (a *API) Handler() http.Handler {
 	// v0.5（008 T705）：工作台连接用的短时单次票据。/workbench/ 本身由 WorkbenchHandler 单独挂载。
 	mux.HandleFunc("GET /api/workbench", a.getWorkbench)
 	mux.HandleFunc("POST /api/workbench/ws-ticket", a.wsTicket)
+	// v0.5（008 T711）：外联开关与授权的固定外联动作（经 TGW 校验后转给侧车）。
+	mux.HandleFunc("GET /api/workbench/settings", a.getWorkbenchSettings)
+	mux.HandleFunc("PATCH /api/workbench/settings", a.patchWorkbenchSettings)
+	mux.HandleFunc("POST /api/workbench/features/{feature}/{action}", a.workbenchFeatureAction)
 	mux.HandleFunc("GET /api/stream", a.hub.handleStream)
 	mux.HandleFunc("GET /api/overview", a.overview)
 	mux.HandleFunc("GET /api/stats/series", a.series)

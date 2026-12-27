@@ -14,7 +14,7 @@
   - `TGW_GATEWAY_BASE_URL=http://127.0.0.1:<网关端口>/v1`、`TGW_WORKBENCH_KEY=<TGW 专属对外 Key 明文>`（只在环境里，补丁后的提供方从环境读取，不写入 `secrets.json`）
   - 侧车里发往网关的 HTTP 客户端直连，不读环境变量与系统设置里的代理；侧车回调 TGW 内部服务的客户端同样直连
   - `TGW_WORKBENCH_MODELS=<逗号分隔的对外模型名>`、`TGW_WORKBENCH_MODEL=<默认模型>`（专属 Key 可用的模型，由 TGW 启动时按授权组算出；侧车的模型选择器与默认模型取自这里，界面上的选择器另由 TGW 的组即时生成）
-- 就绪先核对清单摘要。上游 `GET /v1/health` 只有存活状态可供探测，不提供版本号。补丁 0008 增设仅内部可用的 `GET /internal/ready`，校验本次启动令牌后返回构建版本、协议版本和本次进程标识，TGW 与清单及子进程核对。默认 20 秒超时，失败可重试。下游工具和检查进程从最小环境启动，不传递侧车令牌、内部令牌或专属 Key。
+- 就绪先核对清单摘要。上游 `GET /v1/health` 只有存活状态可供探测，不提供版本号。补丁 0008 增设仅内部可用的 `GET /internal/ready`，校验本次启动令牌后返回 `{version, protocol, pid}`：`version` 是侧车构建版本（`coworker.__version__`，构建时写进清单的 `sidecarVersion`），`protocol` 是 TGW 与侧车之间的内部协议版本（当前 1），`pid` 是侧车进程号。TGW 在 `/v1/capabilities` 之后带令牌调用它，与清单的 `sidecarVersion`、这个 TGW 认识的协议号（1）及拉起子进程的进程号逐项核对；不一致、401，或没有这个接口（不带补丁 0008 的旧侧车返回 404）时以 `not_ready` 结束进程；清单缺 `sidecarVersion` 按组件缺失处理。默认 20 秒超时，失败可重试。下游工具和检查进程从最小环境启动，不传递侧车令牌、内部令牌或专属 Key（`TGW_*` 变量一并去掉：shell 命令经 `coworker/tools/shell.py`，runner-local 守护与 attach 经 `coworker/sandbox/providers/runner_local.py`）。
 - 单实例：状态目录锁 + 进程核对；发现遗留侧车（上次异常退出）先回收再启动。
 
 ## 2. 状态目录
@@ -32,7 +32,10 @@
 
 ## 4. 出站限制与开关
 
-- 补丁后默认关闭：自动更新、遥测、云账户与 OAuth broker、托管连接器、远程机器、云端机器、模型与工具下载、联网搜索、语音。工作台设置逐项提供显式开关（FR-723）；开启前展示将外发的内容范围，只有开启项发起请求。
+- 补丁后默认关闭：自动更新、遥测、云账户与 OAuth broker、托管连接器、远程机器、云端机器、模型与工具下载、联网搜索与网页读取、语音（九项，顺序同 FR-723）。只有 TGW 拉起的侧车（`coworker.tgw.enabled()`）生效；没有 TGW 环境变量时（上游测试与个人安装）上游行为不变。开关存 `<状态目录>/tgw_outbound.json`（`{"version": n, "enabled": {<项>: true}}`），缺失、损坏或类型不对按全部关闭处理（失败即关闭）；每次修改版本加一。
+- 设置接口在侧车内：`GET /internal/tgw/settings` 返回 `{version, features:[{key, title, scope:{data, recipient, effect}, enabled, managed}]}`；`PATCH /internal/tgw/settings` 请求 `{version, outbound:{<key>:{enabled, confirm?}}}`，核对版本（409 `version_conflict`）、开启须带 `confirm: true`（400 `confirm_required`）、自动更新由 TGW 管理不能开启（422 `managed_by_tgw`）、未知项 400 `unknown_feature`、开关不是布尔值 400 `outbound_error`，成功返回新快照。工作台设置逐项提供显式开关（FR-723）；开启前展示将外发的内容范围，只有开启项发起请求。
+- 固定外联动作只在这三个路径（都先核对对应外联项，关闭时 403 `outbound_disabled`）：`POST /internal/tgw/features/web_search/search`（`{query, maxResults?}`，当前搜索服务）、`POST /internal/tgw/features/downloads/install_tool`（`{name}`，固定版本工具）、`POST /internal/tgw/features/cloud_account/sign_in`（返回 `{authorizeUrl}`）。不接受任意地址或路径。关闭时任何被拦下的上游入口直接调用也得到 403 `outbound_disabled`；`web_search` 与 `web_fetch` 工具返回关闭说明。
+- TGW 模式下普通对话的文件工具默认只读（没有写入工具；项目写入要创建任务，之后由任务相关补丁单独打开）。
 - 模型请求只到 `TGW_GATEWAY_BASE_URL`；`secrets.json` 中不存在厂商 Key；工作台设置不提供厂商 Key 或登录入口。
 
 ## 5. 停用、退出与恢复
@@ -40,4 +43,4 @@
 - 停用（`POST /api/workbench/disable`）：停止受理新任务；在途运行按暂停处理（等待人工或等待核对）；结束进程树；保留状态目录；看板显示「工作台未启用」。
 - 退出：TGW 退出或收到停止信号时先停受理，再终止侧车进程树（Windows job object），确认端口释放。
 - 崩溃恢复只适用于已有 v0.5 工作台。侧车按[数据模型](../data-model.md)核对动作回执和未收尾运行。TGW 不重放任务。已有存储损坏或缺失时报告修复提示，禁止自动初始化空库。
-- 组件核对：`manifest.json` 记录侧车与界面文件的版本与 SHA-256；启动前核对，缺失、替换或版本不符时停用并给出修复步骤。
+- 组件核对：`manifest.json` 记录侧车与界面文件的版本、`sidecarVersion` 与 SHA-256；启动前核对，缺失、替换或版本不符时停用并给出修复步骤。

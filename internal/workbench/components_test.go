@@ -52,6 +52,19 @@ func TestComponentsCheck(t *testing.T) {
 		t.Fatalf("没有侧车包时应报 component_missing：%+v", c)
 	}
 
+	// 清单没有记侧车构建版本（旧构建脚本的产物）：不能做就绪握手的版本核对，按组件缺失处理。
+	mf, err := VerifyPackage(pkg, "0.4.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noVersion := *mf
+	noVersion.SidecarVersion = ""
+	writeManifest(t, pkg, noVersion)
+	if c := Inspect(pkg, "0.4.0"); c.OK || c.Code != CodeComponentMissing || !strings.Contains(c.Message, "sidecarVersion") {
+		t.Fatalf("清单缺 sidecarVersion 应报 component_missing：%+v", c)
+	}
+	writeManifest(t, pkg, *mf)
+
 	// 就绪之后不再核对：启动前已经核对过，直接报告齐备——运行期间往包目录里放一个未登记的文件也不会被发现。
 	if err := m.Start(context.Background()); err != nil {
 		t.Fatalf("启动失败：%v", err)

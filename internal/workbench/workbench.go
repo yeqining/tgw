@@ -42,6 +42,12 @@ const (
 	CodeCrossOrigin      = "cross_origin"
 	CodeTicketInvalid    = "ws_ticket_invalid"
 	CodeUpgradeRequired  = "websocket_required"
+	// 外联开关与固定动作（T711，contracts/workbench-api.md 第 4 节）。
+	CodeFeatureDisabled  = "feature_disabled"
+	CodeConfirmRequired  = "confirm_required"
+	CodeManagedByTGW     = "managed_by_tgw"
+	CodeUnknownFeature   = "unknown_feature"
+	CodeOutboundDisabled = "outbound_disabled"
 )
 
 // 同源入口的路径前缀：界面在 /workbench/，接口代理在 /workbench/api/，连接代理在 /workbench/ws/。
