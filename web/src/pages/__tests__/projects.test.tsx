@@ -263,7 +263,9 @@ describe('项目详情工作台（T220 / T222）', () => {
   it('派发被整批拒绝时在确认框里显示原因并保留批次', async () => {
     const dispatchSpy = vi
       .spyOn(api, 'dispatchProjectDrafts')
-      .mockRejectedValue(new ApiError(409, 'dependency_not_in_batch', '前置草稿 101 尚未派发，需与它同批次派发，整批未派发'));
+      .mockRejectedValue(
+        new ApiError(409, 'dependency_not_in_batch', '前置草稿 101 尚未派发，需与它同批次派发，整批未派发'),
+      );
 
     renderWith('/projects/1', <ProjectDetailPage />, '/projects/:id');
     expect(await screen.findByText(/Phase 1: 数据模型/)).toBeInTheDocument();

@@ -721,9 +721,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
               disabled={pendingDrafts.length === 0}
               onClick={openDispatch}
             >
-              {selectedPendingIds.length > 0
-                ? `开始调度所选（${selectedPendingIds.length}）`
-                : '开始调度全部'}
+              {selectedPendingIds.length > 0 ? `开始调度所选（${selectedPendingIds.length}）` : '开始调度全部'}
             </Button>
           </Space>
         }
@@ -1298,9 +1296,7 @@ export function ProjectSpecTab({ project, agents, onProjectChanged }: Props) {
               </div>
             );
           })}
-          {dispatchError && (
-            <Alert type="error" showIcon message="调度被拒绝" description={dispatchError} />
-          )}
+          {dispatchError && <Alert type="error" showIcon message="调度被拒绝" description={dispatchError} />}
         </Space>
       </Modal>
     </div>
