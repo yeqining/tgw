@@ -53,9 +53,11 @@ func TestV5DrillWorkbenchEntryDisabled(t *testing.T) {
 	html := map[string]string{"Accept": "text/html,application/xhtml+xml"}
 	session := map[string]string{"X-TGW-Session": g.token}
 
-	// 看板照常。
-	if r := page(http.MethodGet, "/", "", html); r.status != http.StatusOK {
-		t.Fatalf("看板首页实际 %d：%s", r.status, r.body)
+	// 直接访问启用页仍是看板，不能由 ServeMux 自动补斜杠跳到未启用的工作台。
+	home := page(http.MethodGet, "/", "", html)
+	entry := page(http.MethodGet, "/workbench", "", html)
+	if home.status != http.StatusOK || entry.status != http.StatusOK || string(entry.body) != string(home.body) {
+		t.Fatalf("看板首页 %d，工作台启用页 %d，应返回同一份看板文档", home.status, entry.status)
 	}
 
 	// /workbench/ 是说明页：说明未启用、网关不受影响，并链接回看板的工作台入口；不缓存。

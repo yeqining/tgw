@@ -261,11 +261,15 @@ func run() int {
 		},
 	}
 	mux.Handle("/internal/workbench/", wb.InternalHandler(internalSvc))
+	var dashboard http.Handler
 	if *desktop {
-		mux.Handle("/", web.DesktopHandler())
+		dashboard = web.DesktopHandler()
 	} else {
-		mux.Handle("/", web.StaticHandler())
+		dashboard = web.StaticHandler()
 	}
+	// 精确匹配启用页，阻止 ServeMux 将它自动重定向到另一份文档 /workbench/。
+	mux.Handle("/workbench", dashboard)
+	mux.Handle("/", dashboard)
 	api.Start(ctx)
 
 	addr, port, _ := api.Listen()

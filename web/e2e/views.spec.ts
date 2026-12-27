@@ -6,6 +6,7 @@ test('看板各入口在桌面与窄屏均可访问，窄屏可从顶栏切换�
   page.on('pageerror', (err) => errors.push(err.message));
   const paths = [
     '/',
+    '/workbench',
     '/tasks',
     '/projects',
     '/agents',
@@ -34,6 +35,9 @@ test('看板各入口在桌面与窄屏均可访问，窄屏可从顶栏切换�
   }
   await page.getByRole('button', { name: '打开导航' }).click();
   await page.getByRole('menuitem', { name: '任务工作台' }).click();
+  await expect(page).toHaveURL(/\/workbench$/);
+  await expect(page.getByRole('heading', { name: /任务工作台/ })).toBeVisible();
+  await page.reload();
   await expect(page).toHaveURL(/\/workbench$/);
   await expect(page.getByRole('heading', { name: /任务工作台/ })).toBeVisible();
   expect(errors).toEqual([]);
